@@ -7,12 +7,14 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-# Wayland client-side frame corners, WM state and the event-loop wake ask winit for extensions
-# only Rune's vendored winit adds (`WindowExtWayland::has_client_side_frame`,
-# `content_corner_radius`, `wayland_wm_state`, `ActiveEventLoopExtWayland::set_wake_on_wayland_read`).
+# Wayland client-side frame corners, WM state and the event-loop wake, and X11 WM-state
+# notifications, ask winit for extensions only Rune's vendored winit adds
+# (`WindowExtWayland::has_client_side_frame`, `content_corner_radius`, `wayland_wm_state`,
+# `ActiveEventLoopExtWayland::set_wake_on_wayland_read`, `WindowExtX11::take_wm_state_changed`).
 # crates.io winit has none of them, and cargo resolves this crate for external apps too, so they
-# are opt-in: without the feature a window keeps square bottom corners, reports default WM state
-# and leaves the event-loop wake alone, instead of failing to build.
+# are opt-in: without the feature a window keeps square bottom corners, reports default WM state,
+# leaves the event-loop wake alone and syncs chrome from the other paths, instead of failing to
+# build.
 wayland-csd-corners = []
 default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "svg", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
