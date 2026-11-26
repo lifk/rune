@@ -313,11 +313,14 @@ impl Host {
                 return;
             };
             let scale = w.window.scale_factor() as f32;
+            #[cfg(feature = "wayland-csd-corners")]
             let csd_radius = if !borderless && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
                 winit::platform::wayland::WindowExtWayland::content_corner_radius(&*w.window)
             } else {
                 0.0
             };
+            #[cfg(not(feature = "wayland-csd-corners"))]
+            let csd_radius = 0.0;
             let region_spec = crate::platform::wayland::backdrop::region::RegionSpec::from_surface(
                 (w.config.width, w.config.height),
                 scale,

@@ -83,13 +83,19 @@ pub(crate) fn gate_wayland_configure(
 }
 
 /// Reads confirmed Wayland `xdg_toplevel` / `xdg-decoration` state from `window`.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
 pub(crate) fn read_wayland(window: &winit::window::Window) -> WindowManagerState {
     use winit::platform::wayland::WindowExtWayland as _;
     let raw = window.wayland_wm_state().map(|(server_decorations, tiled_edges, capabilities)| {
         WaylandConfigureState { server_decorations, tiled_edges, capabilities }
     });
     decode_wayland_wm_state(raw)
+}
+
+/// Without the vendored winit (crates.io has no `wayland_wm_state`), no configure state is read.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(feature = "wayland-csd-corners")))]
+pub(crate) fn read_wayland(_window: &winit::window::Window) -> WindowManagerState {
+    WindowManagerState::default()
 }
 
 #[cfg(test)]
