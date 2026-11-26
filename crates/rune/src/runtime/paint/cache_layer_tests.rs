@@ -182,3 +182,189 @@ fn a_scale_that_overflows_at_two_x_stops_asking_for_frames() {
         assert!(rt.paint.scale_frame.is_none(), "and stay stopped");
     }
 }
+
+#[test]
+fn an_el_scale_animation_stops_asking_for_frames_when_it_lands() {
+    fn view(k: &f32, _: &mut Cx<f32>) -> El {
+        crate::col().size(64.0, 64.0).child(
+            crate::el().key("box").size(32.0, 32.0).scale(*k).fill(Color::WHITE),
+        )
+    }
+    let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("box")).unwrap().id;
+
+    // Spring from 0.9 to 1.0: stops asking for frames on the frame P_SCALE lands.
+    rt.update(|k, _| *k = 1.0);
+    let mut animating_frames = 0usize;
+    let mut landed_animating = None;
+    for _ in 0..240 {
+        let wants = rt.frame(1.0 / 60.0);
+        if rt.scene.store().is_animating(id, P_SCALE) {
+            animating_frames += 1;
+        } else {
+            landed_animating = Some(wants);
+            break;
+        }
+    }
+    assert!(animating_frames > 0, "P_SCALE spring animated before landing");
+    assert_eq!(rt.scene.get(id, P_SCALE), Some(1.0));
+    let mut tail_frames = usize::from(landed_animating.expect("P_SCALE landed"));
+    while tail_frames < 30 && rt.frame(1.0 / 60.0) {
+        tail_frames += 1;
+    }
+    assert_eq!(tail_frames, 0, "no trailing scale_settle frames after El::scale lands at 1.0");
+    assert!(rt.paint.scale_frame.is_none());
+
+    // Spring from 1.0 to 0.5 (whole-pixel scaled box): also lands with zero trailing frames.
+    rt.update(|k, _| *k = 0.5);
+    let mut animating_frames = 0usize;
+    let mut landed_animating = None;
+    for _ in 0..240 {
+        let wants = rt.frame(1.0 / 60.0);
+        if rt.scene.store().is_animating(id, P_SCALE) {
+            animating_frames += 1;
+        } else {
+            landed_animating = Some(wants);
+            break;
+        }
+    }
+    assert!(animating_frames > 0, "P_SCALE spring animated toward 0.5");
+    assert_eq!(rt.scene.get(id, P_SCALE), Some(0.5));
+    let mut tail_frames = usize::from(landed_animating.expect("P_SCALE landed at 0.5"));
+    while tail_frames < 30 && rt.frame(1.0 / 60.0) {
+        tail_frames += 1;
+    }
+    assert_eq!(tail_frames, 0, "no trailing scale_settle frames after El::scale lands at 0.5");
+
+    // A spring that finishes in a single large frame step also leaves no settle tail.
+    rt.update(|k, _| *k = 1.0);
+    assert!(!rt.frame(10.0), "single-step completion requests no follow-up frame");
+    assert!(rt.paint.scale_frame.is_none());
+}
+
+#[test]
+fn a_cached_el_scale_animation_stops_asking_for_frames_when_it_lands() {
+    fn self_cached(k: &f32, _: &mut Cx<f32>) -> El {
+        crate::col().size(64.0, 64.0).child(
+            crate::el().key("scaled").size(32.0, 32.0).scale(*k).cache().fill(Color::WHITE),
+        )
+    }
+    fn child_cached(k: &f32, _: &mut Cx<f32>) -> El {
+        crate::col().size(64.0, 64.0).child(
+            crate::el().key("scaled").size(64.0, 64.0).scale(*k).child(
+                crate::el().key("cache").size(32.0, 32.0).cache().fill(Color::WHITE),
+            ),
+        )
+    }
+    for (name, view) in [("self", self_cached as fn(&f32, &mut Cx<f32>) -> El), ("child", child_cached)] {
+        let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
+        rt.update(|k, _| *k = 1.0);
+        let mut animating_frames = 0usize;
+        let mut landed_animating = None;
+        for _ in 0..240 {
+            let wants = rt.frame(1.0 / 60.0);
+            if rt.scene.store().is_animating(id, P_SCALE) {
+                animating_frames += 1;
+            } else {
+                landed_animating = Some(wants);
+                break;
+            }
+        }
+        assert!(animating_frames > 0, "{name}: P_SCALE spring animated");
+        assert_eq!(landed_animating, Some(false), "{name}: no trailing settle frames after landing");
+        assert!(rt.paint.scale_frame.is_none(), "{name}: scale_frame cleared on landing");
+    }
+}
+
+#[test]
+fn an_app_stepped_el_scale_keeps_its_settle_window() {
+    fn view(k: &f32, _: &mut Cx<f32>) -> El {
+        crate::col().size(64.0, 64.0).child(
+            crate::el().key("box").size(32.0, 32.0).scale(*k).scale_motion(rune_motion::Curve::Instant).fill(Color::WHITE),
+        )
+    }
+    let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|k, _| *k = 1.0);
+    assert!(rt.frame(1.0 / 60.0), "instant scale step enters the settle window");
+    assert!(rt.paint.scale_settling());
+    let mut frames = 1usize;
+    while frames < 30 && rt.frame(1.0 / 60.0) {
+        frames += 1;
+    }
+    assert!((2..=12).contains(&frames), "settle window runs for ~0.1 s then stops: {frames}");
+}
+
+/// A material element under `El::cache()` keeps its rect in `Runtime::system_materials` on
+/// frames where only something outside the cache moves, with native materials off. The control
+/// (a plain fill in the same place) shows that the cache would otherwise reuse its raster on
+/// those frames, skipping the paint that lists material rects.
+#[test]
+fn a_material_under_a_cache_stays_listed_while_something_else_animates() {
+    fn view(s: &(f32, bool), _: &mut Cx<(f32, bool)>) -> El {
+        let card = crate::el().absolute(30.0, 20.0).size(120.0, 60.0).radius(18.0);
+        let card = if s.1 { card.system_material(crate::SystemMaterial::Glass) } else { card.fill(Color::WHITE) };
+        crate::el().size(200.0, 120.0)
+            .child(crate::el().key("cache").size(200.0, 100.0).cache().child(card))
+            .child(crate::el().key("dot").absolute(s.0, 100.0).size(10.0, 10.0).fill(Color::WHITE))
+    }
+    let run = |material: bool, check: &mut dyn FnMut(&Runtime<(f32, bool)>)| {
+        let mut rt = Runtime::new((0.0_f32, material), view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
+        rt.paint.set_native_materials(false);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        check(&rt);
+        rt.update(|s, tx| { s.0 = 150.0; tx.motion(crate::Spring::new(0.3, 0.0)); });
+        rt.frame(1.0 / 120.0);
+        for _ in 0..3 {
+            rt.frame(0.05);
+            assert!(rt.animating, "the sibling is still moving");
+            check(&rt);
+        }
+    };
+    // Control: with a plain fill the cache keeps a raster across the sibling's motion.
+    run(false, &mut |rt: &Runtime<(f32, bool)>| {
+        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
+        assert!(rt.paint.node_caches.contains_key(&rt.tree.nodes[i].id), "the plain subtree is cached");
+    });
+    let mut first = None;
+    run(true, &mut |rt: &Runtime<(f32, bool)>| {
+        let now = rt.system_materials().to_vec();
+        assert_eq!(now.len(), 1, "a cached ancestor must not hide the material's rect");
+        assert_eq!(now[0].rect, [60.0, 40.0, 240.0, 120.0]);
+        assert_eq!(*first.get_or_insert_with(|| now.clone()), now);
+    });
+}
+
+/// Proves that a resident `El::cache()` subtree without any `El::system_material` still elides
+/// its inner quads while a sibling animates, with zero `PaintKeep` mismatches.
+#[test]
+fn cached_subtree_without_material_elides_inner_quads_unchanged() {
+    fn view(x: &f32, _: &mut Cx<f32>) -> El {
+        crate::el().size(200.0, 120.0)
+            .child(
+                crate::el().key("plain-cache").size(160.0, 80.0).cache()
+                    .child(crate::el().absolute(4.0, 4.0).size(40.0, 30.0).fill(Color::WHITE))
+                    .child(crate::el().absolute(52.0, 4.0).size(40.0, 30.0).fill(Color::WHITE))
+                    .child(crate::el().absolute(100.0, 4.0).size(40.0, 30.0).fill(Color::WHITE)),
+            )
+            .child(crate::el().key("mover").absolute(*x, 90.0).size(10.0, 10.0).fill(Color::WHITE))
+    }
+    let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 1.0, system_dark: true });
+    rt.frame(0.0);
+    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain-cache")).unwrap().id;
+    let first_instances = rt.instances.len();
+    assert!(first_instances >= 5, "initial frame paints cached children + layer markers: {first_instances}");
+    let sig = rt.paint.node_caches.get(&cache_id).expect("plain subtree must cache").signature;
+    rt.text.atlas.resident_caches.insert(cache_id.0, sig);
+
+    rt.update(|x, tx| { *x = 120.0; tx.motion(crate::Spring::new(0.3, 0.0)); });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.animating);
+    assert!(rt.system_materials().is_empty());
+    assert!(rt.instances.len() < first_instances, "resident plain cache must elide inner children ({} vs {})", rt.instances.len(), first_instances);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}

@@ -37,10 +37,17 @@ export async function pngBytes(blob, max) {
     return blob && blob.size <= max ? new Uint8Array(await blob.arrayBuffer()) : undefined;
 }
 
+// Opens `url` in a new tab with no opener or referrer. False when no click or key press was
+// active, which browsers block: with `noopener` the browser returns null whether or not the
+// tab opened, so the page's user activation, read before `window.open` spends it, is all there
+// is to go on. Browsers without `navigator.userActivation` say true.
 export function openLink(url) {
     const parsed = new URL(url);
     if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
+    const activation = navigator.userActivation;
+    const active = !activation || activation.isActive;
     window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    return active;
 }
 
 // `url` resolved against the page, and whether it stays on the page's origin.
@@ -85,6 +92,14 @@ export function resolveUrl(url, base) {
     return new URL(url, base).href;
 }
 
+// Browser preferred languages as BCP 47 tags, most preferred first (`Cx::system_languages`).
+export function preferredLanguages() {
+    const nav = globalThis.navigator;
+    if (!nav) return [];
+    const raw = nav.languages?.length ? [...nav.languages] : (nav.language ? [nav.language] : []);
+    return raw.filter(tag => typeof tag === 'string' && tag.trim().length > 0);
+}
+
 export function viewport(canvas, callback, embedded) {
     const probe = document.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
@@ -97,10 +112,18 @@ export function viewport(canvas, callback, embedded) {
     const update = () => {
         if (!embedded) {
             const v = window.visualViewport;
-            canvas.style.width = `${v?.width ?? innerWidth}px`;
-            canvas.style.height = `${v?.height ?? innerHeight}px`;
-            canvas.style.left = `${v?.offsetLeft ?? 0}px`;
-            canvas.style.top = `${v?.offsetTop ?? 0}px`;
+            const width = `${v?.width ?? innerWidth}px`;
+            const height = `${v?.height ?? innerHeight}px`;
+            const left = `${v?.offsetLeft ?? 0}px`;
+            const top = `${v?.offsetTop ?? 0}px`;
+            const sibling = canvas.previousElementSibling;
+            const targets = sibling?.hasAttribute?.('data-rune-cpu') ? [canvas, sibling] : [canvas];
+            for (const target of targets) {
+                target.style.width = width;
+                target.style.height = height;
+                target.style.left = left;
+                target.style.top = top;
+            }
         }
         const s = getComputedStyle(probe);
         callback(JSON.stringify({ kind: 'viewport', h: largest.offsetHeight || innerHeight,
@@ -128,6 +151,7 @@ export function viewport(canvas, callback, embedded) {
         callback(JSON.stringify({ kind: 'contrast', colors }));
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
     const visibility = () => callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
     let dprMedia = null;
     const watchDpr = () => {
@@ -154,6 +178,7 @@ export function viewport(canvas, callback, embedded) {
     forced.addEventListener('change', contrast);
     window.addEventListener('focus', focus);
     window.addEventListener('blur', focus);
+    window.addEventListener('languagechange', languageChange);
     document.addEventListener('visibilitychange', visibility);
     // Mount is called while Rust is installing the shell; enter it only after installation.
     queueMicrotask(() => { update(); reduced(); pointer(); contrast(); focus(); visibility(); });
@@ -169,6 +194,7 @@ export function viewport(canvas, callback, embedded) {
         forced.removeEventListener('change', contrast);
         window.removeEventListener('focus', focus);
         window.removeEventListener('blur', focus);
+        window.removeEventListener('languagechange', languageChange);
         document.removeEventListener('visibilitychange', visibility);
         probe.remove();
         largest.remove();

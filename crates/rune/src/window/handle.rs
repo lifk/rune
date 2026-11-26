@@ -10,6 +10,10 @@ pub(super) struct NativeWindow {
     pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
     pub(super) ready: AtomicBool,
+    #[cfg(target_os = "windows")]
+    pub(super) no_activate: AtomicBool,
+    #[cfg(target_os = "windows")]
+    pub(super) tool_window: AtomicBool,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) route: Mutex<Route>,
@@ -20,6 +24,7 @@ pub(super) enum Route {
     /// No host yet, or a headless run, which takes them each turn (`take_headless`).
     Unbound { queued: Vec<Request> },
     /// The host's event loop and slot.
+    #[cfg(not(target_arch = "wasm32"))]
     Bound { proxy: EventLoopProxy<WakeEvent>, slot: usize },
 }
 
@@ -37,6 +42,7 @@ impl WindowHandle {
     pub(crate) fn new(key: &str) -> Self { Self { native: Arc::default(), key: key.into() } }
 
     /// Routes requests to the window's host, starting with those queued before it existed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize) {
         let mut route = self.native.route.lock().unwrap();
         if let Route::Unbound { queued } = &mut *route {
@@ -50,6 +56,7 @@ impl WindowHandle {
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
         let queued = match &mut *self.native.route.lock().unwrap() {
             Route::Unbound { queued } => std::mem::take(queued),
+            #[cfg(not(target_arch = "wasm32"))]
             Route::Bound { .. } => Vec::new(),
         };
         queued.into_iter().map(|request| request(0)).collect()
@@ -62,6 +69,7 @@ impl WindowHandle {
 
     pub(super) fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
         match &mut *self.native.route.lock().unwrap() {
+            #[cfg(not(target_arch = "wasm32"))]
             Route::Bound { proxy, slot } => { proxy.send_event(request(*slot)).ok(); }
             Route::Unbound { queued } => queued.push(Box::new(request)),
         }
@@ -83,6 +91,12 @@ impl WindowHandle {
         let number = self.native.number.load(Ordering::Acquire);
         (number != 0).then_some(number)
     }
+    /// The window's scale factor, as `placement` reports it, without reading where the window
+    /// is and how it is shown (on macOS the position is asked of the window server: about
+    /// 1,700 µs in a first frame). None while it's closed. Call it on the UI thread.
+    pub fn scale(&self) -> Option<f64> {
+        Some(self.window().ok()?.scale_factor())
+    }
     /// Where the window is on the desktop and whether it's maximized, minimized or full screen,
     /// to save and reopen it there. None while it's closed, and on Wayland, which hides window
     /// positions. Call it on the UI thread.
@@ -90,7 +104,15 @@ impl WindowHandle {
         let window = self.window().ok()?;
         let (outer, inner) = (window.outer_position().ok()?, window.inner_position().ok()?);
         let size = window.inner_size();
-        let (maximized, minimized, full_screen) = (window.is_maximized(), window.is_minimized().unwrap_or(false), window.fullscreen().is_some());
+        #[cfg(target_os = "macos")]
+        let panel = crate::platform::macos::is_panel(&window);
+        #[cfg(not(target_os = "macos"))]
+        let panel = false;
+        let (maximized, minimized, full_screen) = if panel {
+            (false, false, false)
+        } else {
+            (window.is_maximized(), window.is_minimized().unwrap_or(false), window.fullscreen().is_some())
+        };
         #[cfg(target_os = "windows")]
         let restore = ((maximized || minimized) && !full_screen).then(|| crate::platform::win32::restore_frame(&window)).flatten();
         #[cfg(not(target_os = "windows"))]
@@ -129,10 +151,98 @@ impl WindowHandle {
         let _ = on;
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
-        self.window()?.set_cursor_hittest(!click_through).map_err(|e| e.to_string())
+        let window = self.window()?;
+        window.set_cursor_hittest(!click_through).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = crate::platform::win32::hwnd(&window) {
+            crate::platform::win32::apply_hwnd_styles(
+                hwnd,
+                self.native.no_activate.load(Ordering::Acquire),
+                self.native.tool_window.load(Ordering::Acquire),
+            );
+        }
+        Ok(())
     }
     pub fn set_always_on_top(&self, on: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.send(move |slot| WakeEvent::Level(slot, on));
+        #[cfg(target_arch = "wasm32")]
+        let _ = on;
+    }
+    /// Sets whether this window is excluded from screen captures, retained across native
+    /// recreation and overriding any creation-time `exclude_from_capture` option.
+    ///
+    /// On Windows, calls `SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE` (`true`) or
+    /// `WDA_NONE` (`false`). On macOS, sets `NSWindow.sharingType` to `NSWindowSharingNone`
+    /// (`true`) or `NSWindowSharingReadOnly` (`false`), or updates a nonactivating panel's
+    /// presence state (applied while shown). Ignored on Linux and web.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it does.
+    /// Capture exclusion is native best effort, not a security boundary; on macOS, capture
+    /// clients should also filter [`Self::window_number`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_exclude_from_capture(true));
+    /// let _ = spec;
+    /// ```
+    pub fn set_exclude_from_capture(&self, exclude: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send(move |slot| WakeEvent::ExcludeFromCapture(slot, exclude));
+        #[cfg(target_arch = "wasm32")]
+        let _ = exclude;
+    }
+    /// Overrides this window's native light or dark chrome at runtime, retained across native
+    /// recreation.
+    ///
+    /// On Windows this updates the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), on macOS
+    /// `NSWindow.appearance` (and `NSPanel.appearance` for non-activating panels), on Wayland
+    /// client-side decorations, and on X11 `_GTK_THEME_VARIANT`. Passing
+    /// [`ColorScheme::System`](crate::ColorScheme::System) clears the per-window override so the
+    /// window inherits any app-wide override from
+    /// [`AppHandle::set_color_scheme`](crate::AppHandle::set_color_scheme) or the operating
+    /// system's appearance.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it does.
+    /// Ignored on web and headless.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, ColorScheme, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_color_scheme(ColorScheme::Dark));
+    /// let _ = spec;
+    /// ```
+    pub fn set_color_scheme(&self, scheme: crate::ColorScheme) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send(move |slot| WakeEvent::ColorScheme(slot, scheme));
+        #[cfg(target_arch = "wasm32")]
+        let _ = scheme;
+    }
+    /// Requests a whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop))
+    /// at runtime, retained across native window recreation.
+    ///
+    /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows, this updates
+    /// `DWMWA_SYSTEMBACKDROP_TYPE` and reports whether the OS accepted the attribute through
+    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) (Windows draws the live material only
+    /// while the window is the foreground window and shows a flat fallback while unfocused). Safe
+    /// to call from any thread; requests made before the window starts apply once it does. Ignored
+    /// on web and headless.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowBackdrop, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_window_backdrop(WindowBackdrop::Mica));
+    /// let _ = spec;
+    /// ```
+    pub fn set_window_backdrop(&self, backdrop: crate::WindowBackdrop) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send(move |slot| WakeEvent::WindowBackdrop(slot, backdrop));
+        #[cfg(target_arch = "wasm32")]
+        let _ = backdrop;
     }
     /// Physical desktop pixels; retained across recreation. Unsupported on Wayland.
     pub fn set_position(&self, position: (i32, i32)) {
@@ -142,15 +252,15 @@ impl WindowHandle {
         let place = crate::windows::PlaceRequest::new(display, placement);
         self.send(move |slot| WakeEvent::Place(slot, place));
     }
-    /// [`Tx::resize_window`] from outside a handler, on `tok::motion::DEFAULT`.
+    /// [`crate::Tx::resize_window`] from outside a handler, on `tok::motion::DEFAULT`.
     pub fn resize(&self, size: (f32, f32)) {
         self.frame(crate::window::frame::FrameRequest { size: Some(size), animate: true, ..Default::default() });
     }
-    /// [`Tx::resize_window_instant`] from outside a handler.
+    /// [`crate::Tx::resize_window_instant`] from outside a handler.
     pub fn resize_instant(&self, size: (f32, f32)) {
         self.frame(crate::window::frame::FrameRequest { size: Some(size), ..Default::default() });
     }
-    /// [`Tx::center_window`] from outside a handler.
+    /// [`crate::Tx::center_window`] from outside a handler.
     pub fn center(&self) {
         self.frame(crate::window::frame::FrameRequest { center: true, ..Default::default() });
     }
@@ -165,6 +275,19 @@ impl WindowHandle {
     }
     pub fn show(&self) { self.set_visible(true); }
     pub fn hide(&self) { self.set_visible(false); }
+    /// [`hide`](Self::hide), with the native window off the screen before this returns, so a
+    /// screen grab made next in the same handler doesn't see it. Call it on the UI thread.
+    ///
+    /// On Windows the window hides with DWM's fade turned off (`DWMWA_TRANSITIONS_FORCEDISABLED`
+    /// around `ShowWindow(SW_HIDE)`) and this returns after `DwmFlush`, once DWM has composed a
+    /// frame without it; it blocks for up to one refresh. Elsewhere it is [`hide`](Self::hide).
+    /// Either way the window's host still takes the hide on its next turn (keys released, frames
+    /// stopped), as with [`hide`](Self::hide).
+    pub fn hide_now(&self) {
+        #[cfg(target_os = "windows")]
+        if let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
+        self.hide();
+    }
     /// Focus/activate an already-visible window, restoring it if minimized. Wayland requests attention.
     pub fn focus(&self) { self.send(WakeEvent::Focus); }
     /// Show, restore and activate, creating the window if needed (see `AppHandle::open`).
@@ -180,13 +303,48 @@ impl WindowHandle {
         let handle = window.window_handle().map_err(|e| e.to_string())?;
         Ok(f(handle))
     }
+    /// Borrow the display's raw native handle while the window is alive.
+    ///
+    /// Platform thread restrictions still apply (call on the UI thread). The borrowed
+    /// [`DisplayHandle`](crate::raw_window_handle::DisplayHandle) names winit's native display
+    /// connection (`wl_display` on Wayland, the Xlib display or XCB connection on X11, etc.), so
+    /// protocol objects or event queues attached to the window's surface belong on this display.
+    ///
+    /// The display connection stays alive only while the event loop runs, not after
+    /// [`App::run`](crate::App::run) or [`App::try_run`](crate::App::try_run) returns; closing an
+    /// individual window does not close the shared display while other windows or `keep_running`
+    /// keep the loop alive. Register [`App::on_display_close`](crate::App::on_display_close) to
+    /// destroy foreign proxies or queues bound on this display before the event loop drops windows
+    /// and closes the native display.
+    ///
+    /// Returns `Err("window is closed")` before the native window exists or after it closes, and
+    /// on headless or web runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Display", (320.0, 200.0), || (), |_, _| el()))
+    ///     .on_window(|window| {
+    ///         let _ = window.with_raw_display_handle(|display| format!("{:?}", display.as_raw()));
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn with_raw_display_handle<R>(
+        &self,
+        f: impl for<'a> FnOnce(winit::raw_window_handle::DisplayHandle<'a>) -> R,
+    ) -> Result<R, String> {
+        use winit::raw_window_handle::HasDisplayHandle;
+        let window = self.window()?;
+        let handle = window.display_handle().map_err(|e| e.to_string())?;
+        Ok(f(handle))
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_window_number(window: &Window) -> Option<u32> {
     u32::try_from(crate::platform::macos::ns_window(window)?.windowNumber()).ok().filter(|n| *n != 0)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }
 
 #[cfg(test)]

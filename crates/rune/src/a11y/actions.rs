@@ -11,19 +11,41 @@ use crate::runtime::event_log::log_event;
 use crate::runtime::{AppDriver, RuntimeCore};
 
 /// An action request resolved against the tree it named, run at the next frame.
-#[derive(Debug)]
 pub(crate) enum A11yAct {
     /// Focus the element, or one of its text's links.
     Focus(Option<usize>),
     Step(i32),
-    SetValue(String),
-    Replace(String),
+    SetNumericValue(f64),
+    SetValue(zeroize::Zeroizing<String>),
+    Replace(zeroize::Zeroizing<String>),
     /// Anchor and focus, in the field's display bytes.
     Select(usize, usize),
+    /// Caret-browsing selection across one or two mounted selectable texts.
+    SelectText { anchor_path: String, anchor: usize, focus_path: String, focus: usize },
     ScrollIntoView,
     /// Pages (or, with `false`, lines) down and right.
     Scroll { x: i32, y: i32, pages: bool },
     ScrollTo(f32, f32),
+    /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
+    Delegate { target_key: String, action: Ak },
+}
+
+impl std::fmt::Debug for A11yAct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Focus(link) => f.debug_tuple("Focus").field(link).finish(),
+            Self::Step(delta) => f.debug_tuple("Step").field(delta).finish(),
+            Self::SetNumericValue(value) => f.debug_tuple("SetNumericValue").field(value).finish(),
+            Self::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
+            Self::Replace(_) => f.debug_tuple("Replace").field(&"[redacted]").finish(),
+            Self::Select(a, b) => f.debug_tuple("Select").field(a).field(b).finish(),
+            Self::SelectText { anchor_path, anchor, focus_path, focus } => f.debug_struct("SelectText").field("anchor_path", anchor_path).field("anchor", anchor).field("focus_path", focus_path).field("focus", focus).finish(),
+            Self::ScrollIntoView => f.write_str("ScrollIntoView"),
+            Self::Scroll { x, y, pages } => f.debug_struct("Scroll").field("x", x).field("y", y).field("pages", pages).finish(),
+            Self::ScrollTo(x, y) => f.debug_tuple("ScrollTo").field(x).field(y).finish(),
+            Self::Delegate { target_key, action } => f.debug_struct("Delegate").field("target_key", target_key).field("action", action).finish(),
+        }
+    }
 }
 
 /// One scroll "item" in points: about a line of body text.
@@ -43,15 +65,26 @@ impl RuntimeCore {
         let path = n.path.clone();
         let link = sub_link(sub);
         let handlers = n.handlers.get();
-        let pressable = handlers.is_some_and(|h| h.on_press.is_some());
-        let secondary = handlers.is_some_and(|h| h.on_secondary_press.is_some());
-        let (input, editable) = (n.input.is_some(), n.input.as_ref().is_some_and(|i| i.access.is_some()));
-        let (expanded, steps, scrolls) = (n.a11y.expanded, n.focus.step.is_some(), n.scroll.is_some());
+        let enabled = !self.node_disabled(i);
+        let pressable = enabled && handlers.is_some_and(|h| h.on_press.is_some());
+        let secondary = enabled && handlers.is_some_and(|h| h.on_secondary_press.is_some());
+        let read_only = self.is_node_read_only(i);
+        let (input, has_access) = (
+            enabled && n.input.is_some(),
+            enabled && n.input.as_ref().is_some_and(|inp| inp.access.is_some()),
+        );
+        let editable = has_access && !read_only;
+        let (expanded, steps, sets_value, scrolls) = (
+            n.a11y.expanded,
+            enabled && n.focus.step.is_some(),
+            enabled && n.focus.set_value.is_some(),
+            enabled && n.scroll.is_some(),
+        );
         let focusable = self.can_focus(i);
         match (request.action, link) {
-            (Ak::Click, Some(k)) => self.queue_a11y_link(path, k),
-            (Ak::ShowContextMenu, Some(k)) => {
-                let Some((_, r)) = self.link_boxes(i, self.drawn_box(i)).into_iter().find(|(j, _)| *j == k) else { return false };
+            (Ak::Click, Some(k)) if enabled => self.queue_a11y_link(path, k),
+            (Ak::ShowContextMenu, Some(k)) if enabled => {
+                let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else { return false };
                 let ev = self.pointer_event(i, r[0], r[3]);
                 self.queue_a11y_link_secondary(path, k, ev);
             }
@@ -59,8 +92,12 @@ impl RuntimeCore {
             (Ak::Click, None) if pressable => self.queue_a11y_press(path),
             (Ak::Click, None) if input => self.queue_a11y(path, A11yAct::Focus(None)),
             (Ak::Focus, None) if focusable => self.queue_a11y(path, A11yAct::Focus(None)),
-            (Ak::Expand | Ak::Collapse, None) if pressable && expanded == Some(request.action == Ak::Collapse) => {
-                self.queue_a11y_press(path);
+            (Ak::Expand | Ak::Collapse, None) if pressable && expanded.is_some() => {
+                if expanded == Some(request.action == Ak::Collapse) {
+                    self.queue_a11y_press(path);
+                } else {
+                    return false;
+                }
             }
             (Ak::ShowContextMenu, None) if secondary => {
                 let r = self.drawn_box(i);
@@ -69,26 +106,44 @@ impl RuntimeCore {
             }
             (Ak::Increment, None) if steps => self.queue_a11y(path, A11yAct::Step(1)),
             (Ak::Decrement, None) if steps => self.queue_a11y(path, A11yAct::Step(-1)),
-            (Ak::SetValue, None) if editable => match &request.data {
-                Some(ActionData::Value(v)) => self.queue_a11y(path, A11yAct::SetValue(v.to_string())),
-                _ => return false,
-            },
-            // A slider with a stated step takes a number as that many steps from its value.
+            (Ak::SetValue, None) if editable && matches!(request.data, Some(ActionData::Value(_))) => {
+                let Some(ActionData::Value(v)) = &request.data else { return false };
+                self.queue_a11y(path, A11yAct::SetValue(zeroize::Zeroizing::new(v.to_string())));
+            }
+            // A range control with `on_set_value` takes the target value directly, clamped to its range.
+            (Ak::SetValue, None) if sets_value => {
+                let Some(ActionData::NumericValue(target)) = request.data else { return false };
+                if !target.is_finite() { return false; }
+                let clamped = match n.a11y.more.as_deref().and_then(|m| m.range) {
+                    Some(r) => {
+                        let Some((min, max)) = r.usable_bounds() else { return false };
+                        target.clamp(min, max)
+                    }
+                    None => target,
+                };
+                self.queue_a11y(path, A11yAct::SetNumericValue(clamped));
+            }
+            // A slider with only `on_step` and a stated step takes a number as that many steps from
+            // its last built value; any earlier queued steps on the same element are replaced so
+            // repeated SetValue requests before a frame do not add up.
             (Ak::SetValue, None) if steps => {
                 let Some(ActionData::NumericValue(target)) = request.data else { return false };
+                if !target.is_finite() { return false; }
                 let Some(delta) = n.a11y.more.as_deref().and_then(|m| m.range).and_then(|r| {
-                    let step = r.step.filter(|s| *s > 0.0)?;
-                    let target = target.clamp(r.min.min(r.max), r.max.max(r.min));
+                    let step = r.usable_step()?;
+                    let target = target.clamp(r.min, r.max);
                     Some(((target - r.value) / step).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
                 }) else { return false };
-                if delta == 0 { return false; }
+                let had_steps = self.clear_a11y_steps(&path);
+                if delta == 0 { return had_steps; }
                 self.queue_a11y(path, A11yAct::Step(delta));
             }
             (Ak::ReplaceSelectedText, None) if editable => match &request.data {
-                Some(ActionData::Value(v)) => self.queue_a11y(path, A11yAct::Replace(v.to_string())),
+                Some(ActionData::Value(v)) => self.queue_a11y(path, A11yAct::Replace(zeroize::Zeroizing::new(v.to_string()))),
                 _ => return false,
             },
-            (Ak::SetTextSelection, None) if editable => {
+            (Ak::SetValue | Ak::ReplaceSelectedText, None) if has_access && read_only => return false,
+            (Ak::SetTextSelection, None) if has_access && !n.is_secure() => {
                 let Some(ActionData::SetTextSelection(sel)) = &request.data else { return false };
                 // A field past its runs: bytes of its value, on the field itself (`a11y_text_nodes`).
                 if let Some(input) = n.input.as_deref() && split_id(sel.anchor.node) == (id, 0) && split_id(sel.focus.node) == (id, 0) {
@@ -106,6 +161,20 @@ impl RuntimeCore {
                 let (Some(a), Some(b)) = (byte(sel.anchor), byte(sel.focus)) else { return false };
                 self.queue_a11y(path, A11yAct::Select(a, b));
             }
+            (Ak::SetTextSelection, None) if enabled && !n.is_secure() && self.is_caret_browsing_node(n) => {
+                let Some(ActionData::SetTextSelection(sel)) = &request.data else { return false };
+                let resolve = |p: accesskit::TextPosition| -> Option<(String, usize)> {
+                    let (pid, line) = split_id(p.node);
+                    if line == 0 || line >= super::tree::LINK_BASE { return None; }
+                    let ti = self.tree.nodes.iter().position(|m| m.id == pid)?;
+                    if !self.caret_browsing_contains(i, ti) { return None; }
+                    let (_, lines) = self.a11y_lines(ti)?;
+                    let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
+                    Some((self.tree.nodes[ti].path.clone(), byte))
+                };
+                let (Some((anchor_path, anchor)), Some((focus_path, focus))) = (resolve(sel.anchor), resolve(sel.focus)) else { return false };
+                self.queue_a11y(path, A11yAct::SelectText { anchor_path, anchor, focus_path, focus });
+            }
             (Ak::ScrollIntoView, _) => self.queue_a11y(path, A11yAct::ScrollIntoView),
             (Ak::ScrollUp | Ak::ScrollDown | Ak::ScrollLeft | Ak::ScrollRight, None) if scrolls => {
                 let pages = !matches!(request.data, Some(ActionData::ScrollUnit(ScrollUnit::Item)));
@@ -121,8 +190,35 @@ impl RuntimeCore {
                 Some(ActionData::SetScrollOffset(p)) => self.queue_a11y(path, A11yAct::ScrollTo(p.x as f32, p.y as f32)),
                 _ => return false,
             },
+            _ if sub == 0 => return self.queue_a11y_delegate(i, request.action),
             _ => return false,
         }
+        true
+    }
+
+    /// Nearest live, enabled, allowed strict ancestor of `i` with `El::on_a11y_action`.
+    pub(crate) fn a11y_action_ancestor(&self, i: usize) -> Option<usize> {
+        std::iter::successors(self.tree.nodes[i].parent, |&j| self.tree.nodes[j].parent)
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
+            .find(|&j| {
+                let n = &self.tree.nodes[j];
+                !n.a11y.disabled && n.handlers.get().is_some_and(|h| h.on_a11y_action.is_some())
+            })
+    }
+
+    /// Queues a delegated accessibility action for node `i` if it is enabled, allowed, not
+    /// exiting, and has a live enabled ancestor with `El::on_a11y_action`.
+    pub(crate) fn queue_a11y_delegate(&mut self, i: usize, action: Ak) -> bool {
+        if !self.allowed(i) || self.subtree_exiting(i) {
+            return false;
+        }
+        let n = &self.tree.nodes[i];
+        if n.a11y.disabled || self.a11y_action_ancestor(i).is_none() {
+            return false;
+        }
+        let path = n.path.clone();
+        let target_key = n.key.clone().unwrap_or_else(|| path.clone());
+        self.queue_a11y(path, A11yAct::Delegate { target_key, action });
         true
     }
 
@@ -150,17 +246,32 @@ impl RuntimeCore {
                 f(app.states(), delta, tx);
                 true
             }
-            A11yAct::SetValue(value) => self.a11y_edit(app, path, tx, move |e| {
-                let len = e.text.len();
-                e.set_selection(0, len);
-                e.paste(&value)
-            }),
-            A11yAct::Replace(value) => self.a11y_edit(app, path, tx, move |e| e.paste(&value)),
+            A11yAct::SetNumericValue(value) => {
+                let Some(f) = self.node(&path).and_then(|n| n.focus.set_value.clone()) else { return false };
+                log_event!(self, "a11y set_value {value} {path}");
+                f(app.states(), value, tx);
+                true
+            }
+            A11yAct::SetValue(value) => {
+                if self.node_index(&path).is_some_and(|i| self.is_node_read_only(i)) { return false; }
+                self.a11y_edit(app, path, tx, move |e| {
+                    let len = e.text.len();
+                    e.set_selection(0, len);
+                    e.paste(&value)
+                })
+            }
+            A11yAct::Replace(value) => {
+                if self.node_index(&path).is_some_and(|i| self.is_node_read_only(i)) { return false; }
+                self.a11y_edit(app, path, tx, move |e| e.paste(&value))
+            }
             A11yAct::Select(a, b) => self.a11y_edit(app, path, tx, move |e| {
                 let (a, b) = (e.model_index(a), e.model_index(b));
                 e.set_selection(a, b);
                 crate::edit::EditOutcome::default()
             }),
+            A11yAct::SelectText { anchor_path, anchor, focus_path, focus } => {
+                self.set_caret_browse_selection(app, &path, anchor_path, anchor, focus_path, focus)
+            }
             A11yAct::ScrollIntoView => {
                 tx.scroll_into_view(path);
                 true
@@ -182,6 +293,20 @@ impl RuntimeCore {
             A11yAct::ScrollTo(x, y) => {
                 tx.scroll_to_instant(path, x, y);
                 true
+            }
+            A11yAct::Delegate { target_key, action } => {
+                let Some(i) = self.node_index(&path) else { return false };
+                if !self.allowed(i) || self.tree.nodes[i].a11y.disabled { return false; }
+                let handlers: Vec<_> = std::iter::successors(self.tree.nodes[i].parent, |&j| self.tree.nodes[j].parent)
+                    .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
+                    .filter_map(|j| {
+                        let n = &self.tree.nodes[j];
+                        (!n.a11y.disabled).then(|| n.handlers.get().and_then(|h| h.on_a11y_action.clone())).flatten()
+                    })
+                    .collect();
+                if handlers.is_empty() { return false; }
+                log_event!(self, "a11y delegate {action:?} {target_key}");
+                handlers.into_iter().any(|f| Tx::took(f(app.states(), &target_key, action, tx), tx))
             }
         }
     }

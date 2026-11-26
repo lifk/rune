@@ -18,6 +18,100 @@ pub enum LiveRegion {
     Assertive,
 }
 
+/// The kind of interactive popup an element opens ([`El::has_popup`]), as ARIA's `aria-haspopup`.
+///
+/// ```
+/// # use rune::{HasPopup, el, text};
+/// let trigger = el()
+///     .key("fruit-btn")
+///     .role("button")
+///     .has_popup(HasPopup::Listbox)
+///     .child(text("Fruit"));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HasPopup {
+    /// Opens a menu (`aria-haspopup="menu"`).
+    Menu,
+    /// Opens a listbox (`aria-haspopup="listbox"`).
+    Listbox,
+    /// Opens a tree (`aria-haspopup="tree"`).
+    Tree,
+    /// Opens a grid (`aria-haspopup="grid"`).
+    Grid,
+    /// Opens a dialog (`aria-haspopup="dialog"`).
+    Dialog,
+}
+
+impl HasPopup {
+    pub(crate) fn as_aria(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::Listbox => "listbox",
+            Self::Tree => "tree",
+            Self::Grid => "grid",
+            Self::Dialog => "dialog",
+        }
+    }
+}
+
+/// The layout axis of a composite widget, toolbar, scrollbar, or separator ([`El::orientation`]),
+/// as ARIA's `aria-orientation`.
+///
+/// ```
+/// # use rune::{Orientation, row};
+/// let tabs = row().key("tabs").role("tablist").orientation(Orientation::Horizontal);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Orientation {
+    /// Items run horizontally (`aria-orientation="horizontal"`).
+    Horizontal,
+    /// Items run vertically (`aria-orientation="vertical"`).
+    Vertical,
+}
+
+impl Orientation {
+    pub(crate) fn as_aria(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
+/// How typing in a text field or editable combobox suggests or completes values
+/// ([`El::auto_complete`]), as ARIA's `aria-autocomplete`.
+///
+/// Leave unset for ARIA's implicit `none` default (no completion).
+///
+/// ```
+/// # use rune::{AutoComplete, TextEdit, TextStyle, text_input};
+/// # let edit = TextEdit::default();
+/// let field = text_input(&edit, TextStyle::new(14.0, 400.0))
+///     .single_line()
+///     .role("combobox")
+///     .label("Fruit")
+///     .auto_complete(AutoComplete::List);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AutoComplete {
+    /// Inserts an inline suggestion after the caret (`aria-autocomplete="inline"`).
+    Inline,
+    /// Filters or presents a popup list of suggestions (`aria-autocomplete="list"`).
+    List,
+    /// Completes inline and presents a popup list of suggestions (`aria-autocomplete="both"`).
+    Both,
+}
+
+impl AutoComplete {
+    pub(crate) fn as_aria(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::List => "list",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// A checkbox's, switch's or toggle button's state for accessibility ([`El::checked`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Checked {
@@ -33,6 +127,22 @@ pub(crate) struct Range {
     pub min: f64,
     pub max: f64,
     pub step: Option<f64>,
+}
+
+impl Range {
+    /// The bounds `(min, max)` when finite and ordered (`min <= max`).
+    pub(crate) fn usable_bounds(self) -> Option<(f64, f64)> {
+        (self.min.is_finite() && self.max.is_finite() && self.min <= self.max)
+            .then_some((self.min, self.max))
+    }
+
+    /// The step when the range is finite, ordered (`min <= max`) and has a finite positive step.
+    pub(crate) fn usable_step(self) -> Option<f64> {
+        if !self.value.is_finite() || self.usable_bounds().is_none() {
+            return None;
+        }
+        self.step.filter(|s| s.is_finite() && *s > 0.0)
+    }
 }
 
 /// The rarer accessibility properties, boxed so an element without them stays small.
@@ -58,6 +168,28 @@ pub(crate) struct A11yMore {
     pub described_by: Option<Cow<'static, str>>,
     /// `El::busy`.
     pub busy: bool,
+    /// Total rows in a `table`, `grid` or `treegrid` (`El::row_count`).
+    pub row_count: Option<usize>,
+    /// Total columns in a `table`, `grid` or `treegrid` (`El::column_count`).
+    pub column_count: Option<usize>,
+    /// 1-based row index of a `row`, `cell`, `gridcell`, `columnheader` or `rowheader` (`El::row_index`).
+    pub row_index: Option<usize>,
+    /// 1-based column index of a `row`, `cell`, `gridcell`, `columnheader` or `rowheader` (`El::column_index`).
+    pub column_index: Option<usize>,
+    /// Whether a `listbox`, `tree`, `grid` or `tablist` allows multiple selected items (`El::multiselectable`).
+    pub multiselectable: bool,
+    /// Whether user input or selection is required (`El::required`).
+    pub required: bool,
+    /// Kind of interactive popup triggered by this element (`El::has_popup`).
+    pub has_popup: Option<HasPopup>,
+    /// Layout axis of a composite widget, toolbar, scrollbar or separator (`El::orientation`).
+    pub orientation: Option<Orientation>,
+    /// How typing suggests or completes values (`El::auto_complete`).
+    pub auto_complete: Option<AutoComplete>,
+    /// `El::controls`'s key (ARIA `aria-controls`).
+    pub controls: Option<String>,
+    /// `El::owns`'s key (ARIA `aria-owns`).
+    pub owns: Option<String>,
 }
 
 /// Accessibility state beyond role and label (`El::level`, `El::expanded`, `El::secure`, and
@@ -162,9 +294,30 @@ impl El {
         self
     }
     /// A control whose value can be read but not changed now (ARIA `aria-readonly`): a
-    /// checklist shown in a finished document.
+    /// checklist shown in a finished document, or a read-only [`text_input`](crate::text_input).
+    ///
+    /// On a bound [`text_input`](crate::text_input) (with [`El::on_edit`]), `read_only(true)`
+    /// matches HTML's `<input readonly>` / `<textarea readonly>`: the field stays focusable with
+    /// a visible caret, pointer and keyboard navigation, `Shift` selection, `Cmd/Ctrl+A`,
+    /// `Cmd/Ctrl+C`, and assistive `Focus`/`Click`/`SetTextSelection`, while refusing typing,
+    /// `Backspace`/`Delete`, `Enter`, `Cut`, `Paste`, `Undo`/`Redo`, rich formatting chords,
+    /// IME composition, spellcheck suggestions, and assistive `SetValue`/`ReplaceSelectedText`.
+    ///
+    /// ```no_run
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # struct App { preview: TextEdit }
+    /// # let s = App { preview: TextEdit::new("Read-only text") };
+    /// let _ = text_input(&s.preview, TextStyle::new(14.0, 400.0))
+    ///     .read_only(true)
+    ///     .on_edit(|s: &mut App| &mut s.preview);
+    /// ```
     pub fn read_only(mut self, read_only: bool) -> Self {
-        self.cold_mut().a11y.more().read_only = read_only;
+        if read_only || self.cold.a11y.more.is_some() {
+            self.cold_mut().a11y.more().read_only = read_only;
+        }
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.read_only = read_only;
+        }
         self
     }
     /// How a column header sorts its table: `Some(true)` ascending, `Some(false)` descending
@@ -181,14 +334,32 @@ impl El {
         self
     }
     /// A slider's or progress bar's number, between `min` and `max` (ARIA `aria-valuenow`,
-    /// `aria-valuemin` and `aria-valuemax`). Assistive technology increments it through
-    /// [`El::on_step`].
+    /// `aria-valuemin` and `aria-valuemax`). Assistive technology sets it through
+    /// [`El::on_set_value`] and increments or decrements it through [`El::on_step`].
     pub fn range_value(mut self, value: f64, min: f64, max: f64) -> Self {
         let step = self.cold.a11y.more.as_ref().and_then(|m| m.range).and_then(|r| r.step);
         self.cold_mut().a11y.more().range = Some(Range { value, min, max, step });
         self
     }
+    /// Bind a [`range_value`](Self::range_value)'s number to a live value, so a progress bar or
+    /// meter tells assistive technology where it is without a view commit. The bounds stay those
+    /// of `range_value` (0 to 1 without one). A smoothed binding reports the value it moves to,
+    /// not each step of its spring; a [`Tween`](crate::Tween) reports each frame's sample.
+    ///
+    /// ```no_run
+    /// # use rune::{Live, el};
+    /// let done = Live::new(0.0_f32);
+    /// let bar = el().role("progressbar").range_value(0.0, 0.0, 1.0).live_range_value(&done);
+    /// done.set(0.4);
+    /// ```
+    pub fn live_range_value(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        let more = self.cold_mut().a11y.more();
+        more.range.get_or_insert(Range { value: 0.0, min: 0.0, max: 1.0, step: None });
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::RangeValue));
+        self
+    }
     /// The amount one step of [`El::on_step`] moves a [`range_value`](Self::range_value).
+    /// [`El::on_set_value`] takes absolute numeric values with or without a step.
     pub fn range_step(mut self, step: f64) -> Self {
         let more = self.cold_mut().a11y.more();
         let range = more.range.get_or_insert(Range { value: 0.0, min: 0.0, max: 0.0, step: None });
@@ -207,13 +378,159 @@ impl El {
         self
     }
     /// A control that can't be used now: assistive technology reads it as dimmed. It also
-    /// stops it taking focus; leave its press handler off as well.
+    /// stops it taking focus; leave its press handler off as well. Use [`El::aria_disabled`]
+    /// when the element should announce unavailable state while keeping its focusability intact.
     pub fn disabled(mut self, disabled: bool) -> Self {
         if disabled || !self.cold.is_empty() {
             let cold = self.cold_mut();
             cold.a11y.disabled = disabled;
-            if disabled { let f = &mut *cold.focus; f.enabled = false; f.opt_out = true; }
+            let f = &mut *cold.focus;
+            f.disabled = disabled;
+            if disabled { f.enabled = false; f.opt_out = true; }
         }
+        self
+    }
+    /// Mark this element unavailable to assistive technology (ARIA `aria-disabled`) without
+    /// altering its keyboard focusability.
+    ///
+    /// Unlike [`El::disabled`], calling `aria_disabled(true)` leaves [`El::focusable`],
+    /// `Cx::web_focus`, and an earlier [`El::disabled`] untouched, so a pending or unavailable
+    /// control can remain in the Tab order and accept assistive focus while activation actions
+    /// stay suppressed (WAI-ARIA Authoring Practices: *Focusability of Disabled Controls*).
+    /// Leave its press handler off as well.
+    ///
+    /// ```
+    /// # use rune::{el, text};
+    /// let pending = el()
+    ///     .key("save")
+    ///     .role("button")
+    ///     .focusable(true)
+    ///     .aria_disabled(true)
+    ///     .child(text("Saving…"));
+    /// ```
+    pub fn aria_disabled(mut self, disabled: bool) -> Self {
+        if disabled || !self.cold.is_empty() {
+            self.cold_mut().a11y.disabled = disabled;
+        }
+        self
+    }
+    /// Whether users may select more than one item in a `listbox`, `tree`, `grid`, or
+    /// `tablist` (ARIA `aria-multiselectable`).
+    ///
+    /// ```
+    /// # use rune::{col, el, text};
+    /// let list = col()
+    ///     .key("fruits")
+    ///     .role("listbox")
+    ///     .multiselectable(true)
+    ///     .child(el().key("apple").role("option").child(text("Apple")));
+    /// ```
+    pub fn multiselectable(mut self, on: bool) -> Self {
+        if on || self.cold.a11y.more.is_some() {
+            self.cold_mut().a11y.more().multiselectable = on;
+        }
+        self
+    }
+    /// Whether user input or selection is required on this control before submitting (ARIA
+    /// `aria-required`).
+    ///
+    /// ```
+    /// # use rune::{el, text};
+    /// let picker = el().key("country").role("combobox").required(true).child(text("Country"));
+    /// ```
+    pub fn required(mut self, on: bool) -> Self {
+        if on || self.cold.a11y.more.is_some() {
+            self.cold_mut().a11y.more().required = on;
+        }
+        self
+    }
+    /// The kind of interactive popup this element triggers (ARIA `aria-haspopup`).
+    ///
+    /// ```
+    /// # use rune::{HasPopup, el, text};
+    /// let trigger = el()
+    ///     .key("actions")
+    ///     .role("button")
+    ///     .has_popup(HasPopup::Menu)
+    ///     .child(text("Actions"));
+    /// ```
+    pub fn has_popup(mut self, kind: HasPopup) -> Self {
+        self.cold_mut().a11y.more().has_popup = Some(kind);
+        self
+    }
+    /// The layout orientation of a composite control, toolbar, scrollbar, or separator (ARIA
+    /// `aria-orientation`).
+    ///
+    /// ```
+    /// # use rune::{Orientation, row};
+    /// let bar = row().key("tabs").role("tablist").orientation(Orientation::Horizontal);
+    /// ```
+    pub fn orientation(mut self, orientation: Orientation) -> Self {
+        self.cold_mut().a11y.more().orientation = Some(orientation);
+        self
+    }
+    /// How typing in this control suggests or completes values (ARIA `aria-autocomplete`), on
+    /// an editable `combobox`, `textbox`, or `searchbox`. Leave unset for ARIA's implicit
+    /// `none` default.
+    ///
+    /// ```
+    /// # use rune::{AutoComplete, HasPopup, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let field = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .single_line()
+    ///     .key("fruit")
+    ///     .role("combobox")
+    ///     .label("Fruit")
+    ///     .has_popup(HasPopup::Listbox)
+    ///     .auto_complete(AutoComplete::List);
+    /// ```
+    pub fn auto_complete(mut self, mode: AutoComplete) -> Self {
+        self.cold_mut().a11y.more().auto_complete = Some(mode);
+        self
+    }
+    /// The element whose contents or presence this element controls (ARIA `aria-controls`),
+    /// such as a tab naming its panel or a popup trigger naming its menu or listbox. `key`
+    /// resolves nearest-scope-first (own subtree, then enclosing ancestors) with fallback to
+    /// root-attached overlays and keyed paths; an empty key names none and costs nothing.
+    ///
+    /// ```
+    /// # use rune::{HasPopup, el, text};
+    /// let trigger = el()
+    ///     .key("trigger")
+    ///     .role("button")
+    ///     .has_popup(HasPopup::Listbox)
+    ///     .controls("fruit-list")
+    ///     .child(text("Fruit"));
+    /// ```
+    pub fn controls(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if key.is_empty() {
+            if let Some(more) = self.cold.a11y.more.as_ref() && more.controls.is_some() {
+                self.cold_mut().a11y.more().controls = None;
+            }
+            return self;
+        }
+        self.cold_mut().a11y.more().controls = Some(key);
+        self
+    }
+    /// An element logically owned by this element even when not a tree descendant (ARIA
+    /// `aria-owns`), such as a listbox or combobox whose popup options sit in a root-attached
+    /// overlay. `key` resolves nearest-scope-first with fallback to root-attached overlays and
+    /// keyed paths; an empty key names none and costs nothing.
+    ///
+    /// ```
+    /// # use rune::{col, el};
+    /// let combo = col().key("combo").role("combobox").owns("combo-popup").child(el());
+    /// ```
+    pub fn owns(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if key.is_empty() {
+            if let Some(more) = self.cold.a11y.more.as_ref() && more.owns.is_some() {
+                self.cold_mut().a11y.more().owns = None;
+            }
+            return self;
+        }
+        self.cold_mut().a11y.more().owns = Some(key);
         self
     }
     /// Leave this element and everything inside it out of the accessibility tree: decoration,
@@ -240,15 +557,79 @@ impl El {
     }
     /// This element's place in its set, 1-based, and the set's size (ARIA `aria-posinset` and
     /// `aria-setsize`): a row of a list that builds only some of its rows says where it is.
-    /// Rows of `virtual_rows` and `virtualize` lists get it without this.
+    /// Item rows of `virtual_rows` and `virtualize` lists get it without this; non-item rows
+    /// such as headings do not.
     pub fn position_in_set(mut self, position: usize, size: usize) -> Self {
         self.cold_mut().a11y.more().set = Some((position, size));
+        self
+    }
+    /// Total number of rows in a `table`, `grid` or `treegrid` (ARIA `aria-rowcount`), when
+    /// not all rows are mounted. Overrides the count a `virtual_rows` container derives from its
+    /// rows.
+    pub fn row_count(mut self, count: usize) -> Self {
+        self.cold_mut().a11y.more().row_count = Some(count);
+        self
+    }
+    /// Total number of columns in a `table`, `grid` or `treegrid` (ARIA `aria-colcount`), when
+    /// not all columns are mounted.
+    pub fn column_count(mut self, count: usize) -> Self {
+        self.cold_mut().a11y.more().column_count = Some(count);
+        self
+    }
+    /// This element's 1-based row index in a `table`, `grid` or `treegrid` (ARIA
+    /// `aria-rowindex`), on a `row`, `cell`, `gridcell`, `columnheader` or `rowheader`.
+    /// Rows directly under a `virtual_rows` `table` or `grid` get it without this.
+    pub fn row_index(mut self, index: usize) -> Self {
+        self.cold_mut().a11y.more().row_index = Some(index);
+        self
+    }
+    /// This element's 1-based column index in a `table`, `grid` or `treegrid` (ARIA
+    /// `aria-colindex`), on a `row`, `cell`, `gridcell`, `columnheader` or `rowheader`.
+    pub fn column_index(mut self, index: usize) -> Self {
+        self.cold_mut().a11y.more().column_index = Some(index);
         self
     }
     /// The keyboard shortcut that does what this control does, as the platform writes it
     /// (`"Ctrl+S"`, `"⌘S"`), for assistive technology to read.
     pub fn shortcut_hint(mut self, keys: impl Into<String>) -> Self {
         self.cold_mut().a11y.more().shortcut = Some(keys.into());
+        self
+    }
+    /// Handle assistive-technology actions ([`accesskit::Action`]) sent to descendants that do
+    /// not handle them directly.
+    ///
+    /// Use this on a composite container (`"listbox"`, `"tree"`, `"grid"`, `"table"`, `"menu"`,
+    /// `"tablist"`) that owns pointer and keyboard input instead of placing [`El::on_press`] on
+    /// every row. While this container is enabled and reachable, actionable descendant items with
+    /// composite-item roles (`"option"`, `"treeitem"`, `"row"`, `"cell"`, `"gridcell"`, `"tab"`,
+    /// `"menuitem"`, `"menuitemcheckbox"`, `"menuitemradio"`) advertise `Action::Click` in the
+    /// accessibility tree and web mirror; decorative and non-item descendants do not.
+    ///
+    /// When an unhandled element action arrives on an enabled descendant, Rune walks live,
+    /// enabled ancestors innermost-first and calls `f` with the target element's key (or its path
+    /// when unkeyed) and the requested action. Return `true` to consume the action, or `false` to
+    /// let an enclosing `on_a11y_action` handle it.
+    ///
+    /// ```
+    /// # use rune::{accesskit::Action, col, el, text};
+    /// # struct State { selected: String }
+    /// col().key("list").role("listbox").label("Files")
+    ///     .on_a11y_action(|s: &mut State, key, action, _| {
+    ///         if action == Action::Click {
+    ///             s.selected = key.to_owned();
+    ///             return true;
+    ///         }
+    ///         false
+    ///     })
+    ///     .child(el().key("o1").role("option").label("README.md").child(text("README.md")));
+    /// ```
+    pub fn on_a11y_action<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &str, accesskit::Action, &mut crate::el::Tx) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_a11y_action = Some(std::rc::Rc::new(move |s, key, action, tx| {
+            f(crate::states::downcast::<S>(s), key, action, tx)
+        }));
         self
     }
 }

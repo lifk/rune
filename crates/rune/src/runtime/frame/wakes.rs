@@ -4,7 +4,9 @@ use super::*;
 impl RuntimeCore {
     /// Clock seconds now: the wall clock in a window (input arrives between frames), the
     /// virtual clock headless.
-    pub(in crate::runtime) fn now_clock(&self) -> f64 {
+    pub(crate) fn now_clock(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(now) = self.frame.test_clock_now() { return now; }
         self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
     }
 
@@ -38,9 +40,13 @@ impl RuntimeCore {
             self.viewport = viewport;
             return false;
         }
-        let changed = viewport != self.viewport || scale != self.env.scale;
+        let scale_changed = scale != self.env.scale;
+        let changed = viewport != self.viewport || scale_changed;
         if changed {
-            if scale != self.env.scale { self.motion.clear_flights(); }
+            if scale_changed {
+                self.motion.clear_flights();
+                self.commit.step_feedback(layout_read::FeedbackEvent::Reopened);
+            }
             self.viewport = viewport;
             self.env.scale = scale;
             self.scene.set_pixel_scale(scale);
@@ -93,8 +99,12 @@ impl RuntimeCore {
                 self.pointer.hover_paused = true;
             }
         }
-        if !focused { self.edit.input_click.clear(); self.wheel_lost(); }
+        if !focused { self.edit.clear_input_click(); self.wheel_lost(); }
     }
+
+    /// The last focus change the window reported was a gain.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
 
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
@@ -105,10 +115,11 @@ impl RuntimeCore {
         self.physical_input(crate::PhysicalInput::FocusLost);
     }
 
-    /// Keyboard input, a focus change, a file drag step or a file dialog answer is queued for the
-    /// next frame.
+    /// Keyboard input, a focus change, a file drag step, a file dialog answer or an
+    /// `open_url_then` result is queued for the next frame. A browser that comes to the front
+    /// can hide the window, and its result still has to reach the app.
     pub(crate) fn keys_queued(&self) -> bool {
-        self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..)))
+        self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::UrlOpened(..)))
     }
 
     /// Host time on the logical clock.
@@ -161,16 +172,17 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn logical_wake_deadline(&self) -> Option<f64> {
-        self.frame.next_wake_deadline().into_iter().chain(self.motion.loop_wake().map(|w| w.0)).min_by(f64::total_cmp)
+        self.poll_wake_deadline().into_iter().chain(self.motion.loop_wake().map(|w| w.0)).min_by(f64::total_cmp)
     }
 
-    /// The next due timer of `poll`'s, on `wake_deadline`'s clock.
+    /// The next due timer of `poll`'s (or an armed touch hold), on `wake_deadline`'s clock.
     pub(crate) fn poll_wake_deadline(&self) -> Option<f64> {
-        self.frame.next_wake_deadline()
+        self.frame.next_wake_deadline().into_iter().chain(self.pointer.touch_hold_deadline()).min_by(f64::total_cmp)
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next
     /// picture), on `wake_deadline`'s clock.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn motion_wake_deadline(&self) -> Option<f64> {
         self.motion.loop_wake().map(|w| w.0)
     }

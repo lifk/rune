@@ -36,7 +36,7 @@ fn render_gpu_bgra(gpu: &Gpu, instances: &[Instance], size: (u32, u32), clear: [
 }
 
 #[test]
-fn backdrop_blur_cap_matches_gpu() {
+fn many_backdrop_blurs_match_gpu() {
     let (w, h) = (256u32, 64u32);
     let clear = Color { r: 0.05, g: 0.08, b: 0.12, a: 1.0 }.premul_srgb(1.0);
     let mut instances = Vec::new();
@@ -49,8 +49,9 @@ fn backdrop_blur_cap_matches_gpu() {
         };
         instances.push(rect([x as f32, 0.0, 8.0, h as f32], color, NO_CLIP));
     }
-    // Emit MAX_BACKDROP_BLURS + 2 backdrop blurs; the GPU caps at MAX_BACKDROP_BLURS.
-    for k in 0..(MAX_BACKDROP_BLURS + 2) {
+    // Emit more than MAX_BACKDROP_BLURS backdrop blurs; both CPU boot and GPU blur every one.
+    let count = MAX_BACKDROP_BLURS + 2;
+    for k in 0..count {
         let x = 4.0 + k as f32 * 40.0;
         instances.push(Instance {
             rect: [x, 8.0, 32.0, 48.0],
@@ -66,11 +67,11 @@ fn backdrop_blur_cap_matches_gpu() {
 
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
     let bins = Bins::of(&scene);
-    assert_eq!(bins.blurs.len(), MAX_BACKDROP_BLURS, "CPU boot must cap backdrop blurs at MAX_BACKDROP_BLURS");
+    assert_eq!(bins.blurs.len(), count, "CPU boot must blur every backdrop blur record");
 
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints backdrop blurs");
@@ -132,7 +133,7 @@ fn scissor_clipped_layer_flattens_and_matches_gpu() {
         Instance::end_layer(),
         Instance::end_layer(),
     ];
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
@@ -200,7 +201,7 @@ fn plus_lighter_overlapping_opaque_rects_match_gpu() {
 
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
@@ -236,7 +237,7 @@ fn plus_lighter_turned_and_scaled_layers_saturate_before_interpolation() {
     use crate::render::{Blend, OFFSCREEN_FORMAT, pack_u64_f32};
 
     let (w, h) = (64u32, 48u32);
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let render = |renderer: &mut Renderer, instances: &[Instance]| -> Vec<u8> {
         let mut atlas = Atlas::new();
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (w, h));
@@ -414,4 +415,435 @@ fn move_tiles_matches_reference_across_shifts_strides_and_threads() {
             }
         }
     }
+}
+
+fn rect_area(rects: &[[u32; 4]]) -> u64 {
+    rects.iter().map(|r| u64::from(r[2].saturating_sub(r[0])) * u64::from(r[3].saturating_sub(r[1]))).sum()
+}
+
+/// Applies `plan` to a retained BGRA `surface` of `size` using newly painted pixels from `buf`,
+/// mirroring what the web 2D canvas does (`drawImage` self-blit from a snapshot of `surface`, then
+/// `putImageData` for each upload rect), and returns the number of pixels uploaded.
+fn apply_upload_plan(surface: &mut [u8], buf: &[u8], size: (u32, u32), plan: &super::UploadPlan<'_>) -> u64 {
+    let (w, h) = size;
+    let stride = w as usize * 4;
+    if let Some(b) = plan.blit {
+        assert!(b.width > 0 && b.height > 0, "empty scroll blit: {b:?}");
+        assert!(b.src_x + b.width <= w && b.src_y + b.height <= h, "scroll blit src out of bounds: {b:?} in {size:?}");
+        assert!(b.dst_x + b.width <= w && b.dst_y + b.height <= h, "scroll blit dst out of bounds: {b:?} in {size:?}");
+        let snap = surface.to_vec();
+        let row_bytes = b.width as usize * 4;
+        for row in 0..b.height as usize {
+            let src = (b.src_y as usize + row) * stride + b.src_x as usize * 4;
+            let dst = (b.dst_y as usize + row) * stride + b.dst_x as usize * 4;
+            surface[dst..dst + row_bytes].copy_from_slice(&snap[src..src + row_bytes]);
+        }
+    }
+    let mut uploaded = 0u64;
+    for &[x0, y0, x1, y1] in plan.uploads {
+        assert!(x0 <= x1 && x1 <= w && y0 <= y1 && y1 <= h, "upload rect out of bounds: {:?} in {size:?}", [x0, y0, x1, y1]);
+        let (rw, rh) = (x1 - x0, y1 - y0);
+        if rw == 0 || rh == 0 { continue; }
+        let row_bytes = rw as usize * 4;
+        for y in y0..y1 {
+            let at = y as usize * stride + x0 as usize * 4;
+            surface[at..at + row_bytes].copy_from_slice(&buf[at..at + row_bytes]);
+        }
+        uploaded += u64::from(rw) * u64::from(rh);
+    }
+    uploaded
+}
+
+fn full_repaint(instances: &[Instance], size: (u32, u32), clear: [f32; 4]) -> Vec<u8> {
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let scene = Scene::new(instances, &atlas, &images, size, clear).srgb_blend(true);
+    let mut out = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    paint(&scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("full CPU paint");
+    out
+}
+
+fn scroll_list_scene(
+    size: (u32, u32),
+    clip: [f32; 4],
+    scroll_y: f32,
+    header_badge_color: [f32; 4],
+    footer_badge_color: [f32; 4],
+) -> Vec<Instance> {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let mut out = Vec::new();
+    // Window background.
+    out.push(rect([0.0, 0.0, w, h], [0.08, 0.09, 0.11, 1.0], NO_CLIP));
+    // Static header above the scroll clip + badge that can change independently.
+    out.push(rect([0.0, 0.0, w, clip[1]], [0.12, 0.13, 0.16, 1.0], NO_CLIP));
+    out.push(rect([24.0, 24.0, 72.0, 32.0], header_badge_color, NO_CLIP));
+    // 72 message cards inside the scroll viewport.
+    for i in 0..72u32 {
+        let y = clip[1] + 12.0 + i as f32 * 84.0 - scroll_y;
+        let card_x = clip[0] + 16.0;
+        let card_w = (clip[2] - clip[0] - 32.0).max(32.0);
+        let fill = [
+            0.16 + ((i * 37) % 50) as f32 / 100.0,
+            0.18 + ((i * 53) % 50) as f32 / 100.0,
+            0.22 + ((i * 71) % 50) as f32 / 100.0,
+            1.0,
+        ];
+        out.push(rect([card_x, y, card_w, 68.0], fill, clip));
+        // Inner accent bar per card so every row has distinct detail across tiles.
+        let accent = [1.0 - fill[0], 0.4 + (i % 5) as f32 * 0.1, fill[1], 1.0];
+        out.push(rect([card_x + 12.0, y + 14.0, 48.0 + (i % 7) as f32 * 24.0, 14.0], accent, clip));
+    }
+    // Static footer below the scroll clip + badge that can change independently.
+    out.push(rect([0.0, clip[3], w, (h - clip[3]).max(0.0)], [0.12, 0.13, 0.16, 1.0], NO_CLIP));
+    out.push(rect([w - 96.0, clip[3] + 24.0, 72.0, 32.0], footer_badge_color, NO_CLIP));
+    out
+}
+
+#[test]
+fn scroll_upload_plan_reuses_shifted_pixels_and_matches_full_repaint() {
+    // 1082x2064 matches DPR 2.625 (non-tile-aligned width, height and clip edges).
+    let size = (1082u32, 2064u32);
+    let clip = [18.0, 147.0, 1064.0, 1917.0];
+    let clear = [0.08, 0.09, 0.11, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let badge_a = [0.2, 0.6, 0.95, 1.0];
+    let badge_b = [0.95, 0.35, 0.2, 1.0];
+
+    let mut painter = CpuPainter::new(1);
+    let mut cpu_buf = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    let mut surface = vec![0u8; size.0 as usize * size.1 as usize * 4];
+
+    // Frame 1: initial full paint.
+    let f1 = scroll_list_scene(size, clip, 400.0, badge_a, badge_a);
+    let p1 = painter.paint(&Scene::new(&f1, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let plan1 = painter.upload_plan(&p1, size);
+    assert!(plan1.blit.is_none());
+    apply_upload_plan(&mut surface, &cpu_buf, size, &plan1);
+    assert_eq!(surface, full_repaint(&f1, size, clear), "frame 1 must match full repaint");
+
+    // Frame 2: scroll down by 42 device px (content moves up, dy = -42).
+    let f2 = scroll_list_scene(size, clip, 442.0, badge_a, badge_a);
+    let p2 = painter.paint(&Scene::new(&f2, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let rects_px_down = rect_area(&p2.rects);
+    let plan2 = painter.upload_plan(&p2, size);
+    assert!(p2.scrolled.is_some_and(|(_, dy)| dy == -42), "expected dy=-42 scroll, got {:?}", p2.scrolled);
+    assert!(plan2.blit.is_some(), "scroll down must produce a self-blit plan");
+    let uploaded_down = apply_upload_plan(&mut surface, &cpu_buf, size, &plan2);
+    assert_eq!(surface, full_repaint(&f2, size, clear), "scroll down must match full repaint byte for byte");
+    assert!(
+        uploaded_down * 10 < rects_px_down,
+        "scroll down should upload far fewer pixels than merged rects: uploaded={uploaded_down} rects={rects_px_down}",
+    );
+
+    // Frame 3: scroll up by 57 device px (content moves down, dy = +57).
+    let f3 = scroll_list_scene(size, clip, 385.0, badge_a, badge_a);
+    let p3 = painter.paint(&Scene::new(&f3, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let rects_px_up = rect_area(&p3.rects);
+    let plan3 = painter.upload_plan(&p3, size);
+    assert!(p3.scrolled.is_some_and(|(_, dy)| dy == 57), "expected dy=+57 scroll, got {:?}", p3.scrolled);
+    assert!(plan3.blit.is_some(), "scroll up must produce a self-blit plan");
+    let uploaded_up = apply_upload_plan(&mut surface, &cpu_buf, size, &plan3);
+    assert_eq!(surface, full_repaint(&f3, size, clear), "scroll up must match full repaint byte for byte");
+    assert!(
+        uploaded_up * 10 < rects_px_up,
+        "scroll up should upload far fewer pixels than merged rects: uploaded={uploaded_up} rects={rects_px_up}",
+    );
+
+    // Frame 4: scroll larger than the viewport (> 2064 px) falls back cleanly with no self-blit.
+    let f4 = scroll_list_scene(size, clip, 2600.0, badge_a, badge_a);
+    let p4 = painter.paint(&Scene::new(&f4, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let plan4 = painter.upload_plan(&p4, size);
+    assert!(p4.scrolled.is_none(), "scroll larger than viewport must not report a scroll blit");
+    assert!(plan4.blit.is_none());
+    apply_upload_plan(&mut surface, &cpu_buf, size, &plan4);
+    assert_eq!(surface, full_repaint(&f4, size, clear), "large jump scroll must match full repaint byte for byte");
+
+    // Frame 5: scroll AND change content outside the scrolled region (header + footer badges).
+    let f5 = scroll_list_scene(size, clip, 2636.0, badge_b, badge_b);
+    let p5 = painter.paint(&Scene::new(&f5, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let plan5 = painter.upload_plan(&p5, size);
+    assert!(plan5.blit.is_some(), "scroll with outside changes must still self-blit");
+    let uploaded_mixed = apply_upload_plan(&mut surface, &cpu_buf, size, &plan5);
+    assert_eq!(surface, full_repaint(&f5, size, clear), "scroll + outside changes must match full repaint byte for byte");
+    assert!(uploaded_mixed * 4 < rect_area(&p5.rects), "scroll + outside changes uploaded too much: {uploaded_mixed} vs {}", rect_area(&p5.rects));
+
+    // Frame 6: unchanged frame after a scroll uploads zero pixels (does not leak stale dirty rects).
+    let p6 = painter.paint(&Scene::new(&f5, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let plan6 = painter.upload_plan(&p6, size);
+    assert!(plan6.blit.is_none());
+    assert_eq!(apply_upload_plan(&mut surface, &cpu_buf, size, &plan6), 0, "idle frame must upload 0 pixels");
+    assert_eq!(surface, full_repaint(&f5, size, clear));
+
+    // Frame 7: recolour-only frame after a scroll uploads only the recoloured region.
+    let f7 = scroll_list_scene(size, clip, 2636.0, badge_a, badge_b);
+    let p7 = painter.paint(&Scene::new(&f7, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    let plan7 = painter.upload_plan(&p7, size);
+    assert!(plan7.blit.is_none());
+    let uploaded_recolour = apply_upload_plan(&mut surface, &cpu_buf, size, &plan7);
+    assert!(uploaded_recolour > 0 && uploaded_recolour < 64 * 64 * 4, "recolour uploaded {uploaded_recolour} px");
+    assert_eq!(surface, full_repaint(&f7, size, clear), "recolour after scroll must match full repaint byte for byte");
+}
+
+#[test]
+fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
+    // Fractional DPR (2.625): logical 152.76x225.9 -> 401x593 physical pixels with fractional clip
+    // edges, a static floating overlay inside the scroll clip, and an unclipped gutter marker in
+    // the tile straddling clip[0] that moves with the list.
+    let size = (401u32, 593u32);
+    let clip = [20.5, 52.5, 381.25, 540.75];
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+
+    let build = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = vec![rect([0.0, 0.0, size.0 as f32, size.1 as f32], clear, NO_CLIP)];
+        for i in 0..24u32 {
+            let y = 20.0 + i as f32 * 40.0 - scroll_y;
+            let fill = [0.2 + (i % 4) as f32 * 0.15, 0.35, 0.75 - (i % 5) as f32 * 0.1, 1.0];
+            out.push(rect([clip[0] + 8.0, y, 320.0, 28.0], fill, clip));
+            // Unclipped gutter dot at x = 4..14 (left of clip[0] = 20.5, inside tile tx = 0)
+            // moving by the same integer dy as the scroll list.
+            out.push(rect([4.0, y + 6.0, 10.0, 12.0], [0.95, 0.75, 0.2, 1.0], NO_CLIP));
+        }
+        // Static floating pill inside the scroll viewport.
+        out.push(rect([140.0, 250.0, 110.0, 28.0], [0.9, 0.15, 0.4, 1.0], NO_CLIP));
+        out
+    };
+
+    let mut painter = CpuPainter::new(1);
+    let mut cpu_buf = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    let mut blit_surface = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    let mut rects_surface = vec![0u8; size.0 as usize * size.1 as usize * 4];
+
+    let f1 = build(100.0);
+    let p1 = painter.paint(&Scene::new(&f1, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+    apply_upload_plan(&mut blit_surface, &cpu_buf, size, &painter.upload_plan(&p1, size));
+    apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p1.rects });
+
+    // Scroll snapped to whole device pixels at DPR 2.625 (e.g. 10pt * 2.625 = 26.25 -> 26px).
+    for scroll_y in [126.0f32, 100.0, 152.0] {
+        let frame = build(scroll_y);
+        let p = painter.paint(&Scene::new(&frame, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
+        let plan = painter.upload_plan(&p, size);
+        assert!(plan.blit.is_some(), "expected scroll blit at scroll_y={scroll_y}");
+        let expected = full_repaint(&frame, size, clear);
+        apply_upload_plan(&mut blit_surface, &cpu_buf, size, &plan);
+        assert_eq!(blit_surface, expected, "scroll blit surface diverged at scroll_y={scroll_y}");
+        // Fallback / Win32 path (no self-blit, upload painted.rects) must also match byte for byte.
+        apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p.rects });
+        assert_eq!(rects_surface, expected, "painted.rects fallback surface diverged at scroll_y={scroll_y}");
+    }
+}
+
+#[test]
+fn needs_gpu_degradable_classification_covers_every_variant() {
+    use super::NeedsGpu;
+
+    for reason in [
+        NeedsGpu::LinearBlend,
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LayerBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+        NeedsGpu::Effect,
+    ] {
+        assert!(reason.is_degradable(), "{reason:?} should be degradable");
+    }
+
+    for reason in [
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ] {
+        assert!(!reason.is_degradable(), "{reason:?} must not be degradable");
+    }
+}
+
+#[test]
+fn degraded_mode_paints_all_degradable_needs_gpu_scenes_and_refuses_non_degradable() {
+    use super::NeedsGpu;
+    use crate::render::{KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, shader_consts};
+    use crate::text::FontSmoothing;
+
+    let size = (96u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let box_inst = rect([16.0, 16.0, 32.0, 24.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
+
+    let paint_degraded = |instances: &[Instance], configure: &dyn Fn(Scene<'_>) -> Scene<'_>| -> Result<Vec<u8>, NeedsGpu> {
+        let mut painter = CpuPainter::new(1);
+        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+        let scene = configure(Scene::new(instances, &atlas, &images, size, clear));
+        painter.paint(&scene.degraded(true), &mut Target::new(&mut buf, size.0, size.1))?;
+        Ok(buf)
+    };
+
+    // Baseline plain red box for pixel comparison (BGRA: B=0, G=0, R=255, A=255).
+    let pixel_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * size.0 + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // 1. LayerBlur: exact refuses; degraded paints the layer's contents unblurred.
+    let layer_blur = vec![
+        Instance {
+            rect: [16.0, 16.0, 32.0, 24.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            params: [0.0, KIND_LAYER, 8.0, 0.0],
+            clip: NO_CLIP,
+            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+        },
+        box_inst,
+        Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
+    ];
+    let scene = Scene::new(&layer_blur, &atlas, &images, size, clear);
+    assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerBlur));
+    assert_eq!(paint(&scene, &mut Target::new(&mut vec![0u8; (size.0 * size.1 * 4) as usize], size.0, size.1), 1).unwrap_err(), NeedsGpu::LayerBlur);
+    let px = paint_degraded(&layer_blur, &|s| s).expect("LayerBlur paints degraded");
+    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
+
+    // 2. TurnedLayer: exact refuses; degraded paints unrotated.
+    let turned_layer = vec![
+        Instance {
+            rect: [16.0, 16.0, 32.0, 24.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0, 0.35, 0.0, 0.0],
+            params: [0.0, KIND_LAYER, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+        },
+        box_inst,
+        Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
+    ];
+    assert_eq!(Scene::new(&turned_layer, &atlas, &images, size, clear).needs_gpu(), Some(NeedsGpu::TurnedLayer));
+    let px = paint_degraded(&turned_layer, &|s| s).expect("TurnedLayer paints degraded");
+    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
+
+    // 3. Nested BackdropBlur inside a translucent Show::Render layer (plus a top-level BackdropBlur):
+    // nested blur is skipped unblurred without breaking the open layer stack, while the layer's
+    // own box still composites over the background.
+    let nested_backdrop = vec![
+        rect([0.0, 0.0, 96.0, 64.0], [0.0, 0.0, 1.0, 1.0], NO_CLIP),
+        Instance {
+            rect: [0.0, 0.0, 16.0, 16.0],
+            params: [6.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+        },
+        Instance {
+            rect: [16.0, 16.0, 32.0, 24.0],
+            fill: [0.0, 0.0, 0.0, 0.5],
+            params: [0.0, KIND_LAYER, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+        },
+        Instance {
+            rect: [16.0, 16.0, 32.0, 24.0],
+            params: [10.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+        },
+        box_inst,
+        Instance { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
+    ];
+    assert_eq!(Scene::new(&nested_backdrop, &atlas, &images, size, clear).needs_gpu(), Some(NeedsGpu::BackdropBlur));
+    let px = paint_degraded(&nested_backdrop, &|s| s).expect("nested BackdropBlur paints degraded");
+    // 0.5-opacity red composited over opaque blue -> roughly [128, 0, 128, 255] in BGRA.
+    let c = pixel_at(&px, 24, 24);
+    assert!(c[2] > 100 && c[0] > 100, "nested layer content must still composite cleanly: {c:?}");
+
+    // 4. Effect with compositor(true): paints blank for effect slot, preserves other rects.
+    let effect = vec![
+        box_inst,
+        Instance { rect: [56.0, 16.0, 24.0, 24.0], params: [0.0, KIND_EFFECT, 0.0, 1.0], clip: NO_CLIP, ..rect([0.0; 4], [0.0; 4], NO_CLIP) },
+    ];
+    assert_eq!(Scene::new(&effect, &atlas, &images, size, clear).compositor(true).needs_gpu(), Some(NeedsGpu::Effect));
+    let px = paint_degraded(&effect, &|s| s.compositor(true)).expect("Effect paints degraded");
+    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
+    assert_eq!(pixel_at(&px, 64, 24), [0, 0, 0, 255]);
+
+    // 5. NativeSurface: paints blank for native surface, preserves other rects.
+    assert_eq!(Scene::new(&[box_inst], &atlas, &images, size, clear).native_surfaces(true).needs_gpu(), Some(NeedsGpu::NativeSurface));
+    let px = paint_degraded(&[box_inst], &|s| s.native_surfaces(true)).expect("NativeSurface paints degraded");
+    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
+
+    // 6. LinearBlend: paints in sRGB encoding.
+    assert_eq!(Scene::new(&[box_inst], &atlas, &images, size, clear).srgb_blend(false).needs_gpu(), Some(NeedsGpu::LinearBlend));
+    let px = paint_degraded(&[box_inst], &|s| s.srgb_blend(false)).expect("LinearBlend paints degraded");
+    assert_eq!(pixel_at(&px, 24, 24), [0, 0, 255, 255]);
+
+    // Non-degradable reasons MUST still fail in degraded mode, even when paired with a degradable one.
+    assert_eq!(paint_degraded(&layer_blur, &|s| s.font_smoothing(FontSmoothing::Slug)), Err(NeedsGpu::SlugText));
+
+    let slug_glyph = vec![
+        box_inst,
+        Instance {
+            rect: [20.0, 20.0, 10.0, 10.0],
+            radii: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0, 0.0, 0.0, shader_consts::OUTLINE_MODE_SLUG as f32],
+            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+        },
+    ];
+    assert_eq!(paint_degraded(&slug_glyph, &|s| s.srgb_blend(false)), Err(NeedsGpu::OutlineGlyph));
+
+    let unknown = vec![Instance { params: [0.0, 99.0, 0.0, 1.0], ..box_inst }];
+    assert_eq!(paint_degraded(&unknown, &|s| s.srgb_blend(false)), Err(NeedsGpu::UnknownKind));
+
+    let mut painter = CpuPainter::new(1);
+    let mut small = vec![0u8; 4];
+    assert_eq!(
+        painter.paint(&Scene::new(&layer_blur, &atlas, &images, size, clear).degraded(true), &mut Target::new(&mut small, 1, 1)).unwrap_err(),
+        NeedsGpu::Target
+    );
+}
+
+#[test]
+fn transparent_cpu_painter_clears_to_zero_alpha_and_premultiplies_translucent_pixels() {
+    let size = (64u32, 32u32);
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+
+    // 1. Transparent window (clear_color == [0.0; 4]): untouched pixels are fully transparent
+    // [0, 0, 0, 0] BGRA, and a 50%-alpha red card is premultiplied BGRA (B=0, G=0, R≈128, A≈128).
+    let translucent_red = Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 }.premul_srgb(1.0);
+    let card = rect([16.0, 8.0, 32.0, 16.0], translucent_red, NO_CLIP);
+    let mut painter = CpuPainter::new(1);
+    let mut transparent_buf = vec![0xAAu8; (size.0 * size.1 * 4) as usize];
+    painter
+        .paint(
+            &Scene::new(&[card], &atlas, &images, size, [0.0; 4]).srgb_blend(true),
+            &mut Target::new(&mut transparent_buf, size.0, size.1),
+        )
+        .expect("transparent CPU paint");
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * size.0 + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(px(&transparent_buf, 2, 2), [0, 0, 0, 0], "empty area must be clear zero alpha");
+    let inside = px(&transparent_buf, 24, 14);
+    assert_eq!(inside[0], 0);
+    assert_eq!(inside[1], 0);
+    assert!((inside[2] as i32 - 128).abs() <= 1, "premultiplied R: {inside:?}");
+    assert!((inside[3] as i32 - 128).abs() <= 1, "premultiplied A: {inside:?}");
+
+    // 2. Opaque fallback (e.g. X11 24-bit visual without ARGB, rt.transparent == false):
+    // clear_color carries the opaque theme background so untouched pixels have alpha 255 and
+    // show the theme background rather than transparent black.
+    let bg = [0.2, 0.4, 0.6, 1.0];
+    let mut opaque_buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let mut opaque_painter = CpuPainter::new(1);
+    opaque_painter
+        .paint(
+            &Scene::new(&[card], &atlas, &images, size, bg).srgb_blend(true),
+            &mut Target::new(&mut opaque_buf, size.0, size.1),
+        )
+        .expect("opaque fallback CPU paint");
+    let corner = px(&opaque_buf, 2, 2);
+    assert_eq!(corner[3], 255, "opaque fallback must paint solid background alpha");
+    assert!(corner[0] > 140 && corner[1] > 90 && corner[2] > 40, "expected theme bg BGRA, got {corner:?}");
 }

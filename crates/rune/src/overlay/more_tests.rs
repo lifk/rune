@@ -213,6 +213,20 @@ fn overlay_drag_past_the_threshold_with_the_button_down_starts_an_os_drag() {
 }
 
 #[test]
+fn the_latest_of_request_keys_and_release_keys_wins() {
+    let shared = Arc::new(Shared::<u32>::default());
+    let handle = OverlayHandle { shared: shared.clone() };
+    handle.request_keys();
+    handle.release_keys();
+    let q = std::mem::take(&mut *shared.core.requests.lock().unwrap());
+    assert_eq!(q.keys, Some(KeyRequest::Release));
+    handle.release_keys();
+    handle.request_keys();
+    let q = std::mem::take(&mut *shared.core.requests.lock().unwrap());
+    assert_eq!(q.keys, Some(KeyRequest::Take));
+}
+
+#[test]
 fn handle_requests_collapse_and_updates_keep_their_order() {
     let shared = Arc::new(Shared::<u32>::default());
     let handle = OverlayHandle { shared: shared.clone() };
@@ -519,7 +533,7 @@ fn overlay_occluded_runs_due_timers_without_frames() {
 fn uncovering_an_overlay_keeps_its_outstanding_retry() {
     use crate::window::{Missed, OCCLUDED_RETRY};
     #[derive(Default)]
-    struct State { polls: usize }
+    struct State;
     fn view(_: &State, _: &mut Cx<State>) -> El { crate::el() }
     fn poll(_: &mut State, _: f64, _: &mut Tx) -> bool { false }
     let app = AppSpec { poll: Some(poll), ..AppSpec::new("uncovered", (30.0, 20.0), State::default, view) };
@@ -561,33 +575,36 @@ fn overlay_misses_back_off_until_their_retry() {
     let app = AppSpec { poll: Some(poll), ..AppSpec::new("backoff", (30.0, 20.0), State::default, view) };
     let (mut overlay, _handle) = Overlay::new(OverlaySpec::new("backoff", app.size, view), State::default(), &app);
     overlay.presence = Presence::Shown { occluded: false };
-    overlay.rt.wall_start = None;
+    let t0 = crate::time::now();
+    overlay.rt.wall_start = Some(t0);
+    overlay.rt.frame.set_test_clock(crate::ManualClock::new(60.0));
 
-    let now = crate::time::now();
-    overlay.missed(Missed::Timeout, false, false);
+    overlay.missed_at(Missed::Timeout, false, false, t0);
     assert_eq!(overlay.rt.state.polls, 1, "the missed frame still polls");
-    assert!(overlay.backoff.deadline().is_some_and(|at| at >= now + TIMEOUT_RETRY));
-    assert!(overlay.backing_off(crate::time::now()), "an unpaced timeout waits for its retry");
-    overlay.missed(Missed::Outdated, true, true);
+    assert_eq!(overlay.backoff.deadline(), Some(t0 + TIMEOUT_RETRY));
+    assert!(overlay.backing_off(t0), "an unpaced timeout waits for its retry");
+
+    let t1 = t0 + Duration::from_millis(100);
+    overlay.missed_at(Missed::Outdated, true, true, t1);
     assert_eq!(overlay.rt.state.polls, 1, "a frame that already stepped doesn't step again");
-    assert!(overlay.backoff.deadline().is_some_and(|at| at >= now + OCCLUDED_RETRY) && overlay.backing_off(crate::time::now()),
-        "an outdated surface waits even while a display link runs");
+    assert_eq!(overlay.backoff.deadline(), Some(t1 + OCCLUDED_RETRY));
+    assert!(overlay.backing_off(t1), "an outdated surface waits even while a display link runs");
 
     // A timer comes due while it backs off: it runs now, and the next deadline is a frame on.
-    overlay.rt.wall_start = Some(crate::time::now() - Duration::from_millis(251));
+    let due = t0 + Duration::from_millis(251);
+    overlay.rt.frame.test_clock_mut().unwrap().seek(0.251);
     overlay.dirty = false;
-    let due = crate::time::now();
     overlay.wake_due(due);
     assert_eq!(overlay.rt.state.polls, 2, "the due timer runs without a frame");
     assert!(overlay.wake_deadline().is_some_and(|at| at > due), "and doesn't leave the loop spinning on it");
 
     // Fading out, an occluded miss can't mark it occluded, yet it still waits.
-    overlay.presence = Presence::FadingOut { until: crate::time::now() + Duration::from_secs(1), length: Duration::from_secs(1), occluded: false };
+    overlay.presence = Presence::FadingOut { until: due + Duration::from_secs(1), length: Duration::from_secs(1), occluded: false };
     overlay.backoff = Default::default();
-    overlay.missed(Missed::Occluded, false, false);
-    assert!(overlay.presence.drawing() && overlay.backing_off(crate::time::now()));
-    overlay.backoff_step(crate::window::BackoffEvent::At(crate::time::now()));
-    assert!(!overlay.backing_off(crate::time::now() + Duration::from_millis(1)), "a due retry draws");
+    overlay.missed_at(Missed::Occluded, false, false, due);
+    assert!(overlay.presence.drawing() && overlay.backing_off(due));
+    overlay.backoff_step(crate::window::BackoffEvent::At(due));
+    assert!(!overlay.backing_off(due + Duration::from_millis(1)), "a due retry draws");
 }
 
 #[cfg(feature = "hot")]
@@ -699,10 +716,10 @@ fn overlay_setup_runs_once_with_a_waker_that_redraws_the_overlay() {
     let before = loop_wakes.load(Ordering::SeqCst);
     let state = &mut overlay.rt.state;
     let cache = state.cache.as_ref().unwrap();
-    let _a = cache.rgba(1, 1, vec![1, 2, 3, 255]);
-    let _b = cache.rgba(1, 1, vec![4, 5, 6, 255]);
+    let a = cache.rgba(1, 1, vec![1, 2, 3, 255]);
+    let b = cache.rgba(1, 1, vec![4, 5, 6, 255]);
+    assert!(a.wait().is_ok() && b.wait().is_ok());
     rx.recv_timeout(Duration::from_secs(5)).expect("the decodes wake the event loop");
-    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(loop_wakes.load(Ordering::SeqCst), before + 1, "one loop wake until the overlay takes it");
     assert!(take(&mut overlay).0.woken);
     assert!(loop_wakes.load(Ordering::SeqCst) >= 2);
@@ -728,7 +745,7 @@ fn overlay_compositor_observes_prewarm_and_each_rendered_frame() {
     let spec = OverlaySpec::new("trace", app.size, view).options(OverlayOptions { prewarm: true, ..Default::default() })
         .compositor(Trace(trace.clone()));
     let (mut overlay, _) = Overlay::new(spec, 8.0, &app);
-    let gpu = Arc::new(Gpu::headless());
+    let Some(gpu) = Gpu::test_headless().map(Arc::new) else { return };
     overlay.renderer = Some(Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     overlay.gpu = Some(gpu.clone());
     overlay.rt.transparent = true;

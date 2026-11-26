@@ -46,7 +46,10 @@ impl Case {
 ///
 /// The returned matches feed straight into [`Markdown::highlights`]:
 ///
-/// ```ignore
+/// ```
+/// # use rune_kit::{Case, Kit, Markdown, markdown};
+/// # let (src, query) = ("Hello **world**", "world");
+/// # let kit = Kit::neutral(true);
 /// let view = Markdown::new(src).highlights(markdown::find(src, query, Case::Insensitive)).build(&kit);
 /// ```
 pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
@@ -130,7 +133,7 @@ fn each_text<'a>(
                 let _ = (sources, n);
                 f(code, m);
             }
-            (Block::Diff(code), BlockMap::Code(m)) => f(code, m),
+            (Block::Diff(code), BlockMap::Diff { map: m, .. } | BlockMap::Code(m)) => f(code, m),
             (Block::Mermaid(code), BlockMap::Code(m)) => {
                 *next_source += 1;
                 #[cfg(feature = "mermaid")]

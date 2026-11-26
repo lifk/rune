@@ -24,12 +24,27 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   - Flex items default to a minimum of their content size, so a nested flex column overflows its
     parent instead of shrinking and the scroll inside never scrolls. Put `.min_h(0.0)` on each
     column between the bounded ancestor and the viewport.
-  - `.virtualize(..)` only works on a growth stack: call `.growth(GrowthSpec)` on the same element,
-    and make it the scroll viewport's first child.
+  - `.virtualize(..)` only works on a growth stack: call `.growth(GrowthSpec)` on the same element
+    inside a `.scroll(..)` viewport (at any depth, including under other content; prefer
+    `.virtual_rows(..)` over `.virtualize(..)` for long lists).
 
   Debug builds warn once per call site when a scroll viewport inside a `.grow()` container
   resolves to 0 pt while its content is taller; `.virtualize` without `.growth` panics with the
   element's path.
+- **Layout and CSS** (`crates/rune-taffy/src/style/mod.rs`, `crates/rune/src/el/layout.rs`, `crates/rune/src/runtime/commit/flatten.rs`):
+  - **Base defaults vs CSS `div`**: `CompactStyle::rune_base` starts every element as `display: flex`, `position: relative`, `flex-shrink: 0`, and `box-sizing: border-box` (`row()`, `el()`, and `text()` use `flex-direction: row`; `col()` uses `flex-direction: column`). A CSS `div` defaults to `display: block`, `position: static`, `flex-shrink: 1`, and `box-sizing: content-box`. Because `position: relative` is the default, every element is the containing block for its `.absolute(..)` and `.pin(..)` children. Borders (`.border`, `.border_sides`, `.border_gradient`) paint inside the box over the fill and take zero layout space by default unless `.border_layout()` is added.
+  - **Builders and commit-time style rewrites**:
+    - `.w_frac(f)` / `.h_frac(f)` set `width` / `height` to `percent(f)` (`.h_frac(0.4)` is `height: 40%`); `.w_fit()` / `.h_fit()` set `width` / `height: fit-content` so an element hugs its content without stretching while keeping `align-self: auto`; `.self_auto()` resets `align-self` to `auto` (deferring to the parent's `align-items`). Each has a `set_*` in-place twin.
+    - `.grow(g)` sets `flex: g 1 0` (`flex-grow: g`, `flex-shrink: 1`, `flex-basis: 0`).
+    - `.shrink()` and the single-line truncation builders (`.truncate()`, `.truncate_middle()`, `.truncate_head()`, `.truncate_fade()`, `.truncate_fade_width(..)`) set `flex-shrink: 1` and `min-width: 0`, **not** `min-height: 0` (nested vertical flex columns still need explicit `.min_h(0.0)`).
+    - `.scroll(..)`, `.scroll_x()`, and `.scroll_xy()` set Taffy `overflow` (`hidden`/`scroll`, `scroll`/`hidden`, `scroll`/`scroll`). At commit time (`runtime/commit/flatten.rs`, `runtime/commit.rs::unwrapped_width`), a `scroll_x` viewport—and a single-child `scroll_xy` viewport—forces `flex-direction: row`. Each direct child of `scroll_x`/`scroll_xy` gets `flex-shrink: 0`; if its width is `auto` or `100%` (`.w_full()`), width is rewritten to `max-content` with `min-width: 100%` when `min-width` is `auto` (on both `auto` and `w_full` for single-child viewports, and on `w_full` for multi-child viewports). Under `scroll_xy`, children with no explicit `align_self` also receive `align-self: flex-start`.
+    - `.border_layout()` copies the border widths into Taffy's `border` rect at commit time (`runtime/commit/device.rs::border`), snapped to whole device pixels so layout matches rendered hairlines across scales.
+    - `.equal_columns(n)` switches the container to CSS Grid (`display: grid; grid-template-columns: repeat(n, 1fr)`) and `.grid_cell(col)` places a child in 1-based column `col + 1` of row 1 (`span 1`).
+    - `.absolute(left, top)`, `.pin(l, t, r, b)`, and `.anchored*`/`.above` set `position: absolute` against the parent's padding box; anchored overlays are then positioned by the runtime relative to their target anchor and flipped/clamped to the window, or to a named boundary element via `.anchored_in(key)` (with pure helpers `anchor_rect` and `anchor_rect_in`). `.anchored_fit` clamps overflowing surfaces on both the main axis and the cross axis (8 pt inside the window or boundary) so scrolling menus and submenus stay inside small windows.
+    - `.sticky_top`, `.sticky_top_showing`, `.sticky_bottom`, and `.sticky_left` run outside Taffy in the paint and hit-test pass (`runtime/scroll/sticky.rs`); laid-out rects stay at their unscrolled positions.
+    - `.aspect_ratio(r)` passes CSS `aspect-ratio` directly to Taffy; `.aspect_fit(r)` runs a two-pass commit rewrite (`fit_room` → `fitted` in `commit/flatten.rs`) to measure the available room first and then lay out the largest box at ratio `r` inside it.
+  - **Static `--html` export differences** (`crates/rune/src/runtime/web/export/page.rs`, `css.rs`, `export.rs`): `BASE_CSS` sets `min-width: 0` globally (instead of `auto`) and leaves `flex-shrink` at CSS's default `1` (so `css::layout` emits `flex-shrink: 0` per element and omits `min-width: auto`). The export omits `calc()` and `fr` values (including `equal_columns` grid template tracks and `grid_cell` placement, even when `display: grid` is emitted), text inputs and secure/redacted nodes, and disallowed, exiting, or invisible (`opacity <= 0.01`) subtrees.
+  - **Taffy features with no `El` builder**: `calc()` lengths, arbitrary CSS Grid tracks/rows/areas/auto-flow/placement beyond `equal_columns` and first-row `grid_cell`, `display: block` / `display: none` / `display: flow-root` (omit elements from the view tree instead of `display: none`), arbitrary `flex-basis` (only `auto` or `0` via `.grow(..)`), `order`, `box-sizing: content-box`, and reverse flex directions or wrap (`row-reverse`, `column-reverse`, `wrap-reverse`).
 - **Animation** (`rune-motion`, `runtime.rs`): analytic springs (`Spring::new(duration, bounce)`),
   tweens, decay and transitions driven through `rune_motion::Scene` and `AnimationStore`. Retargets
   keep exact position and velocity.
@@ -45,7 +60,10 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   - Colours animate in premultiplied OKLab, and text colour leads its background (`0.5×` duration) so
     theme switches keep label contrast through the transition.
   - Nothing animates on the first frame.
-  - `Tx::instant()` applies a change with no animation (drag moves are instant by default).
+  - `Tx::instant()` applies a change with no animation (drag moves are instant by default). Opt an
+    element's entrance back in with `.enter_in_instant()` so its `El::transition` still plays while
+    layout and removals snap (first frame, `Tx::settle()`, concealing and unprompted commits still
+    land at once).
   - `El::instant_changes()` does the same for one subtree in any commit (a popup of search results),
     while the element's own entrance and exit and its colours keep their motion.
   - `Tx::color_motion(spring)` sets the spring for that change's colours (the theme switch uses calm).
@@ -53,8 +71,9 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
     (`0.15 s`). Growth-stack rows also keep this fade on insertion/removal; closing gaps land after
     the exit fade instead of animating their height.
   - The animation clock has a time scale, which the Settings speed slider drives.
-- **Renderer** (`render.rs`, `shader.wgsl`): one instanced uber-quad pipeline and one draw call per
-  frame.
+- **Renderer** (`render.rs`, `shader.wgsl`): one instanced uber-quad pipeline (with pinned
+  single-kind fast paths) issuing a draw call per atlas-page batch or kind run, plus separate passes
+  for isolated layers, blurs and GPU glyph-mask fills.
   - Kinds: rounded rects (per-corner radius, a border drawn over the fill as CSS draws one, per-side
     widths), analytic Gaussian shadows (outer and inset),
     vertical and angled linear gradients, circular and elliptical radial gradients (`KIND_RADIAL`),
@@ -63,38 +82,65 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
     `.linear_gradient(angle, stops)`): painted over `.fill(..)` and under hover/press overlays and
     borders, clipped to `.radius(..)`, and composited with `.opacity(..)` and `.blur(..)`.
     `radial_gradient` takes normalized `center: [f32; 2]` (`[0.5, 0.5]` = element centre), `radius` in
-    points (`f32` for a circle or `[rx, ry]` for an ellipse), and up to 8 `stops` as `(t, Color)` pairs in
+    points (`f32` for a circle or `[rx, ry]` for an ellipse), and up to 16 `stops` as `(t, Color)` pairs in
     `0.0..=1.0` (inner radial bands shrink their quads to the band bounding box). `linear_gradient`
-    takes `angle` in radians (CSS convention: `0.0` up, `PI / 2` right, `PI` down) and up to 8 `stops`.
-    Stop colours spring in Oklab when changed and interpolate in premultiplied colour across the quad.
+    takes `angle` in radians (CSS convention: `0.0` up, `PI / 2` right, `PI` down) and up to 16 `stops`.
+    The first 8 stop colours spring in Oklab when changed and interpolate in premultiplied colour across the quad.
   - **Shadows** (`.shadow(y, blur, color)`, `.box_shadow(Shadow)`): `blur` follows CSS `box-shadow`
     (`blur = 2σ`, so the Gaussian standard deviation is `σ = blur * 0.5`). `CALayer.shadowRadius` and
     Sketch / Figma shadow blur specify `r ≈ σ`, so pass `blur = 2.0 * r` to match a `CALayer` shadow
     radius (whereas `.blur(sigma)` takes `σ` directly).
   - Vector shapes (`crates/rune-core/src/shape.rs`): `El::shape(Shape)` and `canvas(shape)` paint strokes (polylines,
-    round or butt caps, open or closed) and fills (simple polygons, ear-clipped) in the element's own
+    round or butt caps, open or closed) and fills (simple polygons via `Shape::fill`, or compound paths with
+    transparent holes, nested islands, and self-intersections via `Shape::fill_path` and
+    `Shape::fill_path_with(path, FillRule::NonZero | FillRule::EvenOdd, color)`) in the element's own
     points, or in a `view_box` stretched to the element's size; `Path` flattens quadratic and cubic
-    Béziers. Strokes are one analytic capsule/box per
-    segment (`KIND_SEGMENT`); fills are triangles (`KIND_TRIANGLE`) antialiased only on polygon
-    edges, so they have no seams. No atlas, so a shape can change every frame (`examples/shapes`).
+    Béziers, and `Path::from_svg(d)` (plus `Shape::fill_svg`, `Shape::fill_svg_with`, and
+    `Shape::stroke_svg`) parses SVG 2 path data (`M/L/H/V/C/S/Q/T/A/Z`, arcs converted to cubics,
+    stopping at the first syntax error like Blink/Chromium). Strokes are one analytic capsule/box per
+    segment (`KIND_SEGMENT`); fills are triangles (`KIND_TRIANGLE`) antialiased only on true contour
+    edges (never bridge edges or diagonals), so translucent fills have no seams. No atlas, so a shape can
+    change every frame (`examples/shapes`). SVG export emits `fill-rule="evenodd"` for `FillRule::EvenOdd`.
+    `Area::new(&path, rule)` triangulates a path once (clones share the triangles) for
+    `Shape::fill_area`, so a map kept in state redraws without triangulating again, and
+    `Area::contains(point)` hit-tests under the same rule (a point in a hole misses).
+    `Path::polygon(points)` adds a closed subpath.
     Translucent strokes blend twice where segments overlap at a joint; fills do not overlap.
-  - Every instance has a soft-edge clip (`clip_soft`, `clip_fade`).
-  - Windows blend in sRGB-encoded space by default, as Core Animation, CoreText and CSS do.
+  - Every instance has a soft-edge clip (`clip_soft`, `clip_fade`). Circular alpha cutouts (`El::cutout_circle` for one hole, `El::cutout_circles` for several intersected holes) isolate the element and its subtree into one layer per hole so backdrops show through without wrappers (`examples/shapes`).
+  - Every path blends in sRGB-encoded space by default — `App` windows, overlays, standalone
+    `Runtime::new` / `Runtime::with_text`, `Renderer::new` (for `Rgba8Unorm` / `Bgra8Unorm`
+    targets), `SurfaceRenderer::new`, and `OFFSCREEN_FORMAT` (`Rgba8Unorm`, used by
+    `Offscreen::new`) — as Core Animation, CoreText, Skia and CSS do. Floating-point HDR targets
+    (`Rgba16Float`) and `*Srgb` targets (`OFFSCREEN_FORMAT_LINEAR` / `Rgba8UnormSrgb`,
+    `Bgra8UnormSrgb`) stay in linear light by default.
     `.srgb_blend(false)` on `App`, `WindowSpec` or `ConfiguredOverlay` opts out into linear-light
-    blending (colour premultiplied in linear light, drawn into an sRGB target). sRGB blending
+    blending (colour premultiplied in linear light, drawn into an `*Srgb` target). sRGB blending
     encodes premultiplied colours in sRGB (`Color::premul_srgb`) and renders into a non-sRGB
-    target view (`format.remove_srgb_suffix()`). With a `Compositor`, `Frame::srgb_blend()` and `Frame::format` tell it which encoding and view its own passes must match.
-    A runtime the app draws itself (`Runtime::with_text`, a headless snapshot) opts in with
-    `Runtime::set_srgb_blend(true)`, then draws with `Renderer::set_srgb_blend(true)` into a
-    non-sRGB target cleared to `clear_color()`; hover and press tints follow the mode.
+    target view (`format.remove_srgb_suffix()`). With a `Compositor`, `Frame::srgb_blend()` and
+    `Frame::format` tell it which encoding and view its own passes must match.
+    `Renderer::render_runtime_to_offscreen(device, queue, target, rt)` runs the full offscreen
+    pass (`upload_images`, `prepare_surfaces`, fade stops, UI prepare, `draw`, `Offscreen::copy`,
+    and `submit`) for CPU readback through `Offscreen::read`; `Offscreen::format()` and
+    `SurfaceRenderer::srgb_blend()` report the active format and blend mode.
     A handler switches a running window with `Tx::set_srgb_blend(bool)`: the frame that switches
     reconfigures the surface and rebuilds the renderer once (the web canvas keeps its format and
     changes its view).
+    **Migrating linear offscreen callers:** apps that drive `App` windows or `App` headless
+    `--snap` see no pixel change. Apps that drive standalone `Runtime`, `Renderer`,
+    `SurfaceRenderer`, or `Offscreen::new` directly and expect linear-light pixels see darker
+    translucent blends (for example, black at 19% alpha over `#F7F8FA` shifts from `225, 226, 228`
+    to `200, 201, 203`, matching an `App` window) — and any branch written as
+    `if srgb { OFFSCREEN_FORMAT.remove_srgb_suffix() } else { OFFSCREEN_FORMAT }` now picks
+    `Rgba8Unorm` on both sides and produces wrong pixels without a compile error. To restore
+    linear-light blending off screen, replace `OFFSCREEN_FORMAT` with `OFFSCREEN_FORMAT_LINEAR`
+    (`Rgba8UnormSrgb`) in linear branches and opt in explicitly:
+    `rt.set_srgb_blend(false); let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR); renderer.set_srgb_blend(false); let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT_LINEAR);`.
   - The Retina scale is applied throughout.
-- **Text** (`text.rs`): Parley 0.12 lays out embedded Inter 4.1 (OFL, `assets/`). swash 0.2
-  outlines are rasterised through a port of CoreGraphics' glyph pipeline into a 2048² R8 shelf
-  atlas, at CoreGraphics' subpixel pen steps, with a 1 px zeroed border per glyph and
-  pixel-snapped baselines.
+- **Text** (`text.rs`): Parley 0.12 lays out embedded Inter 4.1 (OFL, `assets/`). On macOS and in
+  Mac browsers, swash 0.2 outlines are rasterised by default through a port of CoreGraphics' glyph
+  pipeline into a 2048² R8 shelf atlas at CoreGraphics' subpixel pen steps (with a 1 px zeroed
+  border per glyph and pixel-snapped baselines); elsewhere, `FontSmoothing::WindfoilChromium` fills
+  masks from glyph outlines on quarter-pixel pens.
   **Font smoothing** (`FontSmoothing`, `crates/rune-text/src/raster/coretext_match.rs`) picks how glyphs are rasterised
   and placed, app-wide with `App::new(spec).font_smoothing(FontSmoothing::Off)` (or
   `WindowSpec::font_smoothing`), or while running with `Tx::set_font_smoothing(mode)`, which
@@ -108,8 +154,9 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
     ink's luminance and the device ppem (`crates/rune-text/src/raster/macos/smoothing.rs`, `ApplePipeline::SMOOTHED`).
   - `Off`: what macOS browsers draw for `-webkit-font-smoothing: antialiased`, CoreText with font
     smoothing off. Apple's pipeline without the dilation
-    (`ApplePipeline::UNSMOOTHED`); lighter than `On`. Coverage takes an exponent keyed to the
-    ink's luminance, the curve of Skia's grayscale text gamma.
+    (`ApplePipeline::UNSMOOTHED`); lighter than `On`. Off Apple platforms, coverage takes an
+    exponent keyed to the ink's luminance (the curve of Skia's grayscale text gamma); on macOS, iOS
+    and Apple browsers coverage is drawn as is.
   - `DirectWrite`: Chromium's text on Windows. DirectWrite rasterises each
     glyph as Skia's `SkScalerContext_DW` asks it to (the rendering mode the `gasp` table picks,
     grid fitting on, grayscale antialiasing, the face at the run's variation coordinates, read in
@@ -153,6 +200,10 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   structural similarity and motion brightness variation at 1×/2×.
 - **Input**: hit-testing on presented rects, pointer capture, hover and press overlays, press on
   release inside the element, and drags with a per-gesture scratch value.
+  `Tx::cancel_pointer()` (deferred until after the calling handler finishes) and
+  `Runtime::cancel_pointer()` cancel an active pointer capture or drag cleanly—delivering a
+  cancelled `Phase::Up` (`Drag::cancelled()`), clearing press/secondary/tint/autoscroll state, and
+  leaving hover—for example when an app hands the pointer to a system drag.
   `.on_secondary_press(|s: &mut App, point, tx| ..)` receives window-point coordinates on
   right-click (also control-click on macOS), without invoking primary actions;
   `.on_secondary_press_local` gives the element's own points too (see
@@ -160,7 +211,7 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   `secondary-down`, `secondary-up`, and `secondary-click`.
 - **Naming elements**: `Cx::layout`, `Tx::fly_text` and the `Tx` scroll requests
   (`scroll_into_view`, `scroll_to_bottom`, `scroll_page`, `scroll_to`, `scroll_to_with`,
-  `scroll_to_instant`, `scroll_to_x`, `scroll_to_y`) take a key, which
+  `scroll_to_instant`, `scroll_to_x`, `scroll_to_y`, `stop_scroll`) take a key, which
   matches the first element with it in tree order, or a key path such as `"inspector/label"`
   whose leading keys are the element's nearest keyed ancestors. Keys are one namespace, and
   rune-kit keys its parts (`label`, `value`, `icon`, `control`, …), so scope an app's own keys
@@ -168,19 +219,27 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
 - **Inert subtrees**: `.inert()` draws and lays out an element and everything inside it, but
   presses, hovers, cursors, scrolls, drops and tooltips go to whatever is under it, nothing inside
   takes focus, and `ElementInfo::inert` reports it (a document drawn under an editor's canvas).
-- **Cursors**: `.cursor(Cursor::Pointer)` and the other system shapes; children inherit their
-  nearest ancestor's. `Cursor::Image(CursorImage::png(include_bytes!("pencil.png"), [2.0, 30.0]))`
+- **Cursors**: `.cursor(Cursor::Pointer)` and the other system shapes (including
+  `ResizeColumn`, `ResizeRow`, bidirectional `ResizeEw` / `ResizeNs`, and diagonal
+  `ResizeNwse` / `ResizeNesw`); children inherit their nearest ancestor's. Set
+  `cx.press_cursor(Cursor::Pointer)` on `Cx` for a view-wide opt-in default cursor over pressable
+  elements (`on_press` / `on_double_press`) that set no cursor of their own; it wins over
+  inherited ancestor cursors while explicit `.cursor(..)`, `disabled`/`aria_disabled` controls
+  (`Cursor::Default`), text fields (`Cursor::Text`) and links keep their own cursors.
+  `Cursor::Image(CursorImage::png(include_bytes!("pencil.png"), [2.0, 30.0]))`
   shows an app's own PNG, drawn at 2x, with its hot spot in points from the top-left. The OS
   draws it, so it keeps up with the pointer and reaches the window's edge, where a view drawn
   after the pointer lags a frame and is clipped (`examples/sketch`). A PNG that doesn't decode
-  shows the arrow. The web host sets no cursors yet.
+  shows the arrow.
 - **Double press**: `.on_double_press(|s: &mut S| ..)` (or `_tx`) runs when a second press on
   the element lands within the double-click interval of the first and within 4 pt of it, and
   releases inside. `on_press` still runs for every press, the first one right away, so a row
   selects on the first click and opens on the second, as in AppKit; there's no delay to wait
   out a possible second click. A third press starts a new pair, and a press anywhere else breaks
   one. Only clicks pair: a press that travels more than 4 pt, or is held past the interval, is
-  neither half of one. The interval is the system setting on macOS and Windows and 0.5 s
+  neither half of one. The interval is the system setting on macOS, Windows and Linux (the XDG
+  Settings portal's `org.gnome.desktop.peripherals.mouse` `double-click`, falling back off the
+  UI thread to GSettings or `kdeglobals` `DoubleClickInterval`, clamped to 50–5000 ms), and 0.5 s
   elsewhere. Headless runs use the virtual clock, so a script's `double-click` (or two `click`s inside 0.5 s) is
   deterministic. Pointer only: the keyboard runs `on_press` (Space, and Return on a row).
 - **Click count in a drag**: `Drag::clicks` says which click of a run an `on_drag` press is, on
@@ -197,13 +256,24 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   its content's touches: the element springs back and the release doesn't press. Elements without
   it pay nothing, and Reduce Motion turns it off. rune-kit's `Button` and `IconButton` don't use
   it: they follow `@opencode/ui` and AppKit, whose buttons don't scale.
+- **Press offset**: `.press_offset(x, y)` translates an element and its subtree by `(x, y)` points
+  while a press on it is held (like a keycap sinking into its lip) and springs back on release,
+  pointer leave, or scroll cancel, sharing `.press_motion(down, up)` (default `INSTANT` down /
+  `POP` up). Layout and hit testing keep the resting rect, and Reduce Motion turns it off.
 - **Scale, rotation and origin**: `.scale(0.5)` draws an element and everything in it at half size
   about its `.origin(x, y)` (default centre `(0.5, 0.5)`), like SwiftUI's `scaleEffect`. Changes
   spring on the element's layout spring or `.scale_motion(anim)` (landing at once on mount, in an
   instant transaction and under Reduce Motion). `.rotate(radians)` turns the element and its
-  subtree clockwise about the same origin on the layout spring or `.rotate_motion(anim)`, drawing
+  subtree clockwise about the same origin on the layout spring or `.rotate_motion(anim)` (and
+  `.live_rotation(&angle)` binds the same clockwise radians to a `Live<f32>` or `Tween<f32>`
+  without rebuilding the view), drawing
   into a layer whose composite turns; hit testing follows the turned box while reported rects use
-  its upright bounds. Layout keeps the unscaled upright size, so siblings don't move. `scale`
+  its upright bounds. Layout keeps the unscaled upright size, so siblings don't move. Scaling
+  does not clip to the parent, and hit testing follows the drawn rects in paint order, so a zoomed
+  canvas must put a clip (`.clip_soft(0.0)` or `.clip_rounded(r)`) on the unscaled parent
+  viewport wrapping the `live_scale` or `El::scale` element—not on the scaled element itself,
+  whose own clip scales with its drawn rect—or the scaled subtree will paint over siblings and
+  take their presses. `scale`
   multiplies with `press_scale`, `live_scale` and scale transitions (`origin` applies to all of
   them; `offset` ignores it), and nested scales and turns compose. Under all of them, text, icons
   and images transform with their box (link hit boxes and a text field's caret follow). Text under
@@ -224,8 +294,10 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
     text, layout, hover/focus/selection, theme and scale) with an optional `.cache_key(u64)` hint.
   - **Live fallback:** while any node inside the subtree animates (springs, transitions, loops,
     growth, word reveals, flights) or hosts a live compositor `El::effect` slot, `NativeSurface`,
-    native `SystemMaterial`, image pixels or focused text input, the subtree bypasses the cache and draws live,
-    then re-caches once settled.
+    image pixels or focused text input, the subtree bypasses the cache and draws live, then re-caches
+    once settled. A subtree holding an `El::system_material` element always draws live, on every
+    platform and with or without a native material view, so its rect stays listed in
+    `Runtime::system_materials` every frame.
   - **Scale and budget:** while an ancestor's live scale or scale spring is changing without view
     commits, the existing cached texture is composited with clamped bilinear filtering and
     re-rasterized at the new device-pixel resolution once the scale holds still for 0.1 s.
@@ -236,34 +308,57 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
 - **Focus and modals**: `.focusable(true)`, `.tab_index(n)` (positive overrides, 0 document order,
   negative pointer-only), `.focus_group()` for arrow-key roving (Up/Down only, plus type-select,
   for roles `menu`, `listbox`, `list` and `tree`; Left/Right too for other groups such as
-  segments and tabs; `list`, `tree` and `grid` stop at their ends while menus and segments wrap), `.focus_follows()` to press each item it
-  reaches, `.focus_selected(on)` for a group's initial Tab stop, `.focus_ring(width, offset,
-  color)` for keyboard-only rings, and `.focus_highlight(color)` for a menu row's shared pointer
+  segments and tabs; `list`, `tree` and `grid` stop at their ends while menus and segments wrap;
+  when a focusable group container itself holds focus, Down/Home/PageUp enter the first item,
+  Up/End/PageDown enter the last item, and typeahead jumps directly to the first matching item),
+  `.focus_follows()` to press each item it
+  reaches, `.focus_selected(on)` for a group's initial Tab stop, `.press_on_return()` to let an
+  individual focused control activate on Return without enabling `Cx::web_focus`,
+  `.keyboard_focus_only()` for a focusable control reachable via Tab, modal initial focus and
+  assistive technology while pointer clicks run `on_press` without taking focus,
+  `.focus_ring(width, offset,
+  color)` for keyboard-only rings, `.focus_ring_radius(r)` for an explicit outer focus-ring
+  corner radius independent of the element's own radius, `.focus_fill(color)` and
+  `.focus_border(color)` for keyboard-only fill and border colour overrides,
+  `.on_focus_change(|s, focused, tx| ..)` and `.on_focus_within_change(|s, within, tx| ..)`
+  (plus `_any` forms) for actual focus and subtree-focus transitions without turning an element
+  into a pointer hit target (read `tx.focus_visible()` and `tx.focus_within(selector)` to
+  distinguish keyboard modality and scoped subtrees), and `.focus_highlight(color)` for a menu row's shared pointer
   and keyboard highlight. Enter/Space
   activates non-text controls. `.modal(click_outside, close)` traps Tab, handles Escape, makes the
-  background inert and restores the opener. Nested modals restore in stack order. Inspector tree
+  background inert and restores the opener, and `.modal_wheel_outside(true)` lets a non-momentum
+  outside wheel dismiss the modal and route that wheel to what lies beneath once it closes (off by
+  default; ignored on `.modal_trap()`, and dropped if dismissal keeps the modal open or replaces it
+  with another modal). Nested modals restore in stack order. Inspector tree
   flags (`focusable`, `focused`, `focusVisible`, `inert`) are the future platform AX hook.
 - **Key routing**: a key the OS delivers to the window goes to the first of these that takes it.
   Global shortcuts and native menu key equivalents are handled before the window sees the key.
   1. Return and Escape while a field composes (IME preedit), or while `App::on_ime`'s editor
      does, go to the composition and no further.
-  2. Return, with no modifiers, presses the window's (or open modal's) `default_button()`
+  2. `El::on_key_preview` handlers on the focused element's allowed ancestors down to the focused
+     element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`),
+     including while a text field has focus; stops at an active modal or inert boundary, never
+     runs on key-up, and does not make a container focusable or a Tab stop.
+  3. `El::on_key` and state-independent `El::on_key_any` handlers on the focused element and
+     its allowed ancestors, innermost first (skipped while a text field has focus).
+  4. Return, with no modifiers, presses the window's (or open modal's) `default_button()`
      unless the focused element takes Return (see the table below).
-  3. Nothing focused: the window's `on_key`, with `tx.focused()` `None`.
-  4. The focused field's `on_input_key`.
-  5. Focus navigation: Escape dismisses the open modal, Tab and Shift-Tab move focus, a
+  5. Nothing focused: the window's `on_key`, with `tx.focused()` `None`.
+  6. The focused field's `on_input_key`.
+  7. Focus navigation: Escape dismisses the open modal, Tab and Shift-Tab move focus, a
      focused slider's arrows and Page Up and Down step it (`on_step`) and Home and End take it
-     to its ends (`on_step_limit`), arrows, Home, End and type-select move inside a
-     `focus_group`, Space or Up and Down open a focused popup button (role `combobox`), Space
-     presses the focused control, and Return presses a focused row or link. Past Tab, keys
-     with Shift do none of this (typed capitals still type-select); they go on.
-  6. The focused text field's editor.
-  7. The window's `on_key` again, now with `tx.focused()` naming the focused element (or link), for keys
+     to its ends (`on_step_limit`), arrows, Home, End, Page Up/Down and type-select move inside
+     (or enter from a focused container of) a `focus_group`, Space, `Alt+Down`, or Up and Down
+     open a focused popup button (role `combobox`), Space presses the focused control, and Return
+     presses a focused `press_on_return()` control, row or link. Past Tab, keys with Shift do
+     none of this (typed capitals still type-select); they go on.
+  8. The focused text field's editor.
+  9. The window's `on_key` again, now with `tx.focused()` naming the focused element (or link), for keys
      the focused control passed on.
-  8. Selected text, for its copy keys (plain Cmd+A and Cmd+C): an app's `on_key` that takes
-     them wins, as a menu key equivalent wins over an AppKit text view. A focused text field
-     keeps its own at step 6.
-  9. Page Up, Page Down, Home and End scroll the nearest scroll view around the focused
+  10. Selected text, for its copy keys (plain Cmd+A and Cmd+C): an app's `on_key` that takes
+      them wins, as a menu key equivalent wins over an AppKit text view. A focused text field
+      keeps its own at step 8.
+  11. Page Up, Page Down, Home and End scroll the nearest scroll view around the focused
      element, else around the pointer, else the first in the tree, skipping any whose content
      fits: a chat's short composer passes them to the message list beside it. A view that
      overflows keeps them, even at the edge a key moves toward (where it does nothing), as an
@@ -278,6 +373,7 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   | Nothing, a button, checkbox, switch, radio, segment, popup button or slider | The default button, else `on_key` |
   | A text field with `on_submit` | `on_submit` (in a multi-line field Shift- or Option-Return types a newline) |
   | A text field without `on_submit` | The default button |
+  | A focused control with `press_on_return()` (and `on_press`) | Presses the control |
   | A row of a `menu`, `listbox`, `list`, `tree` or `grid` group, or a `focus_highlight` row | Presses the row |
   | A link in text | Opens the link |
 
@@ -290,8 +386,10 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   key with no physical origin: `Runtime::key`, or a script `"key"` without a `"code"`.
   `tx.key_base()` is the character the key types under the current layout with no modifiers
   (`Some('a')` for ⌥A, which types `å`), for bindings by letter that follow the layout, as
-  macOS's key bindings do; `None` where winit can't say (the web, iOS) and with no physical
-  origin.
+  macOS's key bindings do; on the web it is derived from `KeyboardEvent.key` when unmodified
+  (or lowercased for shifted letters, `None` for Alt/Option, shifted punctuation and dead keys);
+  `None` on iOS and Android and with no physical origin. Headless hosts and embedders can deliver presses with both using `Runtime::key_with`
+  or send full physical press/repeat/release events with `Runtime::physical_key_input`.
 
   `Mods::cmd` is the primary shortcut modifier, reported with its key: ⌘ on macOS (with
   `logo`), Ctrl elsewhere (with `ctrl`). So Ctrl+W on Windows is `{ cmd, ctrl }`, and a test
@@ -317,15 +415,21 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   pickers. `Display` writes the canonical string back for settings files; `Keybind` parses
   alternatives ("mod+t, mod+n") and `Keybind::spec_on(platform)` writes one platform's chords.
 
-  A text field's edit commands (copy, cut, paste, select all, undo, redo, and Ctrl+Y redo
-  off macOS) take only the plain chord: Ctrl+Alt+V, Ctrl+Shift+V or ⌃⌘C reach `on_key`.
+  A text field's edit commands (copy, cut, paste, select all, undo, redo, Ctrl+Y redo off
+  macOS, and `Shift+Insert` paste off macOS) take only the plain chord: Ctrl+Alt+V,
+  Ctrl+Shift+V, Ctrl+Shift+Insert or ⌃⌘C reach `on_key`.
   On Windows, Left Ctrl + Left Alt is AltGr, so a character typed with both inserts, and
   Home and End move to the line's edge in a multi-line field (Ctrl+Home and Ctrl+End to
-  the text's ends).
-- **Periodic motion**: `.looping(rune_motion::LoopSpec::opacity(..))` or `LoopSpec::rotation(period)`
-  (icon quads). Tracks use animation time, preserve phase when retimed and only request frames
-  while visible through ancestor clips. Removal uses the existing spring presence fade. Reduced
-  motion holds the first pose; time scale 0 pauses. Occluded windows stop drawing and building.
+  the text's ends). On macOS, Home and End move to the document's ends by default; opt into
+  visual line edges (keeping Cmd+Home/End and Ctrl+Home/End on the document's ends) with
+  `El::line_home_end(true)` or `TextEdit::set_line_home_end(true)` / `with_line_home_end(true)`.
+- **Periodic and finite loops**: `.looping(rune_motion::LoopSpec::opacity(..))`, `LoopSpec::rotation(period)`
+  (icon quads), `LoopSpec::slide(period, from, to)` (optionally bounded to `n` sweeps with `.loop_times(n)`,
+  resting at `to` and sleeping once finished), and `El::sequence(Sequence::new(BEATS).repeating())`.
+  Tracks use animation time, preserve phase when retimed and only request frames
+  while visible through ancestor clips. Removal cools smoothly via amplitude. Reduced
+  motion holds the calm first pose (or end pose `to` for finite slides and one-shot sequences);
+  time scale 0 pauses. Occluded windows stop drawing and building.
 
 Commit layout runs through a `Measurement` capability that can access text/layout
 caches and virtual geometry, but cannot access the scene, animation tracks, draw
@@ -338,9 +442,17 @@ policy changes are applied in the same mutation phase.
 ![session](../../demo/opencode/session-bottom.png)
 
 - **Rich text** (`rich(text, spans)`): per-range weight, colour, family, background and underline
-  (`Span`), wrapping with absolute line height and letter spacing, `.truncate()` with an ellipsis, and
-  inline-code backgrounds that merge where they touch. `.align(..)` and `Node` insets keep text inside
-  padding and borders.
+  (`Span`), wrapping with absolute line height and letter spacing, `.truncate()` with an ellipsis,
+  inline-code backgrounds that merge where they touch, padded inline boxes (`SpanBox`, `El::span_box`
+  / `El::span_boxes`) with layout-affecting horizontal padding, per-corner radii `[tl, tr, br, bl]`
+  and inset borders for adjacent chips, in-flow inline element boxes (`El::inline`, `InlineBox`,
+  `InlineAlign`, `rune::text::measure_inline` / `measure_inline_with`) that reserve atomic CSS
+  `inline-block` slots inside wrapped static text for interactive child `El`s with their own
+  painting, hit testing, keyboard focus, and accessibility nodes, byte-range overlines (`El::overline` / `El::overlines`)
+  that split across wrapped lines and coexist with underline and strikethrough, and first-line /
+  hanging indentation (`El::text_indent` / `El::set_text_indent`, following CSS `text-indent`,
+  with negative values pulling line 0 into leading padding and mirroring in RTL). `.align(..)` and
+  `Node` insets keep text inside padding and borders.
 - **Fonts as data**: `AppSpec::fonts` embeds faces and `AppSpec::families = (ui, mono)` names them.
   `TextStyle` picks a `Family`.
 - **Icons** (`icon(&Icon, size)`): SVG icon bodies (as in `@opencode/ui`'s catalog) rasterised into
@@ -351,21 +463,48 @@ policy changes are applied in the same mutation phase.
   (the default) and re-solved over `over` in one that blends in linear light, following the mode
   of the window building the view (`theme::blends_srgb`, `theme::for_blend`, `Theme::alpha`). An app's own theme lives
   in the app; core ships only the format.
-- **Scrolling** (`.scroll(ScrollSpec { stick_bottom })`): a runtime-owned fractional offset, wheel 1:1,
-  fling decay, and follow-the-end. A new viewport opens at its end on its first frame.
-- **Virtual rows** (`.virtualize(estimated_row_height)` on a growth stack directly inside a scroll
-  viewport): only an overscanned window has Taffy, shaped text and scene nodes. Rows need unique
+- **Scrolling** (`.scroll(ScrollSpec::default())`, `.scroll(ScrollSpec::stick_bottom())`, or
+  `ScrollSpec { stick_bottom }`): a runtime-owned fractional offset, wheel 1:1,
+  fling decay, and follow-the-end. A new `stick_bottom` viewport opens at its end on its first
+  frame. `.on_scroll_offset(|pos: ScrollPos|)` reports each frame's offset, bounds, viewport,
+  drawn size, direction, and `pos.source: ScrollSource` (`Direct`, `Momentum`, `EdgeReturn`,
+  `Programmatic`, or `None`) so observers can tell active touch drags and deliberate reversals
+  from post-release elastic edge return, momentum coast, or programmatic scrolls without extra
+  idle wakes.
+- **Virtual rows** (`.virtualize(estimated_row_height)` or lazy
+  `.virtual_rows(count, estimate, key, build)` on a growth stack inside a scroll viewport at any
+  depth): only an overscanned window has Taffy, shaped text and scene nodes. Rows need unique
   keys and internal vertical padding rather than margins or stack gaps. Unvisited heights are
   estimates; measured corrections preserve the visible key and the bottom stays exact. Historical
   rows remount settled. The measurement pass expands the window before drawing if estimates leave
   a gap. Render coordinates are rebased near the window and scroll extents use double precision.
-  View construction still visits every row; a lazy view API is a remaining optimization.
+  Use `El::virtual_rows` to build only rows in the mounted window; `.virtualize` still visits
+  every row on commit. By default a list keeps `2.0` viewports of overscan on each side and moves
+  its window when the viewport comes within `1.75` viewports of either edge (`0.5` for
+  `.virtualize`). Call `.virtual_overscan(overscan, edge)` to tune that per list (for example
+  `.virtual_overscan(0.5, 0.25)` for long fixed-height tables): smaller values mount fewer
+  offscreen rows and cut per-frame scroll work at the cost of more frequent window-move commits,
+  while larger values commit less often at the cost of more mounted nodes (`overscan` clamps to
+  `0.0..=8.0`, `edge` clamps strictly below `overscan` when `overscan > 0.0`, and non-finite
+  values are ignored).
   `tx.scroll_into_view(key)` reveals a row, including one outside the realized window.
   `tx.scroll_page(key, pages)` pages the viewport keyed `key` (or containing it) by `pages` × 90%
   of its height, as Page Up and Page Down do; a `stick_bottom` viewport that lands on its end
   follows it again.
   `.scroll_edge_fade(w)` fades a viewport's top and bottom only while content is hidden under
   them (strength = hidden extent / 15 pt), and `.scroll_margin(pts)` stops revealed rows clear of it.
+- **Virtual items** (`El::virtual_items(Rc<dyn VirtualItems>)`, `VirtualItems`): an app-windowed
+  keyed container for 2D canvases, node graphs, and LOD scenes positioned under `live_offset` /
+  `live_scale` (no scroll viewport or growth stack required). `VirtualItems::version()` is polled
+  in O(1) each frame so idle windows do no work; when the version changes, the commit takes the
+  remount fast path without re-running `view`. Staying items keep their retained subtrees,
+  `NodeId`, paint-keep epochs, `memo` entries, and `Live` / `LiveText` subscriptions without
+  calling `build`; leaving items unmount immediately except an item holding keyboard focus (or a
+  focused descendant), which stays pinned and mounted until focus leaves it; entering items mount
+  settled (no entrance animation while panning) up to optional `mount_budget()` per frame ordered
+  by `mount_priority(key)`, while mounted children always render in `keys()` back-to-front order.
+  Multi-frame fills use an explicit backoff/stall state machine so runaway version churn settles
+  safely. See the `Lists/Virtual items canvas` story in `examples/playground`.
 - **Sticky headers and bars** (`.sticky_top(inset)`, `.sticky_bottom(inset)`, `.stuck_shadow(shadow)`,
   `tx.keep_on_screen(key)`, `runtime/scroll/sticky.rs`): an element inside a vertical scroll viewport pins to the
   nearest scroll viewport's top or bottom edge (offset inward by `inset`) while its parent stays in
@@ -401,8 +540,10 @@ policy changes are applied in the same mutation phase.
   Windows, Linux and the web; macOS turns the delta itself. `tx.scroll_into_view(key)` scrolls both
   axes, `.scroll_edge_fade(w)` fades the left and right edges, `tx.scroll_to(key, x, y)` glides a
   viewport to an offset (clamped, rechecked as virtual rows measure, taken over by the wheel),
-  `tx.scroll_to_with(key, x, y, spring)` glides there on the app's spring, and
-  `scroll_to_instant`, `scroll_to_x` and `scroll_to_y` jump there. A request sent mid-glide keeps
+  `tx.scroll_to_with(key, x, y, spring)` glides there on the app's spring,
+  `scroll_to_instant`, `scroll_to_x` and `scroll_to_y` jump there, and `tx.stop_scroll(key)`
+  halts any running glide, momentum or wheel ease on both axes at its current offset and drops
+  pending reveals for that viewport. A request sent mid-glide keeps
   its speed, so key repeat moving a selection a row at a time scrolls as one motion. A still
   pointer's hover holds while an app steps its own glide with `scroll_to_instant` each frame,
   and resolves once after. Left and Right arrows don't scroll a viewport (text fields own them), and
@@ -412,25 +553,82 @@ policy changes are applied in the same mutation phase.
   `Runtime::wheel_event` with modifiers and phases; `Runtime::wheel` stays the vertical path.
 - **Canvas input** (`input/canvas_input.rs`): what an infinite canvas, map or image viewer needs.
   `.on_wheel(|s, e: WheelEvent, tx| -> bool)` hears wheel and trackpad deltas over the element
-  before any scroll view does, innermost first up to the nearest scroll view, with `dx`, `dy`,
-  the pointer in the element's own layout points (under any `live_scale`), `mods`, `phase`, `momentum` and `precise`.
-  Returning true takes the delta, and the element then hears the rest of that gesture, its
-  momentum included, wherever the pointer goes; false lets it scroll, and a gesture that
-  scrolled stays a scroll. `.on_magnify(|s, e: MagnifyEvent, tx| -> bool)` hears trackpad
-  pinches (scale by `1 + delta`) at the pointer: macOS reports them, and on Windows, Linux and
-  the web a pinch arrives as Ctrl + wheel, which goes to `on_magnify` (`-dy / 200` per point)
-  when one is under the pointer. `.on_rotate` and `.on_smart_magnify` (a two-finger double tap)
-  are macOS only. `.pointer_buttons([PointerButton::Middle])` lets the middle (or back,
-  forward) button press and drag the element through its own `on_press` and `on_drag`, from
-  anywhere inside it; `tx.button()` says which button. Without it those handlers stay
-  primary-only. `.on_key_up(|s, e: &KeyEvent, tx| -> bool)` hears releases with the same
-  logical keys `on_key` sees: the focused element's first, then its ancestors', and with
-  nothing focused the root's, so a handler on a window's root hears every release. A focused
+  before any scroll view does, innermost first through every ancestor past scroll views (as a DOM
+  `wheel` event bubbles), with `dx`, `dy`, the pointer in the element's own layout points (under
+  any `live_scale`), `mods`, `phase`, `momentum` and `precise`. Returning true takes the delta,
+  and the element then hears the rest of that gesture, its momentum included, wherever the
+  pointer goes, until it declines (passing the delta to outer handlers and then scrolling) or a
+  modifier change starts a new unphased gesture. `.on_magnify(|s, e: MagnifyEvent, tx| -> bool)` hears trackpad
+  and touchscreen two-finger pinches (scale by `1 + delta`) at the pointer or fingers' midpoint:
+  macOS trackpads and touchscreens (`Runtime::touch`, after a 16 pt span slop subtracted on activation
+  with a 16 pt floor, cancelling the first finger's pending press, hold, drag or pan with no click or
+  fling, keeping the surviving finger quiescent on lift with re-pinch ratcheting, and ignoring 3rd+
+  fingers) report phased `Began`/`Moved`/`Ended` pinches (`wheel: false`) locked to the accepting
+  `Began` handler until `Ended`, and Ctrl + wheel also goes to `on_magnify` (`1.2^ticks - 1` per
+  line-delta notch, or `dy / 200` per pixel-precise point, with `MagnifyEvent::wheel == true`) when
+  one is under the pointer. On a touchscreen, two fingers moving together over an `on_wheel`,
+  `on_magnify`, or `on_rotate` handler also deliver midpoint panning through `on_wheel` with
+  `WheelEvent::touch == true` and `precise == true` (8 pt slop subtracted on activation, or started
+  at `(0, 0)` when pinch begins; handler-only, locked to the `Began` owner, never scrolling outer
+  scroll views, emitted before `on_magnify` on the same move so pan and zoom keep both fingers
+  pinned) and counterclockwise turns through `.on_rotate` (8° angular slop subtracted on activation
+  with at least 16 pt between the fingers, locked from `Began` to `Ended`; macOS trackpads also
+  feed `on_rotate` with the same owner lock). Over plain scroll areas without `on_wheel`,
+  `on_magnify`, or `on_rotate`, a second finger stays ignored. `.on_edge_drag(edge: SwipeEdge, width, |s, d: &mut Drag, tx| ..)`
+  lets an ancestor (app root drawer, detail-page back swipe) claim a touch swipe starting within
+  `[0, safe_inset + width]` of a window edge (using `Runtime::set_safe_area([top, right, bottom, left])`
+  or browser safe-area insets) when its first move past 8 pt slop goes mostly away from that edge,
+  cancelling any child press/drag/pan (with `Drag::edge() == Some(edge)`, multi-edge and corner
+  disambiguation, paint-order occlusion by raised overlays and modals, and cancelled `Phase::Up`
+  delivery on unmount, Escape, focus loss, modal open, or `cancel_pointer`). `.on_smart_magnify` (a two-finger
+  double tap) is macOS only. `.pointer_buttons([PointerButton::Middle])` lets the middle, back, forward,
+  or other buttons press and drag the element through its own `on_press` and `on_drag`, from
+  anywhere inside it; `tx.button()` says which button. Including `PointerButton::Secondary` lets
+  a right-button drag drive `on_drag` (with `tx.button() == PointerButton::Secondary`) while a
+  right-click within the 4 pt click slop still opens `on_secondary_press` (on the element or a
+  child) and a drag past slop suppresses context menus without firing `on_press`. Without
+  `pointer_buttons`, `on_press` and `on_drag` stay primary-only.
+  `.on_button(|s, button: PointerButton, tx| -> bool)` bubbles extra mouse buttons (`Middle`,
+  `Back`, `Forward`, `Other(n)`) innermost-first up to the root or open modal when no
+  `pointer_buttons`, middle-link, or `on_middle_press` target claimed them, without making the
+  element a primary press target (primary clicks, empty-click blur, press cursors, and text
+  selection stay unchanged); for `Middle`, platform autoscroll starts only if every handler
+  returns `false`. `.on_any_press(|s, button: PointerButton, p: PointerEvent, tx| ..)` passively
+  observes any mouse button going down anywhere in the window (for example, to dismiss a
+  non-focus-taking popup or open an editable combobox's list) without consuming the press, taking
+  hits, or changing focus or hover: only a button-down starting a new gesture fires observers
+  (chorded presses while another button or capture is held are ignored), observers run in reverse
+  tree order before that press's target actions (skipping inert, exiting, and behind-modal
+  subtrees while including observers inside an active modal), and windows with no observer pay
+  one cached boolean check per press. `.pointer_lock(|s, [dx, dy], tx| ..)` requests declarative
+  relative mouse-look capture on desktop windows and web browsers (iOS and native overlays never
+  capture): a primary press whose primary target is that element captures (HUD buttons and covering
+  elements do not), hides the cursor while focused (desktop `CursorGrabMode::Locked`, falling back
+  to `Confined` on X11; web plain `canvas.requestPointerLock()` synchronously inside the user gesture, then
+  upgrading in place to `{ unadjustedMovement: true }` once locked where supported), freezes the
+  runtime pointer at the press point (ignoring `pointer_move`/`pointer_leave` so all buttons and
+  wheels land on the viewport), and delivers coalesced relative `[dx, dy]` deltas in logical points
+  (`tx.live_only()` supported; `DeviceEvent::MouseMotion` scaled by `1/scale_factor` on Windows and
+  X11; `PointerEvent.movementX`/`movementY` CSS pixels on web). Escape releases and is consumed
+  (handled natively by the browser via `pointerlockchange` on web), and focus loss, unmount, modal
+  cover, disabled, inert states, or browser refusal (`pointerlockerror` / cooldown / unfocused
+  document) leave `Cx::pointer_locked()` false with no stuck state; read `Cx::pointer_locked()` in
+  views (rebuilds views and memos on change), `Runtime::pointer_locked()` / `Runtime::pointer_motion(dx, dy)`
+  in tests, and `{"type": "pointer-motion", "dx": …, "dy": …}` (`ScriptEvent::PointerMotion`) in scripts.
+  `.on_key_up(|s, e: &KeyEvent, tx| -> bool)` hears releases with the same
+  logical keys `on_key` sees: the press-time and current focus chains first (keeping shared
+  ancestors after both); when nothing is focused or focus rests on the open modal itself, every
+  allowed `on_key_up` handler hears the release deepest-first (with the modal itself first if it
+  holds focus). A focused
   `on_physical_input` that takes a release keeps it from `on_key_up`. Hosts map releases to
   logical keys only while some element has `on_key_up`. Under a camera (`live_offset` and
-  `live_scale` on the world), hit tests follow the drawn rects, `Drag` points and the pointer
-  in these events are in the element's own (unzoomed) points, and `.on_drawn_layout(|s, r|)`
-  reports where an element shows in the window, on each frame a pan or zoom moves it. A
+  `live_scale` on the world), hit tests follow the drawn rects in paint order, `Drag` points and
+  the pointer in these events are in the element's own (unzoomed) points, and
+  `.on_drawn_layout(|s, r|)` reports where an element shows in the window, on each frame a pan or
+  zoom moves it. Scaling does not clip to the parent: put a clip (`.clip_soft(0.0)` or
+  `.clip_rounded(r)`) on the unscaled parent viewport wrapping the `live_scale` or `El::scale`
+  world—not on the scaled world itself, whose own clip scales with its drawn rect—or the zoomed
+  subtree will paint over siblings and take their presses. A
   handler that moves only the camera says `tx.live_only()`, and its event doesn't re-run the
   view (see [below](#canvas-handlers-live-only-events-and-coordinate-spaces)).
   `cargo run -p rune --example canvas_input` drives a canvas through all of it headlessly:
@@ -445,7 +643,15 @@ policy changes are applied in the same mutation phase.
   shaped layout. A width rewrap can shrink the row; completion lands at its full measured height.
 - **Stream edges** (`edge::{FEATHER, FAST_FEATHER, NO_MASK, WORD_FADE}`): the feather mask under a
   growing row and the word-fade duration. `.reveal(word_fade)` fades appended words in, staggered from
-  20 ms down to 5.5 ms as a backlog builds.
+  20 ms down to 5.5 ms as a backlog builds. By default word fades pace at the display's full refresh
+  rate (`0.0`); opt in to a lower reveal-only wake rate across macOS, Windows, Linux, and web with
+  `App::reveal_fps(fps)` (also on `WindowSpec`, `ConfiguredOverlay`, and
+  `Runtime::{set_reveal_fps, reveal_fps}`; finite positive rates clamp to at least `1.0` Hz,
+  non-positive or non-finite values normalize to `0.0`). `30.0` Hz is recommended because it
+  divides both 60 Hz and 120 Hz displays cleanly without beat judder (Apple WWDC21 Session 10147),
+  though any positive rate (such as `40.0`) is accepted. Whenever another animation runs alongside
+  a word fade, the fade rides along at that animation's full rate; once all words finish, the
+  runtime clears its wake deadline and draws nothing at rest.
 - **Settling** (`Tx::settle()`): no animation, every track lands, and removed nodes unmount at once.
   Opening a session lands at the bottom on its first frame with nothing animating in.
 - **Turn actions**: a transcript view can reserve a stable tail and crossfades Working into the
@@ -454,7 +660,12 @@ policy changes are applied in the same mutation phase.
   system clipboard.
 - **Text input** (`text_input(&edit, style)`, `edit.rs`): caret, selection, word and line motion,
   select all, copy, cut and paste, undo, and IME preedit through winit (see [Text fields](#text-fields)). `.on_edit(..)` binds the `TextEdit` in app
-  state and `.on_submit(..)` runs on Enter.
+  state and `.on_submit(..)` runs on Enter. Views can read the focused field's caret rect with
+  `Cx::caret(key)` and its selection line rects with `Cx::field_selection_rects(key)` (tracked
+  through layout reads and `memo`, empty when unfocused, caret-only, composing, or secure).
+  Handlers and headless callers can map a window point to a UTF-8 byte offset in any non-secure
+  text or text field with `Tx::text_offset_at(key, x, y, f)` and
+  `Runtime::text_offset_at(key, x, y)`.
 - **App hooks**: `AppSpec::setup` (once, with a `Waker` for background threads), `poll(state, clock,
   tx)` before every frame, `on_key`, and `extra_args()` for the app's own flags, ready before
   `run` (to choose the file a window opens).
@@ -471,6 +682,14 @@ policy changes are applied in the same mutation phase.
   the change, as AppKit's flagsChanged does. Off by default; they never type, select, move focus
   or fire shortcuts, and a chord still arrives as before. Fn reaches macOS windows and overlays
   only: Windows and Linux keyboards handle Fn in firmware and never report it.
+- **Hardware media keys**: `App::media_keys()` (also on `WindowSpec`, `ConfiguredOverlay`, and
+  `Runtime::set_media_keys`) delivers hardware media transport keys as `Key::Media(MediaKey)`
+  (`PlayPause`, `Play`, `Pause`, `Next`, `Previous`, `Stop`, `FastForward`, `Rewind`) to
+  `on_key`, `El::on_key`, `El::on_key_preview`, `El::on_key_up`, and `Chord` (`"playpause"`,
+  `"mediatracknext"`, `"mediatrackprevious"`, ...). Off by default so apps without it receive no
+  new keys and on macOS never install the local `NSEventTypeSystemDefined` monitor that claims
+  system media keys while key. Text fields ignore `Key::Media` so playback keys still reach
+  `on_key` while typing.
 - **Tooling**: scripts gain `type`, `key`, `paste`, `scroll` (`dy`, and `dx` for a horizontal
   swipe) and `fling` (`v`, and `vx`). Traces carry motion-trace
   intents (settle cuts, growing rows, word reveals) and clipped visible rects.
@@ -494,6 +713,7 @@ That event then skips the view, the diff and layout. The frame still draws the n
 values, hit tests against where they put elements, and reports `on_drawn_layout`; whatever
 else the handler asked of its `Tx` (a scroll, a copy, `wake_after`) still happens. It works in
 `on_wheel`, `on_magnify`, `on_rotate`, `on_smart_magnify`, `on_drag`, `on_pointer_move_local`,
+`pointer_lock`,
 `on_key`, `on_key_up`, a field's key handler, `on_physical_input`, the press and hover handlers,
 `on_layout_tx` and `on_drawn_layout_tx`, so a toolbar that floats over the selection by its own live offset
 follows a pan with no view re-run either. A handler that declines its event (returns false)
@@ -538,20 +758,47 @@ top-left, which is what popups and context menus anchor to.
 | `on_wheel` | `WheelEvent::x`, `y` (`dx`, `dy` are the scroll in points) | local |
 | `on_magnify`, `on_rotate` | `MagnifyEvent::x`, `y`, `RotateEvent::x`, `y` | local |
 | `on_smart_magnify` | `x`, `y` | local |
-| `on_pointer_move_local`, `on_secondary_press_local` | `PointerEvent::x`, `y` | local |
+| `on_pointer_move_local`, `on_secondary_press_local`, `on_any_press` | `PointerEvent::x`, `y` | local |
 | | `PointerEvent::window_x`, `window_y`, `window()` | window |
+| | `PointerEvent::pressing` (whether any mouse button is held down) | window-wide |
 | `on_pointer_move`, `on_secondary_press` | `PointerPress::x`, `y` | window |
-| `on_layout`, `on_layout_tx` | `[x, y, w, h]`, as laid out, after scrolling (before live values) | window |
+| `on_layout`, `on_layout_tx`, `on_layout_any` | `[x, y, w, h]`, as laid out, after scrolling (before live values) | window |
 | `on_drawn_layout`, `on_drawn_layout_tx` | `[x, y, w, h]`, as drawn | window |
 | `on_screen_layout` | `[x, y, w, h]` | primary display |
 | `Cx::layout`, `layout_with`, `layout_size`, `memo::layout` (view reads) | `[x, y, w, h]`, as laid out, every scroll viewport at its origin, so a scroll doesn't re-run the view | window |
 | `Cx::window_layout`, `window_layout_with`, `memo::window_layout` | `[x, y, w, h]`, as laid out, after scrolling | window |
+| `Cx::anchor_placement`, `memo::anchor_placement` | resolved `(Side, Align)` of an anchored overlay after RTL mirroring and flipping; re-runs only when the resolved placement changes | physical side/align |
+| `on_link` (`Tx::link_rect`) | `[left, top, width, height]` of the activated link's first drawn line box (pointer, keyboard, or a11y) | window |
+| `on_link_hover` | `Option<[left, top, width, height]>` of the hovered link's hit line box on enter/switch, `None` on leave | window |
 | `context_menu`, `PopupAnchor::from(PointerPress)` | the anchor they take | window |
 
-`on_press`, `on_double_press`, `on_hover`, `on_hover_change`, `on_drop_files` and
-`on_drop_hover` give no point; a tooltip (`El::help`) anchors itself to the element as drawn.
+`on_press_tx`, `on_background_press_tx`, `on_double_press_tx`, and `on_middle_press` expose
+the pointer activation position through `tx.press_point() -> Option<PointerEvent>` (element-local
+`x`/`y` and window `window_x`/`window_y` on mouse or touch activation, `None` on keyboard or
+assistive-technology activation and outside press handlers). Inside `El::on_link` (and
+`Markdown::on_link_tx`), `tx.link_rect() -> Option<[f32; 4]>` returns `[left, top, width, height]`
+in window points for the activated link's first drawn line box on pointer click, touch tap,
+keyboard Enter/Space, and assistive-technology activation (`None` in every other handler and when
+the link was not drawn this frame). `El::on_link_hover(|s, url: Option<&str>, rect: Option<[f32; 4]>, tx| ..)` fires only on transitions between hovered links (and `(None, None)` when hover ends via pointer leave, scroll under a stationary pointer, overlying hit occlusion, unmount, rebuild, or turning disabled/inert; touch has no hover and windows without a handler pay no pointer-move work), reporting the hit line box in window points and sharing geometry with `Tx::link_rect()`. Read `tx.pressing() -> bool` inside `on_link_hover` or any other handler to tell whether any mouse button is currently held down (matching `PointerEvent::pressing`). Add `.hover_tracks_bounds()` to an
+element to make `on_hover_change` and hover/press paint tracks follow whether a held press is
+currently inside its clipped/`press_scale`-compensated hit bounds and inside the window (including
+on coordinate-less pointer-leave) without ending capture or changing ancestor defaults. `on_hover`,
+`on_hover_change`, `on_focus_change`, `on_focus_within_change`, `on_visible`, `on_visible_any`,
+`on_mount`, `on_drop_files` and `on_drop_hover` give no press point (use `tx.drop_point()` for
+file drops); a tooltip (`El::help`) anchors itself to the element as drawn.
 `on_pointer_move` and `on_secondary_press` stay in window points, as apps written against
-them expect.
+them expect. `El::on_mount(|s, tx| ..)` runs once when an element mounts into the tree, in the
+same frame before drawing (unlike `on_visible`/`on_visible_any` and `on_layout`/`on_layout_any`, which run after paint): state
+changes it makes commit in that frame with no one-frame lag, chained mounts run up to 4 rounds per
+frame, rebuilds/moves/resizes do not re-fire it, and unmounting (instant or mid-exit) followed by
+remounting fires it again; call `Tx::live_only` to skip the follow-up commit when only updating
+`Live` values or scheduling wakes. `on_layout`, `on_layout_tx`, `on_layout_any`, `on_drawn_layout`, and
+`on_drawn_layout_tx` also re-fire once when the display scale changes (even when the logical
+point rect is unchanged), and `Tx::scale()` reports the current display scale (device pixels per
+view point, including `Cx::zoom`) in any handler or `poll`. State-independent `_any` builders
+(`on_drag_any`, `on_pointer_move_any`, `on_hover_change_any`, `on_focus_change_any`,
+`on_focus_within_change_any`, `on_layout_any`, `on_visible_any`, and `on_key_any`) omit the
+app state type parameter so reusable components can mount under any host state.
 
 ### App lifetime (`app.rs`, for apps that outlive their window)
 
@@ -565,8 +812,11 @@ let app = rune::App::new(spec)
     .windowless()                  // start with no window (implies keep_running)
     .keep_running()                // closing the window keeps the process, state and loop
     .release_gpu_when_closed()     // optional: drop the GPU device while closed
+    .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage) // optional: wgpu suballocation policy
+    .cpu_first(CpuFirst::Auto)     // optional: Windows/Linux/web startup CPU-first policy
     .accessory()                   // macOS: menu-bar app, no Dock icon (h.set_dock_icon(true) shows it)
     .standard_menus()              // macOS: Edit, Minimize ⌘M and Close ⌘W (no Quit); regular apps get them anyway
+    .on_close_request(|s, tx| CloseResponse::Defer) // optional: intercept native close before hiding
     .on_close(|s, tx| ..)          // runs before every close; tx.quit() quits instead
     .on_reopen(|s, has_visible, tx| false); // macOS: Dock icon clicked; true skips the default
     // .window_options(WindowOptions { max_size, resizable, .. }) for this window
@@ -592,11 +842,19 @@ app.run();
   builds once with the latest state, with motion already landed where it would have ended. A
   window any part of which shows draws as usual. Headless runs always see a current tree.
 - Handlers ask the shell with `Tx::close_window()`, `Tx::minimize()` and `Tx::quit()` (quit wins,
-  and either wins over minimize). Minimize does nothing for a hidden window, a panel, a launcher,
-  an overlay, a borderless window or a window that can't minimize (debug builds say so).
+  and either wins over minimize). On Windows and Linux, resizable borderless windows minimize when
+  `WindowButtons::MINIMIZE` is enabled; minimize still does nothing for a hidden window, a panel,
+  a launcher, a click-through overlay, a non-resizable borderless window, a borderless window on
+  macOS, or a window without a minimize button (debug builds say so).
 - `Tx::set_title("Draft — Notes")` sets the window's title from a handler or `update`. The window
   opens with `AppSpec`'s title, keeps the last one set when it closes and opens again, and headless
   `--tree` output shows it as `"title"`.
+- On macOS, `Tx::set_represented_file(Option<PathBuf>)` updates `NSWindow.representedURL` (showing
+  or clearing AppKit's titlebar proxy icon and path menu with pure `NSURL` string construction and
+  no filesystem `stat`, and updating the title when `MacWindowOptions::title_from_file(true)` is
+  set) and `Tx::set_document_edited(bool)` updates `NSWindow.documentEdited` (the unsaved-changes
+  dot in the close button; AppKit disables proxy-icon dragging while edited). Both deduplicate,
+  survive native window recreation, and are no-ops off macOS, on overlays, and in headless runs.
 - The `Runtime` (state, scene, text, scroll offsets) belongs to the app, so a reopened window
   shows the same UI, settled on its first frame. The GPU device and renderer stay too, unless
   `release_gpu_when_closed` (then closing destroys the window and device everywhere).
@@ -609,24 +867,65 @@ app.run();
   request attention (most compositors mark it urgent); X11, macOS and Windows use `focus_window`.
 - Headless tooling runs ignore window requests and apply updates before each frame.
 - `AppHandle::is_visible()` reports whether the window is on screen; `AppHandle::window_error()`
-  says why it couldn't be created (no display, no GPU adapter or device). A failed creation is
-  logged and leaves the app windowless; the next open tries again (`Gpu::try_new`).
-- `run` panics when the event loop can't start: no Wayland or X11 display, or a Mac no one is
-  logged in to (over ssh or in CI). `App::try_run`, `try_run_windows_with` and
-  `try_run_windows_with_args` return that error instead.
+  says why it couldn't be created (no display, no GPU adapter or device). When an app's first
+  window can't be created, `run` prints the error to stderr and exits 1 and `try_run` returns
+  it instead of leaving an invisible process; apps that opt into `keep_running()` or
+  `windowless()` (such as tray apps or apps that retry) log the error, keep running windowless,
+  and retry on the next `open` / `show` (`Gpu::try_new`).
+- `run` prints the error to stderr and exits 1 (panics on wasm32) when the event loop can't
+  start (no Wayland or X11 display, or a Mac no one is logged in to over ssh or in CI) or loses
+  its display connection, bypassing fast exit so `App::try_run`, `try_run_windows_with` and
+  `try_run_windows_with_args` return that error instead. Normal quits keep fast exit.
+- `App::on_close_request(|s, tx| -> CloseResponse)` (also forwarded on `WindowSpec::on_close_request`)
+  intercepts user-initiated close requests (native close button, Alt+F4, window menu Close, macOS
+  unhandled ⌘W / Window › Close, and assistive activation of the custom caption close button) inside
+  a normal update transaction before the window hides, changes lifecycle or first-frame state, or
+  calls `App::on_close`. Returning `CloseResponse::Defer` keeps the window open, commits any state
+  or `Tx` changes (such as showing an unsaved-changes dialog), and requests a redraw; returning
+  `CloseResponse::Close` proceeds to close as usual. Programmatic close (`Tx::close_window`,
+  `AppHandle::close`, `WindowHandle::close`), quit/relaunch, teardown, and an already-exiting loop
+  bypass `on_close_request`, and apps without the hook behave as before. Headless scripts deliver
+  it with `{"close_request": true}`.
 - `App::on_window(|w: &WindowHandle| ..)` runs on the UI thread after every native creation, for
-  icons or native styles through `WindowHandle::with_raw_handle`.
+  icons, native styles, or display-bound protocol objects through `WindowHandle::with_raw_handle`
+  and `WindowHandle::with_raw_display_handle`. Pair `with_raw_display_handle` with
+  `App::on_display_close(|| ..)` (also forwarded on `WindowSpec::on_display_close`), which runs
+  once on the UI thread immediately before the event loop drops windows and tears down the native
+  display connection (after `on_close` and `on_quit`), so foreign proxies or queues bound on
+  winit's display can be destroyed before the display closes.
+- `App::on_window_geometry(|s, g: WindowGeometry, tx| -> bool)` (also on `WindowSpec`) reports
+  the native window's applied content size in physical pixels (`physical_size`), its
+  `scale_factor`, and `has_output` (whether it's on a monitor). It runs at every native creation
+  before the first focus and frame, then at idle when a value changed, including a Wayland
+  window entering an output at scale 1 with no resize or scale event. Unchanged samples run
+  nothing and draw nothing. Opting in queries size, scale and output on every idle turn (on X11
+  the size query waits on the server); headless tooling and the web don't call it.
 - `AppSpec::min_size` sets the smallest window (None keeps 420×400).
 - `AppHandle::set_dock_icon(bool)` switches macOS between the regular and accessory activation
   policies at runtime.
+- `ColorScheme` (`System`, `Light`, `Dark`) overrides native light or dark chrome without changing
+  the default `System` behavior: set per-window at creation with `App::color_scheme(ColorScheme)`
+  or `WindowSpec::color_scheme(ColorScheme)`, change a window at runtime with
+  `Tx::set_color_scheme(ColorScheme)` or `WindowHandle::set_color_scheme(ColorScheme)` (retained
+  across native recreation; drives Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE`, AppKit
+  `NSWindow.appearance` / `NSPanel.appearance`, Wayland CSD, and X11 `_GTK_THEME_VARIANT`), or
+  override the whole application with `AppHandle::set_color_scheme(ColorScheme)` (sets
+  `NSApplication.appearance` on macOS so menus, open/save panels, traffic lights, system
+  materials, and inheriting windows follow; updates every `ColorScheme::System` window on
+  Windows and Linux, including windows created or recreated later). Ignored on web and headless.
 - `App::standard_menus()` (macOS) adds the items every Mac app has: Edit with Undo ⌘Z, Redo ⇧⌘Z,
   Cut, Copy, Paste and Select All, and Window with Minimize ⌘M and Close ⌘W, all sent to the first
   responder. A regular app whose menu bar is still winit's default gets them without asking. An
   accessory app's menu bar is hidden, but its key equivalents still work, so AppKit windows in the
   process (an open panel, an updater) get copy, paste, select-all and close back. In a Rune window
   the keys still reach fields and `on_key` first; an untaken ⌘W or ⌘M closes or minimizes as the
-  title-bar button would. It never adds Quit. Details in `src/shortcuts/README.md` under native
-  menus.
+  title-bar button would. It never adds Quit. `MenuItem::about(title, action)` replaces the app
+  menu's standard About item (restoring it when custom items clear), a custom `MenuItem` with
+  ⌘Q claims ⌘Q from the built-in Quit item across `set_dock_icon(true)` promotions,
+  `MenuItem::submenu(title, items)` nests submenus to arbitrary depth, and
+  `MenuItem::with_action(title, closure)` attaches a data-capturing `Fn(&mut S, &mut Tx)` closure
+  while keeping `MenuItem<S>` `Clone` without requiring `S: Send + Sync`. Details in
+  `src/shortcuts/README.md` under native menus.
 - Reopening (macOS): a click on the Dock icon, or opening the app again from Finder, Spotlight or
   `open` while it runs, brings back a window when none shows, as in other Mac apps. Rune shows
   and activates a minimized window, else the window it hid last (closed with `keep_running`, or
@@ -640,7 +939,10 @@ app.run();
   The default looks again after the hooks, so a window a hook opened counts as showing.
   Rune adds `applicationShouldHandleReopen:hasVisibleWindows:` to winit's app delegate, which
   lacks it. An app that installs its own reopen Apple event handler replaces AppKit's, which is
-  what asks the delegate, so Rune's reopening never runs; use `on_reopen` instead. Other platforms
+  what asks the delegate, so Rune's reopening never runs; use `on_reopen` instead. On Windows and
+  Linux a reopen is a later launch without links (or files, on Linux) handed to the running app
+  by `rune::single_instance`, and on Linux also `org.freedesktop.Application.Activate` or
+  `ActivateAction` (see "Links and relaunches on Windows" and "on Linux" below). Other platforms
   have no reopen, so the hook never runs there. Headless scripts send it with `{"reopen": true}`.
 - Links opened with the app (macOS): `App::on_open_url(|s, url: &str, tx| ..)` runs on the main
   thread for each `myapp://...` link the system hands the app (`open`, a browser, another app),
@@ -669,8 +971,61 @@ app.run();
 
   Launch Services learns the scheme when the bundle is opened or registered (`lsregister -f
   MyApp.app`); then `open 'myapp://x'` launches or reaches the app. A bare `cargo run` binary has
-  no bundle and gets no links. iOS isn't wired yet (winit owns the scene delegate), and Linux
-  passes a link to a new process as a launch argument, so the hook never runs there.
+  no bundle and gets no links. iOS isn't wired yet (winit owns the scene delegate). On Linux the
+  hook receives the links among the launch arguments, and with `rune::single_instance` those of
+  later launches and of `org.freedesktop.Application.Open` (see "Links and relaunches on Linux"
+  below).
+- Files opened with the app (macOS): `App::on_open_files(|s, paths: &[PathBuf], tx| ..)` (and
+  `WindowSpec::on_open_files`) runs on the main thread for each batch of files the system hands
+  the app (Finder double-click or "Open With", files dropped on the Dock icon, or `open -a MyApp
+  file.ext`), including the `kAEOpenDocuments` (`'aevt'`/`'odoc'`) Apple Event that launched
+  it. Like `on_open_url`, Rune installs the handler before the event loop starts, re-applies it on
+  `NSApplicationWillFinishLaunchingNotification` after AppKit installs its default core handlers,
+  buffers launch-time batches until the first listening window starts (running before its first
+  frame), removes the handler on settle if no window has the hook, and leaves a pre-existing app
+  handler alone unless a window registers `on_open_files`. Each batch runs as an
+  `AppHandle::update` in arrival order, skipping non-file URLs and never invoking the hook with an
+  empty slice. Paths come from outside the app, so validate them before acting; bring a window
+  forward yourself with `AppHandle::open()`. With several listening windows, the first still
+  running receives files. Declare document types in the bundle's `Info.plist` (and add
+  `UTImportedTypeDeclarations` for extensions the system doesn't already know):
+
+  ```xml
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Torrent File</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSItemContentTypes</key>
+      <array><string>org.bittorrent.torrent</string></array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>org.bittorrent.torrent</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>torrent</string></array>
+      </dict>
+    </dict>
+  </array>
+  ```
+
+  Register the bundle (`lsregister -f MyApp.app`) so Launch Services learns the document types.
+  Never called on Windows, which passes opened files to a new process as launch arguments. On
+  Linux it receives the local `file://` URIs among the launch arguments (`Exec=myapp %U` in the
+  desktop entry), and with `rune::single_instance` those of later launches and of
+  `org.freedesktop.Application.Open` calls (below). A plain path argument isn't one: the first
+  process reads its own from its arguments, and a later launch's are not passed on (that launch
+  reopens the app), so use `%U` rather than `%F`. Headless scripts send it with
+  `{"open_files": ["a.torrent"]}`.
 - Links and relaunches on Windows: Windows starts a new process for each launch, passing a link
   as an argument. The hook receives the links among the first process's arguments
   (`scheme://…`) like the launching link on macOS. Call `rune::single_instance("com.example.myapp")`
@@ -678,11 +1033,50 @@ app.run();
   process over a per-user named pipe and lets it take the foreground, and `single_instance`
   returns false so `main` returns without opening a window. Its links reach the hook; a launch
   without links reopens the app (`App::on_reopen`, then the default, which also brings the front
-  window forward, restored). Register the scheme for the user, usually at install:
+  window forward, restored). Call `rune::url_schemes(["myapp"])` before it to name the app's own
+  schemes: then only arguments on them are links, and a flag's URL value
+  (`--server http://localhost:4096`) isn't one. Register the scheme for the user, usually at install:
   `HKEY_CURRENT_USER\Software\Classes\myapp` with an empty `URL Protocol` value and
   `shell\open\command` set to `"C:\path\to\myapp.exe" "%1"`.
   `scripts/mac-app --scheme myapp` writes that entry and registers the bundle for you (see
   "Relaunching a Mac app" below).
+- Claiming a scheme at run time: declaring a scheme doesn't take it from an app that already
+  handles it (an app replacing another under the same scheme, say). `AppHandle::register_url_scheme("myapp")`
+  returns a future that asks the system to make this app the default handler: on macOS 12 and
+  later for the running `.app` bundle (`NSWorkspace`, which may ask the user to confirm), on
+  Windows by writing the per-user entry above for the running executable. Linux, web, iOS, a
+  binary not running from a bundle and older macOS answer `UrlSchemeError::Unsupported`.
+  Headless runs and tests change nothing: they record the scheme for
+  `Runtime::take_url_scheme_requests` and answer `Ok(())`.
+- Links and relaunches on Linux: `rune::single_instance("com.example.myapp")` keeps one process
+  as on Windows, over a Unix socket in `$XDG_RUNTIME_DIR`. A later launch sends its arguments and
+  its activation token (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`) to the running process and
+  `single_instance` returns false. Its links reach `on_open_url` and its local `file://` URIs
+  `on_open_files`; a launch with neither reopens the app (`App::on_reopen`, then the default).
+  `rune::url_schemes` works as on Windows, for launch arguments and `Open`'s links alike. A
+  launch that comes while the app quits starts it again with its arguments (an `Open`, its URIs)
+  and its token as `XDG_ACTIVATION_TOKEN`. The token goes to the window the launch brings
+  forward: the one the default reopen shows or, when one already shows, that window; otherwise
+  the next window the app opens (`AppHandle::open()` from `on_open_url`), within 20 s. A
+  reopen's token that no window took (an `on_reopen` hook handled it without opening one) is
+  dropped once the reopen is done.
+  With the `dbus` feature (on by default) the first process also owns the id on the session bus
+  and serves `org.freedesktop.Application` at `/com/example/myapp` (dots as slashes, dashes as
+  underscores): `Activate` and `ActivateAction` reopen the app (the action's name isn't passed
+  on), and `Open` sends links to `on_open_url` and `file://` URIs to `on_open_files`, with the
+  platform data's `activation-token` kept as above. The id must be a valid bus name (two or more
+  dot-separated elements of ASCII letters, digits, `_` and `-`, none starting with a digit), or
+  only the socket is used. The name is taken without queueing, so while an earlier process
+  still holds it (it hasn't exited or called `rune::release_instance`) the new one serves only
+  the socket. For `DBusActivatable=true`, name the desktop entry `com.example.myapp.desktop`
+  (with `MimeType=x-scheme-handler/myapp;` for a scheme) and install a session service file,
+  `~/.local/share/dbus-1/services/com.example.myapp.service`:
+
+  ```ini
+  [D-BUS Service]
+  Name=com.example.myapp
+  Exec=/path/to/myapp
+  ```
 - Edge overlays (HUDs): see `App::overlay` below.
 
 ### Launching fast
@@ -705,17 +1099,102 @@ Staying fast afterwards is "Fast apps" (`site/src/FastApps.tsx`) and "Smooth scr
   `Compositor::features` asks for more than the native backend offers (`TIMESTAMP_QUERY` and `IMMEDIATES`) draws
   with wgpu instead, every frame: log
   `rune::describe_gpu(frame.device)` once to see which backend a window got and why, or set `RUNE_GPU_LOG=1`.
-- **Precompiled Metal uber shader.** `crates/rune/src/shaders/uber.metallib` is loaded through wgpu's passthrough shaders,
-  skipping WGSL translation and Metal's compile (`Renderer::new` 232 ms to 85 ms on a cold shader cache). The WGSL
-  path is the fallback when the adapter lacks passthrough support, when `RUNE_DISABLE_METALLIB=1`, when the
-  fingerprint doesn't match or when Metal rejects the library. Rune's own Metal backend (`metal-backend`) loads
-  `uber_native.metallib`, built from the MSL that backend emits (first `Renderer::new` 222 ms to 90 ms cold,
-  4.0 ms to 0.9 ms warm). After editing `clip.wgsl` or `shader.wgsl`, run
-  `cargo test -p rune --lib --features metal-backend precompiled_uber_metallib_is_fresh` on a Mac. If it says the MSL
-  is byte-identical, paste the printed lines into `uber/metallib_hash.rs`. If it says the MSL, flags or library hash
-  changed, run `scripts/precompile-metal-shaders.sh` (needs Xcode's Metal toolchain) and commit both libraries and
-  `uber/metallib_hash.rs`. Effect, lighting and blur shaders and iOS aren't precompiled; binary archives would need
-  wgpu support.
+- **Precompiled shaders and adapter overrides.** On macOS, Rune precompiles both Classic
+  (`uber.metallib`, `uber_native.metallib`) and Windfoil (`uber_windfoil.metallib`,
+  `uber_windfoil_native.metallib`) uber shaders for wgpu and native Metal, skipping WGSL
+  translation and Metal's front-end compile (`Renderer::new` 232 ms to 85 ms on wgpu cold,
+  222 ms to 90 ms cold / 4.0 ms to 0.9 ms warm on native Metal), plus `builtin_native.metallib`
+  for `rune`, `rune-fx` and `rune-light` pipelines on native Metal. The WGSL path is the fallback
+  when the adapter lacks passthrough support, when `RUNE_DISABLE_METALLIB=1`, when the fingerprint
+  doesn't match or when Metal rejects the library. On iOS, native Metal loads precompiled
+  `builtin_native_ios.metallib` / `builtin_native_ios_sim.metallib` (including the uber shader),
+  while iOS on wgpu compiles WGSL at launch. On Windows, DX12 loads precompiled DXBC uber shaders
+  (`uber.vs.dxbc`, `uber.fs.dxbc`; set `RUNE_DISABLE_DXBC=1` to disable). `WGPU_ADAPTER_NAME`
+  and `WGPU_POWER_PREF` (`low`, `high` or `none`) override GPU adapter selection.
+  `WGPU_DX12_PRESENTATION_SYSTEM` (`visual` or `hwnd`) overrides the DX12 swap-chain presentation
+  system. By default Windows uses DirectComposition (`DxgiFromVisual`) with no automatic fallback
+  to an HWND swap chain (following Chromium CL 6215560 / CL 6324950); set
+  `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` explicitly for RenderDoc capture or to run a Windows build
+  under Wine or Proton where DirectComposition is absent. A window using the explicit `hwnd` swap
+  chain cannot composite transparency (transparent windows degrade to opaque with a log), cannot
+  host DirectComposition video layers (video falls back to UI-drawn playback), skips the seamless
+  visual commit and NVIDIA G-SYNC premultiplied VRR guard on CPU-to-GPU handover, and Windows
+  overlays (`App::overlay`) refuse cleanly because they require DirectComposition.
+  `RUNE_RESIZE_SYNC=1` (Windows, off by default) opts opaque app windows with a Rune-owned
+  DirectComposition `Handover` into a drag-only synchronized resize path between
+  `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE` using public APIs only: drag frames render into a
+  D3D12 shared texture synchronized via shared fences into a D3D11 `DXGI_SWAP_EFFECT_DISCARD`
+  copy-model HWND swap chain presented inside `WM_PAINT`, paired with `WM_NCCALCSIZE`
+  `WVR_VALIDRECTS` and `WM_ERASEBKGND` suppression, with zero presents to the hidden D3D12
+  composition swap chain during the drag. Transparent windows, overlays, `DxgiFromHwnd`, and
+  CPU/handover/rebinding windows always keep the normal path; with `RUNE_RESIZE_SYNC` unset or
+  `0`, no D3D11 device, shared texture, or second swap chain is created. After editing
+  `clip.wgsl` or `shader.wgsl`, run
+  `cargo test -p rune --lib --features metal-backend precompiled_uber_metallib_is_fresh` on a Mac;
+  if the MSL, flags or library hash changed, run `scripts/precompile-metal-shaders.sh` (needs
+  Xcode's Metal toolchain) and commit the updated libraries and hash files. Metal binary archives on
+  wgpu's backend would need `wgpu-hal` support.
+- **Startup CPU-first policy (`CpuFirst`, `App::cpu_first`, `WindowSpec::cpu_first`).** On Windows,
+  Linux, and full-window web pages, opaque windows open on Rune's live CPU renderer (`CpuPainter`
+  on desktop, the 2D canvas on web) and hand over to the GPU in the background once the first frame
+  is shown (`CpuFirst::Auto`, the default). On Windows machines whose only GPU adapter is software
+  WARP (and `WGPU_ADAPTER_NAME` is unset), `CpuFirst::Auto` stays on `CpuPainter` at idle instead
+  of handing over to WARP, and an opaque second window ignores any WARP device held in the shared
+  pool by a transparent window or overlay; if a mid-session frame later needs a GPU-only feature,
+  WARP builds off the UI thread (~1.5 s on first effect shader compile) without waiting for idle
+  while degradable elements keep painting live without their GPU-only modifier (`El::blur`
+  unblurred, `El::rotate` unrotated, nested `El::backdrop_blur` unblurred, compositor effect and
+  native-surface slots blank, linear blending in sRGB) instead of freezing the window. Frames
+  requiring `FontSmoothing::Slug`, Slug outline glyphs, unknown instance kinds, or a mismatched
+  target hold the previous frame until the GPU takes over, and frame 1 stays cloaked until drawn.
+  On Linux under `CpuFirst::Auto` with `WGPU_ADAPTER_NAME` unset, an opaque window whose background
+  GPU turns out to be a software one (lavapipe, llvmpipe) stays on `CpuPainter` instead of handing
+  over; a frame that later needs a GPU-only feature hands over to it, keeping the previous frame
+  until it does. Transparent Linux windows still open on the GPU whenever a GPU surface can be made;
+  under `CpuFirst::Auto` or `CpuFirst::Only` with `WGPU_ADAPTER_NAME` unset, if pre-swapchain GPU
+  startup fails (for example, no Vulkan driver is installed), a visible transparent window falls
+  back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888 on Wayland; 32-bit ARGB TrueColor on
+  X11, or a 24-bit opaque window with the theme background if X11 gives no 32-bit visual), marks
+  its GPU job failed so Vulkan is not retried, and paints degradable `NeedsGpu` features without
+  their GPU-only modifier. Apps can also choose `CpuFirst::Only` to stay on the CPU renderer on
+  hardware GPUs (until a GPU-only feature is drawn on desktop, or permanently on web) or
+  `CpuFirst::Off` to open directly on the GPU without CPU fallback (restoring immediate WARP
+  handover on GPU-less Windows and surfacing GPU errors directly on Linux). `RUNE_CPU_FIRST`
+  (Windows and Linux) and `globalThis.RUNE_CPU_FIRST` (web) override the builder without a rebuild
+  (`0` or `off` for `Off`, `only` for `Only`, `auto` for `Auto`; unset, empty, or unrecognized
+  values leave the builder in effect), matching `RUNE_GPU_BACKEND`. Ignored on macOS, iOS, headless
+  runs, Windows transparent windows (which use WARP on GPU-less Windows), and inline/document web
+  pages.
+- **GPU memory policy (`GpuMemoryPolicy`).** By default Rune creates wgpu devices with
+  `GpuMemoryPolicy::MemoryUsage` (smaller suballocation blocks than wgpu's `Performance` default).
+  Apps can choose `MemoryUsage`, `Performance`, or `Manual { block_size }` at startup via
+  `App::gpu_memory_policy` or `rune::set_gpu_memory_policy` (call before `prewarm_gpu`, `warm_gpu`,
+  or `warm_gpu_cache`; changing it discards or restarts any prewarmed or parked device built under
+  the previous policy). Honored by wgpu's D3D12 (Windows) and Vulkan (Linux) suballocators, and
+  ignored by Rune's native Metal backend, wgpu's Metal backend, and browser backends (WebGPU/WebGL2).
+  In `Manual`, `block_size` bounds suballocator block sizes rather than texture or buffer sizes:
+  larger resources still succeed via dedicated allocations.
+- **Opt-in effect pipeline warming, per effect (`App::prewarm_effects(PrewarmEffects::BACKDROP_BLUR)`,
+  `WindowSpec::prewarm_effects`, `Renderer::set_prewarm_effects`).** Off by default, so apps pay
+  no background compilation CPU, driver memory, or worker thread for effects they never draw, and
+  one-shot `Renderer::render_runtime_to_offscreen` renders never trigger warming. Name the effects
+  the app draws (`PrewarmEffects::ISOLATION`, `PLUS_LIGHTER`, `LAYER_BLUR`, `BACKDROP_BLUR`;
+  `true` names all four) and, on native targets (Windows, macOS, Linux, iOS), the named pipelines
+  that are still unbuilt compile once on one background worker thread from cloned `wgpu` handles
+  inside error scopes, so the first frame that draws one does not stall while the driver compiles.
+  The worker keeps out of the way: it compiles only after a window's or overlay's first frame has
+  presented and the window has then drawn no frame for 300 ms (5 s at most for a window that never
+  rests), at `THREAD_PRIORITY_BELOW_NORMAL` on Windows and the utility QoS class on Apple systems,
+  and a renderer that drops wakes a resting worker at once and waits for at most the one pipeline
+  a compiling worker is in. Each effect is handed over as soon as it is built and held aside until
+  first use (never inserting `Rgba16Float` into extra target formats up front, so glass-only
+  frames allocate zero `Rgba16Float` backdrop textures). A frame that draws a named effect
+  sooner never compiles it twice: it takes it if built, compiles it itself if the worker has not
+  begun it (the worker then skips it), and waits for the rest of the compile, with its own
+  priority lent to the worker, if the worker is in the middle of it. Identical `"vs"` layer
+  compositing and `PlusLighter` pipelines are always cloned instead of recompiled, and warming
+  starts again after a `Classic -> Windfoil` shader swap. Browser builds (`wasm32`) always
+  compile lazily on first use.
 - **The first frame draws during window creation** on macOS for visible windows (not launcher windows or panels).
   The first view build and layout run inside creation, right after the window-created callbacks, so keep the initial
   state, `view` and `on_window` cheap.
@@ -723,6 +1202,7 @@ Staying fast afterwards is "Fast apps" (`site/src/FastApps.tsx`) and "Smooth scr
   launcher, while hidden). A window that isn't on screen (covered, occluded, hidden or on another Space) doesn't
   wait to draw: it runs at the first frame skipped for that, or a second after the window opens. Capture `app.handle()` and call `handle.update(|s, tx| ..)` there to start status
   items, HUDs, secondary windows, network and indexing; updates run on the UI thread even with no window showing.
+  Headless CLI runs (`--snap`, `--tree`, `--script`, ...) skip `on_ready` unless `--realtime` is passed, which runs it after the first frame; `App::headless_runtime` never runs it (seed test or scene state in `AppSpec::scenes`, `App::init` or `Runtime::update` instead).
   There is no state-level first-frame hook yet.
 - **A launcher can wait for readiness.** With `RUNE_READY_DIR` set, the process writes
   `$RUNE_READY_DIR/<bundle id>.<pid>` (the main bundle's identifier on macOS, else the executable's name) right
@@ -738,13 +1218,35 @@ Staying fast afterwards is "Fast apps" (`site/src/FastApps.tsx`) and "Smooth scr
 - **Draw nothing when idle.** A due `wake_after` on a resting window runs `poll` first and draws only if it returns
   true, so return false when nothing changed. A custom compositor returns `animating() == true` only while it moves
   (the default is false); a still one lets its window rest too. One settings window went from 77 presents per 20 s
-  idle to none, 2.45% CPU to 0.85%, and 77 MB to 70 MB.
+  idle to none, 2.45% CPU to 0.85%, and 77 MB to 70 MB settled physical footprint.
 - **Relaunch in place while developing.** `scripts/mac-app` swaps a rebuilt bundle in and starts it before the
   old process quits, so with `rune_mac::remember_frame` the new window lands over the old one (see "Relaunching a
   Mac app" below).
 - **Reuse a hidden window.** `keep_running()` / `windowless()` plus `AppHandle::hide()`, `show()` and `open()`
   (or `WindowOptions::launcher_panel()` for a retained panel that reveals cached pixels) make a re-summon cost a
-  show instead of a launch.
+  show instead of a launch. `WindowHandle::hide_now()` hides at once, for a screen grab in the same handler
+  (on Windows without DWM's fade, returning after `DwmFlush`).
+- **Windows: the first frame needs no GPU.** A window opens on the CPU renderer: its first frame is painted into
+  a buffer, copied to the window with GDI while it is cloaked, and shown; a below-normal thread then makes the
+  adapter, device, swap chain and pipelines and takes the frames over. What is left before that frame is the
+  loader, the event loop's first window, `CreateWindowExW` and the view itself, so keep the DLLs a first frame
+  doesn't call out of the import table (`/DELAYLOAD` in the app's `build.rs`: a linker argument a library can't
+  pass for an app).
+- **Windows: start the app without the setup's compatibility layer.** Windows starts anything it takes for a
+  setup program (a file named `*-setup.exe`, for one) with `__COMPAT_LAYER=DetectorsAppHealth` in its
+  environment, and every process created with that variable runs with ntdll's shim engine: `apphelp.dll` loads
+  and hooks each module's imports before `main` (a plain Rune window: 13,272 µs to `main` without it, 24,424 µs
+  with it). The variable is inherited, so an app its setup starts has it, and so does everything that app starts,
+  an update's relaunch included. Have the setup start the app with the variable removed
+  (`Command::env_remove("__COMPAT_LAYER")`), and drop the assistant's layers (`DetectorsAppHealth`, `Installer`)
+  from the app's own environment first thing in `main`. A terminal inside an app started that way carries it too:
+  remove it from the environment of anything you time.
+- **The floor**: `examples/launch-floor` is one window with the least a first frame can hold (`LAUNCH_FLOOR=bare`)
+  or a desktop app's first screen (`LAUNCH_FLOOR=shell`); it prints every `rune::marks` step in µs from the
+  process's start (`rune::process_age`). `perf/launch.bench.ts` times it with strobe
+  (`strobe bench perf/launch.bench.ts --base exe:<old> --head exe:<new> --target shell --filter warm`). On a
+  12th-generation laptop's integrated GPU the bare window's first frame is 20 ms after the process starts and the
+  shell-shaped one 27 ms, 10 of them before `main`; from a new exe file nothing of which is in memory, 65 and 82 ms.
 - **Measuring**: launch with `open` on a quiet Mac, interleave base and changed builds for 5 to 10 rounds, and
   report medians for window-visible and first-content times, cold and warm. Cold means deleting the app's Metal
   shader caches under `getconf DARWIN_USER_CACHE_DIR`: `com.apple.metal/<bundle id>` and
@@ -781,11 +1283,15 @@ Fast apps page (`site/src/FastApps.tsx`); `scripts/app-audit <repo>` greps for t
   shows the element; then read `window_layout_with` and only what it decides.
 - **Glide with `Tx::scroll_to_with(key, x, y, spring)`**, on Rune's clock, rather than an instant scroll stepped by a
   `wake_after` loop, which commits every frame.
-- **Keep the reading position with `El::scroll_anchor()`.** On a scroll viewport it holds the row at the top of
-  the view when a commit changes the content above it (rows inserted, grown or reflowed by a new width), like CSS
-  `overflow-anchor`. It holds only while the viewport is still, off its top and not following its bottom.
-  `virtual_rows` lists already keep their first visible row. For one commit, `Tx::keep_on_screen(key)` holds a
-  chosen element instead.
+- **Keep the reading position with `El::scroll_anchor()` and `El::no_scroll_anchor()`.** On a scroll viewport
+  `scroll_anchor()` holds the first eligible element at the top of the view when a commit changes content above it
+  (rows inserted, grown or reflowed by a new width), like CSS `overflow-anchor: auto`, descending into tall mounted
+  `virtual_rows` rows to hold a surviving visible descendant and falling back to row/estimate anchoring if the row
+  unmounts. It holds only while the viewport is still, off its top and not following its bottom. `virtual_rows`
+  lists keep their first visible row on their own; add `El::no_scroll_anchor()` (CSS `overflow-anchor: none`) to a
+  row (such as a top loading placeholder) to skip it in anchor selection, or to a `virtual_rows` container or scroll
+  viewport to disable automatic anchoring (for example, a search list that streams new hits in at offset 0). For one
+  commit, `Tx::keep_on_screen(key)` holds a chosen element instead.
 
 Debug builds name the source when one keeps committing through a scroll: `poll`, a handler with its element and
 where it was set, or the layout read that moved. Each warns once, on stderr, when it commits on 6 or more frames
@@ -804,6 +1310,20 @@ what made the frame commit, at most once a second:
 rune: commit took 14.2 ms, over RUNE_COMMIT_BUDGET_MS=8: view 9.0, layout 3.0 (text 1.0), apply 1.5 ms; most in
 the view (63%); committed for poll
 ```
+
+Still text reuses its last emitted glyph quads per node piece in an LRU cache (`TextQuads`) bounded to 4,096
+entries and 8 MiB (with a 64-frame sweep of unused entries); past the cap, text draws through the normal glyph
+path with identical pixels.
+
+`PaintKeep` reuses the instances, hit targets, and glyph pages of unchanged subtrees across paints (both
+unshifted and scroll-shifted), and in debug builds its self-check also paints each reused subtree fresh and
+compares the two, logging any difference to stderr and falling back to the fresh paint (release builds compile
+the check out). Downstream debug builds do not panic on a mismatch by default (only this repository's own Cargo
+runs enable strict mode via `.cargo/config.toml`), so turning strict mode on in an app's own tests fails fast on
+any caching regression instead of only printing to stderr. Set `RUNE_PAINT_KEEP_STRICT=1` in the test
+environment, call `Runtime::set_paint_keep_strict(true)` on a headless `Runtime`, or assert
+`rt.paint_keep_mismatches() == 0` (which counts both unshifted and scroll-shifted mismatches and is always `0` in
+release builds).
 
 ### Requests off the main thread (`rune::Latest`)
 
@@ -837,7 +1357,10 @@ true
   back. `request`, `request_opt` and `cancel` forget the key.
 - **Debounce** (optional) waits for that long without a newer request before starting one.
 - **No thread per request.** Up to four shared workers, started on demand, exit after ten idle
-  seconds. On the web the work runs on the main thread from `spawn_local`, after the debounce.
+  seconds. On the web, `Latest` waits out the debounce in `spawn_local` and then hands the work to
+  `rune::task::spawn`, where it runs on four JSPI fibers after `rune::task::start_runners()` (and
+  can suspend on promises with `rune::task::wait`), or on main-thread 8 ms timer slices without
+  runners (see [`WEB.md`](../../WEB.md#http-requests-fetch)).
 - **Cancel** drops pending and running requests; dropping the `Latest` cancels it. State outlives a
   closed window, so call `cancel` from `App::on_close` to stop requests on close.
 
@@ -912,6 +1435,10 @@ scripts/mac-app --name Example --id com.example.app --exe example --bin target/r
   permission answers across rebuilds. Without it the bundle is signed ad hoc, which macOS treats
   as a new app each build.
 
+`--bin` builds a development bundle (version `0.0.1`, macOS 13.0+, no Hardened Runtime, timestamp,
+or entitlements) that cannot be notarized; see [`scripts/mac-app.md`](../../scripts/mac-app.md) for
+the bundle details and how `--bundle` installs a pre-signed release bundle unchanged.
+
 The `rune-mac` crate holds the app's side (all no-ops off macOS):
 
 - `rune_mac::launch()`, first thing in `main`, keeps a relaunch behind the app in front from
@@ -939,10 +1466,36 @@ For an app's own perf log, with nothing changed about how its windows draw:
   moment the window took it from winit elsewhere. Events that pile up between frames keep their own times. It is
   `None` in timers, polls, updates and layout callbacks. The gap from it to the next `Drawn` frame's `at()` is the
   app's input-to-encode latency.
-- **`App::on_frame_drawn(|rt: &Runtime<S>| ..)`** runs after each `Drawn` frame with the runtime as it presented
-  that frame, so an app can watch its own motion in real use (`rt.elements()`, `rt.state`). **`rune::last_input()`**
-  is when the thread last took an input event from the platform, stamped at dispatch: input later than the previous
-  frame landed in this one.
+- **`App::on_frame_presented(|p: &FramePresented| ..)`** (or `WindowSpec::on_frame_presented`) runs on the UI
+  thread in submission order once a `Drawn` frame actually reaches the screen (or is skipped by the system, with
+  `p.presented_at() == None`). `p.seq()` matches `FrameEncoded::seq()` for that `Drawn` frame (and
+  `on_frame_encoded` always runs before `on_frame_presented` for the same `seq`), so apps can measure real
+  input-to-photon latency and detect missed vsyncs against `FrameEncoded::presents_at()`. Called on platforms with
+  reliable actual presentation timestamps (macOS Metal via `MTLDrawable::addPresentedHandler`); Windows, Linux,
+  headless runs, overlays and the web never call it. Without it, no layer hook is attached; once in-flight drawables
+  land, the wake watch clears automatically so an idle window never wakes or draws.
+- **`App::on_frame_drawn(|rt: &Runtime<S>| ..)`** runs on the UI thread after each `Drawn` frame (on desktop
+  windows and in the web runner, and not on unchanged or skipped frames) with the runtime as it presented that frame,
+  so an app can watch its own motion, query the focused presented element without building the tree
+  (`rt.presented_focus_key()`), or inspect presented frames (`rt.elements()`, `rt.state`).
+  **`rune::last_input()`** is when the thread last took an input event from the platform, stamped at dispatch: input
+  later than the previous frame landed in this one.
+- **`App::ambient_fps(fps)`** (also on `WindowSpec::ambient_fps`) opts a window into capping frame pacing for
+  motion no recent user input is steering (`0.0`, default = uncapped display rate; positive finite values clamp to
+  at least `1.0` Hz, and non-positive or non-finite values clear the cap). Any live key, pointer, wheel, touch,
+  gesture, or file drag-and-drop event lifts the cap on the very next display refresh; motion stays steered at the
+  display's full rate for 600 ms after input and up to 2 s while an unbroken run of frames that started within
+  100 ms of input keeps presenting with gaps of at most 100 ms (drags, scrolls, typing, and springs following a
+  finger never cap). When multiple caps apply, the lower rate wins: Low Power Mode (60 Hz on built-in ProMotion
+  panels) bounds both steered and ambient frames, and combining `ambient_fps` with `App::reveal_fps` paces
+  reveal-only tails on the `reveal_fps` timer while concurrent unsteered motion paces at `ambient_fps`. Enforced
+  on macOS `DisplayLink` windows today; Windows, Linux, web, overlays, and headless runs ignore it.
+- **`App::frame_latency(frames)`** (also on `WindowSpec::frame_latency` and
+  `ConfiguredOverlay::frame_latency`) caps a macOS surface's swap-chain latency at creation time
+  (`1` = 2 `CAMetalLayer` drawables, `2` = 3 drawables; clamped to `1..=2`, default `2`). Ignored
+  on Windows, Linux, and the web. With two drawables a frame that runs late waits instead of
+  overlapping the next, which at 120 Hz can show as a dropped frame during fast animation; for a
+  rarely animating window or overlay it saves one full window-sized IOSurface.
 
 ### Compact tray-controlled windows
 
@@ -977,7 +1530,18 @@ close/recreation. On Wayland, use `activate(token)` for authorized focus; tokenl
 also restores them. On macOS, no-focus show uses `orderFrontRegardless`, rather than winit's
 `makeKeyAndOrderFront`. Window-manager focus policy still applies. `WindowHandle`
 also provides show/hide/focus, placement and topmost control on the event thread.
-The app owns its tray; Rune supplies the window lifetime and handles.
+`rune::Tray` provides a system tray icon and flat menu on macOS (`NSStatusBar` /
+`NSStatusItem`), Windows (`Shell_NotifyIcon`), and Linux (StatusNotifierItem / `dbusmenu`,
+with the default `dbus` feature). On macOS, `Tray::new` runs on the main thread (and works
+while every window is hidden, including in an accessory app), sizes the icon in points to
+`NSStatusBar.thickness` preserving aspect ratio, and honours `TrayIcon::template(true)` so
+AppKit tints the glyph for light and dark menu bars; primary click sends
+`TrayEvent::Activate`, and secondary click or Control-click opens the menu. `set_menu`,
+`set_tooltip`, `set_icon`, `set_icon_name` (Linux SNI `IconName`), `set_title` (macOS
+monospaced-digit menu-bar title beside the icon; Linux SNI `Title`), `rect` (physical
+desktop `[x, y, width, height]` on macOS and Windows; `None` on Linux SNI), and dropping
+`Tray` may run from any thread. `TrayItem::Check` (`TrayItem::check` / `TrayItem::checked`)
+adds toggleable checkmarked menu items across macOS, Windows, and Linux.
 `RunOptions::accessory` applies the macOS process policy before the event loop is
 created: no Dock icon/default menu and no activation at launch. Other platforms
 ignore it; `run_windows` keeps its regular-launch default.
@@ -1040,22 +1604,65 @@ rune::App::new(spec).fit_content_height().run();
   Aero Snap, the snap layouts flyout over maximize, the window menu (Alt+Space, or a right-click on a
   `.window_drag()` region) and its animations; Rune draws the caption buttons over the trailing edge
   (Electron's `titleBarOverlay`: 46 points wide, close turns red), as elements named Minimize,
-  Maximize or Restore, and Close for assistive technology, still in reach while the view holds a
-  modal. A window that isn't resizable never maximizes: its maximize button is dimmed, with no snap
+  Maximize or Restore, and Close for assistive technology (localized through `rune::set_labels`
+  with `Label::Minimize`, `Label::Maximize`, `Label::Restore`, and `Label::Close`), still in
+  reach while the view holds a modal. A window that isn't resizable never maximizes: its maximize button is dimmed, with no snap
   layouts. `Cx::chrome_insets()` says what the controls take (`leading`, `trailing`, `height`; zero
   where the native frame stays, as on Linux; memos rebuild when it changes), `Cx::caption_color(c)`
   colours the caption symbols for an app theme, `Cx::titlebar_height(h)` changes the band's height
-  as the app runs (a UI zoom), and `Tx::toggle_maximized()` maximizes or restores.
+  as the app runs (a UI zoom), `Cx::is_maximized()` reports confirmed OS maximized state and
+  `Cx::is_full_screen()` reports full-screen state (flipping at the start of the macOS Space
+  transition on `NSWindowWillEnterFullScreenNotification` / `NSWindowWillExitFullScreenNotification`
+  and reconciling on `DidEnter` / `DidExit` or failure, on OS confirmation on Windows and Linux,
+  and `false` on web/headless/overlays/panels; invalidating views and memos on change and testable
+  headlessly via `Runtime::set_maximized` and `Runtime::set_full_screen`), and `Tx::toggle_maximized()`,
+  `Tx::toggle_full_screen()`, and `Tx::set_full_screen(bool)` request state changes.
   `cargo run -p rune --example custom_titlebar` shows it.
+- **Window-manager state** (`Cx::decoration_mode()`, `Cx::tiled_edges()`, `Cx::window_actions()`,
+  backed by `DecorationMode`, `TiledEdges`, `WindowActions`, and `WindowManagerState`): reactive
+  tri-state accessors preserving explicit unknown values (`DecorationMode::Unknown` and `None`)
+  wherever the platform or window manager does not report a fact. Reading views and their `memo`
+  closures rebuild automatically on change, while views that never read them do no extra work.
+  On Linux Wayland, Rune reads `xdg-decoration` and `xdg_toplevel` configure state gated by
+  protocol version (`>= 2` for tiled edges, `>= 5` for `wm_capabilities`, `close: None`) and
+  wakes on decoration-mode or capability changes without a resize; on Linux X11, Rune reads
+  `_NET_FRAME_EXTENTS`, `_GTK_EDGE_CONSTRAINTS` (on the client window or Mutter's reparented
+  frame parent), `_NET_WM_STATE` / `_NET_WORKAREA` for half-tiles, per-window
+  `_NET_WM_ALLOWED_ACTIONS`, and root `_NET_SUPPORTED` in pipelined queries on chrome sync, window
+  move, and `PropertyNotify` (zero X11 round trips on ordinary redraws). Layer-shell overlays, macOS, Windows, web, adopted macOS
+  panels, and staged playground subviews report unknown values. Testable headlessly via
+  `Runtime::set_window_manager_state`;
+  `cargo run -p rune --example custom_titlebar` displays the live values.
 - **`AppSpec::new(title, size, init, view)`** fills every other field with its default; literals
   that set a few more end with `..AppSpec::new(..)`. Window chrome lives on the builders, keeping
   existing exhaustive `AppSpec` literals source-compatible.
-- **Window drag regions** (`.window_drag()`): a press starts winit's `drag_window` and a
-  double press zooms the window (macOS follows the user's `AppleActionOnDoubleClick` setting, so it
-  may minimise instead; elsewhere it toggles maximised). With `Chrome::drag_regions` on macOS, only
-  marked regions move a borderless or full-size-content window, so titlebar content stays clickable.
-  Rune subclasses only that window's content-view instance; ordinary titled windows and NSPanel
-  overlays retain their native behaviour.
+- **Window drag regions** (`.window_drag()`): a press starts winit's `drag_window` (or
+  `performWindowDragWithEvent:` on the adopted `NSPanel` for macOS `MacWindowOptions::nonactivating_panel`
+  and `WindowOptions::launcher_panel` windows) and a double press zooms the window (macOS follows
+  the user's `AppleActionOnDoubleClick` setting, so it may minimise instead; elsewhere it toggles
+  maximised; macOS non-activating panels ignore titlebar double-clicks, maximize, and full screen).
+  Window-backed overlays also honour
+  `.window_drag()` and `.no_window_drag()` (calling `performWindowDragWithEvent:` on the macOS
+  `NSPanel` and `drag_window()` on Windows and X11; Wayland layer-shell ignores it), ignore
+  titlebar double-clicks, and keep the user's dragged position until an explicit placement request.
+  A right-click on a bare region, or Alt+Space no handler takes, opens the system's window menu:
+  on Windows, on Wayland through `xdg_toplevel.show_window_menu`, and on X11 through
+  `_GTK_SHOW_WINDOW_MENU` when the window manager lists it in `_NET_SUPPORTED`.
+  With `Chrome::drag_regions` on macOS, only marked regions move a borderless or full-size-content
+  window, so titlebar content stays clickable; Rune subclasses only that window's content-view
+  instance, leaving ordinary titled windows and NSPanel overlays with their native behaviour.
+- **Borderless window resize** (`ResizeEdge`, `El::window_resize(edge)`, `Tx::drag_resize_window(edge)`):
+  borderless windows that draw their own frame can attach 8-way resize grips (`North`, `South`,
+  `East`, `West`, `NorthEast`, `NorthWest`, `SouthEast`, `SouthWest`) that start an interactive
+  OS/compositor resize via winit's `Window::drag_resize_window` (Win32 sizing borders, X11
+  `_NET_WM_MOVERESIZE`, Wayland `xdg_toplevel.resize`). `El::window_resize(edge)` defaults its
+  hover cursor to the matching resize cursor (`Cursor::ResizeNs`, `Cursor::ResizeEw`,
+  `Cursor::ResizeNwse`, `Cursor::ResizeNesw`) unless an explicit `.cursor(..)` overrides it, and
+  interactive children, `.no_window_drag()`, inert subtrees and active modals block it.
+  `Tx::drag_resize_window(edge)` starts the same resize from custom press or `on_drag` `Phase::Down`
+  handlers, and custom hosts read pending element resize presses with `Runtime::take_resize_action()`
+  (leaving `TitlebarAction` unchanged). Ignored on macOS, on the web, in overlays, and in headless
+  runs (`examples/launcher` adds 8-way edge and corner grips around its borderless launcher window).
 - **Hover groups**: `.hover_group()` (or any `.hover(color)`) tracks hover for a subtree, and
   `.hover_motion(enter, exit)` sets its curves (for example a delayed reveal). Descendants read the
   nearest group with `.group_opacity(rest, hovered)` and `.group_color(c)`. A group stays hovered
@@ -1063,6 +1670,21 @@ rune::App::new(spec).fit_content_height().run();
   clipping parent. `.hover_motion_within(enter, exit)` sets the default curves for every hover
   track below it without its own `.hover_motion` (the nearest ancestor wins), which reaches kit
   controls' inner elements; put it on the view root (`rune_kit::root` carries it to popup layers).
+  `.hover_fill(c)`, `.press_fill(c)`, `.hover_border(c)` and `.press_border(c)` replace the
+  element's fill or border colour in place while hovered or pressed (with press winning over hover,
+  `Color::TRANSPARENT` acting as a real override, active fill gradients fading out as replacement
+  weight rises, and existing `.hover`/`.press` overlays compositing over the resolved fill);
+  overlying `.hit()` elements block all pointer hover signals beneath them (including `on_hover`
+  and `focus_highlight`) unless marked `.hover_passes_below()`.
+  `.press_motion(down, up)` sets the down and release curves for all press tracks on the element
+  (`press`, `press_fill`, `press_border`, `press_color`, `press_scale` and `press_offset`), leaving
+  `INSTANT`/`SNAPPY` (highlight) and `INSTANT`/`POP` (scale and offset) as the defaults when unset.
+- **Per-element motion overrides**: beside `offset_motion`, `opacity_motion`, `scale_motion`,
+  `rotate_motion` and `blur_motion`, `.frame_motion(anim)` overrides this element's own layout
+  curve (non-inherited, beating `Tx::motion` / `Tx::motion_curve` and skipping `lead` /
+  `width_leads`), and `.transition_motion(enter, exit)` overrides its presence transition's enter
+  and exit curves with any `Anim` (including timed `Curve::tween` curves and `Anim::INSTANT`).
+  Instant commits and Reduce Motion still override them.
 - **Loops** (`.cycle(Cycle { period, phase, stops, still, fps })`): an opacity loop sampled from the
   clock through `El::looping`, with one loop engine in rune-motion,
   so every loop with the same period stays in phase. Reduced motion holds `still`. While only loops
@@ -1087,11 +1709,22 @@ const MOMENT: &[Beat] = &[
 el().key("moment").sequence(Sequence::new(MOMENT).delay(0.1))
 ```
 
-Each beat is a full opacity/scale pose at elapsed seconds; omitted values are 1.
+Each beat is a full pose at elapsed seconds: opacity and scale (omitted values are 1),
+`Beat::translate(x, y)` in points and `Beat::rotate(radians)` (omitted values are 0).
+Translate and rotate add to the element's `El::offset` and `El::rotate`, carry its
+subtree and hit testing along, and scale and rotate pivot on `El::origin`. An
+`El::live_offset` or `El::live_rotation` keeps its channel, and beats leave it alone.
+While a sequence plays (a repeating one from its start until it's dropped), and while a
+one-shot waits out its `delay` holding its first beat, `El::offset` and `El::rotate`
+changes land at once. Once a one-shot has finished, or before a repeating one starts,
+they spring as usual. Dropping a sequence springs the element back to its own offset
+and rotation. A row that
+rises in is `Beat::new(0.0).opacity(0.0).translate(0.0, 4.0)` then `Beat::new(0.2)`.
 `Beat::easing` sets the arriving segment's easing (default ease-in-out). Unchanged
 specs keep their progress across commits; changing the spec or mounting a new key
 replays it. Reduced motion and explicit settle land the final pose immediately.
-Scale changes presentation, not layout. This finite API is separate from the
+Scale, translate and rotate change presentation, not layout. Scale is uniform; beats
+have no separate x and y scale yet. This finite API is separate from the
 lower-level `rune_motion::Keyframes<T>` property-track builder.
 
 ### Shared-element motion
@@ -1124,15 +1757,19 @@ if s.zoomed {
   uniformly to cover the moving frame (centred) and clipped to it, so a filled picture
   zooms without distorting and nothing re-lays out per frame. Text moves with its box but
   keeps its size, as under any scale, so a label doesn't pop at the swap.
-- **Above everything.** A flight paints after the rest of the window, outside its
-  ancestors' opacity, scale, blur and rounded clips, so an entering or exiting parent
-  (the grid's scale-and-fade above) never hides it.
+- **Above everything, or in place.** By default a flight paints after the rest of the
+  window, outside its ancestors' opacity, scale, blur and rounded clips, so an entering
+  or exiting parent (the grid's scale-and-fade above) never hides it. Add
+  `.matched_in_place()` to keep the flying element in its destination's paint order and
+  ancestor compositing layers instead (SwiftUI `matchedGeometryEffect` hierarchy z-order),
+  so a sliding segmented-control pill stays behind labels drawn after it.
 - **Clipping.** It keeps its destination's rectangular clips, a scroll viewport's
   included, and starts from where the source was seen after its own viewport's scroll.
 - **Interruptible.** Matching back mid-flight starts from the presented rect with its
   velocity; a commit that leaves its layout alone doesn't re-time it.
-- **Spring.** `tok::motion::REFLOW` unless the commit's `Tx::motion` or the element's own
-  `.motion()` sets one. Under reduced motion nothing is matched: the old element exits and
+- **Curve.** `tok::motion::REFLOW` unless the element's own `.matched_motion(anim)`, the
+  commit's `Tx::motion` / `Tx::motion_curve`, or the element's own `.motion()` sets one. Under
+  reduced motion nothing is matched: the old element exits and
   the new one enters by their own transitions, in place. Settle and first frames swap.
 - **Nesting and removal.** A matched element inside a flying one flies its own path. A
   flight lands once the ancestors it sits in stop moving, scaling and fading. One removed
@@ -1157,9 +1794,15 @@ clock.set("00:01");
 The placeholder determines layout even after a view rebuild. Only the changed
 run reshapes; overflow clips to that box. Equal strings do not shape or wake a
 host. Hidden hosts keep the latest value and sample it on return. Publication
-uses a short mutex and can allocate; it is not an audio-callback API. Live text
-supports plain single-line labels, including `.truncate_fade()`, but not rich
-spans, wrapping, editors, ellipsis truncation or streaming word reveals.
+uses a short mutex and can allocate; it is not an audio-callback API. Plain
+single-line labels (including `.truncate_fade()`) shape one line directly, and short
+ASCII readings whose digits are proven tabular by the shaper and OpenType tables (such
+as `'tnum' 1` or monospace faces) swap digit glyph IDs without full reshaping;
+`.wrap()`, `.truncate()` (and `truncate_middle` / `truncate_head`), and
+`.max_lines(n)` re-wrap or re-elide inside the existing box width without
+reflowing siblings. Incompatible combinations (rich spans, links, pills,
+streaming word reveals, redacted text, or text editors) ignore the live binding
+and keep the authored text instead of panicking.
 
 `TextStyle::features("'tnum' 1, 'ss01' 1")` enables OpenType features, and
 `.variations("'wght' 500, 'opsz' 14")` selects variation axes. Both use CSS syntax
@@ -1188,11 +1831,12 @@ falls back to the mono slot. SF Mono has no `trak` table, so it is untracked, as
 `tracking` still adds, and glyphs that fall back to the system font get that font's own
 tracking. Mono rich spans keep using the mono slot.
 
-To put the mono slot itself (so `Family::Mono`, `.mono()` and mono rich spans) in that
-font, name CSS's `ui-monospace` in it: `families: ("Inter", "ui-monospace")`. It stands for
-the same families as `Family::SystemMono`, and the rest of the list follows it, so
-`"ui-monospace, Menlo"` falls back to Menlo where none is installed. Inline code then
-matches a code block set in `Family::SystemMono`.
+The mono slot defaults to `ui-monospace` on native (`families: ("Inter", "ui-monospace")`,
+and `("Inter", "IBM Plex Mono")` on web when `fonts` is empty), so `Family::Mono`, `.mono()`,
+`Cell::mono()`, `ty.mono` and mono rich spans use the platform's monospaced UI font without
+loading any system font until mono text is first laid out. `ui-monospace` stands for the same
+families as `Family::SystemMono`, and any names after it follow as fallbacks (for example
+`"ui-monospace, Menlo"`); when no system monospaced font is installed it falls back to sans.
 
 `tx.set_font_families(sans, mono)` swaps what's behind the slots while the app runs, for a
 UI or code font picker; it takes the same lists as `AppSpec::families`. Every window and
@@ -1201,6 +1845,40 @@ re-runs memoized subtrees, lays out again and draws one frame. `rune::text::meas
 too. A cache of measured sizes outside Rune should key on `rune::text::font_epoch()`. A family
 that isn't installed falls back as it would at launch, and asking for the families the slots
 already hold costs nothing.
+
+`rune::text::installed_families() -> &'static [InstalledFamily]` lists every public font family
+installed on the system (sorted case-insensitively and deduplicated, omitting macOS `.`-prefixed
+private families), each exposing `name()`, `monospace()`, and sorted `weights()` in `100..=900`.
+It queries CoreText on Apple platforms, DirectWrite on Windows, and fontconfig on Linux/Unix
+without walking font directories, caches the result in a `OnceLock` on first call (zero launch
+cost), and returns `&[]` on web/Android. Pass any family's `name()` straight to
+`tx.set_font_families`, `AppSpec::families`, or `Family::Named`.
+
+`rune::text::add_font(bytes)`, `tx.add_font(bytes)`, and `rt.add_font(bytes)` register font
+bytes (TTF, OTF, TTC, or variable fonts) into the process-wide font collection while the app
+runs, returning the registered family names in registration order so they can be selected with
+`set_font_families` or `Family::Named`. Read files off the UI thread and pass their bytes
+(`Vec<u8>`, `&[u8]`, `Box<[u8]>`, or `Arc<[u8]>`). Empty, unrecognised, and >64 MiB blobs
+are ignored and return an empty list; duplicate bytes are deduplicated by content hash and
+return their family names without re-registering or triggering a relayout. Every window,
+overlay, and `rune::text::measure` picks up newly added faces, and `rune::text::font_epoch()`
+advances so external measurement caches invalidate.
+
+`App::emoji_family(family)`, `tx.set_emoji_family(Option<&str>)`, `rt.set_emoji_family(Option<&str>)`
+(`rt.emoji_family()`), and `TextSystem::set_emoji_family(Option<&str>)` (`TextSystem::emoji_family()`)
+choose an opt-in preferred colour emoji font (or comma-separated CSS family list) for emoji
+graphemes (`Emoji_Presentation`, `U+FE0F`, ZWJ sequences, keycaps, skin tones, and
+regional-indicator flags) across every text slot (`Family::Sans`, `Family::Mono`,
+`Family::SystemMono`, `Family::Named`, and inline mono spans) without putting that font in the
+non-emoji text stack. When an app uses both an explicit `emoji_family` and a colour emoji font
+named in `AppSpec::families`, `tx.set_font_families`, or `Family::Named`, the explicit
+`emoji_family` wins first, followed by the colour font selected in the active family stack, then
+the lazily loaded system emoji font, then the active text stack. Plain text symbols without
+`U+FE0F` (such as `❤` or `☺\u{FE0E}`) keep their monochrome text faces, and the system emoji
+font is not loaded when every emoji in a string is already covered. Empty or whitespace-only
+strings normalize to `None` (restoring default fallback); changing the value invalidates shaped
+layouts and memoized subtrees, syncs across windows, overlays, and `rune::text::measure`, and
+advances `rune::text::font_epoch()`.
 
 Optical sizing defaults to each run's point size, including rich spans with a
 different size. An explicit `opsz` variation wins over the default; `.optical_size`
@@ -1218,33 +1896,55 @@ middle (AppKit's `NSLineBreakByTruncatingMiddle`), for paths and file names;
 selecting, copying and `--tree` keep the whole string.
 
 `.max_lines(n)` wraps and stops after `n` lines, "…" ending the last when more would
-follow (CSS `line-clamp`). The element measures at most `n` lines tall; the cut falls
-between graphemes (inside a word too wide for the box too), spans and links keep their
-looks up to it, and copying and the accessibility text keep the whole string. Text fields
-ignore it.
+follow (CSS `line-clamp`). Combine with `.elide_middle()` (AppKit's
+`NSLineBreakByTruncatingMiddle` with `maximumNumberOfLines`) or `.elide_head()` in
+either order (`.max_lines(2).elide_middle()` or `.elide_middle().max_lines(2)`) to keep
+the trailing text—such as a file extension—across multiple lines. The element measures at
+most `n` lines tall; the cut falls between graphemes (inside a word too wide for the box
+too), spans and links keep their looks across the visible parts, and copying and the
+accessibility text keep the whole string. Text fields ignore it.
 
 Native hosts populate `cx.system_reduced_motion()` at creation and refresh it on
 window focus changes. Rune uses it by default; `cx.reduced_motion(value)` overrides
 it **for the current commit only**. Call it each time the view runs to keep an
 override; otherwise the next commit uses the host preference. macOS reads the accessibility preference, Windows reads client
-area animation, and Linux reads KDE's duration factor or GNOME's enable-animations
-setting when available. The preference lives on Runtime/Cx, so existing
+area animation, and Linux follows the XDG Settings portal (`org.freedesktop.appearance`
+`reduced-motion` and `org.gnome.desktop.interface` `enable-animations`) on a background
+thread, falling back once off the UI thread to KDE's duration factor or GNOME's
+`enable-animations` when the portal answers neither. The preference lives on Runtime/Cx, so existing
 `Env { system_dark, scale }` literals remain valid. Headless runtimes default to
 false; tests can call `rt.set_system_reduced_motion(value)` and inspect
 `rt.system_reduced_motion()`.
+
+`cx.system_languages()` returns the user's preferred BCP 47 language tags in
+preference order and `cx.locale()` returns the primary tag (`Option<&str>`). Both
+query the platform lazily on first call (`GetUserPreferredUILanguages` on Windows,
+`NSLocale.preferredLanguages` on macOS/iOS, `navigator.languages` on web with
+`languagechange` updates, and POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG`
+elsewhere), doing no work before the first frame. Tests and hosts can override the
+list with `rt.set_languages(["ar-EG", "en-US"])`, which re-runs the view and its
+memos when the normalized list changes.
 
 A root `.on_window_focus(|state: &mut State, focused, tx| ...)` receives native
 activation/deactivation in order. It applies to regular windows and interactive
 overlays, independently of text-field focus. Headless tests inject the same events
 with `Runtime::window_focus(bool)`.
 
+`tx.window_visible()` says, in a handler or `poll`, whether the window is on screen: false
+while it's hidden, minimised, covered whole by other windows where the system says so, or its
+browser tab is hidden. Such a window draws no frames, but each change wakes `poll` once, so
+work no one sees (a live preview, a ticker) can pause there and resume when it shows;
+`App::on_visibility` hears the same changes.
+
 `Live<T>` is a cloneable, thread-safe latest-wins handle (`f32`, `[f32; 2]`,
 `[f32; 4]`, `Color`). Call `set(value)` from a producer thread; Rune coalesces a
 wake for each visible subscribed window. Equal values and hidden windows do not
 wake. Bind with `.live_opacity(&level)`, `.live_offset(&cursor)`,
-`.live_scale(&scale)`, `.live_fill(&color)` or `.live_rect(&rect)`, and colours with
+`.live_scale(&scale)`, `.live_rotation(&angle)`, `.live_fill(&color)` or `.live_rect(&rect)`, and colours with
 `.live_text_color`, `.live_border`, `.live_shadow` (the first shadow's colour) and
-`.live_gradient(&top, &bottom)`. A rebuild keeps what a colour binding last set.
+`.live_gradient(&top, &bottom)`. `.live_range_value(&done)` moves a
+`range_value`'s number (a progress bar's, a meter's) in the accessibility tree.
+A rebuild keeps what a colour or range binding last set.
 `cursor.smooth(Spring::new(0.16, 0.0))` opts a binding into rune-motion smoothing.
 Views and layout do not rerun. Rects are presentation `[x,y,w,h]` in parent points,
 so text does not rewrap and siblings do not reflow. See
@@ -1283,6 +1983,11 @@ starts a new countdown.
 let the runtime clear it when another field takes focus; do not force it on every view rebuild.
 A handler drops focus with `Tx::blur()` (Enter in an inspector field handing keys back to
 the window, say); the field's `focused` turns false through its `on_edit` accessor.
+`.on_input_selection(|s, tx| ..)` runs in the same turn before the view rebuilds whenever
+runtime input (arrow keys, `Home`/`End`, `Shift` navigation, `Cmd/Ctrl+A`, clicks,
+double/triple clicks, drags, edge autoscroll, field-menu caret moves, assistive-technology
+selection actions, or edits, after `on_input_change`) changes `(edit.anchor, edit.focus)`;
+no-op moves and direct app-side mutations to `TextEdit` do not fire it.
 A field the view builds only once it can read a rect (`Cx::layout`, on the commit's re-run)
 still takes the focus it asks for in that commit.
 
@@ -1292,6 +1997,33 @@ Undo restores selection direction as well as text. History shares storage with v
 snapshots and retains at most 128 edits / 1 MiB of text (oversized edits drop history).
 Call `TextEdit::clear()` after submission to clear history while retaining focus;
 call `break_history_group()` when setting a selection from custom pointer handling.
+
+Call `.read_only(true)` on a bound `text_input` (with `.on_edit(..)`) for a read-only field
+matching HTML's `<input readonly>` / `<textarea readonly>`: it stays focusable with a visible
+caret, pointer and keyboard navigation (arrows, `Home`/`End`, word and line steps, `Shift`
+selection), `Cmd/Ctrl+A`, `Cmd/Ctrl+C`, and AccessKit `Focus`/`Click`/`SetTextSelection`,
+while refusing typing, `Backspace`/`Delete`, `Enter`, `Cut`, `Paste` (including `Shift+Insert`
+and Linux middle-click), `Undo`/`Redo`, rich formatting chords, IME composition, spellcheck
+suggestions/underlines, and AccessKit `SetValue`/`ReplaceSelectedText`. Its context menu keeps
+Copy and Select All enabled while disabling Cut and Paste and omitting spellcheck entries.
+
+Multi-line `text_input` wraps by default. Call `.nowrap()` (or `.set_nowrap()` in place)
+for an unwrapped multi-line field (HTML `<textarea wrap="off">` / CSS `white-space: pre`)
+that breaks only at explicit newlines, measures the natural width of its longest line, and
+scrolls both ways with the caret inside `.scroll_x()` or `.scroll_xy()`.
+
+When a `text_input` or `text` box is taller than its lines (for example a 48–56 pt single-line
+search bar), call `.align_y(Align::Center)` (or `Align::End`, or `.set_align_y(..)` in place)
+to align glyphs, placeholder, selection highlight, caret, IME candidate rect, inline links, pills,
+pointer hit-testing, `Cx::caret`, `Cx::field_selection_rects`, and accessibility text runs inside
+the content box (matching CSS Box Alignment `align-content` / HTML `<input>` vertical centring).
+Defaults to `Align::Start` (top of the content box).
+
+Call `.reveal_caret_on_focus(true)` on a `text_input` (off by default) to scroll enclosing
+scroll viewports just far enough to show its caret when focus moves onto the field (via Tab,
+F6, `Tx::focus`, `TextEdit::focused`, modal focus, or assistive technology), respecting
+`El::scroll_margin`. Carets already inside the viewport move nothing, and wheel-scrolling away
+while the field keeps focus stays put.
 
 Use `TextEdit::new("").secure()` with `text_input(&edit, style).single_line()` for
 passwords, or mark the element `.single_line().secure()`; kit's `TextInput::secure()`
@@ -1307,8 +2039,12 @@ turns its input method on and places the candidate window at the caret. `Ime::Pr
 the composition and its cursor range (draw it, don't insert it; empty ends it), `Ime::Commit`
 the text to insert, and `Ime::Enabled` and `Disabled` the input method turning on and off.
 Typing arrives once: a plain character is a key (`Key::Text` in `on_key`), and `Ime::Commit`
-carries only what an input method composed (dead keys, CJK, the emoji picker, dictation). A
-focused field takes the events instead, and a focused secure field keeps the input method off.
+carries only what an input method composed (dead keys, CJK, the emoji picker, dictation). On
+macOS, add `.ime_option_as_alt_mode(OptionAsAlt::Left)` (or `Right`, `Both`, `None`; or
+`.ime_option_as_alt(true)` for `Both`) beside `.ime_cursor()` to treat only the chosen Option
+key(s) as Alt while leaving the unselected Option key free to compose layout characters (such as
+`[` or `@` on a German layout). A focused field takes the events instead (and resets Option-as-Alt
+to `OptionAsAlt::None`), and a focused secure field keeps the input method off.
 Model buffers and history wipe on drop; secure edits wipe replaced allocations.
 Use `replace_text(..)` or `clear()` for programmatic replacement. Direct assignment
 to the public `text: String` field bypasses replacement wiping.
@@ -1346,10 +2082,20 @@ A `ClipboardContent` is plain text plus, optionally, HTML and RTF. Copy formatte
 `tx.copy_rich(ClipboardContent::new("Ship it").with_html("<b>Ship</b> it").with_rtf(rtf))`;
 plain text is always written, so every app can paste it. `copy_secret` stays plain text only.
 
+Copying and cutting from a focused text field can be intercepted across both keyboard shortcuts
+(`Cmd/Ctrl+C`, `Cmd/Ctrl+X`) and the field's context menu with
+`.on_input_copy(|s, cut, tx| -> Option<ClipboardContent>)`: return `Some(content)` to write that
+`ClipboardContent` via `tx.copy_rich` (Cut still deletes the selection and records undo), or
+`None` to fall back to the default plain/rich copy. Secure fields and empty selections skip the
+hook.
+
 Pasting delivers the richest form the source offered. A field hears it before its editor with
 `.on_input_paste(|s, content, tx| -> bool)`: return true when the app took the paste (say, a
 rich composer parsing `content.html()` into its model), false to let the editor paste
-`content.text()` as before. The root's `.on_paste_content(|s, content, tx| ..)` is `on_paste`
+`content.text()` as before. `content.has_own_pills()` reports whether the read carries
+`<span data-pill="…">` HTML that this app itself wrote on its last copy (verified against the
+clipboard revision and plain-text fingerprint), so a paste hook can distinguish its own rich
+pill copies from another app's HTML. The root's `.on_paste_content(|s, content, tx| ..)` is `on_paste`
 with every form. `tx.read_clipboard(|s, content, tx| ..)` reads without pasting; it always
 answers, with empty content when there's nothing to read. A rich `TextEdit` copies and pastes
 HTML without a hook (see Rich text editing below). Plain fields without a hook and text `on_paste`
@@ -1361,7 +2107,11 @@ Hooks also hear a pasted image (a screenshot, an image copied from a browser or 
 (`size()`), whatever form the clipboard held it in. Rune fetches it only for a target with a
 hook (`on_input_paste`, `on_paste_content`, `read_clipboard`), so pasting text into other fields
 never decodes one, and leaves out images over `clipboard::MAX_IMAGE_BYTES` (32 MiB as PNG).
-An image alone, with no text, reaches only hooks. Copies don't write images yet.
+An image alone, with no text, reaches only hooks. Copies don't write images yet. On the web,
+hooks also hear files pasted into or dropped on the field as `content.web_files()`: up to
+`clipboard::MAX_WEB_FILES` `WebFile` handles with a name, type and size, no path, and nothing
+read until `WebFile::read(max)` (see WEB.md). A dropped PNG or text file is also the image or
+text.
 
 ```rust
 text_input(&s.prompt, style).on_edit(|s: &mut S| &mut s.prompt).on_input_paste(|s: &mut S, content, _| {
@@ -1385,10 +2135,17 @@ to hand a web view as is. RTF is passed through untouched.
 | Linux (X11, Wayland data-control) | text and `text/html`; no RTF | `text/html`, else text | `image/png` through arboard, decoded and encoded again |
 | Web | `text/plain` and `text/html` through the async Clipboard API; no RTF | `text/html` from the paste event or `navigator.clipboard.read()`, else text | `image/png` from the paste event's files or `navigator.clipboard.read()` |
 
+`rune::clipboard::revision()` returns the OS clipboard's change counter as `Option<u64>`
+without opening or reading the clipboard's contents and without starting background work:
+`Some(n)` on macOS (`NSPasteboard.changeCount`) and Windows (`GetClipboardSequenceNumber`),
+and `None` on Linux, web, iOS and Android. Compare readings with `!=` rather than ordering, as
+the Windows sequence number is a 32-bit counter that can wrap.
+
 On macOS the RTF conversion uses `NSAttributedString` on the worker; AppKit's RTF reader and
 HTML writer don't need the main thread. In tests, `clipboard::memory()` keeps every form:
 `set_content(ClipboardContent::new("Hi").with_html("<b>Hi</b>"))` stands in for another app's
-copy and `content()` shows what Rune wrote. `Runtime::paste_content` and the script step
+copy, `content()` shows what Rune wrote, and `revision()` returns its monotonic `u64` change
+counter. `Runtime::paste_content` and the script step
 `{"paste": {"text": "Hi", "html": "<b>Hi</b>", "rtf": "…", "png": "shot.png"}}` (or
 `{"paste": "Hi"}`; `png` is a file path) paste
 several forms through the same routing, sanitised as a real paste is.
@@ -1407,15 +2164,21 @@ soft breaks and rich paste are opt-in with `TextEdit::new(text).rich()` (`from_h
 `from_parts` turn it on); without it a field keeps `⌘B`/`⌘I`/`⌘U` for the app, inserts a plain
 newline on `Shift+Return` and pastes plain text. The mark and block methods work either way.
 
-- **Inline marks** (`Mark::Bold`, `Italic`, `Underline`, `Strike`, `Code`, `Link(url)`): stored as
-  sorted byte ranges (`MarkRange { start, end, mark }`) on `edit.text`. Insertions and deletions
-  shift and split ranges automatically. Typing inherits the marks of the character before the caret
-  (following AppKit's rules: never extending backwards from the start of a link or code mark's
-  run). `edit.toggle_mark(mark)`, `set_mark`, `remove_mark` and `set_link(Some(url))` apply or
-  remove marks on a selection, or arm a pending typing style when the selection is empty (cleared
-  when the caret moves). In a rich field `⌘B`, `⌘I` and `⌘U` (`Ctrl` on Windows/Linux) toggle
-  bold, italic and underline. Query `edit.has_mark(&Mark::Bold)`, `edit.active_marks()` and `edit.active_link()` to
-  drive a formatting bar's pressed state.
+- **Inline marks** (`Mark::Bold`, `Italic`, `Underline`, `Strike`, `Code`, `Link(url)`,
+  `Color(hex)`): stored as sorted byte ranges (`MarkRange { start, end, mark }`) on `edit.text`.
+  Insertions and deletions shift and split ranges automatically. Typing inherits the marks of the
+  character before the caret (following AppKit's rules: never extending backwards from the start of
+  a link or code mark's run). `edit.toggle_mark(mark)`, `set_mark`, `remove_mark`,
+  `set_link(Some(url))` and `set_color(Some("#d93025"))` apply or remove marks on a selection, or
+  arm a pending typing style when the selection is empty (cleared when the caret moves).
+  `Mark::Color` is opt-in (off by default on `.rich()` and `TextEdit::from_html` so browser or
+  code-editor ink colours are never pasted into a dark theme): enable it with `.allow_color(true)`,
+  `.allow_marks([..., Mark::Color(String::new())])`, or `TextEdit::from_html_with_color(html)`.
+  `set_color` normalizes `#rgb` and `#rrggbb` (in either case) to lowercase `#rrggbb`, clears on
+  `None` or empty, and ignores invalid values; link and selection colours stay on top when drawing.
+  In a rich field `⌘B`, `⌘I` and `⌘U` (`Ctrl` on Windows/Linux) toggle bold, italic and
+  underline. Query `edit.has_mark(&Mark::Bold)`, `edit.active_marks()`, `edit.active_link()` and
+  `edit.active_color()` to drive a formatting bar's pressed state.
 - **Paragraph block attributes** (`Block::Paragraph`, `Bullet(level)`, `Numbered(level)`, `Quote`,
   `Code`): one `Block` per `\n`-delimited paragraph (`edit.blocks()`, `edit.paragraphs()`,
   `edit.active_block()`, `edit.set_block(block)`, `edit.toggle_block(block)`). Bullet and numbered
@@ -1436,8 +2199,8 @@ newline on `Shift+Return` and pastes plain text. The mark and block methods work
   - Inside `Block::Code`, `Return` elsewhere inserts a newline (never submits), inline marks do not apply,
     and a typed or pasted `\t` inserts a literal tab byte that advances to the next 4-column stop
     (one byte, so offsets and copy/paste keep the tab).
-  - Code blocks and `Mark::Code` runs draw in the mono slot (name a monospaced family in
-    `AppSpec::families`; the default is Inter) without ligatures.
+  - Code blocks and `Mark::Code` runs draw in the mono slot (default `ui-monospace` on native,
+    `IBM Plex Mono` on web; override in `AppSpec::families`) without ligatures.
 - **Inline pills** (`Mark::Pill(id)`, for `@file`, `@agent` or attachment mentions): an atomic
   run whose label is the text under the mark and whose id is the app's. The caret steps over a
   pill in one move, a selection that reaches into one grows to cover it, `Backspace`/`Delete`
@@ -1446,11 +2209,20 @@ newline on `Shift+Return` and pastes plain text. The mark and block methods work
   `edit.replace_with_pill(range, id, label)` to swap a typed `@query` for one (one undo step;
   wrap multi-part edits like `replace_with_pill` + `insert(" ")` in `edit.undo_group(|e| ..)`).
   `edit.pills()` lists `(range, id)` for each. The field draws each pill as a rounded chip
-  (`.pill_style(|id| PillStyle::default().bg(..).fg(..).icon(..))`, or `.pill_colors(bg, fg)`
-  and `.pill_icon(|id| ...)`), and a chip never splits across lines. Copy writes the label as
-  plain text and `<span data-pill="id">label</span>` as HTML; pasting that into a rich field
-  of the same app restores the pill, while HTML from elsewhere never makes one (an
-  `on_input_paste` hook can call `insert_pill` itself).
+  (`.pill_style(|id| PillStyle::new().bg(..).fg(..).icon(..).ring(color, width).radius(points))`,
+  `.pill_image(|id| ...)` for a full-colour `Pixels` logo in the leading slot, or `.pill_colors(bg, fg)`
+  and `.pill_icon(|id| ...)`), and a chip never splits across lines (static text supports the same
+  `PillStyle` via `.pill(range, style)`, `.pills(..)` and `.pill_with_image(range, style, pixels)`).
+  `.on_pill_press(|s, id, press, tx| -> bool)` intercepts a primary click on a pill chip before
+  caret placement (return `true` to consume without moving the caret or starting a drag, or
+  `false` to fall through; `Shift+click` bypasses it to extend selection, and hovering a pill
+  shows `Cursor::Pointer`), paired with `.on_pill_secondary(|s, id, press, tx| -> bool)` for
+  secondary clicks. Copy (both keyboard and context menu) writes the label as
+  plain text by default — or each pill's payload when `.pill_copy_text(|id| -> Option<String>)`
+  is set (using `edit.selected_with_pills(..)`, falling back to the label on `None`) — and
+  `<span data-pill="id">label</span>` as HTML for rich fields; pasting that into a rich field
+  of the same app restores the pill via `has_own_pills()`, while HTML from elsewhere never makes
+  one (an `on_input_paste` hook can check `content.has_own_pills()` or call `insert_pill` itself).
 
   ```rust
   // `@que` typed before the caret becomes a file pill.
@@ -1459,18 +2231,21 @@ newline on `Shift+Return` and pastes plain text. The mark and block methods work
       edit.replace_with_pill(at..caret, "file:src/main.rs", "main.rs");
   }
   ```
-- **Per-frame decorations** (`.spans(spans)` / `.decorations(spans)` on `text_input`, `TextInput`
-  and `TextArea`): paint caller-supplied `rune::Span`s (such as `SyntaxTheme::from_kit(&k).spans(&ranges, offset)`
-  from `rune_kit::syntax::highlight`) over the editor without mutating `TextEdit`. Byte offsets are
-  relative to `edit.text` and shift automatically across any active IME preedit, so syntax and
-  mention highlights hold through IME composition and undo/redo.
+- **Per-frame decorations** (`.spans(spans)` / `.decorations(spans)`, `.strike(..)` / `.strikes(..)`, `.overline(..)` / `.overlines(..)`,
+  and `.line_fill(fill)` / `.line_fills(fills)` on `text_input`, `TextInput` and `TextArea`): paint
+  caller-supplied `rune::Span`s (such as `SyntaxTheme::from_kit(&k).spans(&ranges, offset)` from
+  `rune_kit::syntax::highlight`) and full-width `rune::LineFill` line backgrounds / left bars (for
+  fenced code blocks and block quotes in plain-text editors) over or under the editor without mutating
+  `TextEdit`. Byte offsets are relative to `edit.text` and shift automatically across any active IME
+  preedit, so syntax, code-block and quote decorations hold through IME composition and undo/redo.
 - **HTML paste and export, and data out**: `TextEdit::from_html(html)` and
   `edit.paste_html(html, plain)` parse a safe HTML subset (`b`/`strong`, `i`/`em`, `u`,
-  `s`/`del`/`strike`, `a[href]`, `code`, `pre`, `ul`/`ol`/`li`, `blockquote`, `p`/`div`/`br`, and
-  `style` attributes for `font-weight`, `font-style`, `text-decoration`; `<script>`/`<style>` are
-  dropped and links keep only `http`, `https`, `mailto`, `tel` and scheme-less URLs). A plain
-  field, a code block, or HTML with no formatting the model keeps (a code editor's coloured copy)
-  pastes the plain text. `edit.to_html()` and `edit.selected_html()` serialize back to HTML
+  `s`/`del`/`strike`, `a[href]`, `code`, `font[color]`, `pre`, `ul`/`ol`/`li`, `blockquote`,
+  `p`/`div`/`br`, and `style` attributes for `font-weight`, `font-style`, `text-decoration`,
+  `color` as hex, `rgb()`/`rgba()`, `hsl()`/`hsla()` or CSS named colours; `<script>`/`<style>` are
+  dropped and links keep only `http`, `https`, `mailto`, `tel` and scheme-less URLs). `to_html()`
+  writes text colours as `<span style="color:#rrggbb">`. A plain field, a code block, or HTML with
+  no formatting the field allows pastes the plain text. `edit.to_html()` and `edit.selected_html()` serialize back to HTML
   alongside plain `edit.text`. A focused rich field uses the rich clipboard on its own: `⌘C` / `⌘X`
   write `selected_html()` beside the text, and paste goes through `paste_html` unless an
   `on_input_paste` hook takes it. Construct or inspect the model directly with
@@ -1489,9 +2264,32 @@ newline on `Shift+Return` and pastes plain text. The mark and block methods work
   underline, say). The field never holds the rest: its shortcut (`⌘U`) goes on to the app's key
   handlers, `toggle_mark`, `set_mark`, `toggle_block` and `set_block` skip it, paste drops it
   (a pasted disallowed block becomes a paragraph), and marks or blocks the field already had
-  are removed. Kinds match whatever they carry (any `Mark::Link` allows links, any
-  `Block::Bullet` level allows bullets); `Block::Paragraph` is always allowed.
+  are removed. Kinds match whatever they carry (any `Mark::Link` allows links, any `Mark::Color`
+  allows colours, any `Block::Bullet` level allows bullets); `Block::Paragraph` is always allowed.
   `edit.allows_mark(&mark)` and `allows_block(block)` tell a formatting bar which buttons to show.
+
+#### Spellcheck
+
+`El::spellcheck(true)` (and `rune_kit::TextInput::spellcheck`, `TextArea::spellcheck`) marks
+misspelled words in non-secure text fields with a red wavy underline (dots on macOS) once the
+caret leaves the word or typing pauses for a second, and adds suggestions and Learn Spelling to
+the field's right-click / Menu-key menu. Pair it with `El::on_spellcheck` and
+`El::on_spellcheck_languages` on an ancestor to expose the Spellcheck toggle and dictionary
+submenu in the field menu.
+
+- **Windows**: uses the system `ISpellChecker` API off the UI thread.
+- **macOS**: uses AppKit's `NSSpellChecker`, which detects each text's language automatically.
+- **Linux**: enabled by default via the `hunspell` Cargo feature (`rune/hunspell`,
+  `rune-spell/hunspell`); uses installed system Hunspell dictionaries (`<tag>.aff` and
+  `<tag>.dic`) via `spellbook` (MPL-2.0) off the UI thread. Disable `hunspell` (or build with
+  `default-features = false`) to omit `spellbook` on Linux and fall back to a no-op. Dictionaries
+  are discovered in priority order from `DICPATH`,
+  `$XDG_DATA_HOME/hunspell` (or `~/.local/share/hunspell`), `$XDG_DATA_DIRS/*/hunspell`,
+  `/usr/local/share/hunspell`, `/usr/share/hunspell`, `/usr/share/myspell/dicts`, and
+  `/usr/share/myspell`, with default languages resolved from POSIX locale variables
+  (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`) plus `en-US` fallback.
+- **Web**: checks with Hunspell dictionaries fetched on first use via
+  `rune::spell::set_web_dictionaries`.
 
 ### Selectable text
 
@@ -1524,6 +2322,39 @@ and its `on_secondary_press` wins over the Copy menu. A drag that selects text d
 Inside a draggable row (`on_drag` or `drag_out`), dragging drags the row and double- and
 triple-clicks still select words and lines. Text with its own handlers keeps them.
 
+`El::selection_enabled(false)` turns selection off for every selectable text in an element and
+everything under it, as SwiftUI's `.textSelection(.disabled)` does for a view's subtree, so one
+app setting ("Enable text selection") set on the view's root reaches every text: no drag,
+double- or triple-click, Cmd+A, `tx.select_text`, `tx.select_all_text` or copy, and those texts
+leave the selection group they sit in. `El::selection_enabled(true)` on a descendant turns them
+back on for its subtree (an id meant to be copied), and a subtree that sets neither follows its
+nearest ancestor that did. It doesn't make text selectable by itself: texts still ask with
+`selectable(true)`. A text it turns off drops the I-beam `selectable` gave it, while a cursor set
+with `El::cursor` stays. Turning it off under a held selection clears that selection at the next
+commit. Unbuilt `virtual_rows` / `virtualize` rows follow it, so a Cmd+A or copy across them leaves
+their turned-off texts out, and a `caret_browsing` group inside a turned-off subtree doesn't take
+focus.
+
+```rust
+col()
+    .selection_enabled(settings.text_selection)
+    .child(text(&message.body).selectable(true))
+    .child(text(&message.id).selectable(true).selection_enabled(true))
+```
+
+`El::caret_browsing(true)` opts a selectable text or `selection_group(true)` container into
+keyboard caret browsing (off by default, leaving ordinary selectable text non-focusable): the
+element becomes focusable via click or Tab, draws a 1.5 pt caret when focused and collapsed
+(`El::caret` sets its colour, else the text's foreground), moves by character, word
+(`Ctrl`/`Option`+Left/Right), visual line (preserving a sticky horizontal column across shorter
+lines and sibling texts), page (`PageUp`/`PageDown`), and line or document `Home`/`End`, extends
+selections with `Shift` across mounted siblings and unmounted `virtual_rows` / `virtualize`
+rows (scrolling to mount destination rows, keeping offscreen anchors pinned for `Cmd/Ctrl+C`,
+and working with small `El::virtual_overscan`), collapses a non-empty selection on plain
+Left/Right (scrolling back to an offscreen anchor when needed), scrolls enclosing viewports to
+keep the caret visible, keeps `Cmd/Ctrl+C` and
+`Cmd/Ctrl+A`, and publishes the caret and selection to AccessKit and the web accessibility mirror.
+
 The selection lives in the runtime, so selecting never re-runs the view or re-lays out the text.
 `El::selection_color` sets the highlight for selectable text and text fields alike, and both draw
 it the same way; kit's `k.selection()` is the colour its `TextInput` uses, so pass it to match.
@@ -1535,7 +2366,10 @@ text(&command).font(k.ty.mono).selectable(true).selection_color(k.selection())
 ```
 
 A handler reads the selection with `tx.text_selection()`, a `TextSelection` of the selected
-texts (path, key, byte range, whether all of it is selected) and the text copying takes. It sets
+texts (path, key, byte range, whether all of it is selected), the text copying takes, and
+`truncated()` (true when on-demand collection across unbuilt `virtual_rows` or `virtualize` rows
+hit its 10,000 unbuilt rows or 4 MiB UTF-8 cap; also visible in `Runtime::selection()`,
+`El::on_selection_change`, and `El::selection_copy`). It sets
 the selection by key with `tx.select_text(key, range)` (a byte range of one text, clamped to its
 characters), `tx.select_all_text(key)` (a text, or every text of the selection group inside an
 element) and `tx.clear_text_selection()`. These apply after the handler's change is built, so a
@@ -1586,15 +2420,24 @@ panels. Elsewhere Rune draws it: Windows' tooltip control and GTK's would need
 to own the window procedure or toolkit that winit already owns, and Linux and the web have no
 toolkit-free tooltip API. The drawn tooltip waits 0.5 s (the double-click time on Windows; set
 `Runtime::help_delay` to change it), sits under the element or above it when there's no room,
-stays inside the window, and follows the theme's light or dark appearance. Headless runs always
-draw it, so `--snap` shows it and `--tree` has a top-level `tooltip` object.
+stays inside the window, and follows the theme's light or dark appearance.
+
+Call `cx.help_look(HelpLook::system(dark)...)` to style tooltips and have Rune draw them on every
+platform, macOS included (drawn tooltips stay inside the window, whereas AppKit's native tooltips
+can extend past its edge). `HelpLook` configures colours, ring, corner radius, padding, font, max
+width, shadows, gap, margin, delay, warm `skip_delay`, `on_focus`, fade, keycaps (`El::help_keys`),
+default placement (`HelpLook::side(Side)`, overridden per element by `El::help_side` / `El::help_above`),
+and an optional pointer triangle facing the anchor (`HelpLook::arrow(size)`).
+
+Headless runs always draw it, so `--snap` shows it and `--tree` has a top-level `tooltip` object.
 `Runtime::help_regions()` and `help_tooltip()` read them; `--tree` carries each element's `help`.
 
 ### File dialogs
 
 Enable Rune's `native-file-dialog` feature and inject `FileDialogs::native()` in the shell.
 `dialogs.open(options).await`, `dialogs.save(options).await` and
-`dialogs.open_folder(options).await` return an optional path (None means cancelled). `FileDialogOptions` carries title, directory, suggested filename and
+`dialogs.open_folder(options).await` return an optional path (`None` means cancelled);
+`dialogs.open_files(options).await` returns `FileDialogFilesResult` (`Option<Vec<PathBuf>>`). `FileDialogOptions` carries title, directory, suggested filename and
 `.filter("Audio", &["wav", "flac"])`. rfd handles macOS and Windows; on Linux Rune calls the
 XDG desktop portal's FileChooser itself over zbus, parented to the focused X11 window, and
 returns an error when the desktop has no portal. Poll these futures on the app's async executor
@@ -1603,8 +2446,10 @@ Never block the window's main thread with `pollster::block_on` for a native dial
 Cocoa needs that thread's event loop to present and complete it.
 
 Headless fixtures inject `FileDialogs::scripted([ScriptedFileDialog { kind:
-FileDialogKind::Open, path: Some("/fixture/recording.wav".into()) }])`. Requests resolve
-without a window; wrong request order or exhausted fixtures return an error.
+FileDialogKind::Open, path: Some("/fixture/recording.wav".into()) }])` for single-path calls
+or `FileDialogs::scripted_files([Some(vec!["/fixture/a.csv".into(), "/fixture/b.csv".into()])])`
+for `open_files`. Requests resolve without a window; wrong request order or exhausted fixtures
+return an error.
 
 Or ask from a handler, with no executor or waker to wire up:
 
@@ -1621,19 +2466,25 @@ Or ask from a handler, with no executor or waker to wire up:
 
 - The window shows the dialog once the handler's frame is done (a sheet on macOS, owned by
   the window on Windows, the portal's chooser on Linux) and keeps drawing while it's up. The
-  answer runs the callback on a later frame, as `tx.read_clipboard` does. `tx.save_file` is
-  the same for a Save dialog, and `tx.open_folder` for an Open dialog that picks a folder
-  (`FileDialogKind::Folder`, `"kind": "folder"` in `--tree`; filters and file name don't apply;
-  the portal's `directory` chooser on Linux).
+  answer runs the callback on a later frame, as `tx.read_clipboard` does. `tx.open_files` is
+  the same for selecting several files at once (`FileDialogFilesResult`, `"multiple": true` in
+  `--tree`, `rfd::AsyncFileDialog::pick_files` on macOS/Windows, and `multiple: true` on the
+  XDG FileChooser portal on Linux). `tx.save_file` is the same for a Save dialog, and
+  `tx.open_folder` for an Open dialog that picks a folder (`FileDialogKind::Folder`, `"kind":
+  "folder"` in `--tree`; filters and file name don't apply; the portal's `directory` chooser on
+  Linux).
 - One dialog at a time: asked for while one is open, the callback gets an error at once and
   the open dialog stays. Asked for in the same turn that shows a hidden window, it shows with
   the window; asked for on a window that stays hidden, or on an overlay, the callback gets an
   error. Hiding or closing the window cancels an open dialog with `Ok(None)`.
 - Without the `native-file-dialog` feature, and on the web, the callback gets an error.
 - Headless runs (`--tree`, scripts, tests) keep it open as `fileDialog` in `--tree` (kind,
-  title, filters, directory, fileName) until `{"type": "file-dialog", "path": "/exports/a.json"}`
-  or `{"type": "file-dialog-cancel"}` answers it. Tests read it with `Runtime::file_dialog()`
-  and answer with `Runtime::resolve_file_dialog(Some(path))` or `(None)`.
+  optional `multiple`, title, filters, directory, fileName) until
+  `{"type": "file-dialog", "path": "/exports/a.json"}`,
+  `{"type": "file-dialog", "paths": ["/exports/a.csv", "/exports/b.csv"]}` or
+  `{"type": "file-dialog-cancel"}` answers it. Tests read it with `Runtime::file_dialog()` and
+  `Runtime::file_dialog_multiple()`, and answer with `Runtime::resolve_file_dialog(Some(path))`,
+  `Runtime::resolve_file_dialog_files(Some(paths))`, or `(None)`.
 
 ### Dragging out to other apps (`drag_out`)
 
@@ -1674,10 +2525,21 @@ el().fill(if s.over { Color::WHITE.alpha(0.1) } else { Color::TRANSPARENT })
 ```
 
 - The target is the innermost `on_drop_files` element under the pointer that accepts any of
-  the dragged files (`.accepts_files(|path| ..)`, or `.accepts_extensions(..)`, compared
-  without case). A target that accepts none of them passes the drag to the next accepting
-  element around it.
+  the dragged files (`.accepts_files(|path| ..)`, `.accepts_extensions(..)` compared without
+  case, or `.accepts_drag(|s: &App, paths| ..)` to decide over the whole drag with read access
+  to app state `&S`). A target that accepts none of them passes the drag to the next accepting
+  element around it. When both `accepts_drag` and `accepts_files` are set, `accepts_drag`
+  runs first on the full slice and `accepts_files` partitions what remains.
 - The target gets the files it accepts, all in one call. The rest are left out.
+- In `on_drop_files`, `on_drop_rejected`, `on_drop_move`, `on_drop_move_within`, and the
+  `true` hover callbacks (`on_drop_hover`, `on_drop_rejected_hover`, `on_drop_hover_within`),
+  `tx.drag_paths()` returns all paths carried by the active drag (and `None` on hover end or
+  in other handlers).
+- To observe a drag passively on an ancestor while it crosses child drop targets (a strip or
+  scroll container) without stealing the drop, add `.on_drop_hover_within(|s, over, tx| ..)`
+  and/or `.on_drop_move_within(|s, p, tx| ..)`. They fire along the hit path innermost first
+  with each ancestor's own local points; only `on_drop_move_within` (or `on_drop_move`, or a
+  hit chain with `accepts_drag`) wakes frames as the drag moves.
 - To say why a drop was refused, add `.on_drop_rejected(|s, files, tx| ..)`: the target then
   stops a drag carrying none of the files it accepts instead of passing it on, and gets those
   files there; on a mixed drop it gets the ones `on_drop_files` didn't. Draw the "can't drop
@@ -1711,12 +2573,85 @@ drops. On macOS that's
 macOS, Windows and X11. Wayland reports no file drags in winit 0.30, and the web build has no
 paths to give.
 
-Headless scripts drag and drop files at a point or an element's centre:
+Headless scripts drag and drop files at a point or the centre of an element's shown part:
 `{"drag_files": {"paths": ["a.png"], "key": "zone"}}` moves a drag there, and
 `{"drag_files": "leave"}` takes it away. `{"drop_files": {"paths": ["a.png"], "at": [120, 80],
 "hover": 0.4}}` drags the files there, holds them for 0.4 s so a strip shows the highlight, then
 drops them. `--trace` records `drop-hover:true:<path>`, `drop-hover:false:<path>` and
 `drop-files:<count>:<path>`.
+
+### Opening and revealing local paths (`open_path`, `reveal_path`)
+
+`Tx::open_url` accepts only `http:`, `https:` and `mailto:` links. For local files and folders on desktop platforms, use `Tx::open_path` (open in the system's default application) and `Tx::reveal_path` (select the item in Finder, Explorer or the Linux file manager):
+
+```rust
+.on_press_tx(|s: &mut App, tx: &mut Tx| {
+    if let Err(e) = tx.reveal_path(&s.export_path) {
+        s.error = Some(e.to_string());
+    }
+})
+```
+
+- Handlers check syntax only (`OpenPathError::Empty`, embedded NUL -> `OpenPathError::Invalid`, web/mobile -> `OpenPathError::Unsupported`) so the UI thread never calls `stat` during a frame.
+- Once the frame finishes, desktop hosts execute the request off the UI thread: `NSWorkspace` on macOS (`openURL:configuration:completionHandler:` / `activateFileViewerSelectingURLs:` after background path resolution), a background STA worker calling `ShellExecuteW` / `SHOpenFolderAndSelectItems` on Windows, and the shared portal worker on Linux (`org.freedesktop.portal.OpenURI.OpenFile` for open, `org.freedesktop.FileManager1.ShowItems` then `OpenURI.OpenDirectory` for reveal, falling back to `xdg-open`).
+- Headless runs and tests launch nothing and capture every request as `PathRequest { path, action: PathAction }` via `Runtime::take_path_requests()`. `examples/drop-files` shows Open and Reveal buttons for dropped files.
+
+### Keeping secrets (`rune::credentials`)
+
+`Credentials::system()` keeps an API token or password in the platform's credential store between launches: the Keychain on macOS and iOS, Credential Manager on Windows, the Secret Service on Linux (with the default `dbus` feature). Each credential is keyed by a service name and holds one account name and a secret as bytes; `write` replaces what the service held (a failed write leaves it as it was), `read` returns `Option<Credential>`, `delete` is fine when nothing is stored. The web, Android and Linux without `dbus` return `CredentialError::Unsupported`, so the app can ask again each launch.
+
+Every call blocks and may show a system prompt, so run it off the UI thread and land the answer in `poll`. Keep the `Result`, so "nothing stored" (`Ok(None)`) stays apart from a store that refused (`Denied`, `Unsupported`, `Failed`):
+
+```rust
+// state: token: Latest<Result<Option<Credential>, CredentialError>>
+s.token.request("com.example.images.api", |service| Credentials::system().read(service));
+// poll:
+let Some(answer) = s.token.take() else { return false };
+match answer {
+    Ok(Some(found)) => s.api_token = Some(found),
+    Ok(None) => s.ask_for_token = true,
+    Err(e) => s.error = Some(e.to_string()),
+}
+true
+```
+
+Headless work never touches the person's store: once the process has a headless run (`--snap`, `--script`, `--tree`, `--html` and the like, through `run` or `App::args`), has built a runtime with `App::headless_runtime`, or runs with `RUNE_CREDENTIALS=memory`, `Credentials::system()` is one in-memory store shared by the process. Windows, overlays and an app's own `Runtime::new` (thumbnails, an export) keep the platform's store, so a test that drives `Runtime::new` itself, or makes no runtime at all, looks like the app: use `Credentials::memory()` there (a store of its own) or set `RUNE_CREDENTIALS=memory`. On Linux, Rune's items carry `xdg:schema` `dev.rune.Credential` beside `service` and `account`, so other apps' items for the same service name stay untouched. `Credential`'s `Debug` output redacts the secret, and the copy a `Credential` holds is zeroed on drop (copies the platform's API or D-Bus make are outside Rune's reach).
+
+### System haptic feedback (`Tx::haptic`)
+
+Handlers request semantic haptic feedback without knowing which platform they run on:
+
+```rust
+el().key("stop").on_press_tx(|s: &mut App, tx: &mut Tx| {
+    s.detent = next_detent(s.detent);
+    tx.haptic(Haptic::Selection);
+});
+```
+
+An embedding host drains queued requests right after each `LayerHost::frame()` call (on the main thread) and forwards them to the platform's native feedback generator:
+
+```rust
+let frame = host.frame();
+for haptic in host.take_haptics() { play_native(haptic); }
+```
+
+- **Types**: `Haptic::Selection`, `Haptic::Impact(ImpactStrength::{Light, Medium, Heavy, Soft, Rigid})` and `Haptic::Notify(HapticOutcome::{Success, Warning, Error})`. There is intentionally no `is_available()` query: like AppKit `NSHapticFeedbackManager`, UIKit `UIFeedbackGenerator`, SwiftUI `SensoryFeedback`, Flutter `HapticFeedback` and Android `HapticFeedbackConstants`, requests are fire-and-forget no-ops where unsupported or muted by system settings.
+- **Timing, cooldown and bounds**: requests made during a frame (including `on_mount` and deferred field menus) commit once at the end of the frame so feedback aligns with the presented pixels, and `Tx::haptic` marks `frame_work` without dirtying the view (compatible with `Tx::live_only()`). Identical `Haptic` variants within 30 ms on the runtime clock are coalesced while different variants fire immediately. Pending requests sit in a fixed inline 32-entry ring buffer (oldest dropped first, zero heap allocation).
+- **Platform mapping**:
+
+| Rune `Haptic` | iOS (embedding host after `LayerHost::frame()`) | Android (embedding host via `View.performHapticFeedback`) | macOS (Rune windows & overlays via `NSHapticFeedbackManager`) | Windows / Linux / Web |
+| --- | --- | --- | --- | --- |
+| `Selection` | `UISelectionFeedbackGenerator.selectionChanged()` | `SEGMENT_TICK` (API 34+, fallback `CLOCK_TICK`) | `LevelChange` (`PerformanceTime::Now`) | no-op |
+| `Impact(Light)` | `UIImpactFeedbackGenerator(style: .light, view:).impactOccurred()` | `VIRTUAL_KEY` | `Alignment` (`PerformanceTime::Now`) | no-op |
+| `Impact(Medium)` | `UIImpactFeedbackGenerator(style: .medium, view:).impactOccurred()` | `KEYBOARD_TAP` | `Generic` (`PerformanceTime::Now`) | no-op |
+| `Impact(Heavy)` | `UIImpactFeedbackGenerator(style: .heavy, view:).impactOccurred()` | `CONTEXT_CLICK` (API 23+, fallback `LONG_PRESS`) | `Generic` (`PerformanceTime::Now`) | no-op |
+| `Impact(Soft)` | `UIImpactFeedbackGenerator(style: .soft, view:).impactOccurred()` | `SEGMENT_FREQUENT_TICK` (API 34+, fallback `CLOCK_TICK`) | `Alignment` (`PerformanceTime::Now`) | no-op |
+| `Impact(Rigid)` | `UIImpactFeedbackGenerator(style: .rigid, view:).impactOccurred()` | `CONTEXT_CLICK` (API 23+, fallback `KEYBOARD_TAP`) | `Generic` (`PerformanceTime::Now`) | no-op |
+| `Notify(Success)` | `UINotificationFeedbackGenerator(view:).notificationOccurred(.success)` | `CONFIRM` (API 30+, compat fallback `VIRTUAL_KEY`) | no-op | no-op |
+| `Notify(Warning)` | `UINotificationFeedbackGenerator(view:).notificationOccurred(.warning)` | `KEYBOARD_TAP` | no-op | no-op |
+| `Notify(Error)` | `UINotificationFeedbackGenerator(view:).notificationOccurred(.error)` | `REJECT` (API 30+, compat fallback `LONG_PRESS`) | no-op | no-op |
+
+- **Platform notes**: on iOS, prefer iOS 17.5+ view-bound `UIFeedbackGenerator(view:)` initialisers and host-managed `prepare()`. On Android, use `HapticFeedbackConstants` / `HapticFeedbackConstantsCompat` on the host `View` (no `VIBRATE` permission required). On macOS, shown Rune windows and overlays drain and play haptics right after presentation (and on unchanged frames for boundary bumps), while hidden/covered/prewarm frames discard them; `Notify(_)` is silent because AppKit has no notification patterns (matching SwiftUI). Web never calls `Navigator.vibrate` (non-Baseline, Android-only millisecond buzzes unsupported on iOS Safari). `examples/playground` includes a `Controls/Haptics` story. Tactile output has not yet been tested on a physical iPhone, Android device, or Force Touch trackpad, so the 30 ms cooldown and macOS pattern mapping may be tuned after hardware feedback.
 
 ### Pop-up and context menus
 
@@ -1764,11 +2699,27 @@ row().key("theme").child(text(theme_title(&s.theme)))
   dismissal by a click outside (answered `None`) are the system's, overlays included. A click
   right after the menu closes lands where the pointer is, moved or not. Elsewhere
   `popup_menu_supported()` is false and `on_pick` gets `None` on the next frame, so keep an
-  in-app fallback for those platforms. `cargo run -p rune --example popup_menu` shows both kinds.
-- **Headless**: `--tree` has a `popupMenu` object (items, anchor, `selected`, `queued`) while a
-  menu is open, and `--trace` notes `popup-menu:open`, `popup-menu:pick:{id}` and
+  in-app fallback for those platforms. For text-field menus (right-click, Menu key, Shift+F10),
+  opt in with `App::on_field_menu(|s, req, tx| ...)` (also on `WindowSpec` and
+  `ConfiguredOverlay`): when `!popup_menu_supported()`, Rune hands the ready-built
+  `FieldMenuRequest` (`field_key`, `field_path`, `point`, `menu` / `PopupMenu::entries`) to
+  your hook so you can render it in-window and run the chosen action with
+  `tx.resolve_field_menu(Some(id))` (or `None` to cancel), while macOS and Windows keep their
+  native menus unchanged. `cargo run -p rune --example popup_menu` shows both kinds.
+- **Web style**: on the web the menu is the page's own elements (`role="menu"`), light or dark
+  as the window draws. `PopupMenu::style(PopupMenuStyle::new().background(..).text(..))` draws
+  it from the app's palette instead: `background`, `text`, `muted`, `separator`, `highlight`,
+  `font_family`, `font_size`, `line_height`, `padding`, `corner_radius` and
+  `item_corner_radius`, each unset one keeping its default. Submenus use the top menu's style
+  (their own isn't used or shown in `--tree`); keyboard, pointer and screen-reader use don't
+  change, and native menus ignore it.
+- **Headless**: `--tree` has a `popupMenu` object (items, anchor, `selected`, `queued`, and
+  `style` when set) while a menu is open, and `--trace` notes `popup-menu:open`, `popup-menu:pick:{id}` and
   `popup-menu:cancel`. Scripts answer it with `{"type": "menu-pick", "id": "dark"}` or
-  `{"type": "menu-cancel"}`.
+  `{"type": "menu-cancel"}`. In Rust tests, `rt.popup_menu()` returns the open `PopupMenu`
+  with read-only `entries()` (`&[PopupEntry]`), `selected_id()`, and `PopupItem` getters
+  (`id`, `title`, `is_enabled`, `is_checked`, `key_equivalent_shortcut`, `symbol_name`), and
+  `rt.resolve_popup(Some("id"))` / `rt.resolve_popup(None)` answers or dismisses it.
 
 ## Multiple windows and overlays
 
@@ -1777,19 +2728,65 @@ one winit event loop. Each spec has a stable key, an `AppSpec`, optional supplie
 state, and `WindowOptions`. Share Live handles/services between window states.
 Windows share one GPU device, with independent renderers and text atlases.
 `WindowOptions::overlay(display)` selects transparent, borderless, topmost,
-click-through presentation at that display's physical origin and size. Options
+click-through presentation at that display's physical origin and size.
+`Display::work_area()` returns the display's usable `(origin, size)` in physical
+desktop pixels (`GetMonitorInfoW`'s `rcWork` excluding the taskbar and docked app
+bars on Windows; `(position, size)` elsewhere or when disconnected). Options
 also support initially hidden windows and per-window minimum sizes.
+`rune::displays()` reads the same list again while the app runs (on the UI thread,
+through an open window), so an app can find a monitor plugged in after launch and
+`open_window` an overlay window on it. With no window open it returns the list last
+read; headless runs return their virtual desktop. Rune does not yet report when
+displays change.
 
-On macOS, `WindowOptions { transparent: true, borderless: true, .. }.macos(MacWindowOptions::default().corner_radius(16.0))`
-rounds a window or nonactivating panel with a continuous curve (`.corner_curve_circular()` for
-a circular arc). The window's layer clips everything in it, so the root view needn't clip to
-the radius; a border inside the edge is still the app's. The system shadow follows the rounded
-shape: any transparent window with `hasShadow` asks AppKit to re-sample its shadow once its
-first frame after each show, resize or scale change (or a launcher's prewarm) reaches the screen.
-Opaque or bordered windows ignore the radius. To round a preset without losing what it set,
-amend its native options: `WindowOptions::launcher_panel().macos(|native| native.corner_radius(16.0))`.
+On macOS, `MacWindowOptions` (via `App::macos_window`, `WindowSpec::macos_window`,
+`WindowOptions::macos`, or `ConfiguredWindowOptions::macos`) configures AppKit properties
+without adding fields to `WindowOptions` or `Chrome` literals, all retained across native
+recreation and ignored on other platforms:
+
+- `.color_space(MacColorSpace)` chooses how macOS colour-manages the window (`NSWindow.colorSpace`
+  and `CAMetalLayer.colorspace`). The default `MacColorSpace::Srgb` sets
+  `NSColorSpace.sRGBColorSpace` and tags the Metal layer `kCGColorSpaceSRGB` so both the native
+  Metal backend and the wgpu backend (and overlay panels) show sRGB colours as sRGB on wide-gamut
+  displays, matching AppKit and browsers. `MacColorSpace::Unmanaged` clears both to `nil` so
+  framebuffer values reach the display unmodified, preserved across resizes and pixel-format
+  reconfigures (`ConfiguredOverlay::macos_color_space` provides the same opt-out for overlays).
+- `.accepts_first_mouse(bool)` sets `NSView.acceptsFirstMouse(for:)` through winit's
+  `with_accepts_first_mouse` on all macOS windows (bordered, full-size-content, borderless, and
+  non-activating panels); pass `false` so clicking an inactive window only activates it without
+  clicking inside the view (omitted keeps winit's `true` default).
+- `.represented_file(path)` sets `NSWindow.representedURL` via pure `NSURL::fileURLWithPath_isDirectory`
+  string construction (no filesystem `stat`), `.title_from_file(bool)` derives the window title
+  from the represented file's final path component, `.document_edited(bool)` sets
+  `NSWindow.documentEdited` (the dot in the close button; AppKit disables proxy-icon dragging
+  while edited), and `.show_title(bool)` keeps the native title and proxy icon visible under
+  `Chrome::full_size_content` (default `false` keeps the title hidden). Update the file and
+  edited state at runtime with `Tx::set_represented_file` and `Tx::set_document_edited`.
+- `WindowOptions { transparent: true, borderless: true, .. }.macos(MacWindowOptions::default().corner_radius(16.0))`
+  rounds a window or nonactivating panel with a continuous curve (`.corner_curve_circular()` for
+  a circular arc). The window's layer clips everything in it, so the root view needn't clip to
+  the radius; a border inside the edge is still the app's. The system shadow follows the rounded
+  shape: any transparent window with `hasShadow` asks AppKit to re-sample its shadow once its
+  first frame after each show, resize or scale change (or a launcher's prewarm) reaches the screen.
+  Opaque or bordered windows ignore the radius. To round a preset without losing what it set,
+  amend its native options: `WindowOptions::launcher_panel().macos(|native| native.corner_radius(16.0))`.
+
+On Windows, `WindowOptions::windows(WindowsWindowOptions::default()...)` (or
+`ConfiguredWindowOptions::windows`, `App::windows_window`, `WindowSpec::windows_window`)
+sets Win32 window options without breaking `WindowOptions` literals: `.exclude_from_capture(bool)`
+(`SetWindowDisplayAffinity`), `.no_activate(bool)` (`WS_EX_NOACTIVATE` and skipping foreground
+activation on every reveal), `.tool_window(bool)` (`WS_EX_TOOLWINDOW`, clearing `WS_EX_APPWINDOW`),
+and `.undecorated_shadow(bool)` (winit's `with_undecorated_shadow` on borderless windows;
+system borders and rounded corners depend on the Windows version and window state). All are
+retained across native recreation and ignored on other platforms. For portable capture exclusion
+across Windows (`WDA_EXCLUDEFROMCAPTURE` / `WDA_NONE`) and macOS (`NSWindowSharingNone` /
+`NSWindowSharingReadOnly`), set `App::exclude_from_capture(bool)` or
+`WindowSpec::exclude_from_capture(bool)` (falling back to `WindowsWindowOptions` /
+`MacWindowOptions` when unset), and toggle it at runtime with
+`WindowHandle::set_exclude_from_capture(bool)`.
 
 `WindowSpec::on_created` receives a weak `WindowHandle`: toggle click-through,
+capture exclusion (`set_exclude_from_capture`),
 visibility and topmost status, close a window, borrow its raw-window-handle, or
 read its macOS `window_number()` (CGWindowID) for ScreenCaptureKit exclusion.
 By default closing a window releases its runtime; the last window closes the app. Input,
@@ -1827,9 +2824,11 @@ PNGs. See [`examples/overlay`](../../examples/overlay) for a normal control wind
 one overlay per monitor, a shared remote cursor, a stroke and hit-test toggling.
 
 Monitor enumeration is a startup snapshot. Winit platform/window-manager support
-still governs transparency, placement and topmost behavior. Non-activating macOS
-`NSPanel`s, all-Spaces/fullscreen-space policy and status items need Rune's own Mac
-shell; they are not implemented here.
+still governs transparency, placement and topmost behavior. On macOS, non-activating
+`NSPanel`s with all-Spaces and full-screen policy are available through `App::overlay`
+(see "Edge overlays" below), `WindowOptions::launcher_panel()`, and
+`MacWindowOptions::nonactivating_panel(true)` (ordinary windows can also set
+`MacWindowOptions::collection_behavior`); macOS status items are not implemented.
 Unsupported transparency falls back to opaque rendering; unsupported click-through
 prints the platform error. Metal surfaces retain premultiplied colour for Core Animation.
 
@@ -1846,21 +2845,42 @@ Pages are created on demand and unused trailing pages are released. Rendering br
 only when the image page changes, preserving painter order. Filtering is bilinear on
 premultiplied texels, clamped to each image. Same-size streaming updates reuse their slot,
 perform only a row copy/upload, and do no mip work or internal allocation.
+Use `Pixels::replace(width, height, rgba)` to get the previous frame's `Vec<u8>` back for
+buffer reuse (returns an empty `Vec` on the first frame, after replacing mips, or while a
+render copy or borrow holds it), and `Pixels::with_rgba(|w, h, bytes| ...)` to borrow the
+current straight-alpha frame without copying (the frame lock is released before the callback
+runs; returns `None` when empty or holding decoded mips).
+
+Across frames, `ImageAtlas` bounds retained unshown cache memory to `IMAGE_ATLAS_MAX_PAGES` (16
+pages), `IMAGE_ATLAS_MAX_BYTES` (64 MiB of decoded CPU pixels), and `IMAGE_ATLAS_MAX_SLOTS`
+(4,096 slots), evicting only least-recently-used unshown entries (which re-upload if drawn again).
+Every image drawn on the current frame stays resident without per-frame re-copy or GPU re-upload
+even when a scene exceeds those limits; once fewer images are shown and space opens on the first
+16 pages, overflow images relocate back into them on their next draw and the extra pages and GPU
+textures are freed.
 
 For static assets, construct an `ImageCache` once with the app's setup waker:
 
 ```rust,ignore
 let cache = rune::ImageCache::new(waker);
-let icon = cache.load(png_bytes); // PNG, JPEG, PNG-backed ICNS, or SVG
+let icon = cache.load(png_bytes); // PNG (APNG), JPEG, GIF, WebP, BMP, ICO, AVIF (with `avif`), PNG-backed ICNS, or SVG (embedded RGB ICC profiles convert to sRGB)
+let thumb = cache.load_scaled(avatar_bytes, 32.0, env.scale); // ICC-converted and downsampled to fit 32 pt at display scale, first frame only
 // Keep `icon` in app state; pending images paint nothing, completion wakes the app.
 el().size(32.0, 32.0).pixels(icon.pixels())
 ```
 
-The cache deduplicates by content and decodes on one worker. `cache.rgba(w, h, bytes)` accepts
-straight-alpha sRGB pixels. Static images get area-filtered, linear-premultiplied mip levels
-on that worker; rendering chooses a precomputed level from the drawn device-pixel size.
-`Image::{size,is_ready,error}` inspect completion; `Image::wait` is for deterministic headless
-fixtures. Dropping all image and pixel handles releases decoded storage. Legacy ICNS codecs
+The cache deduplicates by content and decodes on a shared pool of up to 4 worker threads on native
+(or the browser's codecs / main-thread tasks on web). `cache.load_scaled(bytes, size_pt, scale)`
+decodes rasters at their target device-pixel size (preserving aspect ratio, never upscaling, and
+taking only frame 0 of animated GIF/WebP/APNG so thumbnails and notification icons never wake idle
+frames) and rasterizes SVGs to that size, keyed by `(bytes, max_px)`. `cache.rgba(w, h, bytes)`
+accepts straight-alpha sRGB pixels, and `cache.rgba_into(&pixels, w, h, bytes)` builds linear-light
+mipmaps off the main thread directly into an existing `Pixels` handle using latest-wins
+ordering against newer `Pixels::set`, `Pixels::replace`, or `rgba_into` calls. Static images get area-filtered, linear-premultiplied mip levels
+on those workers; rendering chooses a precomputed level from the drawn device-pixel size.
+`Image::{size,intrinsic_size,is_ready,error}` inspect completion (`intrinsic_size` returns an SVG's
+CSS-pixel `width`/`height`/`viewBox` dimensions independently of its raster resolution, and mip 0's
+dimensions as `[f32; 2]` for rasters); `Image::wait` is for deterministic headless fixtures. Dropping all image and pixel handles releases decoded storage. Legacy ICNS codecs
 are not decoded; provide decoded RGBA for those. A JPEG (or any format whose decoder reads
 EXIF) is turned upright by its EXIF orientation, so a phone photo's `size()` is the size it
 shows at. A codec that panics on a malformed file fails that image (`Image::error`) and the
@@ -1893,6 +2913,24 @@ covers the rect and crops the centred overflow, choosing the mip for the uncropp
 In a fixed box these behave like SwiftUI's `.aspectRatio(contentMode: .fit)` and
 `.aspectRatio(contentMode: .fill)` followed by `.clipped()`.
 
+`El::pixels_tint(color)` draws a `Pixels` image's alpha channel tinted in `color`, ignoring the
+image's RGB channels and multiplying `color.a` with the image's alpha (and element opacity and
+corner-radius coverage)—useful for runtime-loaded Freedesktop symbolic icons (`*-symbolic.svg`)
+or translucent sprite highlights and sheens. `El::image_filter(ImageFilter::Nearest)` switches
+sampling from the default bilinear filtering (`ImageFilter::Linear`) to nearest-neighbour point
+sampling from mip level 0 (matching CSS `image-rendering: pixelated` and `wgpu::FilterMode::Nearest`),
+keeping hard pixel edges for pixel art, sprites, and zoomed bitmaps.
+
+`El::pixels_wrap(&pixels, [x, y, w, h], wrap)` places `pixels` at an element-local rectangle
+(in points from the element's top-left, allowed to reach outside the element) and fills the rest
+of the element according to `PixelsWrap`: `Repeat` tiles copies side by side, `Mirror` reflects
+alternating tiles across each edge, and `Extend` stretches the outermost edge rows, columns, and
+corners (matching Skia `SkTileMode` and wgpu `AddressMode`). `El::pixels_tile(&pixels, [w, h])`
+is shorthand for `pixels_wrap(&pixels, [0.0, 0.0, w, h], PixelsWrap::Repeat)`, repeating from the
+top-left like CSS `background-repeat: repeat`. Both clip cleanly to the element's bounds and
+corner radius, combine with `El::pixels_tint` and `El::image_filter`, draw in a single GPU
+instance without atlas bleeding, and do not supply an intrinsic aspect ratio during layout.
+
 A picture that sets only one side takes the other from its image, so
 `el().w(240.0).pixels(icon.pixels())` is as tall as the image's shape makes it, and
 `el().w_full()` fills its parent's width. The height is 0 while the image decodes and settles
@@ -1914,10 +2952,17 @@ col().w(cell_w).h(cell_h).center().gap(6.0)
 The ratio comes from the view (`Image::size`, `Player::natural_size`), so it works for a
 `video` or a box with children too. In a column with no bounded height, `max_h` sets the room.
 
-`cache.app_icon(path, size_pt)` rasterizes a platform icon on the same worker, keyed by path,
-size and scale: Finder's icon on macOS, an executable's or `.ico`'s first icon on Windows, and
-on Linux a `.desktop` entry's `Icon=` from the hicolor theme (closest size at or above, then
-scalable SVG) or `pixmaps`. Paths without an icon resolve to `Image::error`, so callers keep
+`cache.app_icon(path, size_pt)` (and `app_icon_scaled(path, size_pt, scale)`) rasterizes a
+platform icon on the same worker, keyed by path, size and scale: Finder's icon on macOS, an
+executable's or `.ico`'s first icon on Windows, and on Linux a `.desktop` entry's `Icon=`
+resolved through the Freedesktop Icon Theme Specification (current GTK/KDE desktop theme,
+`index.theme` metadata, breadth-first `Inherits` ending at `hicolor`, then `pixmaps`) or an
+image file directly. On Linux, `cache.themed_icon(names, theme, size_pt, scale)` (and
+`rune::image::themed_icon_rgba(names, theme, px, scale)`) looks up an ordered fallback list of
+icon names across all theme directories (`apps/`, `mimetypes/`, `places/`, etc.) using an explicit
+theme or the detected desktop theme (`None`), caching up to 64 parsed theme indices in a bounded
+LRU cache. Missing icons and missing files set `Image::is_not_found()` (while still populating
+`Image::error()`), keeping not-found apart from corrupt-file decode errors so callers can draw
 their own fallback. Keep the handle: the cache only shares live handles.
 
 ### NativeSurface video
@@ -1963,12 +3008,26 @@ tap.play();
 ```
 
 - **Controls and state**: `play` (from the start after `Ended`), `pause`, `seek` (clamped),
-  `set_rate`, `set_looping`, `set_muted`, `set_volume`; `state()` is `Loading`, `Ready`, `Playing`, `Ended`
-  or `Failed(message)`, plus `time()`, `duration()`, `natural_size()` and `has_sound()`
+  `seek_fast` (keyframe-only scrub preview: keeps the first keyframe returned by Media Foundation
+  on Windows and reports its timestamp via `time()`, uses `kCMTimePositiveInfinity` tolerances on
+  macOS `AVPlayer`, and acts like `seek` headless or elsewhere), `step(frames)` (pauses and steps
+  by `frames` video pictures, clamped at both ends; uses `AVPlayerItem::stepByCount` on macOS when
+  supported and falls back to an exact seek elsewhere; no-op for audio), `set_rate`, `set_looping`,
+  `set_muted`, `set_volume`, `set_output_device` (`output_device`); `state()` is `Loading`,
+  `Ready`, `Playing`, `Ended` or `Failed(message)`, plus `is_playing()`, `is_seeking()` (true
+  while a `seek`, `seek_fast` or `step` waits for its picture or audio position to land; `false`
+  headless or on unsupported backends), `time()`, `presented_time()` (the presentation timestamp
+  of the video picture currently shown on screen, distinct from `time()` while seeking or paused;
+  `None` before a picture lands or for audio), `duration()`, `frame_duration()` (nominal seconds
+  per video frame once loaded; `None` for audio or streams without a reported rate),
+  `natural_size()` and `has_sound()`
   (whether the clip has a sound track it can play, as a page's controls grey their mute
   button without one; `None` until the clip's facts are read).
 - **Sound**: `Player::file`/`url`/`new` make videos, which start muted. `Player::audio` makes
-  an audio clip, which starts unmuted. `set_muted` changes either.
+  an audio clip, which starts unmuted. `set_muted` changes either. `set_output_device(Some(uid))`
+  routes audio to a chosen CoreAudio device UID on macOS (`AVPlayer.audioOutputDeviceUniqueID`),
+  and `set_output_device(None)` (or an empty string) follows the system output; other platforms
+  and headless runs record the UID without changing the system route.
 - **Request headers**: `Player::request(url).header("Authorization", token).audio()` (or
   `.video()`) opens a URL with HTTP headers on every request, for media behind
   authentication. Header values never appear in `Debug` output.
@@ -2026,6 +3085,48 @@ tap.play();
   yet: such a clip fails with a message.
 - **Other platforms**: every clip reports `Failed("video playback isn't supported on this
   platform yet")` (or the audio equivalent), and video draws a neutral grey placeholder.
+
+### Video thumbnails and filmstrips (`Thumbnails`, `crates/rune-media/src/video/thumbnails.rs`)
+
+Extract still frames from a video at chosen timestamps off the UI thread, writing straight into
+`Pixels` handles that auto-wake any window drawing them.
+
+```rust
+let strip = rune::Thumbnails::request("clip.mp4")
+    .times([0.0, 2.0, 4.0, 6.0])
+    .max_size(320)
+    .precision(rune::ThumbnailPrecision::NearestKeyframe)
+    .start();
+let row = rune::row().children(strip.frames().iter().map(|t| {
+    rune::el().w(80.0).h(45.0).pixels_fit(t.pixels(), rune::SurfaceFit::Fill)
+}));
+```
+
+- **Builder & headers**: build with `Thumbnails::request(source)`, `ThumbnailRequest::new(source)`,
+  or `Player::request(url).header(...).thumbnails()`. Set timestamps with `.at(secs)` /
+  `.times(iter)`, longest-side cap with `.max_size(px)` (clamped to `1..=8192`, default `320`,
+  never upscaling), precision with `.precision(ThumbnailPrecision::Exact | NearestKeyframe)`,
+  and an optional progress `Waker` with `.waker(w)` (or `Thumbnails::set_waker`). Header values
+  are redacted from `Debug` output.
+- **Batch & slot handles**: `Thumbnails` exposes `frames()`, `frame(i)`, `len()`, `is_empty()`,
+  `completed()`, `is_done()`, `cancel()`, and `wait()`. Each `Thumbnail` exposes `pixels()`,
+  `requested_time()`, `actual_time()`, `size()`, `is_ready()`, and `error()`. Dropping the last
+  `Thumbnails` clone cancels unreached frames and frees the decoder while cloned `Thumbnail`
+  handles keep their decoded `Pixels` readable.
+- **Scheduling & memory**: batches run on a shared process-wide FIFO queue capped at 4 concurrent
+  decoders with zero idle threads and no hidden global pixel cache. Duplicate timestamps decode
+  once; valid times decode in ascending order and map back to original slot order; negative times
+  clamp to `0.0`, times past duration clamp to the last picture, and non-finite times fail
+  individually with `"invalid timestamp"`.
+- **Platforms**: decoded off-screen on macOS via `AVAssetImageGenerator` (with preferred track
+  transform, `maximumSize` without upscaling, zero or infinite tolerances for `Exact` vs
+  `NearestKeyframe`, HTTP request headers on URLs, and direct sRGB RGBA8 draw) and on Windows via
+  Media Foundation CPU `IMFSourceReader` (BT.601/BT.709 NV12 to sRGB RGBA8, track rotation,
+  linear-light downsampling; request headers are not supported on Windows). Linux and the web
+  (where `Player` has no video decoder yet) settle every slot immediately in `start()` with
+  `Err("video thumbnails aren't supported on this platform yet")` without spawning threads or
+  producing blank images. See `examples/video-player` for a filmstrip under the scrub bar with a
+  thumbnail preview on hover.
 
 ### Recording audio (`Recorder`, `crates/rune-media/src/recorder/`)
 
@@ -2094,31 +3195,64 @@ above every app, never keyboard-focused, never activating the app, on the top or
 of the primary display, centred or `inset` points from a side. Clicks pass through unless
 `interactive`. `show()`, `hide()`, `place(edge, margin)`, `set_align(align, inset)`,
 `resize(size)` and `update(|t, tx| ..)` work from any thread; `availability()` reports
-`Unavailable` where the platform can't do it. An overlay is one more host on the event loop
+`Unavailable` where the platform can't do it, and `ConfiguredOverlay::on_availability` fires
+on transitions (`Unknown` / `Available` / `Unavailable`) with `OverlayHandle::availability()`
+and `OverlayHandle::failure()` already updated, so apps can react without polling. An overlay
+is one more host on the event loop
 (it shares the GPU pool) but never keeps the loop alive alone.
 
-- Wayland: a `zwlr_layer_shell_v1` surface on winit's display (overlay layer, keyboard none,
-  exclusive zone 0, empty input region), buffer scale from `preferred_buffer_scale`; hidden
-  means destroyed. Interactive overlays are unavailable there (pointer events for a surface on
-  a private queue aren't wired).
+- Wayland: a `zwlr_layer_shell_v1` surface on winit's display (overlay layer, exclusive zone 0),
+  supporting pointer and touch input, `KeyPolicy::OnDemand` keyboard interactivity (layer-shell v4),
+  and per-monitor `wl_output` placement, with buffer scale from `preferred_buffer_scale`; hidden
+  means destroyed. When the compositor closes the layer surface (`zwlr_layer_surface_v1.closed`)
+  or the display connection fails, the overlay hides, marks itself `Availability::Unavailable`
+  with `failure()` populated, and fires `on_availability`; a later successful `show()`
+  clears `failure()` and transitions back to `Availability::Available`.
+- Wayland without layer-shell (GNOME): an overlay that takes no input, or the pointer when
+  `OverlayOptions::xwayland_input` opts in, shows on XWayland as an override-redirect window.
+  Failing that (no XWayland, `KeyPolicy::OnDemand`, or pointer input without the opt-in), it
+  falls back to an undecorated, transparent xdg toplevel carrying the app's id, destroyed on
+  hide. The protocol gives a toplevel no position or stacking, and its input region is the whole
+  surface or nothing, so `capabilities()` reports `placement` and `always_on_top` as
+  `Unsupported`, and `click_through` too under `OverlayInput::Regions`; the compositor may also
+  focus it when it maps (`nonactivating_keys` is `Unsupported`). Every other backend reports
+  those three `Supported`.
 - X11: an override-redirect notification window, empty input shape unless interactive.
 - macOS: winit's view (and the Metal layer wgpu draws into) moves into a non-activating
   `NSPanel` (`NonactivatingPanel`, `becomesKeyOnlyIfNeeded`) at status level (25) on every
   Space incl. full-screen ones, ordered front with `orderFrontRegardless`; it ignores the mouse
   unless interactive. Clicks still reach Rune through winit's view (`platform/macos.rs`).
 - Windows: a topmost tool window with `WS_EX_NOACTIVATE` (plus `WS_EX_TRANSPARENT|WS_EX_LAYERED`
-  unless interactive), shown with `SW_SHOWNOACTIVATE`; a bottom overlay sits above the taskbar
-  (`platform/win32.rs`).
+  unless interactive), shown with `SW_SHOWNOACTIVATE`; edge-placed overlays (both `OverlaySpec`
+  defaults and `OverlayPlacement::Edge`) anchor inside all four sides of `Display::work_area()`
+  (`GetMonitorInfoW`'s `rcWork` in `platform/win32.rs`), while `OverlayPlacement::Rect` and
+  `OverlayPlacement::FullScreen` stay in full display coordinates.
 - Keys: `OverlayOptions::keys: KeyPolicy::OnDemand` lets an overlay take the keyboard on
   `OverlayHandle::request_keys` or a click, and `capabilities().nonactivating_keys` says whether
   its backend can: the macOS panel becomes key, a layer-shell (v4) surface asks for keyboard
   interactivity, an X11 window sets the input focus itself, and a Windows window is made without
   `WS_EX_NOACTIVATE` and takes the foreground when Windows lets the process. XWayland can't.
+  `KeyPolicy::Exclusive` is the same except on layer-shell (any version), where `request_keys`
+  asks for exclusive interactivity, so the overlay keeps the keys wherever the pointer goes
+  (Hyprland's `follow_mouse` moves on-demand focus away). `OverlayHandle::release_keys` sets a
+  layer's interactivity back to none and blurs the overlay without destroying it; on other
+  backends it does nothing yet. No safety net exists yet: an app whose event loop hangs while an
+  `Exclusive` layer holds the keys leaves the desktop without a keyboard until it exits or is
+  killed.
+- Activation tokens: `OverlayHandle::activation_token(reply)` asks a shown Wayland layer-shell
+  overlay's compositor for an `xdg_activation_v1` token using the latest pointer-button, key, or
+  touch-down serial on the surface, answering ahead of the same turn's `hide()` so a program
+  launched with `XDG_ACTIVATION_TOKEN` can come to the front under focus-stealing prevention.
+  Other platforms, hidden or closed overlays, and dropped handles answer `None`.
 - Checked under headless sway (layer shell, and Xwayland for X11) and on macOS (panel level,
   bounds, hide and reshow). Windows builds are checked with `cargo xwin clippy` only.
+- `El::window_drag()` (and `El::no_window_drag()`) moves window-backed overlays (Windows, macOS
+  `NSPanel`, and X11) via the native OS move loop; pair it with `.hit()` under
+  `OverlayInput::Regions`. Titlebar double-clicks are ignored, and a user-dragged overlay keeps
+  its position across shows, resizes, and `follow_pointer` until the app sends a new placement
+  request. Wayland layer-shell overlays cannot be interactively dragged and ignore it.
 - `Tx::copy` works in overlays (a meeting capsule's Copy button).
-- Unsupported: interactive overlays on Wayland, hover in a non-key macOS panel (mouse-moved events
-  go to the key window), per-monitor placement.
+- Unsupported: hover in a non-key macOS panel (mouse-moved events go to the key window).
 
 ### Compositor hook (lighting and effects)
 
@@ -2134,6 +3268,17 @@ and its goldens are unchanged. `examples/lab` uses it to composite `rune-light` 
 - The `Frame` gives the device, queue, encoder, target view and format, `dt`, the time
   `Runtime::frame` took (`update_ms`), the runtime (instances, marks, clock `t`, pointer, state,
   `presented(key)` → drawn rect and effective opacity), and Rune's `Renderer`.
+- **Sharing Rune's GPU with an external renderer.** `Frame::instance()` and `Frame::adapter()`
+  borrow the `wgpu::Instance` and `wgpu::Adapter` that created `Frame::device` (returning `Some`
+  on all Rune-managed hosts: Windows DX12, Linux Vulkan, macOS wgpu, macOS/iOS native Metal, and
+  browser WebGPU/WebGL2; returning `None` for a standalone `Renderer::new` with no attached
+  `Gpu`). Key external engine state on `Frame::device_key()`, drop it in
+  `Compositor::release_gpu`, and call `Frame::restore_device_callbacks()` right after initializing
+  a renderer that overwrites wgpu's single-slot `set_device_lost_callback` or
+  `on_uncaptured_error` handlers so Rune keeps owning device-loss recovery and bounded error
+  logging. On macOS, engines that need depth/stencil, MSAA, render bundles, indirect draws, or
+  other wgpu features beyond Rune's native Metal subset should opt into
+  `App::gpu_backend(GpuBackend::Wgpu)` and `prewarm_gpu_on(GpuBackend::Wgpu)`.
 - `Renderer::prepare_lists` uploads several instance lists in one buffer (one glyph upload) and
   returns their ranges; `encode_layers` records isolated groups before the containing pass;
   `draw_range` draws complete scopes into that pass; `add_format` builds the uber
@@ -2308,23 +3453,54 @@ col().radius(28.0).shadow(18.0, 44.0, black.alpha(0.35))
 
 The platform blurs whatever is behind the window under the element's rounded rect. On macOS in
 a transparent window, `Glass` is Liquid Glass (`NSGlassEffectView`) on macOS 26 and later and the
-popover material before; `Popover` is `NSVisualEffectView`'s popover material, behind window.
-Each is a native view under the Metal layer that takes no clicks, with its frame, corner radius
-and opacity set in the same Core Animation transaction as the frame's drawable. So the material
-keeps up with springs, Rune's shadow and the content drawn on it. Native views take one corner
-radius, the largest corner clamped to half the shorter side. They sit under everything the
-window draws and ignore ancestor clips, and a window gets at most `MAX_NATIVE_MATERIALS`; later
-elements draw the fallback.
+popover material before; `Popover` is `NSVisualEffectView`'s popover material (behind window,
+always active); and `Sidebar` is `NSVisualEffectView`'s sidebar material (behind window,
+following the window's active state: vibrant while active and flat when inactive, matching Finder
+and Mail sidebars, kept as `.sidebar` in legacy mode and before macOS 26). Each is a native view
+under the Metal layer that takes no clicks, with its frame, corner radius and opacity set in the
+same Core Animation transaction as the frame's drawable. So the material keeps up with springs,
+Rune's shadow and the content drawn on it. Native views take one corner radius, the largest corner
+clamped to half the shorter side. They sit under everything the window draws and ignore ancestor
+clips. A window gets at most `App::max_native_materials` (also on `WindowSpec` and
+`ConfiguredOverlay`, and `Runtime::set_max_native_materials`; default `MAX_NATIVE_MATERIALS` = 4,
+clamped to 64). Visible material elements past the limit draw their fallback instead, report
+`ElementInfo::material_fallback = true`, emit `"materialFallback": true` in `--tree` JSON, and
+log a one-time notice to stderr when native materials are active.
+
+Off macOS Rune hosts no native material and the element draws its fallback, but the frame's
+material rects are still public, so an app can drive its own backdrop under them (on Windows, a
+companion window or composition visual). `Runtime::system_materials` lists the last built frame's
+`MaterialDraw`s (element id, material, rect and corner radius in physical pixels, `points(scale)`
+for window points), readable from `App::on_frame_drawn`. `ConfiguredOverlay::on_materials` hears
+each overlay frame's (`MaterialFrame`: draws and window scale) just before it presents. Give the
+element a translucent `fill` of its own to replace the neutral fallback tint. The hook runs only
+for presented frames: hiding the overlay, releasing or losing its surface sends no final empty
+frame, so hide the backdrop with the app's own `OverlayHandle::hide` calls and on
+`ConfiguredOverlay::on_availability`.
 
 Rune draws the shadow, so make the window larger than the card and turn the system shadow off
 with `MacWindowOptions::default().shadow(false)`, or the window gets a second, rectangular
 shadow. An outer shadow under a material leaves the material's interior clear.
 
+On Windows 11 Build 22000+, an off-by-default `windows-system-material` Cargo feature backs
+`El::system_material` on transparent DirectComposition hardware-GPU windows and overlays with
+documented `DWMWA_USE_HOSTBACKDROPBRUSH` and `Windows.UI.Composition`
+(`Compositor::CreateHostBackdropBrush`) clipped per frame under Rune's swap-chain visual. While
+the feature is off (the default), no `Windows.UI.Composition` types are compiled in; while on,
+windows without `El::system_material` allocate no compositor or dispatcher queue, and active
+`WindowBackdrop` (`DWMWA_SYSTEMBACKDROP_TYPE`), opaque windows, Windows 10, `DxgiFromHwnd`, CPU
+painter frames, software/WARP adapters, and `RUNE_SYSTEM_MATERIAL=off` draw the fallback fill.
+Diagnostic switches for hardware verification: `RUNE_WIN_MATERIAL_CLIP=geo`
+(`CompositionGeometricClip` instead of `RectangleClip`), `RUNE_WIN_MATERIAL_TINT=subtle`
+(light/dark neutral tint child visual), and `RUNE_WIN_OVERLAY_NO_LAYERED=1` (omit
+`WS_EX_LAYERED` on overlays).
+
 Opaque windows, other platforms and headless renders draw the element's fill instead, or a
 neutral tint when it has none; native views never appear in offscreen output, so goldens stay
 deterministic. `RUNE_SYSTEM_MATERIAL=legacy` forces the pre-26 view, `unsynced` moves the views
 outside the drawable's transaction (for comparison) and `off` draws the fallback.
-`examples/glass-card` flies a card over a test pattern; research note 26 has the measurements.
+`examples/glass-card` flies a card over a test pattern (pass `--overlay` for a springing pill
+inside a transparent non-activating overlay); research note 26 has the measurements.
 
 To match a native AppKit card on top of the material, three more opt-ins:
 
@@ -2336,17 +3512,91 @@ To match a native AppKit card on top of the material, three more opt-ins:
   `blur` to twice it.
 
 For panels, `ConfiguredOverlay::macos_level` and `OverlayHandle::set_macos_level` set the
-AppKit window level, and `OverlayHandle::fade_in` and `fade_out` fade the window's alpha.
+AppKit window level, `ConfiguredOverlay::macos_color_space` selects `MacColorSpace::Srgb`
+(default) or `MacColorSpace::Unmanaged` (matching `MacWindowOptions::color_space`), and
+`OverlayHandle::fade_in` and `fade_out` fade the window's alpha.
 `examples/glass-panel` puts it together: a card that flies across a large window, hands off
 to a card-sized window that moves 60 times a second, and fades out.
 
+### Window backdrops (`WindowBackdrop`)
+
+```rust,ignore
+let opts = WindowOptions { transparent: true, ..Default::default() };
+let spec = AppSpec::new("Files", (960.0, 640.0), || (), |_, cx| {
+    let base = theme_bg(cx);
+    let bg = match cx.window_backdrop() {
+        WindowBackdrop::Blur => base.alpha(0.75),
+        b if b.is_active() => Color::TRANSPARENT,
+        _ => base,
+    };
+    el().w_full().h_full().fill(bg)
+});
+App::new(spec).window_options(opts).window_backdrop(WindowBackdrop::Blur).run();
+```
+
+Opt-in whole-window OS backdrop material behind the entire window or overlay (`WindowBackdrop::None`
+default, `Mica`, `MicaAlt`, `Acrylic`, `Blur`), configured with `App::window_backdrop`,
+`WindowSpec::window_backdrop`, or `ConfiguredOverlay::window_backdrop`, updated at runtime with
+`Tx::set_window_backdrop`, `WindowHandle::set_window_backdrop`, or
+`OverlayHandle::set_window_backdrop`, and queried in views with `Cx::window_backdrop()` and
+`Cx::window_backdrop_supported(backdrop)` (both memo-tracked; headless tests can drive them with
+`Runtime::set_window_backdrop` and `Runtime::set_window_backdrop_supported`).
+
+- **Windows 11 Build 22621+ (22H2)**: `Mica`, `MicaAlt`, and `Acrylic` apply only the documented
+  Win32 attribute `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)` (`DWMSBT_MAINWINDOW`,
+  `DWMSBT_TABBEDWINDOW`, `DWMSBT_TRANSIENTWINDOW`; `DWMSBT_NONE` when clearing) and sync
+  `DWMWA_USE_IMMERSIVE_DARK_MODE` while active. Never uses undocumented
+  `SetWindowCompositionAttribute`, accent policies, or pre-22H2 `DWMWA_MICA_EFFECT`. Activates
+  only on transparent windows and overlays presenting on a hardware GPU through DirectComposition
+  (`DxgiFromVisual`, `CompositeAlphaMode::PreMultiplied`, not on the CPU painter or WARP).
+  Re-applied across window recreation, hide/show, maximize/unmaximize, device reattach, and theme
+  updates.
+- **Linux Wayland (`WindowBackdrop::Blur`)**: binds `ext_background_effect_v1` (version 1,
+  checking `Capability::Blur`; KWin 6.7+, GNOME Mutter 51+, Hyprland 0.56+, niri 26.04+, COSMIC
+  1.11) with `org_kde_kwin_blur_manager` (version 1) as fallback only when
+  `ext_background_effect_v1` is absent (KDE Plasma 5.x–6.6.x). Works on transparent GPU toplevel
+  windows, toplevel-fallback overlays, and `zwlr_layer_shell_v1` overlays, using surface-local
+  logical `wl_region` coordinates (approximating `sctk-adwaita` rounded bottom corners) and
+  tracking runtime `capabilities` changes with zero background threads. Unlike Windows Mica or
+  Acrylic (which paint DWM's own tint behind `Color::TRANSPARENT`), Wayland blur is untinted:
+  draw a translucent fill (such as `bg.alpha(0.75)`) over it when `cx.window_backdrop() ==
+  WindowBackdrop::Blur`.
+- **Zero cost when unused**: opaque windows make zero DWM or Wayland registry/blur calls.
+  Transparent Wayland windows left at `WindowBackdrop::None` never create a per-surface blur
+  object (preserving Hyprland global blur rules) and bind only the shared display manager lazily
+  after the first frame to populate `Cx::window_backdrop_supported(WindowBackdrop::Blur)`.
+- **Active state and compositor policies**: on Windows 11, DWM draws Mica, Mica Alt, and Desktop
+  Acrylic only while the window is the foreground window and shows its own solid neutral fallback
+  when unfocused, in Battery Saver, in High Contrast, or when Transparency Effects are turned off.
+  `Cx::window_backdrop().is_active()` stays `true` once DWM accepts the attribute (including on
+  non-activating `KeyPolicy::None` overlays, which never take focus and never show the live
+  material); apps wanting their own unfocused fill can pair `cx.window_backdrop().is_active()`
+  with `App::on_focus` or `El::on_window_focus`. On Wayland, neither `ext_background_effect_v1`
+  nor `org_kde_kwin_blur_manager` couples blur to focus—compositors such as KWin blur mapped
+  unfocused windows and layer-shell overlays alike—though blur appearance remains subject to
+  compositor policy.
+- **No transparent holes**: on Windows builds before 22621, X11/XWayland, unsupported Wayland
+  compositors (or when blur capability is revoked), opaque windows, `DxgiFromHwnd`, the CPU
+  painter, WARP, DWM error, macOS, web, and headless renders, `Cx::window_backdrop()` reports
+  `WindowBackdrop::None`. If a non-overlay Windows or Linux transparent window requested an active
+  backdrop that could not activate, Rune clears its surface to an opaque theme-matched fallback so
+  even a view that skips `cx.window_backdrop()` never opens a transparent hole.
+- **Live verification status**: Windows 11 Mica, Mica Alt, and Desktop Acrylic have been verified
+  on live Windows 11 hardware (#300). Wayland protocol seams, region geometry, and lifecycle
+  teardown are unit-tested off-screen; live visual composition on real Wayland compositors (#1381)
+  has not yet been watched by the team. Try it with `cargo run -p settings -- --backdrop mica`
+  (Windows) or `cargo run -p settings -- --backdrop blur` (Linux Wayland).
+
 ### Frosted panels
 
-Which blur a frosted panel needs depends on what sits behind it:
+Which blur a frosted surface needs depends on what sits behind it and whether it covers the whole
+window or one element:
 
-- **The desktop or other windows:** `El::system_material` above, in a transparent window. Only
-  the platform can see behind the window.
-- **The app's own content:** `El::backdrop_blur` below. (`El::blur(σ)` blurs the element's own
+- **The whole window over the desktop (Windows 11 22H2+ / Linux Wayland):** `WindowBackdrop` above
+  (`Mica`, `MicaAlt`, `Acrylic` on Windows; `Blur` on Wayland), in a transparent window or overlay.
+- **One rounded element over the desktop (macOS):** `El::system_material` above, in a transparent
+  window. Only the platform can see behind the window.
+- **The app's own content (every platform):** `El::backdrop_blur` below. (`El::blur(σ)` blurs the element's own
   subtree, not its backdrop.) For refraction, a saturation lift and grain on top of the blur,
   `rune-fx`'s `Fx::lens(LensParams { frost: 1.0, .. })` is Liquid Glass "regular": put
   `.effect_backdrop(true)` on its effect slot and draw through `Renderer::draw_with_backdrop`,
@@ -2377,13 +3627,15 @@ window's edges don't darken. Scrolling, springs and opacity behave as for any pa
 follows the element's presented rect, its opacity fades the blur, and its outer shadows leave the
 blurred interior clear. A still frame doesn't redraw.
 
-A frame blurs at most `MAX_BACKDROP_BLURS` (4) elements; later ones draw only their fill. So do
-blurs drawn into a target without `COPY_SRC`, or into a caller's own `wgpu::RenderPass` through
-`Renderer::draw_range`. The web backend asks the canvas for `COPY_SRC`. Inside an ancestor
-drawn as one layer (`El::group_opacity`, `El::blur`, `El::cache`, a rotation) the backdrop is
-what that layer has drawn so far, as in CSS. A frame without a blurred element runs the same
-passes as before and draws the same pixels. `examples/frosted-bar` scrolls a list under a
-frosted bottom bar.
+Every blurred element in a frame blurs, growing the blur uniform buffer past
+`MAX_BACKDROP_BLURS` (4) when needed, as in CSS `backdrop-filter`. Blurs drawn into a target
+without `COPY_SRC`, or into a caller's own `wgpu::RenderPass` through `Renderer::draw_range`,
+draw only their fill. The web backend asks the canvas for `COPY_SRC`. An element fading on its
+own still blurs what is behind it, while inside an ancestor drawn as one layer (opacity below 1,
+including a fading wrapper, `El::group_opacity`, `El::blur`, `El::cache`, or a rotation) the
+backdrop is what that layer has drawn so far, matching CSS's Backdrop Root. A frame without a
+blurred element runs the same passes as before and draws the same pixels. `examples/frosted-bar`
+scrolls a list under a frosted bottom bar.
 
 ## Accessibility
 
@@ -2391,7 +3643,7 @@ Every window and overlay exposes its elements to the OS accessibility API throug
 [AccessKit](https://accesskit.dev): UI Automation on Windows (Narrator, NVDA, JAWS, Voice
 Access), NSAccessibility on macOS (VoiceOver, Voice Control), AT-SPI on Linux (Orca). The same
 tree is what automation and testing tools drive. It comes with the default `accessibility`
-feature (`crate::a11y`, `runtime/a11y`).
+feature (`crates/rune/src/a11y/`).
 
 - **Free until asked**: nothing is built until an assistive client asks for a surface's tree.
   Then each turn that changed something the tree shows (a commit, a scroll, focus, the end of
@@ -2406,20 +3658,36 @@ feature (`crate::a11y`, `runtime/a11y`).
   Plain layout boxes with no key, label or role join their parent, so the tree reads like the
   interface, not the layout.
 - **Builders for the rest**: `description`, `a11y_value`, `range_value` and `range_step`,
-  `checked` and `checked_mixed`, `disabled`, `read_only`, `invalid`, `sorted`, `a11y_hidden`,
-  `live_region(LiveRegion::Polite)`, `position_in_set`, `shortcut_hint` and
+  `checked` and `checked_mixed`, `disabled`, `aria_disabled` (unavailable to assistive tech
+  without stripping keyboard focusability, still advertising `Action::Focus` while suppressing
+  activation actions), `read_only`, `invalid`, `required`, `multiselectable`,
+  `has_popup(HasPopup::Menu | Listbox | Tree | Grid | Dialog)`,
+  `orientation(Orientation::Horizontal | Vertical)`,
+  `auto_complete(AutoComplete::Inline | List | Both)`, `controls(key)`, `owns(key)`, `sorted`,
+  `a11y_hidden`, `live_region(LiveRegion::Polite)`, `position_in_set`, `shortcut_hint` and
   `active_descendant` (the highlighted row of a tree, table or suggestion list whose container
   or field keeps focus). An icon-only button needs `.label("Close")`. An `El::help` tooltip
   describes its element unless it repeats the name; `description("")` turns that off.
 - **Actions** run the handlers a pointer or keyboard user reaches: click presses
   (`on_press`), focus focuses, increment and decrement step (`on_step`), set value and text
-  selection edit through the field's editor (so `on_input_change` runs), set value on a slider
-  with a `range_step` steps it that many times toward the number, expand and collapse
+  selection edit through the field's editor (so `on_input_change` runs), set value on a range
+  control calls `on_set_value` with the clamped number (or, with only `on_step` and
+  `range_step`, steps it toward the number), expand and collapse
   press a disclosure, show context menu calls `on_secondary_press`, and scroll requests move
-  the viewport. They skip hit testing, so a test that wants the pointer's path posts pointer
-  input instead.
+  the viewport. Composite containers (`"listbox"`, `"tree"`, `"grid"`, `"table"`, `"menu"`,
+  `"tablist"`) that handle input on the container rather than per item can install
+  `El::on_a11y_action(|s, key, action, tx| ...)`: actionable descendant composite items then
+  advertise `Action::Click` (in both AccessKit and the web mirror) and unhandled actions on
+  enabled descendants bubble innermost-first to the container with the target's key (or path
+  when unkeyed). Actions skip hit testing, so a test that wants the pointer's path posts
+  pointer input instead.
 - **Virtual lists** expose their mounted rows only; the list reports how many rows it has and
   each row its index.
+- **Web DOM mirror**: browser builds mirror landmarks, semantic containers (`menu`, `menubar`,
+  `tree`, `treegrid`, `tabpanel`, `toolbar`, `grid`, `table`, `tablist`, `radiogroup`,
+  `listbox`, `dialog`, `form`, `search`, live regions), controls (including disabled controls
+  with `aria-disabled="true"`, `aria-busy="true"`, and `progressbar`/`slider`/`spinbutton`
+  range attributes), HTML `dir` (`"rtl"`/`"ltr"` on `[data-rune-a11y]` and on elements whose resolved direction flips from their mirror parent) and `lang` (from `rune::text::set_language`) with logical `text-align: start`/`end`, and app keyboard focus via `aria-activedescendant`. See `WEB.md`.
 - **Tools**: `--tree` writes the tree under `"accessibility"` (role, key, name, value, states,
   actions, bounds in window points), `Runtime::accessibility_json` returns it to tests, and
   `Runtime::accessibility_tree` returns AccessKit's whole `TreeUpdate`, and
@@ -2449,8 +3717,10 @@ winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
 Patch both `winit` and `sctk-adwaita`, and from the same revision: Rune's winit calls
@@ -2471,8 +3741,10 @@ installed at build time, including in CI:
 - Fedora: `dnf install libxkbcommon-devel wayland-devel`
 - Arch: `pacman -S libxkbcommon wayland`
 
-Windowed runs need the XKB X11 library, and GPU runs without a physical GPU
-need a software Vulkan driver. On stock Ubuntu 24.04 both are one install away:
+Windowed runs need the XKB X11 library; visible opaque and transparent windows
+fall back to `CpuPainter` when no Vulkan driver is installed (unless `CpuFirst::Off`
+or `WGPU_ADAPTER_NAME` is set), while GPU runs without a physical GPU need a software
+Vulkan driver. On stock Ubuntu 24.04 both are one install away:
 
 ```sh
 sudo apt-get install -y libxkbcommon-x11-0 mesa-vulkan-drivers
@@ -2487,12 +3759,13 @@ it, and the app then runs under Xvfb. Headless `--snap` runs don't need a displa
 
 Debug builds always take these arguments. A release build takes them with Rune's `tooling`
 feature (`rune = { ..., features = ["tooling"] }`; Rune's examples have it); without it the app
-links only its window, and a headless argument makes `run` fail saying so. `--native --trace` is
-the window's own and works either way.
+links only its window, parses none of Rune's command-line flags (every process argument goes to
+`extra_args`, `--help` and `--native --trace` included), and ignores an ambient
+`OTEL_EXPORTER_OTLP_ENDPOINT` unless `RUNE_PERF=1` is set.
 
 ```sh
 S=target/release/settings
-$S --snap out.png [--scene light] [--at 0.4] [--size 620x520] [--scale 2] [--theme dark|light]
+$S --snap out.png [--scene light] [--at 0.4] [--settle] [--size 620x520] [--scale 2] [--theme dark|light]
 $S --list-scenes            # default light dark reduced-motion toggles-off accent-pink slow
 $S --script examples/settings/scripts/toggle.json --frames 30 --start 0.1 --out frames/
 $S --script examples/settings/scripts/demo.json --video demo.mp4 [--fps 60] [--duration 3|auto]
@@ -2501,8 +3774,9 @@ $S --script examples/settings/scripts/keycaps.json --video keys.mp4 --keys [top-
 $S --script examples/settings/scripts/keycaps.json --video keys.mov --keys --keys-theme light
 $S --script examples/settings/scripts/demo.json --start 0.12 --frames 24 --every 3 --cols 4 \
    --strip strip.png --crop 370,74,214,36 --crop 530,305,60,30     # crops stacked per frame
-$S --tree tree.json [--at T]     # key, path, role, label, text, presented rect, target, opacity,
-                                 # fill/text colour, hover/press, moving
+$S --tree tree.json [--at T] [--settle]  # key, path, role, label, description, text, presented rect, target,
+                                 # opacity, radius, fill/borderColor/text colour, textStyle (resolved
+                                 # family, size, weight, lineHeight, tracking, italic), hover/press, moving
 $S --trace run.jsonl             # motion-trace JSONL (the app trace format); keyed elements only
 $S --native --trace run.jsonl --frames 240  # native submission timestamps, then close the traced window
 L=target/release/launcher        # every window of a multi-window app, composited over a backdrop
@@ -2510,12 +3784,19 @@ $L --desktop examples/launcher/backdrop.png --script examples/launcher/scripts/d
    --video desktop.mp4 --keys --pointer
 ```
 
+- **Settling layout callbacks** (`--settle`, valid with `--snap` or `--tree`): runs up to 3
+  zero-dt passes at the capture frame while layout callbacks (`on_layout`, `on_layout_tx`,
+  `on_screen_layout`, `on_drawn_layout`, `drawn_rect_into`, `on_visible`, `on_visible_rows`,
+  `on_at_bottom`, `on_far_from_bottom`) or commits remain pending, stopping early once layout
+  settles. Without `--settle`, `--snap` and `--tree` at t=0 observe true frame 0 unchanged.
 - **Scripts** are timestamped `move`, `down`, `up`, `tap` (`hold`), `double-click` (`hold`,
   `gap`, default 0.15 s between presses) and `drag` (`dx`, `dy`, `dur`) events, at `x,y` in points or at an element by `key` (or a path of keys such as `slider/knob`, where elements without keys
   between them don't count).
   `{"reopen": true}` reopens the app, as a click on its Dock icon (see "App lifetime").
   `{"open_url": "myapp://…"}` hands `App::on_open_url` a link, as the system does when a link
   opens the app.
+  `{"open_files": ["a.torrent", "b.torrent"]}` hands `App::on_open_files` a batch of file paths,
+  as the system does when files open with the app on macOS.
   `menu-pick` (with an `id`) and `menu-cancel` answer an open pop-up menu, `file-dialog` (with
   a `path`) and `file-dialog-cancel` an open file dialog (see "File dialogs"). `drag_files` and
   `drop_files` drag files in from another app (see "Dropping files in from other apps").
@@ -2620,6 +3901,26 @@ $L --desktop examples/launcher/backdrop.png --script examples/launcher/scripts/d
       let end_card = run.mark("end").unwrap_or(run.script_end() + 1.0);
   }
   ```
+- **Listing Rune's flags in an app-owned CLI**: an app that parses its own command line (with
+  `clap`, `lexopt`, or a custom parser) and forwards Rune flags via `App::args` can read
+  `rune::tooling::flags()` (or `rune::tooling::Args::flags()`) for the static `&'static [FlagSpec]`
+  table of every flag Rune's parser accepts in the current build (long name, optional short alias,
+  `FlagValue::{None, Required, Optional}`, one-line description, optional Cargo feature gate, and
+  repeatability). Feature-gated flags (`hot`) appear only when enabled; a release build without
+  `tooling` or `hot` returns an empty slice (`&[]`) because no process flags are parsed there.
+
+  ```rust
+  use rune::tooling::{FlagValue, flags};
+
+  for flag in flags() {
+      match flag.value {
+          FlagValue::None => println!("  {}  {}", flag.name, flag.description),
+          FlagValue::Required(v) => println!("  {} {v}  {}", flag.name, flag.description),
+          FlagValue::Optional(v) => println!("  {} [{v}]  {}", flag.name, flag.description),
+          _ => println!("  {}  {}", flag.name, flag.description),
+      }
+  }
+  ```
 - **Timing**: every headless run prints per-frame CPU time (update, build and encode/submit, without
   readback).
 - **Startup**: `--first-pixels` emits a flushed marker after the first offscreen GPU readback.
@@ -2637,7 +3938,7 @@ $L --desktop examples/launcher/backdrop.png --script examples/launcher/scripts/d
   `--native --trace` records wall-clock CPU submission timestamps (not GPU completion or scanout).
   In a window factory, `--window KEY` selects the traced window; otherwise the first is traced.
   macOS windows and overlays acquire drawables on coalesced display-link ticks, stopping the
-  link while idle or hidden. `cargo run --profile perf -p rune --example pacing -- --native --trace
+  link while idle or hidden. `cargo run --profile perf -p rune --features tooling --example pacing -- --native --trace
   pacing.jsonl --frames 240` exercises spring retargets and hide/show; check it with
   `python3 scripts/check-native-pacing.py pacing.jsonl` on a machine with a display.
   Trees expose inherited `opacity`, `scale` and `blur` (logical points); traces keep opacity in
@@ -2648,12 +3949,74 @@ $L --desktop examples/launcher/backdrop.png --script examples/launcher/scripts/d
   previous presented frame, written only when that frame asked for this one right away, so idle
   time isn't counted.
   `present_ms` is `null` when the system skipped the drawable and absent when no time arrived.
+  A frame carries `hz` when the display's refresh rate differs from the last one written (the
+  header's, at first), so the summary below uses the rate the display settled at.
   Lines are written once their present time arrives, two or three frames late. When the trace
   ends, stderr gets a summary: present-interval p50/p95/max, intervals under 2 ms (frames
   bunched onto the screen together) and over 1.5 refresh periods (missed refreshes), and the
   lag from target to present. Overlays, other platforms and headless traces write no present
   fields. Without `--trace` nothing changes. Capture on a display, not headless:
-  `cargo run --profile perf -p rune --example pacing -- --native --trace pacing.jsonl --frames 240`.
+  `cargo run --profile perf -p rune --features tooling --example pacing -- --native --trace pacing.jsonl --frames 240`.
+
+### Testing an app headless
+
+A `cargo test` can drive an app's real `Runtime` directly without a window or a playground:
+
+```rust
+use rune::{App, AppSpec, Env, Key, KeyEvent, Mods, PopupEntry};
+
+let mut spec = AppSpec::new("My app", (800.0, 500.0), State::default, view);
+spec.on_key = Some(on_key);
+let mut rt = App::new(spec).headless_runtime((800.0, 500.0), Env::new(false, 1.0));
+rt.frame(0.0); // first frame builds the view and lays out elements
+
+// Click an element by key (or scoped key path such as "row-3/more"):
+let (x, y) = rt.find("search").unwrap();
+rt.pointer_down(x, y);
+rt.pointer_up(x, y);
+rt.frame(0.0);
+
+// Type into the focused field and send keys (unhandled keys route to spec.on_key):
+rt.key(KeyEvent { key: Key::Text("hello".into()), mods: Mods::default() });
+rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+rt.frame(0.0);
+
+// Read laid-out elements and the AccessKit accessibility tree:
+let label = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("status")).and_then(|e| e.text);
+let a11y = rt.accessibility_json();
+
+// Inspect and answer an open pop-up or context menu (from on_press_tx or secondary_down/up):
+if let Some(menu) = rt.popup_menu() {
+    let has_copy = menu.entries().iter().any(|e| matches!(e, PopupEntry::Item(i) if i.id() == "copy" && i.is_enabled()));
+    assert!(has_copy);
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(0.0);
+}
+```
+
+- `App::new(spec).headless_runtime(size, env)` wires `spec.init` (or `App::init`), `spec.view`,
+  `spec.fonts`, `spec.families`, `spec.poll`, `spec.on_key`, `spec.setup` (with a no-op waker),
+  and `App` hooks (`on_focus`, `on_modifiers`, `on_visibility`, `on_ime`, `tab_visits_controls`).
+  It ignores command-line arguments and never runs `on_ready`; set up initial state in
+  `App::init` or call `rt.update(|s, tx| ..)` before framing.
+- Drive input with `pointer_move`, `pointer_down`/`pointer_up`, `secondary_down`/`secondary_up`,
+  `wheel_xy`/`wheel_event`, `key`, `paste`, and `ime`, then step the logical clock with
+  `rt.frame(dt)` (`0.0` for an immediate commit, or `1.0 / 60.0` to advance animations and
+  timers). Queued headless input sets `Tx::input_waiting()` in `poll` as in a live window,
+  while `Tx::input_time()` stays `None`.
+- Inspect `rt.state`, `rt.presented_focus_key()` (zero-allocation focus key query matching
+  `rt.elements()`), `rt.elements()` (`ElementInfo`: `key`, `path`, `role`, `label`,
+  `description`, `text`, `rect`, `inset`, `fill`, `border_color`, `text_color`,
+  `text_style`, `text_size`, `wrap`, `truncate`, `text_cut`, `clips`, `scroll_axes`,
+  `raised`, `focused`, `exiting`, ...), `Tx::read_elements` (deferred presented-frame element
+  reads from handlers and `poll`), `Tx::read_layout` / `Tx::read_presented` (one keyed
+  element's laid-out or last drawn rect, the handler-side `Cx::window_layout` and
+  `rt.presented`), `rt.element_at` / `element_at_with` / `Tx::element_at_with`
+  (`Pick::{transparent, interactive, drop_targets}` to skip passive layers or target drop zones,
+  `Picked::{path, key, rect, local}` for drawn bounds and element-local coordinates, and
+  `Picked::data::<T>()` for the nearest value attached with `El::data` on the hit path),
+  `rt.accessibility_json()` / `rt.accessibility_tree()`, and `rt.popup_menu()`
+  (`PopupMenu::entries()`, `selected_id()`, `find()`).
 
 ## Playground
 
@@ -2777,7 +4140,8 @@ App::new(spec).playground(
 ### Testing stories
 
 A unit test runs a story's triggers and steps headless, as `--playground NAME --variant V`
-would, and reads the stage:
+would, and reads the stage (for testing an app directly without the playground, see
+[Testing an app headless](#testing-an-app-headless)):
 
 ```rust
 let mut rt = App::new(spec).playground(playground()).headless_runtime((800.0, 500.0), Env::new(false, 1.0));
@@ -2838,9 +4202,11 @@ app state and spring tracks stay in the runtime. Layout and colour edits use the
 retargeting as input changes. Handlers are recreated before queued input runs.
 Omit `--snap-on-patch` for a window on a development machine.
 
-Hot builds type-erase the host state behind thin typed adapters, so the runtime and
-shell compile once in the Rune library rather than in each changing executable.
-The explicit `HotFn` boundary still calls the app's typed view function. The headless
+`rune::run` and `App::run` share the same runtime and window host: `RuntimeCore` and
+`WindowApp` already type-erase the runtime and shell into the Rune library, so hot builds
+compile only the app's typed glue while keeping every `App` hook and option (`turn_scope`,
+`on_quit`, `on_reopen`, `on_focus`, `on_open_url`, `on_open_files`, handles, compositors and playgrounds).
+The `HotFn` boundary calls the app's typed view and callback function pointers. The headless
 PNG encoder uses its fastest lossless mode; normal snapshots keep their existing encoding.
 
 The launcher currently assumes the maintainers' remote build-worker setup: it runs
@@ -2887,7 +4253,7 @@ only the members it staged, so other members never need to build. If the app's w
 `[profile.rune-hot]`, the launcher passes one with `cargo --config`.
 
 The launcher sets `RUNE_HOT=1`, which turns live editing on like `--hot` without any
-argv plumbing. All entry points dispatch through the patch table: `App::run`/`try_run`,
+argv plumbing. All entry points dispatch through the patch table: `rune::run`, `App::run`/`try_run`,
 `run_windows`, `run_windows_with`, `run_windows_with_args` and `WindowSpec::from_app`.
 A process holds one devserver connection, and each patch reaches every window and overlay,
 hidden ones included: a hidden launcher rebuilds before it shows again.
@@ -2964,24 +4330,22 @@ Over ten edits per example, spring positions and velocities stay exact. Median
 save-to-GPU time is about 8 s for Settings, short of the
 one-second target.
 
-## Measured (Apple silicon, headless at 2×)
+## Measured (Apple silicon, headless wgpu at 2×, 2026-10-26, rev `cce775da4`)
 
 - **Build**: release builds are incremental; `--profile perf` keeps the non-incremental build
   for frame timings.
 - **Binary**: 10.9 MB, or 9.3 MB stripped (1.2 MB of that is the three Inter faces).
 - **Frame CPU**: over 180 frames of `examples/settings/scripts/bench.json` (theme switch,
   toggles, accent, a drag, a click-to-seek), the mean is 0.13 ms and p95 0.29 ms. The first frame
-  takes 1.4 ms (glyph rasterisation) and GPU init about 11 ms. There are 174 instances, drawn in
-  one draw call.
+  takes 1.4 ms (glyph rasterisation) and GPU init about 11 ms. There are 174 instances in that
+  trace (drawn in one pass; the current renderer issues a draw call per atlas-page batch or pinned
+  kind run, and macOS now defaults to Rune's native Metal backend).
 - **Motion linting**: the internal motion linter finds 0 candidates in that trace.
 
 ## Differences from PLAN.md
 
-- wgpu (Metal backend) on macOS instead of the own thin HAL over raw Metal.
-- winit for the window instead of an own shell (edge overlays move winit's view into a
-  non-activating panel; no glass underlays).
-- Animation is evaluated on the main thread at frame time, not on a render thread. View functions still
-  never run for animation: views produce targets, and tracks animate between them.
-- One pipeline with three fragment paths instead of separate quad and text pipelines (draw order is free).
-- No AccessKit or inspector socket (the CLI flags stand in). Scrolling is
-  vertical only.
+- On macOS, Rune's native Metal backend (`metal-backend`, enabled by default and plugged into wgpu's `custom` backend) is the default; wgpu (Metal/D3D12/Vulkan/WebGPU) runs on other platforms or when opted out (`App::gpu_backend(GpuBackend::Wgpu)` or `RUNE_GPU_BACKEND=wgpu`).
+- winit hosts native windows instead of a custom shell everywhere (edge overlays move winit's view into non-activating panels on macOS, layer-shell on Wayland, or tool windows on Windows). macOS system material underlays (`SystemMaterial::Glass` / `Popover` / `Sidebar`) are implemented via `NSGlassEffectView` / `NSVisualEffectView`, synchronized with Core Animation transactions.
+- Animation is evaluated on the UI/main thread at frame time, not on a separate render thread (see [`ARCHITECTURE.md`](../../ARCHITECTURE.md)). View functions still never run for animation: views produce targets, and tracks animate between them.
+- One instanced uber-quad pipeline (with `Classic`, `Windfoil`, and `Lcd` shader variants, plus companion passes for layer blur, backdrop blur, and native video surfaces) replaces separate quad and text pipelines.
+- AccessKit accessibility (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, plus a DOM mirror on web) and vertical, horizontal, and two-axis scrolling (`scroll`, `scroll_x`, `scroll_xy`) are implemented. There is still no live inspector socket; the headless CLI flags (`--tree`, `--snap`, `--trace`, `--script`) stand in.

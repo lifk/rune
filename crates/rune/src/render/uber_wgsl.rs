@@ -10,14 +10,14 @@ include!(concat!(env!("OUT_DIR"), "/uber_wgsl.rs"));
 pub(crate) const FINAL_RETURN: &str = "    return source;\n}";
 
 /// The HDR window variant of an uber WGSL source: the window pass (`projection.z == 0`) scales
-/// linear light by `g.flags.z` (SDR white in the surface's 80 cd/m² scRGB unit). An isolated
+/// linear light by `projection.w` (SDR white in the surface's 80 cd/m² scRGB unit). An isolated
 /// layer (`projection.z != 0`) keeps 1.0 = SDR white and is scaled when it is composited.
 /// `None` when the fragment's final return moved, which a test catches.
 pub(crate) fn hdr(base: &str) -> Option<String> {
-    const SCALED: &str = "    // HDR (scRGB) window target: `g.flags.z` is SDR white in the surface's\n    // 80 cd/m² unit. An isolated layer keeps 1.0 = SDR white and is scaled when\n    // composited, so only the window pass applies it.\n    let scale = select(1.0, g.flags.z, projection.z == 0.0);\n    return vec4<f32>(source.rgb * scale, source.a);\n}";
+    const SCALED: &str = "    // HDR (scRGB) window target: `projection.w` is SDR white in the surface's\n    // 80 cd/m² unit. An isolated layer keeps 1.0 = SDR white and is scaled when\n    // composited, so only the window pass applies it.\n    let scale = select(1.0, projection.w, projection.z == 0.0);\n    return vec4<f32>(source.rgb * scale, source.a);\n}";
     // A layer composite returns before the fragment's last line: it needs the same scale.
-    const LAYER_RETURN: &str = "        return color * i.fill.a * clip_alpha(screen, i.clip, i.fade) * hole_alpha(screen, i.radii);";
-    const LAYER_SCALED: &str = "        let composed = color * i.fill.a * clip_alpha(screen, i.clip, i.fade) * hole_alpha(screen, i.radii);\n        let layer_scale = select(1.0, g.flags.z, projection.z == 0.0);\n        return vec4<f32>(composed.rgb * layer_scale, composed.a);";
+    const LAYER_RETURN: &str = "        return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii);";
+    const LAYER_SCALED: &str = "        let composed = color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii);\n        let layer_scale = select(1.0, projection.w, projection.z == 0.0);\n        return vec4<f32>(composed.rgb * layer_scale, composed.a);";
     if base.matches(FINAL_RETURN).count() != 1 || base.matches(LAYER_RETURN).count() != 1 {
         return None;
     }
@@ -48,11 +48,11 @@ mod tests {
         let out = hdr(base).expect("the uber fragment's final return moved");
         assert_eq!(out.matches(FINAL_RETURN).count(), 0);
         assert_eq!(
-            out.matches("let scale = select(1.0, g.flags.z, projection.z == 0.0);")
+            out.matches("let scale = select(1.0, projection.w, projection.z == 0.0);")
                 .count(),
             1
         );
-        assert_eq!(out.matches("let layer_scale = select(1.0, g.flags.z, projection.z == 0.0);").count(), 1);
+        assert_eq!(out.matches("let layer_scale = select(1.0, projection.w, projection.z == 0.0);").count(), 1);
         assert_eq!(out.matches("return select(color, clamp(color, vec4(0.0), vec4(1.0)), i.params.x == 1.0)").count(), 0);
     }
 

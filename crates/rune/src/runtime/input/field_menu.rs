@@ -21,11 +21,29 @@ pub(crate) struct FieldMenu {
     languages: Option<(Vec<String>, crate::el::LanguagesFn)>,
 }
 
+/// A pending fallback field menu delivered to `App::on_field_menu`, awaiting
+/// `Tx::resolve_field_menu`.
+pub(crate) struct PendingFieldMenu {
+    pub(crate) token: u64,
+    pub(crate) menu: PopupMenu,
+    pub(crate) field: FieldMenu,
+}
+
 impl RuntimeCore {
     /// Opens field `path`'s menu at window point `at`, pressed at window point `hit_at`, or from
     /// the keyboard (`None`).
+    fn field_menu_fallback_active(&self) -> bool {
+        #[cfg(test)]
+        if self.host.force_field_menu_fallback {
+            return true;
+        }
+        !crate::popup_menu_supported()
+    }
+
     pub(in crate::runtime) fn field_menu(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
+        if self.node_disabled(i) { return false; }
+        let field_key = self.tree.nodes[i].key.clone();
         let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
         if let (Some(f), Some((hx, hy))) = (input.on_pill_secondary.clone(), hit_at)
             && let Some(pill_id) = self.input_pill_at(i, hx, hy)
@@ -33,9 +51,11 @@ impl RuntimeCore {
         {
             return true;
         }
+        let selection_change = input.selection_change.clone();
         let Some(access) = input.access.clone() else { return false };
         let (single, secure) = (input.single_line, input.edit.is_secure());
-        let spell = input.spellcheck && !secure;
+        let read_only = self.is_node_read_only(i);
+        let spell = input.spellcheck && !secure && !read_only;
         let layout = self.tree.nodes[i].text_layout.clone();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
@@ -44,22 +64,30 @@ impl RuntimeCore {
         if self.kbd.focus.path() != Some(path.as_str()) {
             self.set_focus(app, Some(path.clone()), false);
         }
-        let e = access(app.states());
-        e.set_single_line(single);
-        if let (Some([tx, ty]), Some(l)) = (point, layout.as_ref().map(TextLayout::view))
-            && e.preedit().is_none()
-        {
-            let caret = hit(e, l, tx, ty, s, single).caret;
-            let (a, b) = e.range();
-            // A press in the selection keeps it for Cut and Copy. Elsewhere it moves the caret
-            // there, and on a misspelled word selects the word, as Chromium does.
-            if a == b || caret < a || caret > b {
-                match spell.then(|| crate::spell::misspelled_at(&e.text, caret)).flatten() {
-                    Some((wa, wb)) => e.set_selection(wa, wb),
-                    None => e.set_caret(caret),
+        let changed_sel = {
+            let e = access(app.states());
+            e.set_single_line(single);
+            let before = (e.anchor, e.focus);
+            if let (Some([tx, ty]), Some(l)) = (point, layout.as_ref().map(TextLayout::view))
+                && e.preedit().is_none()
+            {
+                let caret = hit(e, l, tx, ty, s, single).caret;
+                let (a, b) = e.range();
+                // A press in the selection keeps it for Cut and Copy. Elsewhere it moves the caret
+                // there, and on a misspelled word selects the word, as Chromium does.
+                if a == b || caret < a || caret > b {
+                    match spell.then(|| crate::spell::misspelled_at(&e.text, caret)).flatten() {
+                        Some((wa, wb)) => e.set_selection(wa, wb),
+                        None => e.set_caret(caret),
+                    }
                 }
             }
+            (e.anchor, e.focus) != before
+        };
+        if changed_sel && let Some(selection_change) = selection_change {
+            selection_change(app.states(), one);
         }
+        let e = access(app.states());
         let (a, b) = e.range();
         let word = spell
             .then(|| crate::spell::misspelled(&e.text, None))
@@ -76,12 +104,13 @@ impl RuntimeCore {
         }
         let selected = a != b && !secure;
         menu = menu
-            .item(PopupItem::new("cut", label(Label::Cut)).enabled(selected))
+            .item(PopupItem::new("cut", label(Label::Cut)).enabled(selected && !read_only))
             .item(PopupItem::new("copy", label(Label::Copy)).enabled(selected))
-            .item(PopupItem::new("paste", label(Label::Paste)));
+            .item(PopupItem::new("paste", label(Label::Paste)).enabled(!read_only));
         if !cfg!(target_os = "macos") {
             menu = menu.item(PopupItem::new("select-all", label(Label::SelectAll)));
         }
+        let toggle = (!read_only).then_some(toggle).flatten();
         let mut languages = None;
         if let Some((on, _)) = &toggle {
             menu = menu.separator().item(PopupItem::new("spellcheck", label(Label::Spellcheck)).checked(*on));
@@ -110,13 +139,113 @@ impl RuntimeCore {
         }
         one.commit = one.commit.instant();
         log_event!(self, "field menu {path}");
+        let field = FieldMenu { path: path.clone(), word, suggestions, toggle, languages };
+        if self.field_menu_fallback_active() && app.has_on_field_menu() {
+            self.host.field_menu_seq = self.host.field_menu_seq.wrapping_add(1);
+            let token = self.host.field_menu_seq;
+            self.host.deferred_field_menu_pick = None;
+            self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
+            one.field_menu_opened = true;
+            self.trace_event("field-menu:open");
+            let request = crate::FieldMenuRequest::new(field_key, path, crate::PointerPress { x: at.0, y: at.1 }, menu);
+            app.on_field_menu(request, one);
+            return true;
+        }
         self.host.popups.push_back(Request {
             menu,
             anchor: PopupAnchor::Point(at.0, at.1),
             on_pick: Box::new(|_, _, _| {}),
-            field: Some(Box::new(FieldMenu { path, word, suggestions, toggle, languages })),
+            field: Some(Box::new(field)),
         });
         true
+    }
+
+    /// Handles `Tx::resolve_field_menu` during request latching.
+    ///
+    /// Dismissals (`None`) cancel immediately. Picks (`Some(id)`) run immediately when the target
+    /// field is currently reachable, or defer until right after the commit when an active modal
+    /// (such as a closing in-window `rune_kit::Menu`) currently blocks `self.live(&field.path)`.
+    pub(in crate::runtime) fn latch_field_menu_resolution(&mut self, app: &mut dyn AppDriver, picked: Option<String>, one: &mut Tx) {
+        let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
+        if let Some(id) = picked.as_deref() {
+            let Some(item) = pending.menu.find(id) else { return };
+            if !item.enabled { return; }
+            if self.active_modal().is_some() && self.live(&pending.field.path).is_none() {
+                self.host.deferred_field_menu_pick = Some((pending.token, id.to_owned()));
+                self.commit.dirty = true;
+                return;
+            }
+        }
+        self.host.deferred_field_menu_pick = None;
+        self.resolve_field_menu_fallback(app, picked.as_deref(), one);
+    }
+
+    /// Resolves a deferred `Tx::resolve_field_menu(Some(id))` right after a commit unmounts the
+    /// modal menu that covered the target field, latching its clipboard/focus effects and
+    /// committing any state change in the same frame.
+    pub(in crate::runtime) fn finish_deferred_field_menu(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
+    ) {
+        let Some((token, id)) = self.host.deferred_field_menu_pick.take() else { return };
+        let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
+        if pending.token != token || self.live(&pending.field.path).is_none() {
+            return;
+        }
+        let mut post_tx = self.transaction(app);
+        self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
+        let wanted_paste = post_tx.paste;
+        let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
+        self.latch_requests(app, &mut post_tx);
+        if wanted_paste && self.edit.clipboard().is_some() {
+            for queued in std::mem::take(&mut self.frame.queue) {
+                if !matches!(queued.action, Action::Paste(..)) {
+                    self.frame.queue.push_queued(queued);
+                    continue;
+                }
+                if self.run_action(app, queued.action, &mut post_tx) {
+                    self.commit.dirty = true;
+                }
+            }
+            deferred.extend_from(&mut post_tx);
+            self.latch_requests(app, &mut post_tx);
+        }
+        if let Some(dst) = end_of_frame {
+            dst.extend(deferred);
+        } else {
+            deferred.restore_into(&mut post_tx);
+        }
+        self.schedule_wakes(post_tx.wakes.drain(..));
+        if self.commit.dirty || self.commit.relayout || self.kbd.focus_request.is_some() {
+            self.capture_keeps(&mut post_tx);
+            self.commit.set_state_unchanged(false);
+            self.commit_for(app, &post_tx, CommitWhy::DIRTY);
+            self.apply_keeps(app);
+        }
+        merge(tx, post_tx);
+    }
+
+    /// Resolves the pending fallback field menu delivered to `App::on_field_menu` when
+    /// `Tx::resolve_field_menu` runs.
+    pub(in crate::runtime) fn resolve_field_menu_fallback(&mut self, app: &mut dyn AppDriver, picked: Option<&str>, one: &mut Tx) {
+        let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
+        if let Some(id) = picked {
+            let Some(item) = pending.menu.find(id) else { return };
+            if !item.enabled { return; }
+        }
+        let Some(pending) = self.host.field_menu_fallback.take() else { return };
+        match picked {
+            Some(id) => {
+                self.trace_event(format_args!("field-menu:pick:{id}"));
+                self.field_menu_pick(app, pending.field, id, one);
+                self.commit.dirty = true;
+            }
+            None => {
+                self.trace_event("field-menu:cancel");
+            }
+        }
     }
 
     /// Does what `picked` in field menu `menu` asks, on its field.
@@ -126,16 +255,27 @@ impl RuntimeCore {
         }
         let command = |c| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() } };
         match picked {
-            "cut" | "copy" | "select-all" => {
-                let ev = command(match picked {
-                    "cut" => 'x',
-                    "copy" => 'c',
-                    _ => 'a',
-                });
-                let layout = self.focused_layout();
-                self.with_focused(app, |e| e.key_in(&ev, layout.as_ref().map(TextLayout::view)), one);
+            "cut" => {
+                self.copy_or_cut_focused(app, true, one);
             }
-            "paste" => one.request_paste(),
+            "copy" => {
+                self.copy_or_cut_focused(app, false, one);
+            }
+            "select-all" => {
+                let ev = command('a');
+                let layout = self.focused_layout();
+                let ro = self.focused_input_read_only();
+                self.with_focused(
+                    app,
+                    |e| if ro { e.key_in_read_only(&ev, layout.as_ref().map(TextLayout::view)) } else { e.key_in(&ev, layout.as_ref().map(TextLayout::view)) },
+                    one,
+                );
+            }
+            "paste" => {
+                if !self.focused_input_read_only() {
+                    one.request_paste();
+                }
+            }
             "learn-spelling" => {
                 if let Some((_, _, word)) = &menu.word {
                     crate::spell::learn(word);
@@ -160,7 +300,9 @@ impl RuntimeCore {
             }
             id => {
                 let n = id.strip_prefix("suggestion-").and_then(|n| n.parse::<usize>().ok());
-                if let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n).cloned())) {
+                if !self.focused_input_read_only()
+                    && let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n).cloned()))
+                {
                     self.with_focused(
                         app,
                         |e| {
@@ -174,3 +316,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "field_menu_tests.rs"]
+mod tests;

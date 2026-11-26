@@ -9,6 +9,8 @@
 //!   Without layer-shell (GNOME), an overlay that takes no input shows on XWayland instead
 //!   (`x11/xwayland.rs`): an override-redirect ARGB window with an empty input shape. One that
 //!   takes the pointer does too when its host opts in (`OverlayOptions::xwayland_input`).
+//!   Failing both, it falls back to an undecorated transparent toplevel (`toplevel.rs`) that
+//!   reports degraded placement, stacking and click-through in its capabilities.
 //! - X11: an override-redirect notification window, with an empty input shape unless
 //!   interactive. A `KeyPolicy::OnDemand` one sets the input focus itself on `request_keys` and
 //!   on a click.
@@ -20,57 +22,96 @@
 //!   one is made without `WS_EX_NOACTIVATE`, so a click or `request_keys` activates it.
 //! - With `release_gpu_when_hidden`, hidden means destroyed on Windows and macOS too.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::event::{StartCause, WindowEvent};
+#[cfg(not(target_arch = "wasm32"))]
 use winit::event_loop::ActiveEventLoop;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::el::{Align, El, Tx};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::frame::clock::FrameClock;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::render::{Gpu, Renderer};
-use crate::runtime::{Cx, RuntimeCore, Waker};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::RuntimeCore;
+use crate::runtime::{Cx, Waker};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::window::{AnyHost, WakeEvent};
 #[cfg(target_os = "windows")]
 use crate::window::slot::{Slot, Take};
-use crate::{DisplayTarget, KeyPolicy, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySupport};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{KeyPolicy, OverlayOptions};
+use crate::{DisplayTarget, OverlayInput, OverlayPlacement, OverlaySupport};
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/any_host.rs"]
 mod any_host;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/app.rs"]
 mod app;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/draw.rs"]
 mod draw;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/frame.rs"]
 mod frame;
+#[cfg(not(target_arch = "wasm32"))]
 use frame::{OverlayRenderArgs, idle_after, render_frame, step};
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/input.rs"]
 mod input;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod keys;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/lifetime.rs"]
 mod lifetime;
 pub(crate) mod options;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/placement.rs"]
 mod placement;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(crate) use placement::monitor_at;
+#[cfg(not(target_arch = "wasm32"))]
 use placement::{monitor, position};
+#[cfg(not(target_arch = "wasm32"))]
 mod presence;
+#[cfg(not(target_arch = "wasm32"))]
 use presence::{Presence, Release};
 mod requests;
-use requests::{Requests, Update, Visibility};
+use requests::{KeyRequest, Requests, Update, Visibility};
+#[cfg(not(target_arch = "wasm32"))]
+mod retire;
+#[cfg(not(target_arch = "wasm32"))]
+use retire::Retire;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/surface.rs"]
 mod surface;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "overlay/toplevel.rs"]
+mod toplevel;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/xwayland.rs"]
-mod xwayland;
+pub(crate) mod xwayland;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use app::OverlayHost;
+#[cfg(not(target_arch = "wasm32"))]
 use app::OverlayApp;
 #[cfg(test)]
 use crate::compose::{Compositor, Frame};
@@ -106,11 +147,15 @@ pub struct OverlaySpec<T: 'static> {
 }
 
 /// Whether the platform could show the overlay, known after its first `show`.
+///
+/// Use [`ConfiguredOverlay::on_availability`](crate::ConfiguredOverlay::on_availability) to react
+/// to transitions without polling [`OverlayHandle::availability`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Availability {
     Unknown,
     Available,
-    /// Wayland without layer-shell, or its window, surface or show failed (`OverlayHandle::failure`).
+    /// Wayland without layer-shell, a Wayland compositor close or display connection failure, or a
+    /// window, surface or show failure (`OverlayHandle::failure`).
     Unavailable,
 }
 
@@ -158,7 +203,17 @@ impl SharedCore {
     fn refollow_pointer(&self) { self.request(|q| q.refollow = true); }
     fn set_placement(&self, placement: Option<OverlayPlacement>) { self.request(|q| q.placement = Some(placement)); }
     fn set_display(&self, display: DisplayTarget) { self.request(|q| q.display = Some(display)); }
-    fn request_keys(&self) { self.request(|q| q.request_keys = true); }
+    fn request_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Take)); }
+    fn release_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Release)); }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn activation_token(&self, reply: requests::TokenReply) {
+        let rejected = self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tokens.push(reply);
+        if let Some(reply) = rejected {
+            reply(None);
+        } else {
+            self.wake();
+        }
+    }
     fn window_number(&self) -> Option<u32> { self.native.lock().unwrap().0 }
     fn capture_exclusion(&self) -> OverlaySupport { self.capabilities().capture_exclusion }
     fn capabilities(&self) -> crate::OverlayCapabilities { self.native.lock().unwrap().1 }
@@ -170,6 +225,7 @@ impl SharedCore {
     fn fade_in(&self, duration: Duration) { self.request(|q| q.visibility = Some(Visibility::Show(duration))); }
     fn fade_out(&self, duration: Duration) { self.request(|q| q.visibility = Some(Visibility::Hide(duration))); }
     fn set_macos_level(&self, level: isize) { self.request(|q| q.macos_level = Some(level)); }
+    fn set_window_backdrop(&self, backdrop: crate::WindowBackdrop) { self.request(|q| q.window_backdrop = Some(backdrop)); }
     fn set_edge(&self, edge: ScreenEdge) { self.request(|q| q.edge = Some(edge)); }
     fn place(&self, edge: ScreenEdge, margin: f32) {
         self.request(|q| {
@@ -214,6 +270,11 @@ impl<T> Clone for OverlayHandle<T> {
 }
 
 impl<T: 'static> OverlayHandle<T> {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn disconnected() -> Self {
+        Self { shared: Arc::new(Shared { core: Arc::default(), updates: Mutex::default() }) }
+    }
+
     /// Takes effect on the next event-loop turn, or after the current owned drag releases.
     #[inline(always)]
     pub fn set_input(&self, input: OverlayInput) { self.shared.core.set_input(input); }
@@ -233,9 +294,42 @@ impl<T: 'static> OverlayHandle<T> {
     pub fn set_display(&self, display: DisplayTarget) { self.shared.core.set_display(display); }
 
     /// Request keyboard focus without application activation, for a shown `KeyPolicy::OnDemand`
-    /// overlay where `capabilities().nonactivating_keys` is `Supported` (see `KeyPolicy`).
+    /// or `KeyPolicy::Exclusive` overlay where `capabilities().nonactivating_keys` is
+    /// `Supported` (see `KeyPolicy`).
     #[inline(always)]
     pub fn request_keys(&self) { self.shared.core.request_keys(); }
+
+    /// Gives the keys back without hiding: on Wayland layer-shell the surface's keyboard
+    /// interactivity returns to none, the layer stays mapped, and the overlay hears a blur at
+    /// once (compositors may send no `wl_keyboard.leave`). A later `request_keys` takes them
+    /// again. Other hosts do nothing yet. The latest of `request_keys` and `release_keys` in
+    /// one event-loop turn wins.
+    #[inline(always)]
+    pub fn release_keys(&self) { self.shared.core.release_keys(); }
+
+    /// Asks for an XDG activation token to hand a program launched from the overlay (as
+    /// `XDG_ACTIVATION_TOKEN`), so the compositor lets its window come to the front. Call it
+    /// before hiding the overlay: `reply` runs on the event loop's next turn, ahead of that
+    /// turn's show or hide, with `None` off Wayland's layer shell, while the overlay is not
+    /// shown or has no live surface, or when the compositor gives no token. Every request is
+    /// answered once, including with `None` if the overlay closes or drops first.
+    ///
+    /// ```no_run
+    /// # fn launch(handle: &rune::OverlayHandle<()>) {
+    /// handle.activation_token(|token| {
+    ///     let mut cmd = std::process::Command::new("firefox");
+    ///     if let Some(token) = token { cmd.env("XDG_ACTIVATION_TOKEN", token); }
+    ///     let _ = cmd.spawn();
+    /// });
+    /// handle.hide();
+    /// # }
+    /// ```
+    pub fn activation_token(&self, reply: impl FnOnce(Option<String>) + Send + 'static) {
+        #[cfg(target_arch = "wasm32")]
+        reply(None);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.shared.core.activation_token(Box::new(reply));
+    }
 
     /// macOS panel CGWindowID for an explicit ScreenCaptureKit exclusion filter. Available
     /// at native creation (see `on_created`/`prewarm`); a new one with each window made.
@@ -290,6 +384,35 @@ impl<T: 'static> OverlayHandle<T> {
     #[inline(always)]
     pub fn set_macos_level(&self, level: isize) { self.shared.core.set_macos_level(level); }
 
+    /// Requests a whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop))
+    /// for this overlay at runtime, retained across hide/show and native recreation.
+    ///
+    /// On Windows 11 Build 22621+ DirectComposition GPU overlays, this updates
+    /// `DWMWA_SYSTEMBACKDROP_TYPE` (and syncs `DWMWA_USE_IMMERSIVE_DARK_MODE` while active). On
+    /// Linux Wayland GPU overlays (`zwlr_layer_shell_v1` and toplevel fallbacks),
+    /// [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur) attaches a compositor blur region via
+    /// `ext_background_effect_v1` (with `org_kde_kwin_blur_manager` fallback). Both report the
+    /// OS-confirmed state through [`Cx::window_backdrop`](crate::Cx::window_backdrop). On Windows
+    /// 11, DWM draws Mica, Mica Alt, and Desktop Acrylic only while the overlay is the foreground
+    /// window and shows its own solid neutral fallback when unfocused, so a non-activating overlay
+    /// (`KeyPolicy::None`) never shows the live material even while
+    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) reports `is_active() == true`. On
+    /// Wayland, neither blur protocol ties blur to focus, so compositors such as KWin blur
+    /// non-activating layer-shell overlays subject to compositor policy. Safe to call from any
+    /// thread; ignored on unsupported platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, OverlaySpec, WindowBackdrop, el};
+    ///
+    /// let mut app = App::new(AppSpec::new("Host", (480.0, 320.0), || (), |_, _| el()));
+    /// let overlay = app.overlay(OverlaySpec::new("hud", (240.0, 72.0), |_: &(), _| el()), ());
+    /// overlay.set_window_backdrop(WindowBackdrop::Acrylic);
+    /// ```
+    #[inline(always)]
+    pub fn set_window_backdrop(&self, backdrop: crate::WindowBackdrop) {
+        self.shared.core.set_window_backdrop(backdrop);
+    }
+
     #[inline(always)]
     pub fn set_edge(&self, edge: ScreenEdge) { self.shared.core.set_edge(edge); }
 
@@ -340,20 +463,28 @@ impl<T: 'static> OverlayHandle<T> {
 }
 
 /// An overlay before the event loop runs: the shell gives it a wake-up and the GPU pool.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait PendingOverlay: AnyHost {
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>);
+    fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing);
+    fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
+    #[cfg(test)]
+    fn font_smoothing(&self) -> crate::FontSmoothing;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Backing {
     Window(Arc<Window>),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     Layer(crate::platform::layer_shell::LayerSurface),
     /// Wayland without layer-shell: an X11 window on XWayland, for overlays that take no input
-    /// or whose host opted in to pointer input there.
+    /// or whose host opted in to pointer input there. Without that either, a Wayland toplevel
+    /// (`Window`, `toplevel.rs`).
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     Xwayland(crate::platform::x11::xwayland::XwaylandSurface),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Backing {
     fn window(&self) -> Option<&Arc<Window>> {
         match self {
@@ -365,9 +496,13 @@ impl Backing {
 }
 
 /// A shown overlay. The wgpu surface drops before what it draws into.
+#[cfg(not(target_arch = "wasm32"))]
 struct Live {
     /// The OS accessibility adapter for this surface.
     a11y: Option<crate::a11y::Adapter>,
+    /// Per-surface Wayland behind-window blur controller; drops strictly before `backing`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Presents plain frames off the event loop's thread; joined before the surface drops.
     #[cfg(target_os = "macos")]
     present: Option<crate::frame::present_worker::PresentWorker>,
@@ -379,10 +514,23 @@ struct Live {
     /// Fn presses, which winit doesn't send, while the overlay wants modifier keys.
     #[cfg(target_os = "macos")]
     fn_key: Option<crate::input::fn_key::FnKey>,
+    /// Hardware media keys (`NSEventTypeSystemDefined`), while the overlay opts into `media_keys`.
+    #[cfg(target_os = "macos")]
+    media_keys: Option<crate::input::media_keys::MediaKeys>,
+    /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    materials: crate::system_material::windows::Materials,
+    /// Rune-owned DirectComposition visual hosting the overlay's DX12 swap chain when
+    /// `windows-system-material` is enabled.
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    handover: Option<crate::platform::win32::dcomp_handover::Handover>,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
     slot: Slot,
+    /// Paces sub-frame `poll` wakes onto the display's vblank grid (`window::poll_pace`).
+    #[cfg(target_os = "windows")]
+    poll_pace: crate::window::poll_pace::PollPace,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -391,6 +539,7 @@ struct Live {
 }
 
 /// All non-generic state of an overlay host, compiled once.
+#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::overlay) struct OverlayCore {
     on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
     pending_input: Option<OverlayInput>,
@@ -406,6 +555,14 @@ pub(in crate::overlay) struct OverlayCore {
     /// `ConfiguredOverlay::macos_level` or the last `set_macos_level`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     macos_level: Option<isize>,
+    /// `ConfiguredOverlay::macos_color_space`.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(in crate::overlay) macos_color_space: crate::MacColorSpace,
+    /// `ConfiguredOverlay::window_backdrop` or the last `set_window_backdrop`.
+    pub(in crate::overlay) window_backdrop: crate::WindowBackdrop,
+    /// Cached Windows DWM backdrop state for the overlay's live `HWND`.
+    #[cfg(target_os = "windows")]
+    backdrop_tracker: crate::platform::win32::backdrop::BackdropTracker,
     shared: Arc<SharedCore>,
     clipboard: crate::clipboard::Client,
     popup: crate::popup_menu::Presenter,
@@ -423,10 +580,12 @@ pub(in crate::overlay) struct OverlayCore {
     cursor: Option<crate::cursor::os::OsCursor>,
     mods: winit::keyboard::ModifiersState,
     control_click: bool,
-    ime_allowed: bool,
+    ime: crate::input::host_events::ImeSync,
     renderer: Option<Renderer>,
     gpu: Option<Arc<Gpu>>,
     gpu_pool: Rc<RefCell<Weak<Gpu>>>,
+    rest: crate::window::Rest,
+    retire: Retire,
     dark: bool,
     dirty: bool,
     idle: bool,
@@ -439,6 +598,9 @@ pub(in crate::overlay) struct OverlayCore {
     /// This loop turn already read the panel's occlusion (`sync_occlusion`).
     #[cfg(target_os = "macos")]
     occlusion_read: bool,
+    /// The frames right after a show, which may draw before AppKit reports the panel on screen.
+    #[cfg(target_os = "macos")]
+    prime: crate::window::Prime,
     /// When to try a frame again that had no drawable, or the next frame of motion with no
     /// display link to pace it, and the waits behind it (`window::Backoff`).
     backoff: crate::window::Backoff,
@@ -452,8 +614,24 @@ pub(in crate::overlay) struct OverlayCore {
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,
+    /// Whether placement requests or a user window drag owns this overlay's position.
+    position_owner: input::PositionOwner,
+    /// The effect pipelines this overlay's renderer compiles ahead of their first use.
+    prewarm_effects: crate::PrewarmEffects,
+    /// `ConfiguredOverlay::frame_latency`, read when the surface is made.
+    pub(in crate::overlay) frame_latency: Option<u32>,
+    /// `ConfiguredOverlay::on_materials`, called before each present.
+    on_materials: Option<Box<dyn FnMut(crate::MaterialFrame<'_>)>>,
+    /// Test hooks for Wayland frame callbacks and headless window-backed drag assertions.
+    #[cfg(test)]
+    layer_frame_pending: bool,
+    #[cfg(test)]
+    test_window_backing: bool,
+    #[cfg(test)]
+    test_window_drags: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OverlayCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -465,11 +643,15 @@ impl OverlayCore {
         options: OverlayOptions,
         on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
         macos_level: Option<isize>,
+        macos_color_space: crate::MacColorSpace,
+        window_backdrop: crate::WindowBackdrop,
         animate_reveal: bool,
         release_after: Option<Duration>,
     ) -> Self {
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+        #[cfg(target_os = "linux")]
+        { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
         crate::platform::accent::watch();
         rt.set_system_accent(crate::system_accent());
         crate::platform::scroll_bars::watch();
@@ -477,6 +659,7 @@ impl OverlayCore {
         rt.wall_start = Some(crate::time::now());
         rt.host.native_overlay = true;
         rt.set_os_drag(crate::drag_out::SUPPORTED);
+        rt.set_pointer_lock_supported(false);
         rt.host.surface_stats = Some(meter.shared());
         OverlayCore {
             on_created,
@@ -490,6 +673,10 @@ impl OverlayCore {
             origin: None,
             interactive,
             macos_level,
+            macos_color_space,
+            window_backdrop,
+            #[cfg(target_os = "windows")]
+            backdrop_tracker: Default::default(),
             shared,
             clipboard: Default::default(),
             popup: Default::default(),
@@ -504,10 +691,12 @@ impl OverlayCore {
             x11: None,
             mods: Default::default(),
             control_click: false,
-            ime_allowed: false,
+            ime: Default::default(),
             renderer: None,
             gpu: None,
             gpu_pool: Rc::default(),
+            rest: Default::default(),
+            retire: Default::default(),
             dark: true,
             dirty: true,
             idle: true,
@@ -517,6 +706,8 @@ impl OverlayCore {
             clock: FrameClock::new(crate::time::now()),
             #[cfg(target_os = "macos")]
             occlusion_read: false,
+            #[cfg(target_os = "macos")]
+            prime: crate::window::Prime::Steady,
             backoff: Default::default(),
             hidden_pace: Default::default(),
             #[cfg(target_os = "macos")]
@@ -525,23 +716,30 @@ impl OverlayCore {
             slot_wake: None,
             meter,
             refollow_away: None,
+            position_owner: input::PositionOwner::Managed,
+            prewarm_effects: crate::PrewarmEffects::NONE,
+            frame_latency: None,
+            on_materials: None,
+            #[cfg(test)]
+            layer_frame_pending: false,
+            #[cfg(test)]
+            test_window_backing: false,
+            #[cfg(test)]
+            test_window_drags: 0,
         }
     }
 
-    fn set_availability(&self, a: Availability) {
-        let v = match a {
+    pub(super) fn availability_code(a: Availability) -> u8 {
+        match a {
             Availability::Unknown => 0,
             Availability::Available => 1,
             Availability::Unavailable => 2,
-        };
-        self.shared.availability.store(v, Ordering::Release);
+        }
     }
 
-    /// Marks the overlay `Unavailable` and keeps why, for `OverlayHandle::failure`.
-    fn fail(&self, reason: String) {
-        eprintln!("rune: overlay {} can't show: {reason}", self.name);
-        *self.shared.failure.lock().unwrap() = Some(reason);
-        self.set_availability(Availability::Unavailable);
+    /// Silent availability store (used on `Drop` so dropping never invokes user callbacks).
+    pub(super) fn set_availability(&self, a: Availability) {
+        self.shared.availability.store(Self::availability_code(a), Ordering::Release);
     }
 
     pub(super) fn accent_changed(&mut self, rt: &mut RuntimeCore, accent: crate::SystemAccent) {
@@ -559,7 +757,180 @@ impl OverlayCore {
     pub(super) fn theme_changed(&mut self, rt: &mut RuntimeCore, dark: bool) {
         self.dark = dark;
         rt.set_system_dark(dark);
+        self.sync_window_backdrop(rt, true);
         self.dirty = true;
+    }
+
+    /// Synchronizes the overlay's OS system backdrop and updates `Cx::window_backdrop()`.
+    /// When `WindowBackdrop::None` has never been activated on this `HWND`, makes zero DWM calls.
+    pub(super) fn sync_window_backdrop(&mut self, rt: &mut RuntimeCore, force_reapply: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(live) = self.surface.live() else {
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                return;
+            };
+            let Some(window) = live.backing.window() else {
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                return;
+            };
+            let Some(hwnd) = crate::platform::win32::hwnd(window) else {
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                return;
+            };
+            let inputs = crate::platform::win32::backdrop::BackdropInputs {
+                requested: self.window_backdrop,
+                build: crate::platform::win32::dark_mode::windows_build(),
+                transparent: true,
+                swapchain: crate::render::Gpu::dx12_swapchain_kind(),
+                alpha_mode: Some(live.config.alpha_mode),
+                cpu_painter: false,
+                device_type: self.gpu.as_ref().map(|gpu| gpu.adapter.get_info().device_type),
+            };
+            let supported = crate::platform::win32::backdrop::windows_supported_mask(inputs);
+            let outcome = self.backdrop_tracker.sync(
+                hwnd as isize,
+                inputs,
+                true,
+                force_reapply,
+                Some(self.dark),
+                &mut crate::platform::win32::backdrop::RealBackdropSeam,
+            );
+            rt.set_window_backdrop(outcome.active);
+            rt.set_window_backdrop_supported_mask(supported);
+            if rt.stale() {
+                self.dirty = true;
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let requested = self.window_backdrop;
+            let Some(live) = self.surface.live_mut() else {
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                return;
+            };
+            let is_wayland_live = match &live.backing {
+                Backing::Layer(layer) => layer.is_live(),
+                Backing::Window(window) => toplevel::is_toplevel(window),
+                Backing::Xwayland(_) => false,
+            };
+            if !is_wayland_live {
+                if let Some(blur) = live.wayland_backdrop.as_mut() {
+                    blur.mark_closed();
+                }
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                return;
+            }
+            let alpha_mode = Some(live.config.alpha_mode);
+            let translucent = live.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+            if live.wayland_backdrop.is_none()
+                && translucent
+                && requested == crate::WindowBackdrop::Blur
+            {
+                live.wayland_backdrop = match &live.backing {
+                    Backing::Layer(layer) => {
+                        let (d, w) = layer.raw_handles();
+                        crate::platform::wayland::backdrop::SurfaceBlur::from_raw_handles(d, w)
+                    }
+                    Backing::Window(window) => {
+                        crate::platform::wayland::backdrop::SurfaceBlur::for_window(window)
+                    }
+                    Backing::Xwayland(_) => None,
+                };
+            }
+            let Some(blur) = live.wayland_backdrop.as_mut() else {
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                return;
+            };
+            let scale = if live.scale > 0.0 { live.scale } else { 1.0 };
+            let region_spec = crate::platform::wayland::backdrop::region::RegionSpec::from_surface(
+                (live.config.width, live.config.height),
+                scale,
+                0.0,
+            );
+            let outcome = blur.sync(
+                requested,
+                true,
+                alpha_mode,
+                false,
+                region_spec,
+                true,
+                force_reapply,
+            );
+            rt.set_window_backdrop(outcome.active);
+            rt.set_window_backdrop_supported_mask(outcome.supported_mask);
+            if rt.stale() || outcome.needs_commit {
+                self.dirty = true;
+            }
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            let _ = force_reapply;
+            rt.set_window_backdrop(crate::WindowBackdrop::None);
+        }
+    }
+
+    /// Wayland: lazily binds the shared per-display backdrop controller after the overlay's first
+    /// visible present when opened with `WindowBackdrop::None`, populating
+    /// `Cx::window_backdrop_supported(WindowBackdrop::Blur)` without adding a startup round-trip.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn wayland_backdrop_after_first_frame(&mut self, rt: &mut RuntimeCore) {
+        let Some(live) = self.surface.live_mut() else { return };
+        if live.wayland_backdrop.is_some() || live.config.alpha_mode == wgpu::CompositeAlphaMode::Opaque {
+            return;
+        }
+        live.wayland_backdrop = match &live.backing {
+            Backing::Layer(layer) if layer.is_live() => {
+                let (d, w) = layer.raw_handles();
+                crate::platform::wayland::backdrop::SurfaceBlur::from_raw_handles(d, w)
+            }
+            Backing::Window(window) if toplevel::is_toplevel(window) => {
+                crate::platform::wayland::backdrop::SurfaceBlur::for_window(window)
+            }
+            _ => None,
+        };
+        if live.wayland_backdrop.is_some() {
+            self.sync_window_backdrop(rt, false);
+        }
+    }
+
+    /// Wayland: dispatches queued runtime capability events on the shared display controller and
+    /// re-syncs this overlay if `Capability::Blur` changed.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn poll_wayland_backdrop(&mut self, rt: &mut RuntimeCore) {
+        let changed = self
+            .surface
+            .live_mut()
+            .and_then(|l| l.wayland_backdrop.as_mut())
+            .is_some_and(|b| b.poll_capability_change());
+        if changed {
+            self.sync_window_backdrop(rt, false);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn has_live_wayland_backdrop_watch(&self) -> bool {
+        self.surface
+            .live()
+            .and_then(|l| l.wayland_backdrop.as_ref())
+            .is_some_and(|b| b.needs_wake_on_read())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn has_pending_wayland_backdrop_events(&self) -> bool {
+        self.surface
+            .live()
+            .and_then(|l| l.wayland_backdrop.as_ref())
+            .is_some_and(|b| b.has_pending_events())
     }
 
     /// Moving the window under a still pointer (`place`, `set_placement`, a resize that keeps
@@ -613,9 +984,10 @@ impl OverlayCore {
     }
 
     /// Puts the window on screen without focusing it or activating the app.
-    fn show_window(&mut self, window: &Window, fade: Duration) {
+    fn show_window(&mut self, app: &mut dyn OverlayApp, window: &Window, fade: Duration) {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
+            let _ = app;
             panel.show(fade);
             return;
         }
@@ -625,13 +997,19 @@ impl OverlayCore {
             let _ = window;
             if let Some(native) = &mut self.native {
                 match native.show() {
-                    Ok(()) => if self.shared.failure.lock().unwrap().take().is_some() { self.set_availability(Availability::Available) },
-                    Err(error) => self.fail(error),
+                    Ok(()) => {
+                        let recovered = self.shared.failure.lock().unwrap().take().is_some();
+                        if recovered { self.set_availability_notify(app, Availability::Available); }
+                    }
+                    Err(error) => self.fail(app, error),
                 }
             }
         }
         #[cfg(not(target_os = "windows"))]
-        window.set_visible(true);
+        {
+            let _ = app;
+            window.set_visible(true);
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(x11) = &self.x11 { x11.show(self.options.level); }
     }
@@ -641,7 +1019,9 @@ impl OverlayCore {
         if let Some(Backing::Window(w)) = self.surface.parked() {
             let w = w.clone();
             let _size = w.request_inner_size(LogicalSize::new(self.at.size.0 as f64, self.at.size.1 as f64));
-            return self.place_window(app.rt_mut(), event_loop, &w);
+            if self.position_owner.is_managed() { self.place_window(app.rt_mut(), event_loop, &w); }
+            else { self.sync_origin(app.rt_mut(), &w); }
+            return;
         }
         let Some(live) = self.surface.live_mut() else { return };
         match &mut live.backing {
@@ -663,7 +1043,12 @@ impl OverlayCore {
         }
         if let Some(Backing::Window(w)) = self.surface.live().map(|l| &l.backing) {
             let w = w.clone();
-            self.place_window(app.rt_mut(), event_loop, &w);
+            if self.position_owner.is_managed() { self.place_window(app.rt_mut(), event_loop, &w); }
+            else {
+                #[cfg(target_os = "macos")]
+                if let Some(panel) = &self.panel { panel.resize(self.at.size); }
+                self.sync_origin(app.rt_mut(), &w);
+            }
             if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, crate::window::backing_scale(&w)); }
         }
     }
@@ -684,7 +1069,7 @@ impl OverlayCore {
 
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     fn follow_pointer(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, point: (i32, i32)) {
-        if !self.options.follow_pointer { return; }
+        if !self.position_owner.is_managed() || !self.options.follow_pointer { return; }
         self.move_to_pointer_display(app, event_loop, point);
     }
 
@@ -740,8 +1125,16 @@ impl OverlayCore {
 }
 
 #[cfg(test)]
+#[path = "overlay/availability_tests.rs"]
+mod availability_tests;
+
+#[cfg(test)]
 #[path = "overlay/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "overlay/rest_tests.rs"]
+mod rest_tests;
 
 #[cfg(test)]
 #[path = "overlay/state_walk_tests.rs"]
@@ -752,7 +1145,7 @@ mod state_walk_tests;
 mod lost_release_tests;
 
 /// A Windows overlay's alpha (255 opaque) at `now`, fading out linearly over `length` until `end`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn fade_alpha(end: Instant, length: Duration, now: Instant) -> u8 {
     if length.is_zero() { return 0; }
     let left = end.saturating_duration_since(now).as_secs_f64() / length.as_secs_f64();

@@ -116,6 +116,7 @@ impl FrameProfile {
         let _ = why;
     }
 
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(super) fn set_whole_why(&mut self, why: &'static str) {
         #[cfg(feature = "frame-profile")]
@@ -268,9 +269,12 @@ pub(super) fn prepare_window_render(
         // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
-        let fresh = !l.native.damage.current(size, rt.clear_color(), swap);
-        if fresh && looped.is_some() { profile.set_loop_why("a new swap chain"); }
-        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && !fresh).and_then(|p| {
+        let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
+        let loop_ok = looped.is_none_or(|p| match l.native.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
+            Ok(()) => true,
+            Err(why) => { profile.set_loop_why(why); false }
+        });
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
             match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format) {
                 Ok(rects) => Some((p, rects)),
                 Err(why) => { profile.set_loop_why(why); None }
@@ -280,7 +284,7 @@ pub(super) fn prepare_window_render(
             l.native.damage.patched(&rt.instances, p);
             Some(present)
         } else {
-            match l.native.damage.plan(&rt.instances, size, rt.clear_color(), swap, whole.is_none()) {
+            match l.native.damage.plan(&rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
                 damage::Plan::All(why) => { profile.set_whole_why(whole.unwrap_or(why)); None }
                 damage::Plan::Part { draw, present } => {
                     renderer.arm_damage(&gpu.device, &gpu.queue, &draw, rt.clear_color(), size, l.config.format);
@@ -347,15 +351,25 @@ pub(super) fn render_window_frame(
 #[allow(unsafe_code)]
 pub(super) fn submit_and_present_window(
     host: &mut Host,
-    prepared: PreparedWindowFrame,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut prepared: PreparedWindowFrame,
     looped: Option<&Vec<u32>>,
     profile: &mut FrameProfile,
     encoded: &mut Option<Instant>,
     info: &StepInfo,
 ) -> Instant {
+    // macOS: the first frame of a window already on screen is taken as finished when it is
+    // presented. The GPU takes 9,000 to 18,000 µs over it (an M4's, by the command buffer's own
+    // GPU times), and the UI thread has AppKit's launch work, the next frame and input to get
+    // to meanwhile. A frame a hidden window prepares still waits for the GPU: a reveal shows it.
+    #[cfg(target_os = "macos")]
+    let waits = host.launcher() || !host.life.shown() || std::env::var_os("RUNE_FIRST_FRAME_WAITS").is_some();
+    #[cfg(not(target_os = "macos"))]
+    let waits = true;
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         return crate::time::now();
     };
+    #[cfg(target_os = "linux")]
+    let readback = crate::window::linux::handover::readback(l, gpu, &mut prepared.encoder, &prepared.frame);
     renderer.submit(&gpu.queue, prepared.encoder);
     profile.mark_submitted();
     crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
@@ -363,8 +377,8 @@ pub(super) fn submit_and_present_window(
     l.window.pre_present_notify();
     #[cfg(target_os = "macos")]
     {
-        let rt = host.app.rt();
-        l.native.materials.present(rt.paint.materials(), rt.env.scale, || gpu.queue.present(prepared.frame));
+        let (draws, scale) = crate::system_material::present_draws(host.app.rt());
+        l.native.materials.present(draws, scale, || gpu.queue.present(prepared.frame));
     }
     #[cfg(target_os = "windows")]
     if let (Some(rects), Some(surface)) = (&prepared.present_rect, l.surface.as_ref())
@@ -373,35 +387,57 @@ pub(super) fn submit_and_present_window(
         let rects: Vec<_> = rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect();
         hal.set_present_rects(&rects);
     }
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    let materials_ok = {
+        let rt = host.app.rt();
+        let (draws, _) = crate::system_material::present_draws(rt);
+        let dark = rt.env.system_dark;
+        let native = &mut l.native;
+        native.materials.sync_before_present(draws, dark, native.mode.handover_mut())
+    };
     #[cfg(not(target_os = "macos"))]
     gpu.queue.present(prepared.frame);
-    #[cfg(target_os = "windows")]
-    if let Some(surface) = l.surface.as_ref() {
-        l.native.slot.presented_surface(surface);
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    if !materials_ok {
+        host.app.rt_mut().paint.set_native_materials(false);
+        l.request_redraw();
     }
+    // A window that opened on the CPU is the GPU's from this frame (`linux::handover`).
+    #[cfg(target_os = "linux")]
+    crate::window::linux::handover::handed(l, gpu, readback);
+    #[cfg(target_os = "windows")]
+    l.native.slot.presented();
     // A swap chain made again on a handed-over window's visual takes over now (`cpu_frame`).
     #[cfg(target_os = "windows")]
     if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }) {
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-        if let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode) {
+        let polled = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely());
+        if should_commit_rebind(&polled, gpu.is_lost())
+            && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
+        {
             if let Err(error) = handover.commit() { eprintln!("rune: the window's new swap chain couldn't take over: {error}"); }
             l.native.mode = handover::SurfaceMode::Handed { handover };
         }
     }
+    // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
+    // finishes on the GPU, re-attach DirectComposition and free drag resources.
     #[cfg(target_os = "windows")]
-    l.native.video_layers.drawn(|key| renderer.surface_drew_isolated(key));
-    crate::window::frame_presented();
-    crate::render::gpu_events::presented();
-    // The frame reached the screen: a surface replaced by `replace_lost_surface` works, and
-    // the next loss starts its retries over.
-    l.surface_retries.worked();
-    #[cfg(target_os = "macos")]
-    if let Some(shadow) = &l.native.shadow { shadow.presented(); }
+    let drag_exit_completed = if l.native.resize_sync.is_leaving() {
+        let polled = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely());
+        Some(should_commit_rebind(&polled, gpu.is_lost()))
+    } else {
+        None
+    };
     // The frame landed with this present; later ones needn't wait for a transaction.
     #[cfg(target_os = "macos")]
     if !FrameMove::moving(&host.frame_move) { l.present_with_transaction(false); }
-    if !l.first_frame.ready()
-        && rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_ok() {
+    if !l.first_frame.ready() && !waits && l.first_frame.deadline().is_none() {
+        if !gpu.is_lost() {
+            l.first_frame.gpu_done();
+            gpu.queue.on_submitted_work_done(|| crate::marks::mark("frame.first.gpu_done"));
+        }
+    } else if !l.first_frame.ready()
+        && rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_ok()
+        && !gpu.is_lost() {
         l.first_frame.gpu_done();
         crate::marks::mark("frame.first.gpu_done");
         #[cfg(target_os = "windows")]
@@ -409,10 +445,23 @@ pub(super) fn submit_and_present_window(
     }
     // The window shows once the GPU has finished the frame it presents.
     #[cfg(target_os = "windows")]
-    if l.native.cloak.held() {
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    if l.native.cloak.held()
+        && rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_ok()
+        && !gpu.is_lost()
+    {
         l.native.cloak.lift(&l.window);
         crate::marks::mark("window.shown");
+    }
+    // The frame reached the screen only if the device stayed alive through submit, present, and
+    // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
+    if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
+        #[cfg(target_os = "windows")]
+        l.native.video_layers.drawn(|key| renderer.surface_drew_isolated(key));
+        crate::window::frame_presented();
+        crate::render::gpu_events::presented();
+        #[cfg(target_os = "macos")]
+        if let Some(shadow) = &l.native.shadow { shadow.presented(); }
+        renderer.warm_effects(&gpu.device);
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(
@@ -424,16 +473,39 @@ pub(super) fn submit_and_present_window(
     );
     #[cfg(not(feature = "frame-profile"))]
     let _ = (looped, info);
+    #[cfg(target_os = "windows")]
+    if let Some(completed) = drag_exit_completed {
+        host.finish_resize_sync_exit_frame(completed);
+    }
     crate::time::now()
+}
+
+/// Whether a rebinding DirectComposition swap chain's first frame finished on a live device and
+/// may be committed over the window's previous content.
+#[cfg(any(test, target_os = "windows"))]
+pub(super) fn should_commit_rebind(
+    polled: &Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    lost: bool,
+) -> bool {
+    polled.is_ok() && !lost
+}
+
+/// Finalizes post-present status after submission, presentation, and any synchronous GPU wait.
+/// Returns `true` when the device stayed alive; returns `false` when the device was lost.
+/// Following Chromium's `GpuProcessHost::IncrementCrashCount`, a single healthy frame never resets
+/// `surface_retries` — earlier losses decay only through `FORGIVE_LOSS` (1 per 5 minutes).
+pub(super) fn finalize_present_retries(
+    lost: bool,
+    _surface_retries: &mut crate::window::surface::SurfaceRetries,
+) -> bool {
+    !lost
 }
 
 pub(super) fn open_trace_if_needed(host: &mut Host, now: Instant) {
     let Some(path) = &host.args.trace else { return };
     if host.trace.is_some() { return; }
     let Some(l) = host.win.as_ref() else { return };
-    let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |hz| hz as f64 / 1000.0);
-    #[cfg(target_os = "macos")]
-    let hz = l.native.pacing.as_ref().map_or(hz, |pacing| pacing.refresh_hz());
+    let hz = super::draw::display_hz(l).unwrap_or(60.0);
     let rt = host.app.rt_mut();
     let mut trace = crate::tooling::Trace::open_clock(path, rt.viewport, hz, rt.env.scale, "wall");
     trace.all = host.args.trace_all;
@@ -454,10 +526,11 @@ pub(super) fn record_trace_frame(
     drawable: Option<u64>,
 ) -> bool {
     let Some(trace) = host.trace.as_mut() else { return false };
+    let hz = host.win.as_ref().and_then(super::draw::display_hz);
     let target_ms = target.zip(host.trace_start).map(|(target, start)| crate::frame::present_time::ms_since(start, target));
     // A frame count keeps the trace redrawing while idle, as below.
     let continuous = !host.idle || host.args.frames.is_some();
-    let timing = crate::tooling::FrameTiming { target_ms, drawable, continuous };
+    let timing = crate::tooling::FrameTiming { target_ms, drawable, continuous, hz };
     trace.frame_timed_core(
         host.app.rt_mut(),
         (submitted - host.trace_start.unwrap()).as_secs_f64() * 1000.0,

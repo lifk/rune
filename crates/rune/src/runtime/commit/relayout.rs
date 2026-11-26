@@ -25,6 +25,7 @@ impl Reuse {
     pub(in crate::runtime) fn built(&mut self, scale: f32, srgb: bool) {
         self.scale = scale;
         self.srgb = Some(srgb);
+        self.read_moved = false;
     }
 }
 
@@ -113,7 +114,11 @@ impl RuntimeCore {
                 }
             };
         }
-        self.refresh_layout_seen();
+        // A full view rebuild resets any stalled virtual_items fill so fresh app state can fill.
+        self.commit.virtual_items.reset_fill();
+        // A first commit has no layout to refresh from: its view is given the last launch's
+        // rects when the app kept them (`layout_seed`).
+        if !self.seed_layout_reads() { self.refresh_layout_seen(); }
         self.measure(app, tx)
     }
 }
@@ -135,12 +140,16 @@ impl Measurement<'_> {
                 let kept = slot.text_layout.take().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
                 let mut copy = Node { elided: None, virtual_mount: false, text_layout: kept, epoch: crate::runtime::paint_keep::next_epoch(), ..slot.clone() };
                 copy.clear_run_layout();
+                copy.clear_tabular_layout();
                 nodes.push(copy);
             } else {
                 let stub = Node::moved_stub(slot);
                 let mut n = std::mem::replace(slot, stub);
-                n.text_layout = None;
-                n.elided = None;
+                if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
+                    n.text_layout = None;
+                    n.elided = None;
+                    n.clear_tabular_layout();
+                }
                 n.clear_run_layout();
                 n.virtual_mount = false;
                 nodes.push(n);
@@ -162,7 +171,7 @@ impl Measurement<'_> {
                 std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
             );
         }
-        let (layout, mut nodes) = self.solve(text, taffy, root, nodes);
+        let (layout, mut nodes) = self.solve(text, taffy, root, nodes, &reused);
         if self.measure_virtuals(&nodes, false) || self.windows_move() {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
             reused.clear();
@@ -183,6 +192,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
+            wm_state_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: None,
             memo_reused: reused,
@@ -199,7 +209,7 @@ impl Measurement<'_> {
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let held = scroll.map_or_else(sticky, |s| s.pinned());
             let (offset, pinned) = v.locate(scroll.map_or(0.0, |s| s.offset as f32), held);
-            v.anchor = if pinned || v.passed() { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
+            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
         }
     }
 
@@ -224,11 +234,11 @@ impl Measurement<'_> {
                 let (offset, pinned) = v.at(s.offset as f32, s.pinned());
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
-        })
+        }) || self.virtual_items.iter().any(|(path, c)| c.wants_window(path, self.focused))
     }
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.
-    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, mut taffy: LayoutEngine, root_id: SlotId, mut nodes: Vec<Node>) -> (LayoutEngine, Vec<Node>) {
+    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, mut taffy: LayoutEngine, root_id: SlotId, mut nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>) {
         let scale = self.env.scale;
         let room = Size {
             width: AvailableSpace::Definite(self.viewport.0),
@@ -262,9 +272,45 @@ impl Measurement<'_> {
             compute_layout(&mut taffy, root_id, room, &nodes, text, scale);
             self.place(&taffy, &mut nodes);
         }
-        for n in nodes.iter_mut().filter(|n| n.text.is_some()) {
-            let w = (taffy.box_layout(n.taffy).w - n.inset[0] - n.inset[2]).max(0.0);
-            lay_out_text(text, n, w, scale);
+        let mut span_idx = 0usize;
+        for i in 0..nodes.len() {
+            let Some(spec) = nodes[i].text.as_deref() else { continue };
+            let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+            if spec.cold.live.is_some() {
+                while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
+                    span_idx += 1;
+                }
+                let reused_old = reused
+                    .get(span_idx)
+                    .filter(|s| i >= s.new_start && i < s.new_start + s.len)
+                    .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
+                let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
+                let kept_valid = nodes[i].text_layout.is_some()
+                    && reused_old.is_some_and(|old| {
+                        !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w
+                    });
+                if kept_valid {
+                    if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+                        inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
+                    }
+                    continue;
+                }
+                if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
+                    lay_out_text_inner(text, &mut nodes[i], w, scale, true);
+                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+                        inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
+                    }
+                    continue;
+                }
+                if reused_old.is_some() {
+                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                }
+            }
+            lay_out_text(text, &mut nodes[i], w, scale);
+            if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+                inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
+            }
         }
 
         (taffy, nodes)
@@ -343,11 +389,23 @@ fn build_relayout_spans(
 /// Lays `n`'s text out again at the width it was laid out at.
 pub(in crate::runtime) fn lay_out_text_in_place(text: &mut TextSystem, n: &mut Node, scale: f32) {
     let w = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
-    lay_out_text(text, n, w, scale);
+    lay_out_text_inner(text, n, w, scale, false);
+}
+
+/// Lays a wrapped, truncated, or line-clamped `live_text` node out at its existing content
+/// width without inserting per-tick layouts or elisions into the shared commit caches.
+pub(in crate::runtime) fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, scale: f32) {
+    let w = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
+    lay_out_text_inner(text, n, w, scale, true);
 }
 
 /// Lays `n`'s text out at its content width `w`.
 pub(in crate::runtime) fn lay_out_text(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, w, scale, false);
+}
+
+fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, live: bool) {
+    n.clear_tabular_layout();
     let Some(spec) = &n.text else { return };
     // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
     let run = spec.cold.advance_in.as_ref().map(|(run, at)| (text.run_layout(run, spec.style, scale), *at));
@@ -359,19 +417,25 @@ pub(in crate::runtime) fn lay_out_text(text: &mut TextSystem, n: &mut Node, w: f
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
     let is_input = n.input.is_some();
-    let mut layout = match text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
-        TextLayout::Single(l) => l,
-        TextLayout::Paragraphs(mut p) => {
-            text.prepare_highlights(&mut p, &spec.cold.highlights);
-            n.text_layout = Some(TextLayout::Paragraphs(p));
-            n.elided = None;
-            return;
+    let mut layout = if live {
+        text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
+    } else {
+        match text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
+            TextLayout::Single(l) => l,
+            TextLayout::Paragraphs(mut p) => {
+                text.prepare_highlights(&mut p, &spec.cold.highlights);
+                n.text_layout = Some(TextLayout::Paragraphs(p));
+                n.elided = None;
+                return;
+            }
         }
     };
     let mut elided = None;
-    if spec.truncate && layout.full_width() > w * scale + 0.5 {
-        let (cut, e) = truncated(text, spec, scale, w * scale);
-        (layout, elided) = (cut, Some(e));
+    let trunc_w = layout.get(0).map_or(layout.full_width(), |l| l.metrics().indent + l.metrics().advance);
+    if spec.truncate && trunc_w > w * scale + 0.5 {
+        if let Some((cut, e)) = truncated(text, spec, scale, w * scale) {
+            (layout, elided) = (cut, Some(e));
+        }
     } else if let Some((cut, e)) = clamped(text, spec, scale, w * scale, &layout) {
         (layout, elided) = (cut, Some(e));
     }

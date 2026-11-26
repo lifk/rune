@@ -12,7 +12,7 @@ autotests = false
 # and cargo resolves this crate for external apps too, so the rounding is opt-in: without it a
 # window keeps square bottom corners instead of failing to build.
 wayland-csd-corners = []
-default = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "ogg-audio", "svg", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "svg", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -20,10 +20,13 @@ embedded-fonts = ["rune-text/embedded-fonts"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
 webgl = ["wgpu/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
-# `--html`, `--desktop` and the other headless runs `run` takes from the command line (README, "Agent
-# tooling"). Debug builds always have it. Off, a release app links only its window (examples/hello:
-# 3,480,576 B less), and a headless argument makes `run` fail saying so; `rune::tooling::headless_run`
-# and the test helpers work either way.
+# `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
+# (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
+# `OTEL_EXPORTER_OTLP_ENDPOINT`. Debug builds always have it. Off, a release app links only its
+# window (examples/hello: 3,480,576 B less), parses no Rune flags from the process command line
+# (every argument goes to `extra_args`), and ignores `OTEL_EXPORTER_OTLP_ENDPOINT` unless
+# `RUNE_PERF=1` is set; an explicit `App::args` headless run still fails saying so, and
+# `rune::tooling::headless_run` and the test helpers work either way.
 tooling = []
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos) in release builds.
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe, so `tooling` leaves them out;
@@ -48,6 +51,18 @@ hot = ["dep:subsecond", "dep:dioxus-devtools"]
 # reject an app built with it. Off, the lookup isn't compiled in, and a non-key overlay's
 # cursor shows only while its app is frontmost.
 macos-background-cursor = []
+# Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
+# transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
+# and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live
+# Windows 11 hardware checks confirm unfocused overlay blur and spring tracking; off, no
+# `Windows.UI.Composition` types or WinRT composition features are compiled in.
+windows-system-material = [
+    "windows/System",
+    "windows/UI_Composition",
+    "windows/UI_Composition_Desktop",
+    "windows/Foundation_Numerics",
+    "windows/Win32_System_WinRT_Composition",
+]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
@@ -60,12 +75,20 @@ svg = ["rune-image/svg", "rune-text/svg"]
 # rav1d's assembly. Off, AVIF bytes resolve to `Image::error`. No effect on web, where the
 # browser decodes AVIF.
 avif = ["rune-image/avif"]
+# Linux: spell check text fields (`El::spellcheck`) against installed system Hunspell
+# dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation`. Off (for example with
+# `default-features = false` or a permissive-only licence policy), `spellbook` is not compiled on
+# Linux and `El::spellcheck` falls back to a no-op there. No effect on Windows (`ISpellChecker`),
+# macOS (`NSSpellChecker`), or web (which always enables `rune-spell/hunspell`).
+hunspell = ["rune-spell/hunspell"]
 # Linux desktop services over D-Bus (zbus over async-io): the desktop's light or dark preference
 # (the Settings portal), the system tray (`Tray`), global shortcuts on Wayland (the
-# GlobalShortcuts portal) and, with `native-file-dialog`, the FileChooser portal. Off, those
-# D-Bus crates are not compiled for Rune's own services: a window winit gives no theme draws dark,
-# `Tray::new` returns `TrayError::Unsupported` on Linux and a Wayland session's global shortcuts
-# return `ShortcutError::Unsupported`; X11 shortcuts keep working. No effect on other platforms.
+# GlobalShortcuts portal), the Secret Service (`rune::credentials`) and, with `native-file-dialog`,
+# the FileChooser portal. Off, those D-Bus crates are not compiled for Rune's own services: a
+# window winit gives no theme draws dark, `Tray::new` returns `TrayError::Unsupported` on Linux, a
+# Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
+# working) and `Credentials::system` returns `CredentialError::Unsupported`. No effect on other
+# platforms.
 dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-lite", "dep:serde", "dep:zbus"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
@@ -98,7 +121,7 @@ rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-media = { workspace = true }
 rune-motion = { workspace = true }
-rune-spell = { workspace = true }
+rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
 rune-text = { workspace = true }
@@ -133,6 +156,7 @@ arboard = { version = "3.6", default-features = false, features = ["wayland-data
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-spell = { workspace = true, features = ["hunspell"] }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
@@ -159,7 +183,7 @@ accesskit_macos = { version = "0.27.2", optional = true }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
-objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
+objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGColorSpace"] }
 
@@ -167,7 +191,8 @@ objc2-core-graphics = { workspace = true, features = ["std", "CGColorSpace"] }
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", features = ["shape", "xinput", "randr", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon = "0.9"
@@ -176,7 +201,7 @@ xkbcommon = "0.9"
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop
 # (`drag_out::windows`, `platform::win32::drop_target`), jump lists and the taskbar button's
 # progress and badge (`platform::win32::{jump_list,taskbar}`).
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
 windows-core = { workspace = true }
 # D3D12 alone: a machine without a hardware D3D12 adapter draws on WARP, D3D12's own software
@@ -184,7 +209,9 @@ windows-core = { workspace = true }
 # Vulkan backend.
 wgpu = { workspace = true, features = ["dx12"] }
 accesskit_windows = { version = "0.35.2", optional = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
+# `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
+windows-registry = "0.6"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
@@ -209,6 +236,8 @@ blake3 = { workspace = true }
 [dev-dependencies]
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
+# WebGL2 GLSL ES 3.00 shader translation check (`render/webgl_shader_tests.rs`).
+naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
 # Experimental swash oracle in `examples/text_quality.rs`.
 swash = { workspace = true }
 
@@ -256,6 +285,15 @@ name = "alloc"
 
 [[test]]
 name = "extra_args"
+
+[[test]]
+name = "add_font"
+
+[[test]]
+name = "emoji_family"
+
+[[test]]
+name = "installed_families"
 
 [[test]]
 name = "measure_scope"
@@ -338,6 +376,14 @@ harness = false
 
 [[test]]
 name = "help_macos"
+harness = false
+
+[[test]]
+name = "macos_callback_panic"
+harness = false
+
+[[test]]
+name = "tray_macos"
 harness = false
 
 [lints]

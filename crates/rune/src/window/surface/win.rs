@@ -20,46 +20,113 @@ pub(in crate::window) const READY_FALLBACK: Duration = Duration::from_secs(1);
 /// What a frame does about a surface that can't draw (`Host::replace_lost_surface`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::window) enum SurfaceStep {
-    /// Try a replacement now.
-    Replace,
-    /// `SURFACE_TRIES` replacements in a row and no frame presented between them: give the
-    /// window up.
+    /// Try a replacement in `mode`. `switched_to_software` is true on the single transition
+    /// from hardware to software so the caller logs it once.
+    Replace {
+        mode: crate::gpu::fallback::GpuMode,
+        switched_to_software: bool,
+    },
+    /// The active fallback chain is exhausted (or pinned/unavailable): give the window up.
     GiveUp,
 }
 
-/// How many replacements in a row a window may make before it gives the window up, and how long
-/// it waits between ones that failed (`Host::replace_lost_surface`). Every replacement counts,
-/// whether or not it worked: only a frame that presents starts the count over (`Host::draw`).
+/// Repeated device-loss accounting and fallback mode for one window (`Host::replace_lost_surface`),
+/// backed directly by `rune_gpu::fallback::LossState`: 3 losses per mode with 1 forgiven per
+/// 5 minutes, hardware -> software -> give up (unless pinned or no software adapter exists).
+/// A single healthy frame does not reset the count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::window) struct SurfaceRetries {
-    replacements: u8,
+    state: crate::gpu::fallback::LossState,
 }
 
-/// Replacements in a row without a presented frame before the window gives up.
-pub(in crate::window) const SURFACE_TRIES: u8 = 3;
+/// Losses in one mode within the forgiveness window before falling back or giving up.
+pub(in crate::window) const SURFACE_TRIES: u8 = crate::gpu::fallback::LOSS_LIMIT;
 /// The first wait between replacements; each one after waits a further `SURFACE_BACKOFF`.
 pub(in crate::window) const SURFACE_BACKOFF: Duration = Duration::from_millis(100);
 
 impl SurfaceRetries {
-    /// Counts this replacement and says whether it may happen. One that worked counts too: a
-    /// surface replaced and lost again before its frame presents has still used it up.
-    pub(in crate::window) fn attempt(&mut self) -> SurfaceStep {
-        if self.replacements >= SURFACE_TRIES { return SurfaceStep::GiveUp; }
-        self.replacements = self.replacements.saturating_add(1);
-        SurfaceStep::Replace
+    /// Starts with zero recorded losses in `mode`.
+    pub(in crate::window) const fn for_mode(mode: crate::gpu::fallback::GpuMode) -> Self {
+        Self { state: crate::gpu::fallback::LossState::for_mode(mode) }
     }
 
-    /// When to try again after a replacement that failed at `now`, or None when that was the
-    /// last one `attempt` allows.
-    pub(in crate::window) fn retry(&self, now: Instant) -> Option<Instant> {
-        (self.replacements < SURFACE_TRIES).then(|| now + SURFACE_BACKOFF * u32::from(self.replacements))
+    /// Records a loss at `now` and returns whether to replace (and in which mode) or give up.
+    pub(in crate::window) fn attempt(
+        &mut self,
+        now: Instant,
+        policy: crate::gpu::fallback::Policy,
+        software_available: bool,
+    ) -> SurfaceStep {
+        let effect = crate::gpu::fallback::step_loss(
+            &mut self.state,
+            crate::gpu::fallback::LossEvent::Replace { now, policy, software_available },
+        )
+        .into_iter()
+        .next();
+        match effect {
+            Some(crate::gpu::fallback::LossEffect::Replace { mode, switched_to_software }) => {
+                SurfaceStep::Replace { mode, switched_to_software }
+            }
+            Some(crate::gpu::fallback::LossEffect::GiveUp) | None => SurfaceStep::GiveUp,
+        }
     }
 
-    /// A frame presented: the next loss starts its replacements over.
-    pub(in crate::window) fn worked(&mut self) { self.replacements = 0; }
+    /// When to try again after a replacement that failed at `now`, or None if the next loss
+    /// would exhaust the fallback chain.
+    pub(in crate::window) fn retry(
+        &self,
+        now: Instant,
+        policy: crate::gpu::fallback::Policy,
+        software_available: bool,
+    ) -> Option<Instant> {
+        self.state.next_backoff(now, policy, software_available, SURFACE_BACKOFF)
+    }
+
+    /// When to retry after a frame whose device was lost during submission or presentation, or
+    /// None if the next loss at `now` exhausts the fallback chain.
+    pub(in crate::window) fn loss_retry(
+        &self,
+        now: Instant,
+        policy: crate::gpu::fallback::Policy,
+        software_available: bool,
+    ) -> Option<Instant> {
+        self.state.next_backoff(now, policy, software_available, SURFACE_BACKOFF)
+    }
+
+    /// Records that a replacement attempt failed at `now` (counts a failed hardware->software
+    /// switch as software loss 1).
+    pub(in crate::window) fn note_replace_failed(&mut self, now: Instant) {
+        let _ = crate::gpu::fallback::step_loss(
+            &mut self.state,
+            crate::gpu::fallback::LossEvent::ReplaceFailed { now },
+        );
+    }
+
+    /// Records that the window is now running on a software adapter (`DeviceType::Cpu`).
+    pub(in crate::window) fn note_software(&mut self) {
+        let _ = crate::gpu::fallback::step_loss(
+            &mut self.state,
+            crate::gpu::fallback::LossEvent::OnSoftware,
+        );
+    }
+
+    /// Records that software fallback found no usable software adapter on this host.
+    pub(in crate::window) fn note_no_software(&mut self) {
+        let _ = crate::gpu::fallback::step_loss(
+            &mut self.state,
+            crate::gpu::fallback::LossEvent::NoSoftwareAdapter,
+        );
+    }
 
     #[cfg(test)]
-    pub(in crate::window) fn failures(&self) -> u8 { self.replacements }
+    pub(in crate::window) fn failures(&self, now: Instant) -> u8 {
+        self.state.effective_losses(now)
+    }
+
+    #[cfg(test)]
+    pub(in crate::window) fn mode(&self) -> Option<crate::gpu::fallback::GpuMode> {
+        self.state.mode()
+    }
 }
 
 /// The open window. Fields drop in order: what's native to the OS, then the surface before its
@@ -130,22 +197,24 @@ impl Win {
         if effect == RedrawEffect::Request { self.window.request_redraw(); }
     }
 
-    /// Matches the drawable to the window's size; false when it already did. A surface that
-    /// refuses the new size is marked so its next frame replaces it (`Host::reattach`) rather
-    /// than drawing into a surface wgpu has no presentation for.
+    /// Matches the drawable to the window's size; false when it already did or when the reported
+    /// size is zero or exceeds the texture limit (keeping the previous drawable until a valid size
+    /// arrives). A surface that refuses the new size is marked so its next frame replaces it
+    /// (`Host::reattach`) rather than drawing into a surface wgpu has no presentation for.
     pub(in crate::window) fn resize_surface(&mut self, gpu: Option<&Gpu>, size: winit::dpi::PhysicalSize<u32>) -> bool {
-        let (width, height) = (size.width.max(1), size.height.max(1));
+        let (width, height) = super::drawable_size(Some((self.config.width, self.config.height)), (size.width, size.height), super::max_surface_dim(gpu));
         if (self.config.width, self.config.height) == (width, height) { return false; }
         self.config.width = width;
         self.config.height = height;
         // No surface: `Host::reattach` is between the old one and the new, and takes this size
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
         let (Some(surface), Some(gpu)) = (&self.surface, gpu) else { return true };
-        // `configure` drains the present queue and reconfigures the swap chain; unregister any
-        // outstanding wait before it touches the swap chain.
+        let configured = super::configure(surface, gpu, &self.config);
+        // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
+        // semaphore and count; only a failed configure drops the swap chain.
         #[cfg(target_os = "windows")]
-        self.native.slot.reset();
-        if let Err(error) = super::configure(surface, gpu, &self.config) {
+        self.native.slot.reconfigured(configured.is_ok());
+        if let Err(error) = configured {
             eprintln!("rune: a window's surface refused its new size: {error}");
             self.surface_ok = false;
         }
@@ -230,14 +299,33 @@ fn launcher_refresh_with_no_drawable_retries_and_never_reveals_stale_pixels() {
     assert!(shown.deadline().is_none() && shown.ready());
 }
 
+#[test]
+fn launcher_hidden_resize_holds_reveal_until_the_resized_frame_draws() {
+    let now = crate::time::now();
+    let mut frame = FirstFrame::drawn_notified();
+    assert!(!frame.request_reveal(true, false, now), "changed state refreshes hidden first");
+    let deadline = frame.deadline();
+    assert!(deadline.is_some());
+    frame.gpu_done(); // Hidden refresh drew at the old height and queued a fit_content_height resize.
+    assert!(frame.pending());
+    frame.missed(); // The hidden surface resized, invalidating the old-height cached pixels.
+    assert!(!frame.pending() && !frame.ready() && frame.revealing(), "reveal waits for the resized draw");
+    assert_eq!(frame.deadline(), deadline, "keeps the original reveal deadline");
+    frame.gpu_done(); // Hidden frame drew at the new height.
+    assert!(frame.pending() && frame.complete(), "reveals once the new-height frame finishes");
+}
+
 impl Win {
-    pub(in crate::window) fn show(&self, focus: bool) {
+    pub(in crate::window) fn show(&mut self, focus: bool) {
         #[cfg(target_os = "macos")]
         {
             if let Some(shadow) = &self.native.shadow { shadow.shown(); }
             if let Some(panel) = &self.native.panel {
                 panel.show(std::time::Duration::ZERO);
                 if focus { panel.request_keys(); }
+                // A frame right after order-in can read as occluded before AppKit's commit
+                // lands, and launchers drop native occlusion events.
+                self.native.prime.arm();
                 return;
             }
             if !focus { crate::platform::macos::show_without_focus(&self.window); return; }
@@ -280,20 +368,30 @@ impl Win {
         self.presented.is_some()
     }
 
-    /// The display link's next tick after `now`, while it runs.
+    /// The display link's next tick after `now`, while actively driving redraws.
     pub(in crate::window) fn next_tick(&self, now: Instant) -> Option<Instant> {
         #[cfg(target_os = "macos")]
-        return self.native.pacing.as_ref().filter(|p| p.running()).map(|p| now + Duration::from_secs_f64(1.0 / p.refresh_hz()));
+        return self.native.pacing.as_ref().filter(|p| p.paced()).map(|p| p.tick_after(now));
         #[cfg(not(target_os = "macos"))]
         { let _ = now; None }
     }
 
-    /// Whether the display link drives redraws. Other platforms redraw on request.
+    /// Whether the display link actively drives redraws (false while coasting or stopped). Other
+    /// platforms redraw on request.
     pub(in crate::window) fn paced(&self) -> bool {
         #[cfg(target_os = "macos")]
-        return self.native.pacing.as_ref().is_some_and(|p| p.running());
+        return self.native.pacing.as_ref().is_some_and(|p| p.paced());
         #[cfg(not(target_os = "macos"))]
         false
+    }
+
+    /// Consumes a macOS `RedrawRequested` on entry to `paint`, returning `true` when a prior
+    /// `DisplayTick` or synchronous draw already satisfied it.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn take_redraw_on_paint(&self) -> bool {
+        let (next, satisfied) = self.redraw.get().take_on_paint();
+        self.redraw.set(next);
+        satisfied
     }
 
     /// Whether something other than events paces the window's redraws: the display link on
@@ -340,6 +438,21 @@ impl Win {
         }
     }
 
+    /// Keeps the macOS display link coasting briefly (~150 ms) with zero draws and zero presents
+    /// when a visible window settles idle after presenting.
+    pub(in crate::window) fn coast_pacing(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(pacing) = &mut self.native.pacing { pacing.coast(); }
+        #[cfg(target_os = "macos")]
+        self.present_with_transaction(false);
+    }
+
+    /// Stops a coasting macOS display link once its keep-alive budget hits zero (zero redraws).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn stop_expired_pacing(&mut self) {
+        if let Some(pacing) = &mut self.native.pacing { pacing.stop_expired(); }
+    }
+
     pub(in crate::window) fn stop_pacing(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing { pacing.stop(); }
@@ -364,6 +477,174 @@ impl Win {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.native.panel { panel.request_keys(); return; }
         self.window.focus_window();
+    }
+
+    /// Whether this window is backed by an adopted macOS `NSPanel`.
+    pub(in crate::window) fn is_panel(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.native.panel.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// Whether the native window is currently minimized. Adopted macOS panels never minimize,
+    /// avoiding a `isMiniaturized` query on winit's hidden source `NSWindow`.
+    pub(in crate::window) fn is_minimized_native(&self) -> bool {
+        !self.is_panel() && self.window.is_minimized() == Some(true)
+    }
+
+    /// Whether the native window is currently maximized. Adopted macOS panels never maximize,
+    /// avoiding winit's borderless `is_zoomed` style-mask mutation on the hidden source `NSWindow`.
+    pub(in crate::window) fn is_maximized(&self) -> bool {
+        if self.is_panel() { return false; }
+        #[cfg(target_os = "macos")]
+        { crate::window::chrome::mac::is_maximized(&self.window) }
+        #[cfg(not(target_os = "macos"))]
+        { self.window.is_maximized() }
+    }
+
+    /// Reconciles the macOS full-screen watch against the live window's winit and AppKit flags.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn sync_full_screen(&self) {
+        if self.is_panel() { return; }
+        let winit_full_screen = self.window.fullscreen().is_some();
+        let style_mask_full_screen = crate::window::chrome::mac::style_mask_full_screen(&self.window);
+        self.native.full_screen.sync(winit_full_screen, style_mask_full_screen);
+    }
+
+    /// Current macOS full-screen transition phase. Adopted panels always stay `Windowed`.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn full_screen_state(&self) -> crate::window::chrome::full_screen::State {
+        if self.is_panel() { return crate::window::chrome::full_screen::State::Windowed; }
+        self.native.full_screen.state()
+    }
+
+    /// Whether the native window is currently full screen. Adopted macOS panels never enter
+    /// full screen. On macOS this reads the window's transition watch so full-screen state flips
+    /// at AppKit's `WillEnter` / `WillExit` notifications instead of waiting for winit's `DidExit`.
+    pub(in crate::window) fn is_full_screen(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { crate::window::chrome::full_screen::window_is_full_screen(self.native.full_screen.state(), self.is_panel()) }
+        #[cfg(not(target_os = "macos"))]
+        { !self.is_panel() && self.window.fullscreen().is_some() }
+    }
+
+    /// Snapshot of the live native window's state and bounds for recreating it the same way
+    /// after hide/release or Wayland unmapping. Adopted macOS panels ignore maximize, minimize,
+    /// and full screen.
+    pub(in crate::window) fn live_state(&self, wayland: bool) -> crate::window::state::LiveWindowState {
+        let panel = self.is_panel();
+        let (maximized, full_screen, minimized) = if panel {
+            (false, false, false)
+        } else {
+            (self.is_maximized(), self.is_full_screen(), self.is_minimized_native())
+        };
+        let inner = self.window.inner_size();
+        let scale = self.window.scale_factor();
+        let (logical_size, physical_size) = if inner.width > 0 && inner.height > 0 && scale > 0.0 && scale.is_finite() {
+            (
+                Some((inner.width as f32 / scale as f32, inner.height as f32 / scale as f32)),
+                Some((inner.width, inner.height)),
+            )
+        } else {
+            (None, None)
+        };
+        let position = if wayland {
+            None
+        } else if let Ok(pos) = self.window.outer_position() {
+            #[cfg(target_os = "macos")]
+            let pos = if scale > 0.0 && scale.is_finite() {
+                winit::dpi::Position::Logical(winit::dpi::LogicalPosition::new(
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                ))
+            } else {
+                winit::dpi::Position::Physical(pos)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let pos = winit::dpi::Position::Physical(pos);
+            Some(pos)
+        } else {
+            None
+        };
+        #[cfg(target_os = "windows")]
+        let restore_frame = ((maximized || minimized) && !full_screen)
+            .then(|| crate::platform::win32::restore_frame(&self.window))
+            .flatten();
+        #[cfg(not(target_os = "windows"))]
+        let restore_frame = None;
+        crate::window::state::LiveWindowState {
+            maximized,
+            full_screen,
+            minimized,
+            logical_size,
+            physical_size,
+            position,
+            restore_frame,
+        }
+    }
+
+    /// Carries out a titlebar action (`Drag` or `DoubleClick`) on the window's live native
+    /// target. Adopted macOS panels drag the `NSPanel` directly and ignore `DoubleClick` so
+    /// neither `miniaturize:` nor `zoom:` (nor winit's borderless `setStyleMask:` / frame
+    /// fallback) can reach winit's hidden source `NSWindow`.
+    pub(in crate::window) fn titlebar_action(&self, action: crate::runtime::TitlebarAction) {
+        match crate::window::chrome::titlebar_target(action, self.is_panel()) {
+            crate::window::chrome::TitlebarTarget::DragPanel => {
+                #[cfg(target_os = "macos")]
+                if let Some(panel) = &self.native.panel { panel.drag_window(); }
+            }
+            crate::window::chrome::TitlebarTarget::DragWindow => {
+                self.window.drag_window().ok();
+            }
+            crate::window::chrome::TitlebarTarget::DoubleClickWindow => {
+                crate::window::chrome::titlebar_double_click(&self.window);
+            }
+            crate::window::chrome::TitlebarTarget::Ignore => {}
+        }
+    }
+
+    /// Maximizes or restores this window. Adopted macOS panels ignore it.
+    pub(in crate::window) fn toggle_maximized(&self) {
+        if self.is_panel() { return; }
+        crate::window::chrome::toggle_maximized(&self.window);
+    }
+
+    /// Sets this window's full-screen state (`true` to enter, `false` to exit). Adopted macOS
+    /// panels ignore it.
+    pub(in crate::window) fn set_full_screen(&self, full_screen: bool) {
+        if self.is_panel() { return; }
+        crate::window::chrome::set_full_screen(&self.window, full_screen);
+    }
+
+    /// Takes this window full screen or brings it back. Adopted macOS panels ignore it.
+    pub(in crate::window) fn toggle_full_screen(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(target) = crate::window::chrome::full_screen::toggle_target(self.native.full_screen.state(), self.is_panel()) {
+                self.set_full_screen(target);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.is_panel() { return; }
+            self.set_full_screen(!self.is_full_screen());
+        }
+    }
+
+    /// Starts an interactive OS/compositor window resize from `edge`, returning whether the
+    /// platform accepted the resize request. Ignored on macOS and on adopted panels.
+    pub(in crate::window) fn drag_resize_window(&self, edge: crate::ResizeEdge) -> bool {
+        if self.is_panel() { return false; }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.window.drag_resize_window(edge.into()).is_ok()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = edge;
+            false
+        }
     }
 }
 

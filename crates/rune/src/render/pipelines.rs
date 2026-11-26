@@ -1,31 +1,65 @@
 //! Building the renderer and its uber pipelines: the pipeline for each target format and blend,
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
-use super::{ATLAS_START_ROWS, Blend, CLIP_WGSL, Globals, Instance, Renderer, dxbc, metallib, variant, warmup::WarmRenderer};
+use super::{
+    ATLAS_START_ROWS, Blend, CLIP_WGSL, Globals, Instance, Renderer, dxbc, metallib,
+    shader_check::{self, ShaderError, UberCheck},
+    variant,
+    warmup::WarmRenderer,
+};
+
+/// Default blend mode for a target format: sRGB-encoded blending for 8-bit non-sRGB targets
+/// (`Rgba8Unorm` / `OFFSCREEN_FORMAT` and `Bgra8Unorm`), and linear light for `*Srgb` targets
+/// (`OFFSCREEN_FORMAT_LINEAR`, `Bgra8UnormSrgb`) and floating-point HDR targets (`Rgba16Float`).
+#[inline]
+pub(super) fn default_srgb_blend(format: wgpu::TextureFormat) -> bool {
+    matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm)
+}
+
+/// The byte stride between the globals block and the projection stand-in bound when no layer
+/// target is given: `size_of::<Globals>()`, rounded up to the device's uniform offset alignment.
+/// `Globals` grew past 32 bytes with the HDR slot, so the stride is not the alignment itself.
+fn globals_stride(device: &wgpu::Device) -> u64 {
+    let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+    (std::mem::size_of::<Globals>() as u64).div_ceil(align) * align
+}
 
 impl Renderer {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> WarmRenderer {
-        Self::create_warm(device, format, None, cfg!(target_os = "macos"))
+        Self::try_new_warm(device, format).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    pub(super) fn create(device: &wgpu::Device, format: wgpu::TextureFormat, properties: Option<(&[crate::gpu::springs::Node], &[u32])>, classic: bool) -> Renderer {
-        Self::from_warm(Self::create_warm(device, format, properties, classic))
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn try_new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
+        Self::try_create_warm(device, format, None, cfg!(target_os = "macos"))
     }
 
-    fn create_warm(device: &wgpu::Device, format: wgpu::TextureFormat, properties: Option<(&[crate::gpu::springs::Node], &[u32])>, classic: bool) -> WarmRenderer {
-        let spring_shader = if properties.is_some() {
-            let source = format!("{CLIP_WGSL}\n{}\n{}", include_str!("../shaders/shader.wgsl"), crate::gpu::springs::SHADER);
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("uber"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            }))
-        } else {
-            None
-        };
+    pub(super) fn try_create(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
+        classic: bool,
+    ) -> Result<Renderer, ShaderError> {
+        Ok(Self::from_warm(Self::try_create_warm(device, format, properties, classic)?))
+    }
+
+    /// True when the renderer was created with the Windfoil uber shader rather than Classic.
+    #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(feature = "webgl"), allow(dead_code))]
+    pub(crate) fn is_windfoil(&self) -> bool {
+        matches!(self.uber, variant::Uber::Windfoil { .. })
+    }
+
+    fn try_create_warm(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
+        classic: bool,
+    ) -> Result<WarmRenderer, ShaderError> {
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(device.limits().min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64) + 16,
+            size: globals_stride(device) + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -34,6 +68,14 @@ impl Renderer {
         if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) { crate::text::note_dual_source(false); }
         let spring_layout = properties.map(|_| crate::gpu::springs::Bindings::layout(device));
         let vertex_entry = if properties.is_some() { "vs_springs" } else { "vs" };
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut uber_check = UberCheck::default();
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut uber_check_seq = crate::machine::Seq::default();
+        #[cfg(target_arch = "wasm32")]
+        let uber_check_wake = shader_check::WakeSlot::default();
+        #[cfg(target_arch = "wasm32")]
+        let web_scopes = crate::platform::web::health::Scopes::push(device);
         // The shader machine starts Classic; everywhere but macOS (whose default text keeps the
         // Classic shader it always drew) and GPU springs, it asks for Windfoil at once.
         let (uber, windfoil) = if classic {
@@ -41,9 +83,8 @@ impl Renderer {
         } else {
             Self::start_windfoil(device, &variant::BuildContext { format, vertex_entry, globals: &globals, stand_in: &stand_in })
         };
-        let atlas = Self::atlas_texture(device, windfoil.is_some(), ATLAS_START_ROWS);
-        let (bgl, layout, shader, pipeline) = match windfoil {
-            Some(built) => (built.bind_layout, built.layout, built.shader, built.pipeline),
+        let built = match windfoil {
+            Some(built) => Ok((built.bind_layout, built.layout, built.shader, built.pipeline)),
             None => {
                 let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: None,
@@ -54,17 +95,38 @@ impl Renderer {
                     &layouts, properties.is_some(),
                 ));
                 let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
-                let (shader, pipeline) = match spring_shader {
-                    Some(shader) => { let shader = dxbc::Shaders::one(shader); let pipeline = make_pipeline(&shader); (shader, pipeline) }
-                    None => metallib::uber_shader_and_pipeline(
-                        device,
-                        format == wgpu::TextureFormat::Rgba16Float,
-                        make_pipeline,
-                    ),
+                let hdr = format == wgpu::TextureFormat::Rgba16Float;
+                let res = if properties.is_some() {
+                    let source = format!("{CLIP_WGSL}\n{}\n{}", include_str!("../shaders/shader.wgsl"), crate::gpu::springs::SHADER);
+                    shader_check::checked_sync(device, || {
+                        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("uber"),
+                            source: wgpu::ShaderSource::Wgsl(source.into()),
+                        }));
+                        let pipeline = make_pipeline(&shader);
+                        (shader, pipeline)
+                    })
+                } else {
+                    metallib::uber_shader_and_pipeline(device, hdr, make_pipeline)
                 };
-                (bgl, layout, shader, pipeline)
+                res.map(|(shader, pipeline)| (bgl, layout, shader, pipeline))
             }
         };
+        #[cfg(target_arch = "wasm32")]
+        if let Some(scopes) = web_scopes {
+            let answer = shader_check::Answer::default();
+            let to = answer.clone();
+            let wake = uber_check_wake.clone();
+            scopes.pop(move |error| {
+                *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    wake();
+                }
+            });
+            let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
+        }
+        let (bgl, layout, shader, pipeline) = built?;
+        let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, None);
         let instances = rune_staging::GrowBuffer::new(
             device,
@@ -76,7 +138,9 @@ impl Renderer {
         );
         let spring_instances = properties.map_or(0, |(_, ids)| ids.len());
         let springs = properties.map(|(nodes, ids)| crate::gpu::springs::Bindings::new(device, spring_layout.as_ref().unwrap(), nodes, ids));
-        WarmRenderer {
+        Ok(WarmRenderer {
+            effect_warm: Default::default(),
+            first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
             surfaces_building: None,
             pipeline,
             format,
@@ -105,22 +169,30 @@ impl Renderer {
             springs,
             spring_instances,
             layers: Default::default(),
-            srgb_blend: false,
+            srgb_blend: default_srgb_blend(format),
             output_scale: 1.0,
             effects: Vec::new(),
             backdrops: Vec::new(),
             backdrop_used: false,
             backdrop_blur: None,
             breakers: Default::default(),
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
             uploads: Default::default(),
             fills: Default::default(),
             device_key: crate::compose::DeviceKey::next(),
-            max_texture_dim: device.limits().max_texture_dimension_2d,
+            max_texture_dim: {
+                let max = device.limits().max_texture_dimension_2d;
+                crate::pixels::limit_side(max);
+                max
+            },
             #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             clear_quad: std::sync::OnceLock::new(),
             #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             damage: Default::default(),
-        }
+        })
     }
 
     pub(super) fn pipeline(
@@ -194,7 +266,7 @@ impl Renderer {
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: target.unwrap_or(globals),
-                offset: if target.is_some() { 0 } else { u64::from(device.limits().min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64) },
+                offset: if target.is_some() { 0 } else { globals_stride(device) },
                 size: std::num::NonZeroU64::new(16),
             }) },
         ];
@@ -234,13 +306,40 @@ impl Renderer {
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
     }
 
-    /// Switches the frame pass's target format (`!format.is_srgb()` turns `srgb_blend` on),
-    /// keeping the glyph and image atlases, offscreen layer targets and `extra` pipelines.
+    /// Switches the frame pass's target format (setting `srgb_blend` from `format`: `true` for
+    /// `Rgba8Unorm` / `Bgra8Unorm`, `false` for `*Srgb` and floating-point targets), keeping the
+    /// glyph and image atlases, offscreen layer targets and `extra` pipelines.
     pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.format == format { return; }
+        self.try_set_format(device, format).unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// Like [`Self::set_format`], returning an error and leaving the renderer unchanged if the
+    /// GPU rejects the pipeline for `format`.
+    pub(crate) fn try_set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<(), ShaderError> {
+        if self.format == format { return Ok(()); }
         let next = match self.extra.iter().position(|(f, _)| *f == format) {
             Some(i) => self.extra.swap_remove(i).1,
-            None => Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver),
+            None => {
+                #[cfg(target_arch = "wasm32")]
+                let web_scopes = crate::platform::web::health::Scopes::push(device);
+                let built = shader_check::checked_sync(device, || {
+                    Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver)
+                });
+                #[cfg(target_arch = "wasm32")]
+                if let Some(scopes) = web_scopes {
+                    let answer = shader_check::Answer::default();
+                    let to = answer.clone();
+                    let wake = self.uber_check_wake.clone();
+                    scopes.pop(move |error| {
+                        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            wake();
+                        }
+                    });
+                    let _ = self.uber_check.step(&mut self.uber_check_seq, shader_check::UberCheckEvent::Started(answer));
+                }
+                built?
+            }
         };
         let old = std::mem::replace(&mut self.pipeline, next);
         self.extra.push((self.format, old));
@@ -252,7 +351,7 @@ impl Renderer {
             Some(i) => self.pinned = Some(self.pinned_extra.swap_remove(i).1),
             None => self.start_pinned(device),
         }
-        self.srgb_blend = !format.is_srgb();
+        self.srgb_blend = default_srgb_blend(format);
         if self.layer_stats().targets > 0 { self.add_layer_format(device, format); }
         let [vw, vh] = self.target_frame(None).1;
         if !self.backdrops.is_empty() && vw > 0 && vh > 0 {
@@ -262,5 +361,30 @@ impl Renderer {
             s.set_srgb_blend(self.srgb_blend);
             s.add_format(device, format);
         }
+        Ok(())
+    }
+
+    /// Wakes the web host once any async browser WebGPU error-scope check (primary shader or
+    /// lazy feature breaker) resolves. Fires immediately if an answer already arrived.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_uber_check_wake(&self, wake: crate::Waker) {
+        let already_answered = self.uber_check.has_answer() || self.breakers.has_answer();
+        *self.uber_check_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
+        if already_answered {
+            wake();
+        }
+    }
+
+    /// Advances the async primary-shader check and returns the rejection reason if the browser
+    /// rejected the uber shader or pipeline.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn poll_uber_check(&mut self) -> Option<String> {
+        if let Some(event) = self.uber_check.answered()
+            && let Some(shader_check::UberCheckEffect::Fail(reason)) =
+                self.uber_check.step(&mut self.uber_check_seq, event).into_iter().next()
+        {
+            return Some(reason);
+        }
+        self.uber_check.failed_reason().map(str::to_owned)
     }
 }

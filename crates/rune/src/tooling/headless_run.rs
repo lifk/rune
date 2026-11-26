@@ -123,12 +123,47 @@ pub enum ScriptEvent {
     /// A hardware key or modifier change (`{"physical": …}`).
     Physical(crate::PhysicalInput),
     Pointer { action: PointerAction, at: ScriptPoint },
+    /// `{"type": "pointer-motion", "dx": …, "dy": …}`: relative mouse motion while pointer lock
+    /// is held (`El::pointer_lock`, `Runtime::pointer_motion`).
+    ///
+    /// ```
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::PointerMotion { dx: 40.0, dy: -2.5 };
+    /// # assert!(
+    /// // JSON script event: {"t": 0.2, "type": "pointer-motion", "dx": 40, "dy": -2.5}
+    /// matches!(event, ScriptEvent::PointerMotion { dx, dy } if dx == 40.0 && dy == -2.5)
+    /// # );
+    /// ```
+    PointerMotion { dx: f32, dy: f32 },
     /// The window gaining (true) or losing focus.
     Focus(bool),
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
+    /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
+    ///
+    /// ```
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::CloseRequest;
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "close_request": true}
+    /// matches!(event, ScriptEvent::CloseRequest)
+    /// # );
+    /// ```
+    CloseRequest,
     /// `{"open_url": …}`: a link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
+    /// `{"open_files": […]}`: files the system opened with the app (`App::on_open_files`).
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::OpenFiles(vec![PathBuf::from("a.torrent"), PathBuf::from("b.torrent")]);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "open_files": ["a.torrent", "b.torrent"]}
+    /// matches!(event, ScriptEvent::OpenFiles(ref paths) if paths.len() == 2)
+    /// # );
+    /// ```
+    OpenFiles(Vec<std::path::PathBuf>),
     /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person resizing the window, one step
     /// a frame, (dw, dh) points from its size when the resize began.
     Resize { dw: f32, dh: f32 },
@@ -139,6 +174,18 @@ pub enum ScriptEvent {
     /// `{"type": "file-dialog", "path": …}`: the file chosen in the open file dialog, or None
     /// for `{"type": "file-dialog-cancel"}`.
     FileDialog(Option<std::path::PathBuf>),
+    /// `{"type": "file-dialog", "paths": […]}`: the files chosen in a multi-file open dialog.
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::FileDialogFiles(vec![PathBuf::from("/a.csv"), PathBuf::from("/b.csv")]);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.2, "type": "file-dialog", "paths": ["/a.csv", "/b.csv"]}
+    /// matches!(event, ScriptEvent::FileDialogFiles(ref paths) if paths.len() == 2)
+    /// # );
+    /// ```
+    FileDialogFiles(Vec<std::path::PathBuf>),
     /// `{"drag_files": …}`: a file drag from another app moved over the window.
     DragFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drop_files": …}`: files dropped on the window.
@@ -182,7 +229,8 @@ pub enum PointerAction {
 pub enum ScriptPoint {
     /// Points from the window's top-left.
     At(f32, f32),
-    /// The centre of the element with this key (or path suffix), found when the event runs.
+    /// The centre of the shown part of the element with this key (or path suffix), found when the
+    /// event runs: its box inside its ancestors' clips and the window. No part shown is an error.
     Element(String),
     /// An offset from the last pointer-down position (drags, the release of a tap).
     FromDown(f32, f32),
@@ -200,7 +248,44 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
 /// Makes `run` the process's headless run. Each run leaks its small description so earlier
 /// references stay valid; a process renders one run, or a few in tests.
 pub(crate) fn publish(run: HeadlessRun) {
+    #[cfg(test)]
+    assert!(
+        TEST_TURN_HELD.with(std::cell::Cell::get),
+        "headless runs share the process-wide tooling::headless_run(); take tooling::headless_run::test_turn() before starting one in a test",
+    );
     *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(Box::leak(Box::new(run)));
+}
+
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TURN_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds the process-wide headless-run turn for a unit test and restores `RUN` on drop.
+#[cfg(test)]
+#[must_use = "hold the returned TestTurn for the duration of the headless test"]
+pub(crate) struct TestTurn {
+    prev: Option<&'static HeadlessRun>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestTurn {
+    fn drop(&mut self) {
+        *RUN.write().unwrap_or_else(|e| e.into_inner()) = self.prev;
+        TEST_TURN_HELD.with(|held| held.set(false));
+    }
+}
+
+/// Serializes unit tests that start a headless run or replace [`headless_run`].
+#[cfg(test)]
+pub(crate) fn test_turn() -> TestTurn {
+    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TEST_TURN_HELD.with(|held| held.set(true));
+    TestTurn { prev: headless_run(), _guard: guard }
 }
 
 #[cfg(test)]
@@ -224,8 +309,7 @@ mod tests {
 
     #[test]
     fn publish_replaces_current_run_while_earlier_references_stay_valid() {
-        let _turn = crate::tooling::tests::HEADLESS.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = headless_run();
+        let _turn = test_turn();
         publish(sample_run(1.0, 30.0, (320.0, 200.0)));
         let first: &'static HeadlessRun = headless_run().expect("first run published");
         assert_eq!((first.scale(), first.fps(), first.size()), (1.0, 30.0, (320.0, 200.0)));
@@ -234,7 +318,26 @@ mod tests {
         let second: &'static HeadlessRun = headless_run().expect("second run published");
         assert_eq!((second.scale(), second.fps(), second.size()), (2.0, 60.0, (640.0, 480.0)));
         assert_eq!((first.scale(), first.fps(), first.size()), (1.0, 30.0, (320.0, 200.0)));
+    }
 
-        *RUN.write().unwrap_or_else(|e| e.into_inner()) = prev;
+    #[test]
+    #[should_panic(expected = "test_turn()")]
+    fn publish_without_test_turn_panics() {
+        publish(sample_run(1.0, 60.0, (100.0, 100.0)));
+    }
+
+    #[test]
+    fn test_turn_restores_previous_run_and_releases_on_drop() {
+        let before = {
+            let turn = test_turn();
+            let before = headless_run();
+            publish(sample_run(3.0, 120.0, (100.0, 50.0)));
+            assert_eq!(headless_run().unwrap().scale(), 3.0);
+            drop(turn);
+            before
+        };
+        assert!(!TEST_TURN_HELD.with(std::cell::Cell::get));
+        let _turn = test_turn();
+        assert_eq!(headless_run().map(|r| r as *const _), before.map(|r| r as *const _));
     }
 }

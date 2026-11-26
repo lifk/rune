@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use crate::compose::{Compositor, Frame};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire};
-use crate::platform::embed_frame::{self, EmbedSurface, FrameSummary};
+use crate::platform::embed_frame::{self, EmbedSurface, EmbedSurfaceEvent, EmbedSurfaceHealth, FrameSummary};
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
@@ -20,7 +20,7 @@ static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
 
 fn shared_gpu() -> Result<Arc<Gpu>, String> {
     SHARED_GPU
-        .get_or_init(|| Gpu::try_new(Gpu::instance(), None).map(Arc::new))
+        .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
         .clone()
 }
 
@@ -31,7 +31,7 @@ pub fn prewarm() {
     STARTED.get_or_init(|| {
         std::thread::Builder::new().name("rune-embed-prewarm".into()).spawn(|| {
             if let Ok(gpu) = shared_gpu() {
-                let _ = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+                Renderer::try_new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).ok();
             }
         }).ok();
     });
@@ -49,6 +49,11 @@ pub struct EmbedFrame {
     /// CPU time spent stepping layout/motion and encoding GPU work, in microseconds.
     pub cpu_us: u64,
 }
+
+const _: fn() = || {
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<EmbedFrame>();
+};
 
 impl From<FrameSummary> for EmbedFrame {
     fn from(s: FrameSummary) -> Self {
@@ -76,6 +81,7 @@ struct LayerHostCore {
     renderer: Renderer,
     clock: FrameClock,
     suspended: bool,
+    surface_health: EmbedSurfaceHealth,
 }
 
 impl LayerHostCore {
@@ -99,7 +105,8 @@ impl LayerHostCore {
             .ok_or_else(|| "CAMetalLayer has no supported wgpu surface configuration".to_owned())?;
         crate::window::configure(&surface, &gpu, &config)?;
         let target_format = config.format.remove_srgb_suffix();
-        let mut renderer = Renderer::new(&gpu.device, target_format);
+        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
+        renderer.attach_gpu(&gpu);
         renderer.set_srgb_blend(true);
         let size = (px_w as f32 / scale, px_h as f32 / scale);
         let now = crate::time::now();
@@ -110,6 +117,7 @@ impl LayerHostCore {
             renderer,
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
+            surface_health: EmbedSurfaceHealth::default(),
         };
         Ok((core, size, scale, now))
     }
@@ -117,6 +125,7 @@ impl LayerHostCore {
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
         rt.set_srgb_blend(true);
         rt.set_os_drag(false);
+        rt.set_pointer_lock_supported(false);
         rt.wall_start = Some(now);
         rt.frame.set_record_events(false);
         let target_format = if rt.srgb_blend() { self.config.format.remove_srgb_suffix() } else { self.config.format };
@@ -129,6 +138,7 @@ impl LayerHostCore {
             return;
         }
         self.suspended = false;
+        self.surface_health.step(EmbedSurfaceEvent::Resized);
         let scale = scale.max(1.0);
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
@@ -188,6 +198,9 @@ impl LayerHostCore {
         self.renderer.submit(&self.gpu.queue, prepared.encoder);
         self.gpu.queue.present(prepared.frame);
         crate::render::gpu_events::presented();
+        if !self.gpu.is_lost() {
+            self.renderer.warm_effects(&self.gpu.device);
+        }
         crate::time::now()
     }
 }
@@ -241,6 +254,16 @@ impl<S: 'static> LayerHost<S> {
         &mut self.rt
     }
 
+    /// Takes the haptics handlers asked for (`Tx::haptic`), oldest first, for the host to play:
+    /// Rune does not link UIKit or call platform feedback generators from `LayerHost` because
+    /// iOS 17.5+ `UIFeedbackGenerator(view:)` and Android `View.performHapticFeedback` require
+    /// the host's native view on the main thread. Drain after each [`Self::frame`] (and after
+    /// out-of-frame `Runtime::update` calls if desired). Identical haptics within 30 ms on the
+    /// runtime clock are coalesced and at most 32 are retained (oldest dropped first).
+    pub fn take_haptics(&mut self) -> Vec<crate::Haptic> {
+        self.rt.take_haptics()
+    }
+
     /// Updates the viewport in points and display scale, reconfiguring the Metal swapchain only
     /// when its clamped device-pixel dimensions change.
     pub fn resize(&mut self, viewport: (f32, f32), scale: f32) {
@@ -259,6 +282,7 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     type Prepared = PreparedEmbedFrame;
 
     fn suspended(&self) -> bool { self.core.suspended }
+    fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }
     fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
     fn reblend(&mut self) -> bool { self.core.reblend(self.rt.core_mut()) }
@@ -358,5 +382,55 @@ mod tests {
         let out = host.frame();
         assert!(out.drew);
         assert_eq!(seen.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
+    fn layer_host_compositor_receives_instance_and_adapter() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Seen {
+            has_instance: bool,
+            adapter_info: Option<wgpu::AdapterInfo>,
+            device_info: Option<wgpu::AdapterInfo>,
+        }
+        struct HostProbe(Arc<Mutex<Seen>>);
+        impl Compositor<()> for HostProbe {
+            fn render(&mut self, f: &mut Frame<'_, ()>) {
+                let mut seen = self.0.lock().unwrap();
+                seen.has_instance = f.instance().is_some();
+                seen.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
+                seen.device_info = Some(f.device.adapter_info());
+                f.restore_device_callbacks();
+                f.draw_ui();
+            }
+        }
+        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0) };
+        let spec = AppSpec::new("embed-host-probe", (120.0, 80.0), || (), view);
+        // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and outlives `host`.
+        let host = unsafe {
+            LayerHost::from_core_animation_layer(
+                Retained::as_ptr(&layer) as *mut std::ffi::c_void,
+                &spec,
+                (),
+                (120.0, 80.0),
+                2.0,
+                true,
+                Arc::new(|| {}),
+            )
+        };
+        let Ok(mut host) = host else { return };
+        host = host.with_compositor(HostProbe(Arc::clone(&seen)));
+        let out = host.frame();
+        assert!(out.drew);
+        let seen = seen.lock().unwrap();
+        assert!(seen.has_instance, "LayerHost Frame::instance must be Some");
+        assert_eq!(
+            seen.adapter_info,
+            seen.device_info,
+            "LayerHost Frame::adapter info must match Frame::device.adapter_info()",
+        );
     }
 }
