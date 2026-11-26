@@ -171,6 +171,7 @@ impl Renderer {
             layers: Default::default(),
             srgb_blend: default_srgb_blend(format),
             output_scale: 1.0,
+            hdr_request: crate::window::Hdr::Off,
             effects: Vec::new(),
             backdrops: Vec::new(),
             backdrop_used: false,

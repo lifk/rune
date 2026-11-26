@@ -352,6 +352,9 @@ pub struct Renderer {
     /// Linear-light multiplier for the window target: 1.0 for SDR, `HDR_WHITE_SCALE` on an HDR
     /// surface. Only the window pass applies it; layers hold unscaled linear light.
     output_scale: f32,
+    /// The HDR preference this renderer's target was last built for (`rebuild_renderer_core`),
+    /// so a window can renegotiate when `Tx::set_hdr` changes it.
+    hdr_request: crate::window::Hdr,
     fade_stops: [f32; 2],
     /// Effect slots of the uploaded instances, by index.
     effects: Vec<(u32, Instance)>,
@@ -468,6 +471,15 @@ impl Renderer {
     /// The window target's linear-light multiplier (`Renderer::set_output_scale`).
     pub fn output_scale(&self) -> f32 {
         self.output_scale
+    }
+
+    /// The HDR preference this renderer's target was built for.
+    pub fn hdr_request(&self) -> crate::window::Hdr {
+        self.hdr_request
+    }
+
+    pub(crate) fn set_hdr_request(&mut self, hdr: crate::window::Hdr) {
+        self.hdr_request = hdr;
     }
 
     pub fn set_fade_stops(&mut self, stops: [f32; 2]) {

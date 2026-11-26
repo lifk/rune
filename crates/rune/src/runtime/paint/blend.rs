@@ -48,14 +48,12 @@ impl RuntimeCore {
         if self.hdr != hdr {
             self.hdr = hdr;
             self.commit.dirty = true;
-            // The surface renegotiates on the next frame (`needs_reblend`): asking for HDR
-            // switches to linear light now, and an unsupported surface puts the app's own
-            // blend mode back when it answers SDR. Turning HDR off restores it directly.
+            // The window renegotiates on the next frame (`needs_reblend` compares
+            // `Renderer::hdr_request`); a headless runtime has no surface, so its blend mode is
+            // left exactly as the app set it. Turning HDR off restores the app's own mode now.
             if hdr == Hdr::Off {
                 let preference = self.blend_preference;
                 self.set_effective_blend(preference);
-            } else {
-                self.set_effective_blend(false);
             }
         }
     }

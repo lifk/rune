@@ -423,7 +423,10 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn needs_reblend(&self) -> bool {
-        self.host.gpu.as_ref().is_some_and(|(_, renderer)| renderer.srgb_blend() != self.host.app.rt().srgb_blend())
+        let rt = self.host.app.rt();
+        self.host.gpu.as_ref().is_some_and(|(_, renderer)| {
+            renderer.srgb_blend() != rt.srgb_blend() || renderer.hdr_request() != rt.hdr()
+        })
     }
 
     fn reblend(&mut self) -> bool { self.reblend_surface() }

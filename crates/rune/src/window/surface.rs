@@ -229,6 +229,7 @@ pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Render
     renderer.set_format(device, target);
     renderer.set_srgb_blend(rt.srgb_blend());
     renderer.set_output_scale(rt.output_scale());
+    renderer.set_hdr_request(rt.hdr());
     // Before the first frame, so its glyph masks go to the GPU fill when the renderer has one.
     renderer.attach_text(&mut rt.text.atlas);
 }
