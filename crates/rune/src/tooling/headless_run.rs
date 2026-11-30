@@ -139,6 +139,10 @@ pub enum ScriptEvent {
     Focus(bool),
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
+    /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock"}`: a system power or
+    /// screen-lock event (`App::on_power`). `"wake"` accepts an optional `"user": false` for an
+    /// automatic dark wake.
+    Power(crate::PowerEvent),
     /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
     ///
     /// ```
@@ -150,6 +154,31 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     CloseRequest,
+    /// `{"quit_request": true}`: an application-level quit request (`App::on_quit_request`).
+    ///
+    /// ```
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::QuitRequest;
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "quit_request": true}
+    /// matches!(event, ScriptEvent::QuitRequest)
+    /// # );
+    /// ```
+    QuitRequest,
+    /// `{"quit_request": "user" | "session_end" | "unknown"}` (or `{"quit_request": true, "reason": …}`):
+    /// an application-level quit request with an explicit [`QuitReason`](crate::QuitReason)
+    /// (`App::on_quit_request` / `App::on_quit_request_with_reason`).
+    ///
+    /// ```
+    /// # use rune::QuitReason;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "quit_request": "session_end"}
+    /// matches!(event, ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd))
+    /// # );
+    /// ```
+    QuitRequestWithReason(crate::QuitReason),
     /// `{"open_url": …}`: a link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
     /// `{"open_files": […]}`: files the system opened with the app (`App::on_open_files`).
@@ -192,6 +221,9 @@ pub enum ScriptEvent {
     DropFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drag_files": "leave"}`: the file drag left the window.
     DragFilesLeave,
+    /// `{"key": …, "wait_s": …}`: wait in headless `--script` up to `wait_s` seconds for an
+    /// element with `key` to exist before playing the keyed event that follows.
+    AwaitKey { key: String, wait_s: f64 },
 }
 
 #[non_exhaustive]
@@ -234,6 +266,9 @@ pub enum ScriptPoint {
     Element(String),
     /// An offset from the last pointer-down position (drags, the release of a tap).
     FromDown(f32, f32),
+    /// Along a drag toward the centre of the shown part of the element with this key, measured
+    /// when the drag starts.
+    Toward(String),
 }
 
 static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);

@@ -62,7 +62,7 @@ fn the_cache_loads_a_url_once_and_wakes_when_it_lands() {
     let (tx, rx) = std::sync::mpsc::channel();
     let cache = ImageCache::new(Arc::new(move || { tx.send(()).ok(); }));
     let by_path = cache.url(path.to_str().unwrap(), 16.0, 2.0);
-    assert!(Arc::ptr_eq(&by_path.0, &cache.url(path.to_str().unwrap(), 16.0, 2.0).0), "one handle per URL, size and scale");
+    assert!(Arc::ptr_eq(by_path.state(), cache.url(path.to_str().unwrap(), 16.0, 2.0).state()), "one handle per URL, size and scale");
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(by_path.size(), Some([3, 2]));
     #[cfg(not(windows))]
@@ -81,8 +81,41 @@ fn a_source_set_loads_the_narrowest_wide_enough_and_keeps_every_size() {
     let phone = cache.url_set(&sources, 300.0, 2.0);
     assert_eq!(phone.pixels().source_url(), Some("https://example.com/a-640.avif"));
     assert_eq!(phone.pixels().source_set(), Some("https://example.com/a-640.avif 640w, https://example.com/a-1280.avif 1280w"));
-    assert!(Arc::ptr_eq(&phone.0, &cache.url_set(&sources, 310.0, 2.0).0), "one handle per chosen file");
+    assert!(Arc::ptr_eq(phone.state(), cache.url_set(&sources, 310.0, 2.0).state()), "one handle per chosen file");
     assert_eq!(cache.url_set(&sources, 400.0, 2.0).pixels().source_url(), Some("https://example.com/a-1280.avif"));
     assert_eq!(cache.url_set(&sources, 900.0, 2.0).pixels().source_url(), Some("https://example.com/a-1280.avif"), "the widest when none is wide enough");
     assert_eq!(cache.url("https://example.com/a-640.avif", 300.0, 2.0).pixels().source_set(), None);
+}
+
+#[test]
+fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
+    let image_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-image/Cargo.toml");
+    assert!(
+        image_manifest.contains(r#"default = ["png", "svg"]"#),
+        "rune-image must enable png by default"
+    );
+    assert!(
+        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms"]"#),
+        "rune-image png feature must gate optional wasm32 image and moxcms dependencies"
+    );
+    assert!(
+        image_manifest.contains(r#"image = { workspace = true, features = ["png"], optional = true }"#),
+        "rune-image wasm32 image dependency must be optional"
+    );
+    assert!(
+        image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),
+        "rune-image wasm32 moxcms dependency must be optional"
+    );
+
+    let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
+        .expect("read crates/rune/Cargo.toml");
+    assert!(
+        rune_manifest.contains(r#"png = ["rune-image/png", "dep:image", "dep:png"]"#),
+        "rune must forward png feature to rune-image/png and optional wasm32 image/png"
+    );
+    assert!(
+        rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
+        "rune wasm32 png dependency must be optional"
+    );
 }

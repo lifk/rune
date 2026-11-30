@@ -12,12 +12,13 @@ fn bundled_font(name: &str) -> PathBuf {
 #[test]
 fn register_system_cjk_registers_already_loaded_files() {
     let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut aliases = crate::fonts::aliases::FamilyAliases::default();
     let mut loaded = LoadedFiles::new();
     let mono_path = bundled_font("IBMPlexMono-Regular.ttf");
     let primary_path = bundled_font("Inter-Regular.ttf");
 
-    let primary_ids = load_files(&mut collection, &mut loaded, [primary_path.clone()]);
-    let mono_ids = load_files(&mut collection, &mut loaded, [mono_path.clone()]);
+    let primary_ids = load_files(&mut collection, &mut aliases, &mut loaded, [primary_path.clone()]);
+    let mono_ids = load_files(&mut collection, &mut aliases, &mut loaded, [mono_path.clone()]);
     assert_eq!(primary_ids.len(), 1);
     assert_eq!(mono_ids.len(), 1);
     let mono_id = mono_ids[0];
@@ -26,6 +27,7 @@ fn register_system_cjk_registers_already_loaded_files() {
     let mut all = Vec::new();
     register_system_cjk(
         &mut collection,
+        &mut aliases,
         &mut loaded,
         vec![primary_path.clone(), mono_path.clone()],
         ("Inter", "OtherMono"),
@@ -40,7 +42,7 @@ fn register_system_cjk_registers_already_loaded_files() {
     }
 
     // Calling again with the same already-loaded files keeps `all` deduplicated.
-    register_system_cjk(&mut collection, &mut loaded, vec![primary_path, mono_path], ("Inter", "OtherMono"), &mut all);
+    register_system_cjk(&mut collection, &mut aliases, &mut loaded, vec![primary_path, mono_path], ("Inter", "OtherMono"), &mut all);
     assert_eq!(all, vec![mono_id]);
 }
 
@@ -561,7 +563,7 @@ pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
     const BASE: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
     let num = u16::from_be_bytes([BASE[4], BASE[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 1);
-    for rec in BASE[12..12 + num * 16].chunks_exact(16) {
+    for rec in BASE[12..12 + num * 16].as_chunks::<16>().0 {
         let tag: [u8; 4] = rec[0..4].try_into().unwrap();
         let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
         let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
@@ -667,9 +669,9 @@ pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
 /// Registers synthetic font bytes into `ts.font_cx.collection`, returning its `FamilyId`.
 pub(super) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
     let blob = parley::fontique::Blob::new(std::sync::Arc::new(bytes));
-    let added = ts.font_cx.collection.register_fonts(blob, None);
+    let added = super::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, blob);
     assert_eq!(added.len(), 1, "synthetic font must register one family");
-    added[0].0
+    added[0]
 }
 
 /// Colour emoji fonts explicitly selected by name in `families` or `Family::Named` must precede
@@ -846,3 +848,14 @@ fn monochrome_selected_font_cannot_steal_emoji() {
 
 
 
+
+/// `RUNE_SYSTEM_FONTS` turns system fonts off only for an explicit off value.
+#[test]
+fn system_fonts_env_values() {
+    for v in ["off", "OFF", "0", "false", "no", " off "] {
+        assert!(switch::from_env(Some(v)), "{v}");
+    }
+    for v in [None, Some("on"), Some("1"), Some(""), Some("yes")] {
+        assert!(!switch::from_env(v), "{v:?}");
+    }
+}

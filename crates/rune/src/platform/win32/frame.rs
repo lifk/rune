@@ -353,9 +353,16 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     };
     let state: &State = &state;
     if !framed(hwnd) {
-        // Full screen: no frame to adjust.
-        // SAFETY: forwards to the next window procedure.
-        return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        // Full screen: no frame to adjust, but keep suppressing GDI background erases and
+        // non-client repaints so the classic frame cannot flash across transitions.
+        // SAFETY: forwards to the next window procedure as documented for each message.
+        return unsafe {
+            match unframed_action(message) {
+                UnframedAction::EraseHandled => 1,
+                UnframedAction::SuppressNcActivate => DefSubclassProc(hwnd, message, wparam, -1),
+                UnframedAction::Forward => DefSubclassProc(hwnd, message, wparam, lparam),
+            }
+        };
     }
     // SAFETY: each arm reads the message's own parameters as Windows documents them, on a
     // live window this thread owns.
@@ -434,7 +441,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             // out right to left, where a right-to-left window's opens; Windows' own keyboard
             // menu would open left to right at the top left.
             WM_SYSCOMMAND if wparam & 0xFFF0 == SC_KEYMENU as WPARAM && lparam == LPARAM::from(b' ') && crate::labels::rtl() => {
-                if let Some((x, y)) = client_top_right(hwnd) { track_window_menu(hwnd, x, y); }
+                if let Some((x, y)) = client_top_right(hwnd) {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| track_window_menu(hwnd, x, y))).ok();
+                }
                 return 0;
             }
             WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if own_caption_button(state, hwnd, wparam, lparam).is_some() => return 0,
@@ -518,6 +527,8 @@ impl State {
             maximizable: style & WS_MAXIMIZEBOX != 0,
             hidden: !framed(hwnd) || !self.controls.get(),
             mirrored: crate::labels::rtl(),
+            layout: None,
+            edges: crate::titlebar::linux::Sides::NONE,
         }
     }
 }
@@ -533,6 +544,25 @@ fn framed(hwnd: HWND) -> bool {
     // SAFETY: reads the style of a live window.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
     style & WS_CAPTION == WS_CAPTION
+}
+
+/// How `CustomFrame::subclass` handles messages while `WS_CAPTION` is stripped (full screen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnframedAction {
+    /// Suppress `WM_ERASEBKGND` so GDI never fills the redirection bitmap with the class brush.
+    EraseHandled,
+    /// Forward `WM_NCACTIVATE` with `lparam = -1` so `DefWindowProc` never repaints a classic frame.
+    SuppressNcActivate,
+    /// Forward unchanged (`WM_NCCALCSIZE`, `WM_NCHITTEST`, input, etc.).
+    Forward,
+}
+
+fn unframed_action(message: u32) -> UnframedAction {
+    match message {
+        WM_ERASEBKGND => UnframedAction::EraseHandled,
+        WM_NCACTIVATE => UnframedAction::SuppressNcActivate,
+        _ => UnframedAction::Forward,
+    }
 }
 
 fn caption_button(hit: WPARAM) -> Option<CaptionButton> {

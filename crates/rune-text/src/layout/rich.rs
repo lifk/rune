@@ -24,6 +24,21 @@ pub struct TextInput<'a> {
     pub dir: TextDir,
 }
 
+pub(crate) fn text_dir_of(base: parley::BaseDirection) -> TextDir {
+    match base { parley::BaseDirection::Ltr => TextDir::Fixed(Flow::Ltr), parley::BaseDirection::Rtl => TextDir::Fixed(Flow::Rtl), parley::BaseDirection::Auto => TextDir::Auto }
+}
+
+fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secret } }
+
+impl<'a> TextInput<'a> {
+    pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
+        Self { content, spans, blocks: &[], pills: &[], span_boxes: &[], inline_boxes: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+    }
+    pub(crate) fn cut(spec: &TextInput<'a>, content: &'a str, spans: &'a [Span], inline_boxes: &'a [InlineBoxRun]) -> Self {
+        Self { content, spans, pills: &[], span_boxes: &[], inline_boxes, shape_key: None, pretty: false, dir: text_dir_of(spec.base()), ..*spec }
+    }
+}
+
 impl TextInput<'_> {
     /// The flow a by-paragraph text's paragraphs with no strong character start from: the
     /// element's, left to right when nothing sets one.
@@ -131,7 +146,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
     ) -> Rc<Layout<Ink>> {
-        self.layout_aligned(text, spans, style, scale, max_width, Alignment::Start)
+        self.layout_input(&TextInput::plain(text, spans, style), scale, max_width, Alignment::Start, Keep::Cached)
     }
 
     /// [`layout_rich`](Self::layout_rich) with each line aligned within `max_width`, so wrapped
@@ -145,7 +160,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_blocks(text, spans, &[], &[], style, scale, max_width, align)
+        self.layout_input(&TextInput::plain(text, spans, style), scale, max_width, align, Keep::Cached)
     }
 
     /// [`layout_rich`](Self::layout_rich) with [`RichLayoutOptions`]: line alignment, and
@@ -159,7 +174,21 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(None, text, spans, &[], 0.0, &[], &[], &[], style, scale, max_width, options.align, options.wrap_anywhere, false, Keep::Cached, options.direction)
+        self.layout_inline_with(text, spans, &[], style, scale, max_width, options)
+    }
+
+    /// CSS min-content and max-content widths of `text` (with `spans`) in `style` at scale 1.0,
+    /// shaped once into an uncached `Keep::Owned` layout and broken at `Some(0.0)` and `None` so
+    /// zero throwaway layouts enter `self.layouts`.
+    pub(crate) fn content_widths(&mut self, text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
+        let mut l = self.layout_input(&TextInput::plain(text, spans, style), 1.0, Some(0.0), Alignment::Start, Keep::Owned);
+        let min = l.width();
+        let layout = Rc::make_mut(&mut l);
+        layout.break_all_lines(None);
+        layout.align(Alignment::Start, parley::AlignmentOptions::default());
+        let max = layout.width();
+        self.layout_ids.forget(&l);
+        (min, max)
     }
 
     /// [`layout_rich_with`](Self::layout_rich_with) reserving in-flow [`InlineBoxRun`] slots.
@@ -174,7 +203,7 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(None, text, spans, &[], 0.0, &[], &[], inline_boxes, style, scale, max_width, options.align, options.wrap_anywhere, false, Keep::Cached, options.direction)
+        self.layout_input(&TextInput { inline_boxes, wrap_anywhere: options.wrap_anywhere, dir: text_dir_of(options.direction), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
     }
 
     /// [`layout_aligned`](Self::layout_aligned) with per-paragraph [`Block`](crate::Block)
@@ -193,7 +222,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_blocks_inner(text, spans, blocks, pills, style, scale, max_width, align, false, true)
+        self.layout_input(&TextInput { blocks, pills, ..TextInput::plain(text, spans, style) }, scale, max_width, align, Keep::Cached)
     }
 
     /// [`layout_blocks`](Self::layout_blocks) with overflow-wrap, and out of the shared cache
@@ -213,7 +242,7 @@ impl TextSystem {
         wrap_anywhere: bool,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(None, text, spans, blocks, 0.0, pills, &[], &[], style, scale, max_width, align, wrap_anywhere, false, if cache { Keep::Cached } else { Keep::Secret }, parley::BaseDirection::Auto)
+        self.layout_input(&TextInput { blocks, pills, wrap_anywhere, ..TextInput::plain(text, spans, style) }, scale, max_width, align, keep_cache(cache))
     }
 
     /// Secure display runs must not enter the shared layout cache or leave character
@@ -227,7 +256,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.style, scale, max_width, align, spec.wrap_anywhere, spec.pretty, if spec.redacted { Keep::Secret } else { Keep::Cached }, spec.base())
+        self.layout_input(spec, scale, max_width, align, keep_cache(!spec.redacted))
     }
 
     /// Like [`Self::layout_for_spec`], keeping the layout only on the caller so live text
@@ -240,7 +269,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(None, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.style, scale, max_width, align, spec.wrap_anywhere, spec.pretty, Keep::Owned, spec.base())
+        self.layout_input(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, Keep::Owned)
     }
 
     /// [`Self::layout_blocks_inner`] of a cut of `spec`'s content, in its direction.
@@ -256,7 +285,7 @@ impl TextSystem {
         align: Alignment,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_cut_inline(spec, text, spans, &[], scale, max_width, align, cache)
+        self.layout_input(&TextInput::cut(spec, text, spans, &[]), scale, max_width, align, keep_cache(cache))
     }
 
     /// [`Self::layout_cut`] carrying kept [`InlineBoxRun`]s across truncation or line clamping.
@@ -273,26 +302,11 @@ impl TextSystem {
         align: Alignment,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(None, text, spans, spec.blocks, spec.text_indent, &[], &[], inline_boxes, spec.style, scale, max_width, align, spec.wrap_anywhere, false, if cache { Keep::Cached } else { Keep::Secret }, spec.base())
+        self.layout_input(&TextInput::cut(spec, text, spans, inline_boxes), scale, max_width, align, keep_cache(cache))
     }
 
-    /// Like [`Self::layout_cut`] for live text: reuses the shaping context without inserting
-    /// into the shared layout cache.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut_live(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_cut_live_inline(spec, text, spans, &[], scale, max_width, align)
-    }
-
-    /// [`Self::layout_cut_live`] carrying kept [`InlineBoxRun`]s across truncation or line clamping.
+    /// Live text, reusing the shaping context without inserting into the shared layout cache,
+    /// carrying kept [`InlineBoxRun`]s across truncation or line clamping.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn layout_cut_live_inline(
@@ -305,7 +319,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_keyed(None, text, spans, spec.blocks, spec.text_indent, &[], &[], inline_boxes, spec.style, scale, max_width, align, spec.wrap_anywhere, false, Keep::Owned, spec.base())
+        self.layout_input(&TextInput::cut(spec, text, spans, inline_boxes), scale, max_width, align, Keep::Owned)
     }
 }
 

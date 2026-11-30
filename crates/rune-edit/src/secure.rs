@@ -61,6 +61,7 @@ impl TextEdit {
             if self.group.is_open() {
                 self.group = Group::Unrecorded;
             }
+            self.secondary.clear();
             self.marks.clear();
             self.blocks.clear();
             self.soft_breaks.clear();
@@ -132,7 +133,9 @@ impl TextEdit {
     pub fn display_index(&self, byte: usize) -> usize {
         match self.masking() {
             Masking::Hidden { multiline: true } => if self.text.is_empty() { 0 } else { MULTILINE_SECURE_MASK.len() },
-            Masking::Hidden { multiline: false } => self.text[..byte.min(self.text.len())].chars().count() * '•'.len_utf8(),
+            Masking::Hidden { multiline: false } => {
+                self.text[..Self::clamp_char_boundary(&self.text, byte)].chars().count() * '•'.len_utf8()
+            }
             Masking::Plain | Masking::Shown => byte.min(self.text.len()),
         }
     }

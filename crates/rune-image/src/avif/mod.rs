@@ -1,0 +1,117 @@
+//! AVIF stills (`avif` feature), decoded natively by `rav1d` (a pure-Rust port of `dav1d`) as
+//! straight-alpha sRGB RGBA8. Animated AVIF (`avis`) is rejected natively; on the web the browser
+//! decodes its first frame.
+use crate::{ImageError, ImageLimits};
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+mod codec;
+#[cfg_attr(not(any(test, target_arch = "wasm32", feature = "avif")), allow(dead_code))]
+mod limits;
+
+/// An AVIF brand an ISO-BMFF `ftyp` box declares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FtypBrand {
+    /// `avif`: a still image.
+    Still,
+    /// `avis`: an image sequence.
+    Sequence,
+}
+
+/// The `ftyp` box's major brand and its compatible brands (the 4-byte brands after the major
+/// brand and minor version, bounded by the box's declared size).
+fn ftyp_brands(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
+    let (header, end) = match size {
+        0 => (8, bytes.len()),
+        1 => (16, usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?.min(bytes.len())),
+        size if size < 8 => return None,
+        size => (8, (size as usize).min(bytes.len())),
+    };
+    let body = bytes.get(header..end)?;
+    Some((body.get(..4)?, body.get(8..)?))
+}
+
+/// The AVIF brand an ISO-BMFF `ftyp` box declares, checking the major brand and the first 32
+/// compatible brands like Chromium's AVIF sniffer. `avis` wins over `avif`.
+pub(super) fn ftyp_brand(bytes: &[u8]) -> Option<FtypBrand> {
+    let (major, compatible) = ftyp_brands(bytes)?;
+    let has = |brand: &[u8]| major == brand || compatible.as_chunks::<4>().0.iter().take(32).any(|b| b == brand);
+    if has(b"avis") {
+        Some(FtypBrand::Sequence)
+    } else if has(b"avif") {
+        Some(FtypBrand::Still)
+    } else {
+        None
+    }
+}
+
+/// Whether `bytes` are an ISO-BMFF file of an AVIF brand, by its major or a compatible brand.
+pub(super) fn is_avif(bytes: &[u8]) -> bool {
+    ftyp_brand(bytes).is_some()
+}
+
+/// Decodes an AVIF still to straight-alpha sRGB RGBA8 under `limits`, enforcing the budget in
+/// preflight, inside `rav1d` (`Dav1dSettings::frame_size_limit`), and again before allocating the
+/// RGBA8 conversion buffer.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let icc = limits::inspect_with(bytes, limits)?;
+    let (w, h, mut pixels) = codec::decode_avif(bytes, limits)?;
+    super::icc::convert_rgba_to_srgb(icc, &mut pixels);
+    Ok((w, h, pixels))
+}
+
+#[cfg(not(all(feature = "avif", not(target_arch = "wasm32"))))]
+pub(super) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    Err(ImageError("AVIF images need rune's `avif` feature".into()))
+}
+
+#[cfg(test)]
+#[cfg_attr(not(feature = "avif"), allow(dead_code))]
+pub(super) fn rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    rgba_with_limits(bytes, ImageLimits::new())
+}
+
+/// Validates decoded dimensions and checked RGBA8 byte size against [`ImageLimits`] before
+/// allocating a conversion buffer.
+#[cfg_attr(not(any(test, all(feature = "avif", not(target_arch = "wasm32")))), allow(dead_code))]
+pub(super) fn checked_rgba_bytes_with(w: usize, h: usize, limits: ImageLimits) -> Result<(u32, u32, usize), ImageError> {
+    checked_rgba_bytes_raw(w, h, limits.max_side(), limits.max_pixels(), limits.max_alloc())
+}
+
+#[cfg_attr(not(any(test, all(feature = "avif", not(target_arch = "wasm32")))), allow(dead_code))]
+pub(super) fn checked_rgba_bytes_raw(
+    w: usize,
+    h: usize,
+    max_dim: u32,
+    max_pixels: u64,
+    max_alloc: u64,
+) -> Result<(u32, u32, usize), ImageError> {
+    let (Ok(w32), Ok(h32)) = (u32::try_from(w), u32::try_from(h)) else { return Err(limits::too_large()); };
+    if w32 == 0 || h32 == 0 || w32 > max_dim || h32 > max_dim { return Err(limits::too_large()); }
+    let pixels = u64::from(w32).checked_mul(u64::from(h32)).filter(|&n| n <= max_pixels).ok_or_else(limits::too_large)?;
+    let bytes = pixels
+        .checked_mul(4)
+        .filter(|&n| n <= max_alloc)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(limits::too_large)?;
+    Ok((w32, h32, bytes))
+}
+
+#[cfg(test)]
+pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize), ImageError> {
+    checked_rgba_bytes_with(w, h, ImageLimits::new())
+}
+
+/// Validates an AVIF container and its AV1 headers against `limits`.
+#[cfg_attr(not(any(test, target_arch = "wasm32", feature = "avif")), allow(dead_code))]
+pub(super) fn check_limits_with(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
+    limits::check_with(bytes, limits)
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

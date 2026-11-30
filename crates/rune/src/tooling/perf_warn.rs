@@ -201,15 +201,16 @@ pub(crate) fn overbuilt(path: &str, site: Option<&std::panic::Location>, built: 
     ));
 }
 
-/// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)`, which
-/// only inspects eager child rows of `El::virtualize`.
+/// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)` without
+/// `.virtual_selected_row(..)`, so there is no selected row to reveal.
 #[cfg(debug_assertions)]
 pub(crate) fn reveal_selected_on_virtual_rows(path: &str, site: Option<&std::panic::Location>) {
     let site = site.map_or_else(String::new, |s| format!(" (.virtual_rows at {s})"));
     warn_once(format!("reveal_selected_virtual_rows {path}"), || format!(
         "virtual_rows list {path:?}{site} has `.reveal_selected(true)`, which only inspects eager \
-         child rows of `El::virtualize` and does nothing here: call `Tx::scroll_into_view` or \
-         `Tx::scroll_into_view_in` from the handler that moves selection"
+         child rows of `El::virtualize` and does nothing here: name the selected row with \
+         `.virtual_selected_row(..)`, or call `Tx::scroll_into_view` or `Tx::scroll_into_view_in` \
+         from the handler that moves selection"
     ));
 }
 
@@ -386,6 +387,21 @@ pub(crate) fn timed<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 pub(crate) fn handler_site(name: &str, path: &str) -> String {
     format!("{name} {}", path.chars().filter(|c| !c.is_ascii_digit()).collect::<String>())
 }
+
+/// Warns once in debug builds when a turn hits its follow-up round cap (`MAX_POLL_ROUNDS`)
+/// with work still waiting, deferring continuation instead of spinning.
+#[cfg(debug_assertions)]
+pub(crate) fn poll_round_cap(rounds: usize) {
+    warn_once("poll_round_cap".into(), || {
+        format!(
+            "turn hit MAX_POLL_ROUNDS ({rounds}) with queued work still waiting; deferring continuation to the next wake"
+        )
+    });
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn poll_round_cap(_rounds: usize) {}
 
 #[cfg(all(test, debug_assertions))]
 mod commits_tests;

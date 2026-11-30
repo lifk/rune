@@ -168,6 +168,8 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 }
 
+// `Copy` per-view builder value; boxing would heap-allocate on every view build.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Default)]
 enum DiffScrollBar {
     #[default]
@@ -654,17 +656,19 @@ impl View {
         if !st.wraps() {
             gutter = gutter.sticky_left(0.0);
         }
-        row()
-            .w_full()
-            .min_h(l.line_h())
-            .items_start()
-            .fill(fill)
-            .hover(l.hover)
-            .hover_group()
-            .role("listitem")
-            .label(self.cell_label(&c))
-            .child(gutter)
-            .child(self.code(st, f, &c, copy, hover_side, &st.keys[i]).key("code"))
+        l.apply_hover_motion(
+            row()
+                .w_full()
+                .min_h(l.line_h())
+                .items_start()
+                .fill(fill)
+                .hover(l.hover)
+                .hover_group()
+                .role("listitem")
+                .label(self.cell_label(&c))
+                .child(gutter)
+                .child(self.code(st, f, &c, copy, hover_side, &st.keys[i]).key("code")),
+        )
     }
 
     fn split<'a>(&self, st: &'a DiffState, i: usize, f: usize, old: Option<Cell<'a>>, new: Option<Cell<'a>>) -> El {
@@ -690,10 +694,7 @@ impl View {
             }
             let copy = st.copy_side() == side;
             let number = n.unwrap_or_else(|| cell.source().1);
-            h = h
-                .fill(fill)
-                .hover(l.hover)
-                .hover_group()
+            h = l.apply_hover_motion(h.fill(fill).hover(l.hover).hover_group())
                 .role("listitem")
                 .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
                 .child(self.bar(kind))
@@ -810,7 +811,7 @@ fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> Optio
             None
         }
         Phase::Move => {
-            let Some(r) = st.row_from(row_at, d.y) else { return None };
+            let r = st.row_from(row_at, d.y)?;
             let r = st.rows[r as usize];
             if r.file() != f {
                 return None;

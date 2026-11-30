@@ -10,6 +10,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[doc(hidden)]
 pub mod appearance;
+pub(crate) mod aspect_ratio;
 pub(crate) mod cursor;
 pub(crate) mod document;
 pub(crate) mod drop;
@@ -27,13 +28,14 @@ mod surface;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
-pub(crate) use geometry::{backing_scale, content_origin, display_bounds, outer_size, overlay_rect, place_window, pointer_display, set_window_frame, window_geometry};
+pub(crate) use geometry::{backing_scale, content_origin, display_bounds, display_wide_color, display_work_area, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_window_frame, window_geometry};
+pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use pointer::PointerState;
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, flush_while_launching, launching, pin_contents_top_left, present_with_transaction, surface_occluded, sync_contents_scale, window_occluded};
-use geometry::{overlay_rect_on, screen_id};
+pub(crate) use surface::{PresumeShown, flush_while_launching, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, surface_occluded, sync_contents_scale, window_occluded};
+use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use pointer::MouseMonitors;
 use presence::Presence;
 use surface::{apply_window_color_space, occlusion_hidden};
@@ -152,23 +154,55 @@ pub(crate) fn has_subclass(object: &objc2::runtime::AnyObject, prefix: &[u8]) ->
         .any(|c| c.name().to_bytes().starts_with(prefix))
 }
 
-pub(crate) fn configure_window(window: &winit::window::Window, options: &crate::MacWindowOptions) {
+pub(crate) fn configure_window(window: &winit::window::Window, options: &crate::MacWindowOptions, wide_color: bool) {
     crate::platform::macos::appearance::install();
-    if let Some(window) = ns_window(window) { configure_native(&window, options); }
+    if let Some(window) = ns_window(window) { configure_native(&window, options, wide_color); }
 }
 
+const _: () = {
+    use crate::window::spec::{
+        LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
+        MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
+        MAC_COLLECTION_IGNORES_CYCLE, MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE,
+        MAC_COLLECTION_STATIONARY, OVERLAY_PANEL_COLLECTION_BEHAVIOR,
+    };
+    use objc2_app_kit::NSWindowCollectionBehavior as B;
+    assert!(B::CanJoinAllSpaces.0 == MAC_COLLECTION_CAN_JOIN_ALL_SPACES);
+    assert!(B::MoveToActiveSpace.0 == MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE);
+    assert!(B::Stationary.0 == MAC_COLLECTION_STATIONARY);
+    assert!(B::IgnoresCycle.0 == MAC_COLLECTION_IGNORES_CYCLE);
+    assert!(B::FullScreenAuxiliary.0 == MAC_COLLECTION_FULL_SCREEN_AUXILIARY);
+    assert!(B::CanJoinAllApplications.0 == MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS);
+    assert!(
+        OVERLAY_PANEL_COLLECTION_BEHAVIOR
+            == (B::CanJoinAllSpaces.0
+                | B::Stationary.0
+                | B::IgnoresCycle.0
+                | B::FullScreenAuxiliary.0
+                | B::CanJoinAllApplications.0)
+    );
+    assert!(
+        LAUNCHER_PANEL_COLLECTION_BEHAVIOR
+            == (B::MoveToActiveSpace.0
+                | B::Stationary.0
+                | B::IgnoresCycle.0
+                | B::FullScreenAuxiliary.0
+                | B::CanJoinAllApplications.0)
+    );
+};
+
 #[allow(unsafe_code)]
-fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions) {
+fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions, wide_color: bool) {
     if let Some(shadow) = options.shadow { window.setHasShadow(shadow); }
     if let Some(level) = options.level { window.setLevel(level); }
-    apply_window_color_space(window, options.color_space);
+    apply_window_color_space(window, options.color_space, wide_color);
     // SAFETY: every caller runs on the AppKit main thread.
     unsafe {
         // AppKit saves nothing of a window it could not restore (`launch::ignore_saved_windows`).
         if launch::ignores_saved_windows() { let _: () = msg_send![window, setRestorable: false]; }
-        if let Some(bits) = options.collection_behavior {
-            let _: () = msg_send![window, setCollectionBehavior: bits];
-        }
+    }
+    if let Some(bits) = options.window_collection_behavior() {
+        window.setCollectionBehavior(objc2_app_kit::NSWindowCollectionBehavior(bits));
     }
     if let Some(exclude) = options.exclude_from_capture { set_sharing(window, exclude); }
     if let Some(path) = options.represented_file.as_deref() {
@@ -228,21 +262,24 @@ pub(crate) fn overlay_panel_native_options(level: OverlayLevel, color_space: cra
 }
 
 impl Panel {
-    pub fn adopt(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, color_space: crate::MacColorSpace, wake: Option<crate::Waker>) -> Option<Panel> {
-        Self::adopt_kind(window, at, interactive, options, color_space, wake, false)
+    pub fn adopt(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>) -> Option<Panel> {
+        Self::adopt_kind(window, at, interactive, options, color_space, wide_color, wake, false, crate::window::spec::OVERLAY_PANEL_COLLECTION_BEHAVIOR)
     }
 
-    pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions) -> Option<Panel> {
+    pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions, wide_color: bool) -> Option<Panel> {
         let options = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, prewarm: native.launcher, ..Default::default() };
-        let panel = Self::adopt_kind(window, crate::windows::PlaceRequest::at(size), true, &options, native.color_space, None, true)?;
+        let behavior = native.panel_collection_behavior();
+        let panel = Self::adopt_kind(window, crate::windows::PlaceRequest::at(size), true, &options, native.color_space, wide_color, None, true, behavior)?;
         let mut native = native.clone();
+        native.collection_behavior = None;
         if let Some(exclude) = native.exclude_from_capture.take() { panel.set_capture_exclusion(exclude); }
-        configure_native(&panel.panel, &native);
+        configure_native(&panel.panel, &native, wide_color);
         Some(panel)
     }
 
     #[allow(unsafe_code)]
-    fn adopt_kind(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, color_space: crate::MacColorSpace, wake: Option<crate::Waker>, ordinary: bool) -> Option<Panel> {
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_kind(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>, ordinary: bool, collection_behavior: usize) -> Option<Panel> {
         use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask};
         let mtm = MainThreadMarker::new()?;
         crate::platform::macos::appearance::install();
@@ -268,17 +305,12 @@ impl Panel {
             panel.setBecomesKeyOnlyIfNeeded(options.keys == KeyPolicy::None);
             panel.setHidesOnDeactivate(false);
             panel.setBackgroundColor(Some(&NSColor::clearColor()));
-            panel.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::Stationary
-                    | NSWindowCollectionBehavior::IgnoresCycle
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary
-                    // Over other apps' full-screen Spaces too (macOS 13+; earlier ignores the bit).
-                    | NSWindowCollectionBehavior::CanJoinAllApplications,
-            );
+            panel.setCollectionBehavior(NSWindowCollectionBehavior(
+                crate::window::spec::sanitize_collection_behavior(collection_behavior),
+            ));
         }
         let native = overlay_panel_native_options(options.level, color_space);
-        configure_native(&panel, &native);
+        configure_native(&panel, &native, wide_color);
         if ordinary {
             panel.setTitle(&ns_window.title());
             panel.setTitleVisibility(ns_window.titleVisibility());
@@ -318,12 +350,20 @@ impl Panel {
 
     /// On the primary screen (the one with the menu bar), in AppKit's bottom-left coordinates.
     pub fn place(&self, at: crate::overlay::Placement, options: &OverlayOptions) {
-        let Some(rect) = self.rect(at, options) else { return };
+        self.place_sized(at, options, crate::ContentSizing::Fixed);
+    }
+
+    pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing) {
+        let Some(rect) = overlay_rect_on_sized(at, options, self.panel.screen().map(|s| screen_id(&s)), sizing) else { return };
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
             self.panel.setFrame_display(rect, true);
             if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
         }
+    }
+
+    pub fn screen_area(&self, _at: crate::overlay::Placement, options: &OverlayOptions) -> Option<(f32, f32)> {
+        geometry::overlay_screen_area_on(options, self.panel.screen().map(|s| screen_id(&s)))
     }
 
     /// Resizes the panel in place, keeping its top-left corner fixed (for a user-dragged overlay).
@@ -387,6 +427,26 @@ impl Panel {
     /// Applies `scheme` to this panel's `NSWindow.appearance`.
     pub fn set_color_scheme(&self, scheme: crate::ColorScheme) {
         crate::platform::macos::appearance::set_window_appearance(&self.panel, scheme);
+    }
+
+    /// Applies ordered content size-limit updates (`NSWindow.contentMinSize` and
+    /// `NSWindow.contentMaxSize`) to this adopted panel, mirroring winit's
+    /// `set_min_inner_size` / `set_max_inner_size`.
+    pub fn set_size_limits(&self, ops: &[crate::window::spec::SizeLimitOp]) {
+        for &op in ops {
+            match op {
+                crate::window::spec::SizeLimitOp::Min((w, h)) => {
+                    self.panel.setContentMinSize(NSSize::new(f64::from(w), f64::from(h)));
+                }
+                crate::window::spec::SizeLimitOp::Max(max) => {
+                    let size = max.map_or(
+                        NSSize::new(f64::from(f32::MAX), f64::from(f32::MAX)),
+                        |(w, h)| NSSize::new(f64::from(w), f64::from(h)),
+                    );
+                    self.panel.setContentMaxSize(size);
+                }
+            }
+        }
     }
 
     /// The moved view, for a new wgpu surface (winit's window handle would look for the view

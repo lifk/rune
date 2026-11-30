@@ -436,6 +436,48 @@ fn app_handle_set_color_scheme_coalesces_wakes_and_takes_independently() {
 }
 
 #[test]
+fn app_handle_activate_token_takes_before_create_without_dropping_other_requests() {
+    let app = App::new(spec());
+    let handle = app.handle();
+
+    // Multiple activate() calls coalesce (last-wins) and coexist with unrelated requests.
+    handle.activate("stale-token");
+    handle.activate("forwarded-xdg-token");
+    handle.set_position((12, 34));
+    handle.set_color_scheme(crate::ColorScheme::Dark);
+    handle.focus();
+    handle.update(|n, _| *n += 1);
+
+    assert_eq!(app.shared.core.take_activation_token().as_deref(), Some("forwarded-xdg-token"));
+    // Second call does not double-consume.
+    assert_eq!(app.shared.core.take_activation_token(), None);
+
+    // WindowRequest::Open(Some(_)) was cleared so startup drain() will not run a redundant open(),
+    // while every other queued request and update stays intact.
+    let rest = app.shared.take();
+    assert_eq!(rest.window, None);
+    assert_eq!(rest.position, Some((12, 34)));
+    assert_eq!(rest.color_scheme, Some(crate::ColorScheme::Dark));
+    assert_eq!(rest.activation, Some(Activation::Focus));
+    assert_eq!(rest.updates.len(), 1);
+
+    // Non-token window requests (open, empty activate, show, hide, close) remain untouched.
+    for (queue, expected) in [
+        ((&|| handle.open()) as &dyn Fn(), WindowRequest::Open(None)),
+        (&|| handle.activate(""), WindowRequest::Open(None)),
+        (&|| handle.show(), WindowRequest::Show),
+        (&|| handle.hide(), WindowRequest::Hide),
+        (&|| handle.close(), WindowRequest::Close),
+        (&|| { handle.activate("overridden-token"); handle.hide(); }, WindowRequest::Hide),
+        (&|| { handle.activate("overridden-token"); handle.close(); }, WindowRequest::Close),
+    ] {
+        queue();
+        assert_eq!(app.shared.core.take_activation_token(), None);
+        assert_eq!(app.shared.take().window, Some(expected));
+    }
+}
+
+#[test]
 fn on_display_close_stores_once_hook_and_replaces_previous() {
     let ran = Arc::new(AtomicUsize::new(0));
     let first_ran = ran.clone();
@@ -473,5 +515,30 @@ fn on_close_request_defaults_to_none_and_keeps_on_close_independent() {
     let f = app.on_close_request.unwrap();
     rt.update(|s, tx| resp = f(s, tx));
     assert_eq!(resp, crate::CloseResponse::Close);
+    assert_eq!(rt.state, 1);
+}
+
+#[test]
+fn on_quit_request_defaults_to_none_and_keeps_on_close_request_and_on_quit_independent() {
+    let default_app = App::new(spec());
+    assert!(default_app.on_quit_request.is_none());
+    assert!(default_app.on_quit.is_none());
+
+    let app = App::new(spec())
+        .on_close_request(|_, _| crate::CloseResponse::Defer)
+        .on_quit_request(|_, _| crate::QuitResponse::Defer)
+        .on_quit_request(|n, _| {
+            *n += 1;
+            crate::QuitResponse::Quit
+        })
+        .on_quit(|n, _| { *n += 10; });
+    assert!(app.on_close_request.is_some());
+    assert!(app.on_quit_request.is_some());
+    assert!(app.on_quit.is_some());
+    let mut rt = Runtime::new(0u32, |_: &u32, _: &mut Cx<u32>| el(), (100.0, 100.0), Env::default());
+    let mut resp = crate::QuitResponse::Defer;
+    let hook = app.on_quit_request.unwrap();
+    rt.update(|s, tx| resp = hook.call(s, crate::QuitReason::User, tx));
+    assert_eq!(resp, crate::QuitResponse::Quit);
     assert_eq!(rt.state, 1);
 }

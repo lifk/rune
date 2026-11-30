@@ -161,6 +161,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> {
         let across = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
         let vertical = self.scroll_at(x, y);
+        if let Some(id) = vertical && let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.fold_slack();
+        }
         let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
         self.step_touch(TouchEvent::Down { across, vertical: held });
         vertical
@@ -236,7 +239,7 @@ impl RuntimeCore {
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
                     if moved { st.note_source(crate::ScrollSource::Direct); }
-                    self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };

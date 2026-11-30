@@ -240,14 +240,14 @@ impl Elision {
         }
         for &b in boxes {
             let at = b.at as usize;
-            let mapped = if self.head == self.tail {
-                Some(at)
-            } else if at < self.head {
+            let mapped = if at < self.head {
                 Some(at)
             } else if at > self.tail {
                 Some(self.after() + (at - self.tail))
             } else if at == self.tail && self.tail < content_len {
                 Some(self.after())
+            } else if self.head == self.tail && at == content_len {
+                Some(at)
             } else {
                 None
             };
@@ -450,6 +450,13 @@ pub(in crate::runtime) fn compute_layout(taffy: &mut LayoutEngine, root: SlotId,
             let Some(spec) = nodes[i].text.as_ref() else {
                 return picture_size(known, avail, nodes[i].cold.get().and_then(|c| c.pixel_aspect).unwrap_or(0.0));
             };
+            if let Some(pt) = spec.positioned() {
+                let [iw, ih] = pt.view_box_size().unwrap_or_else(|| {
+                    let [bx, by, bw, bh] = pt.bounds();
+                    [(bx + bw).max(0.0), (by + bh).max(0.0)]
+                });
+                return Size { width: known.width.unwrap_or(iw), height: known.height.unwrap_or(ih) };
+            }
             // `known` is the border box; `avail` is already the content box (known or styled
             // size, clamped, less padding and border), which is what `lay_out_text` wraps at.
             let w = if spec.wrap {
@@ -470,8 +477,34 @@ pub(in crate::runtime) fn compute_layout(taffy: &mut LayoutEngine, root: SlotId,
                     };
                 }
             }
+            let live_ph = if spec.cold.live.is_some() {
+                nodes[i].cold.get().and_then(|c| c.live_placeholder.as_deref())
+            } else {
+                None
+            };
+            if let Some(ph) = live_ph
+                && !spec.wrap
+                && let Some((sb, mut lw, lh)) = ph.single_line_size
+                && sb == scale.to_bits()
+            {
+                if (spec.truncate || spec.truncate_fade || spec.max_lines > 0)
+                    && let AvailableSpace::Definite(a) = avail.width
+                {
+                    lw = lw.min(a);
+                }
+                return Size {
+                    width: known.width.unwrap_or(lw),
+                    height: known.height.unwrap_or(lh),
+                };
+            }
             let is_input = nodes[i].input.is_some();
-            let laid = if spec.cold.live.is_some()
+            let laid = if let Some(ph) = live_ph {
+                let mut input = spec.as_text_input(scale, false);
+                input.content = &ph.content;
+                input.inline_boxes = &ph.inline_boxes;
+                input.shape_key = ph.shape.filter(|s| s.0 == scale.to_bits()).map(|s| s.1);
+                TextLayout::Single(text.layout_live_spec(&input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
+            } else if spec.cold.live.is_some()
                 && !spec.wrap
                 && nodes[i].elided.is_none()
                 && let Some(existing) = nodes[i].text_layout.as_ref()
@@ -526,6 +559,8 @@ pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale
 
 /// The inline end of the last line `l` shows when clamped to `lines`, in device px
 /// (accounting for first-line `text_indent`).
+// `Take::next_back` walks backward from `l.len()`, turning `O(lines)` into `O(l.len() - lines)`.
+#[allow(clippy::double_ended_iterator_last)]
 pub(in crate::runtime) fn last_line_width(l: &Layout<Ink>, lines: usize) -> f32 {
     l.lines().take(lines).last().map_or(0.0, |line| {
         let m = line.metrics();
@@ -541,15 +576,17 @@ fn all_lines_fit(l: &Layout<Ink>, lines: usize, max_w: f32) -> bool {
         })
 }
 
+type ElisionBest = (usize, Rc<Layout<Ink>>, Elision);
+
 fn search_elision<C, M, F>(
     text: &mut TextSystem,
     mut lo: usize,
     mut hi: usize,
-    mut best: Option<(usize, Rc<Layout<Ink>>, Elision)>,
+    mut best: Option<ElisionBest>,
     cut: &C,
     make: &mut M,
     fits: &F,
-) -> (usize, Option<(usize, Rc<Layout<Ink>>, Elision)>)
+) -> (usize, Option<ElisionBest>)
 where
     C: Fn(usize) -> Elision,
     M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
@@ -705,3 +742,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
     }
     Some((layout, e))
 }
+
+#[cfg(test)]
+#[path = "text_layout_tests.rs"]
+mod tests;

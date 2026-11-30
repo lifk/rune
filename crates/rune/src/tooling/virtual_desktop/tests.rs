@@ -318,6 +318,124 @@ fn virtual_desktop_window_follows_fit_content_height_and_resize_window() {
 }
 
 #[test]
+fn bottom_anchored_fit_content_height_keeps_bottom_edge_fixed_across_spring_and_retarget() {
+    use crate::{App, AppSpec, El, ResizeAnchor, WindowOptions, WindowSpec, col, el};
+    fn view(rows: &usize, _: &mut crate::Cx<usize>) -> El {
+        col().key("root").w_full()
+            .children((0..*rows).map(|i| el().key(format!("row{i}")).size(100.0, 40.0)))
+            .child(el().key("query").size(100.0, 50.0))
+    }
+    let app = App::new(AppSpec::new("launcher", (400.0, 300.0), || 1usize, view))
+        .window_options(WindowOptions { position: Some((200, 700)), ..Default::default() })
+        .fit_content_height()
+        .resize_anchor(ResizeAnchor::Bottom);
+    let mut w = Window::new(WindowSpec::from_app("launcher", app), None, &Args::default(), true, true, 1.0);
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    w.start(&desktop);
+    assert_eq!(w.frame(), [200.0, 700.0, 400.0, 90.0]);
+    let pinned_bottom = w.frame()[1] + w.frame()[3];
+    assert_eq!(pinned_bottom, 790.0);
+
+    w.advance(0.0);
+    // Grow from 1 row (90 pt) to 5 rows (250 pt) on a spring: every intermediate frame must keep bottom == 790.
+    w.rt_mut::<usize>().update(|rows, tx| { *rows = 5; tx.animated(); });
+    let mut saw_mid = false;
+    for step in 0..15 {
+        w.advance(1.0 / 60.0);
+        let f = w.frame();
+        if f[3] > 90.0 && f[3] < 250.0 { saw_mid = true; }
+        assert!(((f[1] + f[3]) - pinned_bottom).abs() < 1e-3, "step {step} drifted bottom: {f:?}");
+    }
+    assert!(saw_mid, "expected animated intermediate height before retarget");
+
+    // Retarget mid-flight to 2 rows (130 pt): bottom still stays pinned at 790 through settle.
+    w.rt_mut::<usize>().update(|rows, tx| { *rows = 2; tx.animated(); });
+    for step in 0..120 {
+        w.advance(1.0 / 60.0);
+        let f = w.frame();
+        assert!(((f[1] + f[3]) - pinned_bottom).abs() < 1e-3, "retarget step {step} drifted bottom: {f:?}");
+    }
+    assert_eq!(w.frame(), [200.0, 660.0, 400.0, 130.0]);
+
+    // Switching anchor dynamically with Tx::set_resize_anchor in the same turn as resize_window_instant applies immediately.
+    w.rt_mut::<usize>().update(|_, tx| {
+        tx.set_resize_anchor(ResizeAnchor::TopRight);
+        tx.resize_window_instant((300.0, 130.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame(), [300.0, 660.0, 300.0, 130.0], "TopRight kept right edge at 600 and top at 660");
+}
+
+#[test]
+fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_reopen() {
+    use crate::{App, AppSpec, WindowOptions, WindowSpec, el};
+    let handle = crate::WindowHandle::new("device");
+    let mut spec = AppSpec::new("device", (420.0, 560.0), || (), |_, _| el().size(100.0, 100.0));
+    spec.min_size = Some((420.0, 560.0));
+    let app = App::new(spec)
+        .keep_running()
+        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() });
+    let mut w = Window::new(WindowSpec::from_app("device", app), Some(handle.clone()), &Args::default(), true, true, 1.0);
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    w.start(&desktop);
+    w.advance(0.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0]);
+
+    // Before lowering limits, resize_window_instant clamps to AppSpec::min_size (420x560).
+    w.rt_mut::<()>().update(|_, tx| tx.resize_window_instant((200.0, 240.0)));
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0], "open-time floor must clamp resize before limits change");
+
+    // Lowering limits and resizing in the SAME turn reaches 200x240 immediately.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((200.0, 240.0)), None);
+        tx.resize_window_instant((200.0, 240.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [200.0, 240.0], "same-turn set_window_size_limits must apply before resize clamp");
+
+    // Raising min and setting max clamps both directions.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((300.0, 320.0)), Some((500.0, 600.0)));
+        tx.resize_window_instant((800.0, 900.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [500.0, 600.0], "max limit must cap resize");
+
+    // Clearing both limits (None, None) removes the floor instead of reverting to 420x560.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(None, None);
+        tx.resize_window_instant((120.0, 140.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [120.0, 140.0], "clearing limits removes both floor and ceiling");
+
+    // WindowHandle::set_size_limits queues before WindowHandle::resize_instant and persists across close/reopen.
+    handle.set_size_limits(Some((260.0, 280.0)), Some((400.0, 420.0)));
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.1);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "WindowHandle::set_size_limits must apply before resize");
+
+    handle.close();
+    let _ = w.drain(&desktop, 0.2);
+    assert!(!w.visible());
+    handle.open();
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.3);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert!(w.visible());
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "runtime size limits must persist across close and reopen");
+}
+
+#[test]
 fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = crate::tooling::headless_run::test_turn();

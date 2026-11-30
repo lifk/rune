@@ -565,7 +565,8 @@ fn activation_token_answers_ahead_of_hide_and_returns_none_when_hidden_or_non_la
     };
 
     // Queuing activation_token and hide in one turn keeps both token replies in FIFO order so
-    // sync() answers them before Visibility::Hide runs.
+    // sync() starts them before Visibility::Hide runs.
+    let now = crate::time::now();
     overlay.presence = Presence::Shown { occluded: false };
     handle.activation_token(push("first"));
     handle.hide();
@@ -573,22 +574,20 @@ fn activation_token_answers_ahead_of_hide_and_returns_none_when_hidden_or_non_la
     let mut req = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
     assert_eq!(req.tokens.len(), 2);
     assert_eq!(req.visible(), Some(false));
-    for reply in req.tokens.take() {
-        assert!(overlay.presence.shown(), "sync answers tokens while the overlay is still shown");
-        reply(overlay.activation_token());
-    }
+    assert!(overlay.presence.shown(), "sync starts tokens while the overlay is still shown");
+    overlay.start_tokens(req.tokens.take(), now);
     overlay.hide();
     assert!(!overlay.presence.shown());
     assert_eq!(*log.lock().unwrap(), [("first", None), ("second", None)]);
 
     // Hidden overlay answers None once; fading-out overlay answers None once too.
     handle.activation_token(push("hidden"));
-    overlay.answer_tokens();
-    overlay.answer_tokens();
+    overlay.start_queued_tokens(now);
+    overlay.start_queued_tokens(now);
     overlay.presence = Presence::Shown { occluded: false };
     overlay.hide_fading(std::time::Duration::from_millis(150));
     handle.activation_token(push("fading"));
-    overlay.answer_tokens();
+    overlay.start_queued_tokens(now);
     assert_eq!(
         *log.lock().unwrap(),
         [("first", None), ("second", None), ("hidden", None), ("fading", None)]
@@ -624,14 +623,15 @@ fn activation_token_drains_with_none_on_hide_close_refusal_and_drop() {
         let log = log.clone();
         move |tok: Option<String>| log.lock().unwrap().push((tag, tok))
     };
+    let now = crate::time::now();
 
-    // Synchronous hide (e.g. Shell::Close) drains queued tokens before hiding and drains any
+    // Synchronous hide (e.g. Shell::Close) starts queued tokens before hiding and drains any
     // token requested inside on_focus(false) during hide_window, answering each exactly once.
     overlay.presence = Presence::Shown { occluded: false };
     overlay.rt.window_focus(true);
     handle.activation_token(push("before_hide"));
     overlay.hide();
-    overlay.answer_tokens();
+    overlay.start_queued_tokens(now);
     assert_eq!(*log.lock().unwrap(), [("before_hide", None), ("from_blur", None)]);
     assert_eq!(overlay.shared.core.requests.lock().unwrap().tokens.len(), 0);
 
@@ -639,7 +639,7 @@ fn activation_token_drains_with_none_on_hide_close_refusal_and_drop() {
     overlay.presence = Presence::Shown { occluded: false };
     handle.activation_token(push("on_close"));
     overlay.layer_closed(Some("compositor closed layer surface"));
-    overlay.answer_tokens();
+    overlay.start_queued_tokens(now);
     assert_eq!(*log.lock().unwrap(), [("before_hide", None), ("from_blur", None), ("on_close", None)]);
 
     // Dropping the overlay answers queued tokens with None (even when a reply re-entrantly asks
@@ -667,4 +667,330 @@ fn activation_token_drains_with_none_on_hide_close_refusal_and_drop() {
             ("after_drop", None),
         ]
     );
+}
+
+#[test]
+fn activation_token_completes_async_after_same_turn_hide_times_out_and_cancels_on_drop() {
+    use std::time::Duration;
+    use super::{KeyPolicy, Overlay, OverlayOptions, OverlaySpec, Presence};
+    use super::requests::TokenSource;
+    use crate::platform::layer_shell_machine::activation::{TIMEOUT, TokenPoll};
+    use crate::tooling::AppSpec;
+    use crate::{Cx, El};
+
+    struct State {
+        handle: Option<OverlayHandle<State>>,
+        log: TokenLog,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el().size(40.0, 20.0) }
+    let log: TokenLog = Arc::default();
+    let app = AppSpec::new("launcher", (40.0, 20.0), || (), |_, _| crate::el());
+    let spec = OverlaySpec::new("launcher", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() })
+        .on_focus(|s: &mut State, focused, _| {
+            if !focused && let Some(h) = &s.handle {
+                let log = s.log.clone();
+                h.activation_token(move |tok| log.lock().unwrap().push(("from_blur", tok)));
+            }
+        });
+    let (mut overlay, handle) = Overlay::new(spec, State { handle: None, log: log.clone() }, &app);
+    overlay.rt.state.handle = Some(handle.clone());
+    overlay.rt.frame(0.0);
+
+    let slots: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<TokenPoll>>>>> = Arc::default();
+    let slots_factory = slots.clone();
+    overlay.core.test_activation_source = Some(Box::new(move || {
+        let slot = Arc::new(std::sync::Mutex::new(TokenPoll::Pending));
+        slots_factory.lock().unwrap().push(slot.clone());
+        Some(TokenSource::Mock(Box::new(move || slot.lock().unwrap().clone())))
+    }));
+
+    let push = |tag: &'static str| {
+        let log = log.clone();
+        move |tok: Option<String>| log.lock().unwrap().push((tag, tok))
+    };
+    let t0 = crate::time::now();
+
+    // 1. Launcher asks for a token and hides in one turn: token starts without blocking,
+    //    hide runs immediately, on_focus(false) request drains None, and the pre-hide token
+    //    delivers its answer after the overlay is already hidden.
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.window_focus(true);
+    handle.activation_token(push("before_hide"));
+    overlay.start_queued_tokens(t0);
+    assert_eq!(overlay.activation_tokens.in_flight_len(), 1);
+    assert_eq!(overlay.core.wake_deadline(overlay.rt.core()), Some(t0 + TIMEOUT));
+    overlay.hide();
+    assert!(!overlay.presence.shown(), "hide must not wait for the activation token");
+    assert_eq!(*log.lock().unwrap(), [("from_blur", None)]);
+    assert_eq!(overlay.activation_tokens.in_flight_len(), 1);
+
+    // Polling before the compositor answers keeps the request in flight.
+    overlay.poll_activation_tokens(t0 + Duration::from_millis(5));
+    assert_eq!(overlay.activation_tokens.in_flight_len(), 1);
+
+    // Once the compositor delivers done, polling runs the callback after hide.
+    *slots.lock().unwrap()[0].lock().unwrap() = TokenPoll::Done(Some("niri-token".into()));
+    overlay.poll_activation_tokens(t0 + Duration::from_millis(10));
+    assert_eq!(overlay.activation_tokens.in_flight_len(), 0);
+    assert_eq!(overlay.core.wake_deadline(overlay.rt.core()), None);
+    assert_eq!(*log.lock().unwrap(), [("from_blur", None), ("before_hide", Some("niri-token".into()))]);
+
+    // 2. A silent compositor times out at the fallback deadline and answers None once.
+    overlay.presence = Presence::Shown { occluded: false };
+    handle.activation_token(push("timed_out"));
+    overlay.start_queued_tokens(t0);
+    assert_eq!(overlay.core.wake_deadline(overlay.rt.core()), Some(t0 + TIMEOUT));
+    overlay.poll_activation_tokens(t0 + TIMEOUT - Duration::from_millis(1));
+    assert_eq!(overlay.activation_tokens.in_flight_len(), 1);
+    overlay.poll_activation_tokens(t0 + TIMEOUT);
+    assert_eq!(overlay.activation_tokens.in_flight_len(), 0);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [("from_blur", None), ("before_hide", Some("niri-token".into())), ("timed_out", None)]
+    );
+
+    // 3. Drop cancels in-flight tokens before queued ones and answers re-entrant calls None.
+    let reentrant_handle = handle.clone();
+    let reentrant_log = log.clone();
+    handle.activation_token(move |tok| {
+        reentrant_log.lock().unwrap().push(("in_flight_drop", tok));
+        let inner = reentrant_log.clone();
+        reentrant_handle.activation_token(move |tok2| inner.lock().unwrap().push(("reentrant", tok2)));
+    });
+    overlay.start_queued_tokens(t0);
+    handle.activation_token(push("queued_drop"));
+    drop(overlay);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            ("from_blur", None),
+            ("before_hide", Some("niri-token".into())),
+            ("timed_out", None),
+            ("in_flight_drop", None),
+            ("reentrant", None),
+            ("queued_drop", None),
+        ]
+    );
+}
+
+#[test]
+fn occluded_and_hidden_overlay_wakes_deliver_poll_keys_once_with_poll_clock_and_injected_pointers() {
+    use super::{Overlay, OverlayOptions, OverlaySpec, Presence};
+    use crate::tooling::AppSpec;
+    use crate::{Cx, El, Key, KeyEvent, Mods, OverlayInput, PointerButton, PointerInput, Tx, col, el};
+
+    #[derive(Default)]
+    struct S {
+        polls: Vec<f64>,
+        focuses: Vec<(&'static str, f64)>,
+        clicks: u32,
+        send_tab: bool,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let btn = |key: &'static str| {
+            el().key(key)
+                .role("button")
+                .focusable(true)
+                .hit()
+                .size(80.0, 30.0)
+                .on_press(|s: &mut S| s.clicks += 1)
+                .on_focus_change(move |s: &mut S, focused, tx: &mut Tx| {
+                    if focused { s.focuses.push((key, tx.clock())); }
+                })
+        };
+        col().size(120.0, 80.0).children([btn("one"), btn("two")])
+    }
+    let app = AppSpec::new("ov-hidden-key", (120.0, 80.0), S::default, view);
+    let spec = OverlaySpec::new("ov-hidden-key", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() })
+        .poll(|s, now, tx| {
+            s.polls.push(now);
+            if std::mem::take(&mut s.send_tab) {
+                tx.send_key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+            }
+            false
+        });
+    let (mut overlay, handle) = Overlay::new(spec, S::default(), &app);
+    overlay.rt.set_tab_visits_controls(true);
+    overlay.rt.wall_start = Some(crate::time::now());
+    overlay.rt.frame.set_test_clock(crate::ManualClock::new(10.0));
+    overlay.rt.frame(0.0);
+
+    // 1. Hidden overlay: poll sends Tab -> delivered in the same wake with poll's clock, 1 poll.
+    overlay.presence = Presence::default();
+    assert!(overlay.frameless());
+    let polls_before = overlay.rt.state.polls.len();
+    overlay.rt.state.send_tab = true;
+    overlay.advance();
+    let poll_clock = overlay.rt.state.polls[polls_before];
+    assert_eq!(overlay.rt.state.polls[polls_before..], [poll_clock, poll_clock], "hidden overlay runs initial + post-handler follow-up poll at poll_clock");
+    assert_eq!(overlay.rt.state.focuses, [("one", poll_clock)]);
+    assert!(!overlay.rt.has_input_waiting());
+
+    // 2. Shown but occluded overlay: poll sends Tab -> delivered in the same wake at poll_clock.
+    overlay.presence = Presence::Shown { occluded: true };
+    assert!(overlay.frameless());
+    overlay.rt.frame.test_clock_mut().unwrap().seek(10.5);
+    let polls_before = overlay.rt.state.polls.len();
+    overlay.rt.state.send_tab = true;
+    overlay.advance();
+    let poll_clock = overlay.rt.state.polls[polls_before];
+    assert_eq!(overlay.rt.state.polls[polls_before..], [poll_clock, poll_clock], "occluded overlay runs initial + post-handler follow-up poll at poll_clock");
+    let poll_clock = *overlay.rt.state.polls.last().unwrap();
+    assert_eq!(overlay.rt.state.focuses.last().copied(), Some(("two", poll_clock)));
+    assert!(!overlay.rt.has_input_waiting());
+
+    // 3. Shown but occluded overlay receiving injected pointer click delivers immediately.
+    handle.send_pointer(PointerInput::move_to(20.0, 15.0));
+    handle.send_pointer(PointerInput::down(20.0, 15.0, PointerButton::Primary));
+    handle.send_pointer(PointerInput::up(20.0, 15.0, PointerButton::Primary));
+    overlay.drain_injected_pointers();
+    assert!(overlay.rt.has_input_waiting());
+    overlay.advance();
+    assert_eq!(overlay.rt.state.clicks, 1);
+    assert!(!overlay.rt.has_input_waiting());
+}
+
+#[test]
+fn overlay_immediate_keyboard_dispatch_respects_policy_and_key_policy() {
+    use crate::overlay::{Overlay, Presence};
+    use crate::{AppSpec, Key, KeyEvent, KeyPolicy, Mods, OverlayOptions, OverlaySpec, el};
+
+    let app = AppSpec::new("app", (400.0, 200.0), || (), |_, _| el());
+
+    // 1. Default Batched policy does not drain immediately.
+    let batched_spec = OverlaySpec::new("ov-batched", app.size, |_: &Vec<Key>, _| el().size(200.0, 80.0))
+        .options(OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() })
+        .on_key(|keys, ev, _| {
+            keys.push(ev.key.clone());
+            true
+        });
+    assert_eq!(batched_spec.keyboard_dispatch, crate::KeyboardDispatch::Batched);
+    let (mut batched, _h) = Overlay::new(batched_spec, Vec::new(), &app);
+    batched.presence = Presence::Shown { occluded: false };
+    batched.rt.frame(0.0);
+    batched.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    assert!(!batched.dispatch_immediate_keyboard());
+    assert!(batched.rt.state.is_empty());
+    assert!(batched.rt.has_input_waiting());
+
+    // 2. Immediate policy with KeyPolicy::None still does not drain (overlay does not take keys).
+    let no_keys_spec = OverlaySpec::new("ov-no-keys", app.size, |_: &Vec<Key>, _| el().size(200.0, 80.0))
+        .options(OverlayOptions { keys: KeyPolicy::None, ..Default::default() })
+        .keyboard_dispatch(crate::KeyboardDispatch::Immediate)
+        .on_key(|keys, ev, _| {
+            keys.push(ev.key.clone());
+            true
+        });
+    let (mut no_keys, _h) = Overlay::new(no_keys_spec, Vec::new(), &app);
+    no_keys.presence = Presence::Shown { occluded: false };
+    no_keys.rt.frame(0.0);
+    no_keys.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    assert!(!no_keys.dispatch_immediate_keyboard());
+    assert!(no_keys.rt.state.is_empty());
+
+    // 3. Immediate policy with KeyPolicy::OnDemand drains immediately without double delivery
+    //    and marks the overlay dirty / non-idle for the next paced draw.
+    let imm_spec = OverlaySpec::new("ov-imm", app.size, |_: &Vec<Key>, _| el().size(200.0, 80.0))
+        .options(OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() })
+        .keyboard_dispatch(crate::KeyboardDispatch::Immediate)
+        .on_key(|keys, ev, _| {
+            keys.push(ev.key.clone());
+            true
+        });
+    let (mut imm, _h) = Overlay::new(imm_spec, Vec::new(), &app);
+    imm.presence = Presence::Shown { occluded: false };
+    imm.idle = true;
+    imm.dirty = false;
+    imm.rt.frame(0.0);
+    imm.rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    assert!(imm.dispatch_immediate_keyboard());
+    assert_eq!(imm.rt.state, vec![Key::Enter]);
+    assert!(!imm.rt.has_input_waiting());
+    assert!(imm.dirty && !imm.idle, "overlay stays dirty so the next paced frame presents");
+
+    // Next paced frame must not redeliver the Enter key.
+    let next = crate::time::now() + std::time::Duration::from_millis(16);
+    imm.step_frame(next, false);
+    assert_eq!(imm.rt.state, vec![Key::Enter]);
+}
+
+#[test]
+fn overlay_immediate_pointer_dispatch_respects_policy_and_input_policy() {
+    use crate::overlay::{Overlay, Presence};
+    use crate::{AppSpec, OverlayInput, OverlayOptions, OverlaySpec, PointerButton, PointerInput, el};
+
+    let app = AppSpec::new("app", (400.0, 200.0), || (), |_, _| el());
+    let view = |_: &Vec<&'static str>, _: &mut crate::Cx<Vec<&'static str>>| {
+        el().key("btn")
+            .size(200.0, 80.0)
+            .on_any_press(|log: &mut Vec<&'static str>, _, _, _| log.push("down"))
+            .on_press(|log: &mut Vec<&'static str>| log.push("up"))
+    };
+
+    // 1. Default Batched policy does not drain immediately.
+    let batched_spec = OverlaySpec::new("ov-ptr-batched", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    assert_eq!(batched_spec.pointer_dispatch, crate::PointerDispatch::Batched);
+    let (mut batched, _h) = Overlay::new(batched_spec, Vec::new(), &app);
+    batched.presence = Presence::Shown { occluded: false };
+    batched.rt.frame(0.0);
+    batched.left_button(true, Some((20.0, 20.0)));
+    batched.left_button(false, Some((20.0, 20.0)));
+    assert!(!batched.dispatch_immediate_pointer());
+    assert!(batched.rt.state.is_empty());
+    assert!(batched.rt.has_input_waiting());
+
+    // 2. Immediate policy with OverlayInput::None ignores native pointer dispatch.
+    let none_spec = OverlaySpec::new("ov-ptr-none", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::None, ..Default::default() })
+        .pointer_dispatch(crate::PointerDispatch::Immediate);
+    let (mut none_ov, handle_none) = Overlay::new(none_spec, Vec::new(), &app);
+    none_ov.presence = Presence::Shown { occluded: false };
+    none_ov.rt.frame(0.0);
+    none_ov.rt.pointer_move(20.0, 20.0);
+    none_ov.rt.pointer_down(20.0, 20.0);
+    none_ov.rt.pointer_up(20.0, 20.0);
+    assert!(!none_ov.dispatch_immediate_pointer());
+    assert!(none_ov.rt.state.is_empty());
+    // Clear queued native input before testing injected pointer on the same OverlayInput::None overlay.
+    none_ov.rt.frame(0.0);
+    none_ov.rt.state.clear();
+
+    // Injected presses under OverlayInput::None still drain immediately when Immediate is set.
+    handle_none.send_pointer(PointerInput::move_to(20.0, 20.0));
+    handle_none.send_pointer(PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    handle_none.send_pointer(PointerInput::up(20.0, 20.0, PointerButton::Primary));
+    none_ov.drain_injected_pointers();
+    assert_eq!(none_ov.rt.state, vec!["down", "up"]);
+    assert!(!none_ov.rt.has_input_waiting());
+
+    // 3. Immediate policy with OverlayInput::All drains press and release on receipt without
+    //    double delivery and marks the overlay dirty / non-idle for the next paced draw.
+    let imm_spec = OverlaySpec::new("ov-ptr-imm", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() })
+        .pointer_dispatch(crate::PointerDispatch::Immediate);
+    let (mut imm, _h) = Overlay::new(imm_spec, Vec::new(), &app);
+    imm.presence = Presence::Shown { occluded: false };
+    imm.idle = true;
+    imm.dirty = false;
+    imm.rt.frame(0.0);
+    imm.left_button(true, Some((20.0, 20.0)));
+    assert!(imm.dispatch_immediate_pointer());
+    assert_eq!(imm.rt.state, vec!["down"]);
+    assert!(imm.dirty && !imm.idle, "overlay stays dirty so the next paced frame presents");
+
+    imm.idle = true;
+    imm.dirty = false;
+    imm.left_button(false, Some((20.0, 20.0)));
+    assert!(imm.dispatch_immediate_pointer());
+    assert_eq!(imm.rt.state, vec!["down", "up"]);
+    assert!(!imm.rt.has_input_waiting());
+    assert!(imm.dirty && !imm.idle);
+
+    // Next paced frame must not redeliver the press or release.
+    let next = crate::time::now() + std::time::Duration::from_millis(16);
+    imm.step_frame(next, false);
+    assert_eq!(imm.rt.state, vec!["down", "up"]);
 }

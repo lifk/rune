@@ -26,6 +26,7 @@ mod export;
 #[cfg(target_arch = "wasm32")]
 mod export {
     use super::*;
+    // On wasm32 the stub builds these and sends nothing, so their fields are never read.
     #[allow(dead_code)]
     pub(crate) enum Message {
         Slow(Box<Slow>),
@@ -79,7 +80,12 @@ pub(crate) fn on() -> bool { gate::on() }
 
 /// Whether a timed frame is underway on this thread, so phases should time themselves.
 #[inline(always)]
-pub(crate) fn active() -> bool { ACTIVE.get() }
+pub(crate) fn active() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return false;
+    #[cfg(not(target_arch = "wasm32"))]
+    ACTIVE.get()
+}
 
 /// Phase `phase` of the timed frame took `ms`.
 pub(crate) fn add(phase: Phase, ms: f64) {
@@ -276,7 +282,8 @@ impl Tracker {
     }
 
     fn finish_with(&mut self, submitted: Instant, presents_at: Option<Instant>, slow_ms: f64) -> Option<Finished> {
-        let Effects::One(Effect::Count(Built { timed, at: built, phases, shaped, cpu_ms, stacks })) = step(&mut self.frame, Event::Finish) else { return None };
+        let Effects::One(Effect::Count(counted)) = step(&mut self.frame, Event::Finish) else { return None };
+        let Built { timed, at: built, phases, shaped, cpu_ms, stacks } = *counted;
         let submitted = submitted.max(built);
         let present = presents_at.map_or(submitted, |p| p.max(submitted));
         let total = present.saturating_duration_since(timed.arrived).as_secs_f64() * 1000.0;

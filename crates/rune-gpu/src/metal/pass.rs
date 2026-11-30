@@ -12,24 +12,129 @@ use std::sync::atomic::Ordering;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCounterDontSample, MTLIndexType, MTLLoadAction, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLScissorRect, MTLStoreAction, MTLViewport,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCounterDontSample, MTLDepthClipMode, MTLIndexType, MTLLoadAction,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect, MTLStoreAction, MTLViewport,
 };
 use objc2::rc::autoreleasepool;
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource};
+use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
 use super::pipeline::{PipelineRaw, RenderPipeline, vertex_slot};
 use super::query::{self, QuerySet};
-use super::resource::{BufferRaw, MetalBuffer, MetalView};
+use super::resource::{BufferRaw, MetalBuffer, MetalView, ViewRaw};
 use super::store::{SWAPS, Store};
 use super::submit::Keep;
 use super::{Obj, send_sync};
 
+#[cfg(test)]
+#[path = "pass_tests.rs"]
+mod pass_tests;
+
+#[cfg(test)]
+thread_local! {
+    static VERTEX_BIND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_vertex_bind() {
+    VERTEX_BIND_CALLS.with(|c| c.set(c.get() + 1));
+}
+
 const GROUPS: usize = 8;
+/// WebGPU `max_vertex_buffers` (matches `wgpu::Limits::default()`), stored inline to avoid
+/// per-pass heap allocation and support O(1) slot deduplication.
+const VERTEX_SLOTS: usize = 8;
+/// Inline capacity for dynamic bind-group offsets and runtime-sized storage buffer lengths
+/// (WebGPU defaults cap dynamic buffers at 12 per pipeline layout).
+const INLINE_U32: usize = 16;
+
+/// Small-buffer-optimized `u32` list shared by render and compute passes so `set_bind_group`
+/// and `flush` perform zero heap allocations on steady-state passes.
+#[derive(Debug)]
+pub(super) enum SmallU32 {
+    Inline { buf: [u32; INLINE_U32], len: u8 },
+    Heap(Vec<u32>),
+}
+
+impl Default for SmallU32 {
+    fn default() -> Self {
+        Self::Inline { buf: [0; INLINE_U32], len: 0 }
+    }
+}
+
+impl SmallU32 {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_slice(&mut self, src: &[u32]) {
+        match self {
+            Self::Inline { buf, len } if src.len() <= INLINE_U32 => {
+                buf[..src.len()].copy_from_slice(src);
+                *len = src.len() as u8;
+            }
+            Self::Inline { .. } => *self = Self::Heap(src.to_vec()),
+            Self::Heap(v) => {
+                v.clear();
+                v.extend_from_slice(src);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, val: u32) {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = *len as usize;
+                if n < INLINE_U32 {
+                    buf[n] = val;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_U32 * 2);
+                    v.extend_from_slice(buf);
+                    v.push(val);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+}
+
+/// Bind group slot retaining its dynamic offsets storage inline across rebinds.
+#[derive(Debug, Default)]
+pub(super) struct BoundGroup {
+    pub(super) group: Option<Arc<GroupRaw>>,
+    pub(super) offsets: SmallU32,
+}
+
+/// The index buffer a pass draws from: its store, the storage bound then, the offset into it,
+/// the index kind and an index's size in bytes.
+type IndexBinding = (Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64);
+
+#[derive(Debug)]
+struct VertexSlot {
+    store: Arc<Store>,
+    /// The exact `MTLBuffer` wrapper currently bound on the encoder at `vertex_slot(slot)`.
+    raw: Arc<BufferRaw>,
+    offset: u64,
+}
 
 #[derive(Debug)]
 pub(crate) struct MetalPass {
@@ -37,14 +142,20 @@ pub(crate) struct MetalPass {
     raw: Obj<dyn MTLRenderCommandEncoder>,
     keep: Keep,
     pipeline: Option<Arc<PipelineRaw>>,
-    groups: [Option<(Arc<GroupRaw>, Vec<u32>)>; GROUPS],
+    groups: [BoundGroup; GROUPS],
     /// Groups to apply at the next draw, a bit each.
     dirty: u32,
     sizes_dirty: bool,
+    sizes_scratch: SmallU32,
     immediates: Vec<u8>,
     immediates_dirty: bool,
-    index: Option<(Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64)>,
-    vertex: Vec<(u32, Arc<Store>, u64)>,
+    index: Option<IndexBinding>,
+    vertex: [Option<VertexSlot>; VERTEX_SLOTS],
+    /// Bit `i` is set while `vertex[i]` holds a bound buffer.
+    vertex_mask: u8,
+    /// Bit `i` is set if a bind-group vertex buffer or inline vertex bytes wrote to `vertex_slot(i)`,
+    /// forcing the next `set_vertex_buffer` / `rebind` to re-emit the Metal call.
+    vertex_clobbered: u8,
     /// `SWAPS` when buffers were last bound: a swap since may have moved a bound buffer.
     swaps: u64,
 }
@@ -52,9 +163,46 @@ send_sync!(MetalPass);
 
 fn view(view: &wgpu::TextureView) -> &MetalView { view.as_custom::<MetalView>().expect("a Metal texture view") }
 
+fn resolve_lazy_load_op<V>(
+    target: &ViewRaw,
+    mut load_op: wgpu::LoadOp<V>,
+    store_op: wgpu::StoreOp,
+    zero: V,
+) -> wgpu::LoadOp<V> {
+    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+        let load = match load_op {
+            wgpu::LoadOp::Clear(_) => LoadKind::Clear,
+            wgpu::LoadOp::Load => LoadKind::Load,
+            wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
+        };
+        let store = match store_op {
+            wgpu::StoreOp::Store => StoreKind::Store,
+            wgpu::StoreOp::Discard => StoreKind::Discard,
+        };
+        let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
+        let mut promote = false;
+        for effect in lazy.step(Event::Attach { sub, load, store }) {
+            if let Effect::PromoteLoadToClear = effect {
+                promote = true;
+            }
+        }
+        if promote {
+            load_op = wgpu::LoadOp::Clear(zero);
+        }
+    }
+    load_op
+}
+
+#[inline]
+fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
+    let first_vertex = vertex_slot(VERTEX_SLOTS as u32 - 1);
+    if metal_slot >= first_vertex && metal_slot < 31 {
+        *vertex_clobbered |= 1u8 << (30 - metal_slot);
+    }
+}
+
 impl MetalPass {
     pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::RenderPassDescriptor<'_>) -> Self {
-        if desc.depth_stencil_attachment.is_some() { super::unsupported!("depth and stencil") }
         if desc.color_attachments.len() > 4 { super::unsupported!("more than four color attachments") }
         let d = MTLRenderPassDescriptor::new();
         let mut keep = rec.lock().shared().keep_list();
@@ -74,30 +222,14 @@ impl MetalPass {
         }
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
-            if attachment.resolve_target.is_some() { super::unsupported!("multisample resolves") }
             let target = view(attachment.view).raw.clone();
+            let resolve = attachment.resolve_target.map(|r| view(r).raw.clone());
             // SAFETY: at most four attachments, checked above.
             let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
             color.setTexture(Some(&target.raw));
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
-            let mut load_op = attachment.ops.load;
-            if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let load = match load_op {
-                    wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                    wgpu::LoadOp::Load => LoadKind::Load,
-                    wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                };
-                let store = match attachment.ops.store {
-                    wgpu::StoreOp::Store => StoreKind::Store,
-                    wgpu::StoreOp::Discard => StoreKind::Discard,
-                };
-                let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                for effect in lazy.step(Event::Attach { sub, load, store }) {
-                    if let Effect::PromoteLoadToClear = effect {
-                        load_op = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-                    }
-                }
-            }
+            if let Some(resolve) = &resolve { color.setResolveTexture(Some(&resolve.raw)); }
+            let load_op = resolve_lazy_load_op(&target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
             match load_op {
                 wgpu::LoadOp::Clear(c) => {
                     color.setLoadAction(MTLLoadAction::Clear);
@@ -106,11 +238,77 @@ impl MetalPass {
                 wgpu::LoadOp::Load => color.setLoadAction(MTLLoadAction::Load),
                 wgpu::LoadOp::DontCare(_) => color.setLoadAction(MTLLoadAction::DontCare),
             }
-            color.setStoreAction(match attachment.ops.store {
-                wgpu::StoreOp::Store => MTLStoreAction::Store,
-                wgpu::StoreOp::Discard => MTLStoreAction::DontCare,
+            color.setStoreAction(match (attachment.ops.store, resolve.is_some()) {
+                (wgpu::StoreOp::Store, true) => MTLStoreAction::StoreAndMultisampleResolve,
+                (wgpu::StoreOp::Discard, true) => MTLStoreAction::MultisampleResolve,
+                (wgpu::StoreOp::Store, false) => MTLStoreAction::Store,
+                (wgpu::StoreOp::Discard, false) => MTLStoreAction::DontCare,
             });
             drawable |= target.drawable;
+            if let Some(uses) = &target.uses { keep.use_texture(uses); }
+            keep.push(target);
+            if let Some(resolve) = resolve {
+                if let Some(tex) = &resolve.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+                    let _ = lazy.step(Event::WriteFull(SubresourceRange {
+                        base_mip: resolve.range.base_mip,
+                        mips: 1,
+                        base_layer: resolve.range.base_layer,
+                        layers: 1,
+                    }));
+                }
+                drawable |= resolve.drawable;
+                if let Some(uses) = &resolve.uses { keep.use_texture(uses); }
+                keep.push(resolve);
+            }
+        }
+        if let Some(ds) = &desc.depth_stencil_attachment {
+            let target = view(ds.view).raw.clone();
+            let has_depth = target.format.has_depth_aspect() && target.aspect != wgpu::TextureAspect::StencilOnly;
+            let has_stencil = target.format.has_stencil_aspect() && target.aspect != wgpu::TextureAspect::DepthOnly;
+            if has_depth {
+                let (load_op, store_op) = match ds.depth_ops {
+                    Some(ops) => (ops.load, ops.store),
+                    None => (wgpu::LoadOp::Load, wgpu::StoreOp::Store),
+                };
+                let load_op = resolve_lazy_load_op(&target, load_op, store_op, 0.0);
+                let depth = d.depthAttachment();
+                depth.setTexture(Some(&target.raw));
+                match load_op {
+                    wgpu::LoadOp::Clear(v) => {
+                        depth.setLoadAction(MTLLoadAction::Clear);
+                        depth.setClearDepth(f64::from(v));
+                    }
+                    wgpu::LoadOp::Load => depth.setLoadAction(MTLLoadAction::Load),
+                    wgpu::LoadOp::DontCare(_) => depth.setLoadAction(MTLLoadAction::DontCare),
+                }
+                depth.setStoreAction(match store_op {
+                    wgpu::StoreOp::Store => MTLStoreAction::Store,
+                    wgpu::StoreOp::Discard => MTLStoreAction::DontCare,
+                });
+            }
+            if has_stencil {
+                let (mut load_op, store_op) = match ds.stencil_ops {
+                    Some(ops) => (ops.load, ops.store),
+                    None => (wgpu::LoadOp::Load, wgpu::StoreOp::Store),
+                };
+                if !has_depth {
+                    load_op = resolve_lazy_load_op(&target, load_op, store_op, 0);
+                }
+                let stencil = d.stencilAttachment();
+                stencil.setTexture(Some(&target.raw));
+                match load_op {
+                    wgpu::LoadOp::Clear(v) => {
+                        stencil.setLoadAction(MTLLoadAction::Clear);
+                        stencil.setClearStencil(v);
+                    }
+                    wgpu::LoadOp::Load => stencil.setLoadAction(MTLLoadAction::Load),
+                    wgpu::LoadOp::DontCare(_) => stencil.setLoadAction(MTLLoadAction::DontCare),
+                }
+                stencil.setStoreAction(match store_op {
+                    wgpu::StoreOp::Store => MTLStoreAction::Store,
+                    wgpu::StoreOp::Discard => MTLStoreAction::DontCare,
+                });
+            }
             if let Some(uses) = &target.uses { keep.use_texture(uses); }
             keep.push(target);
         }
@@ -126,9 +324,26 @@ impl MetalPass {
             raw.setLabel(Some(&NSString::from_str(label)));
         }
         MetalPass {
-            rec, raw, keep, pipeline: None, groups: Default::default(), dirty: 0, sizes_dirty: false,
-            immediates: Vec::new(), immediates_dirty: false, index: None, vertex: Vec::new(), swaps: SWAPS.load(Ordering::Relaxed),
+            rec,
+            raw,
+            keep,
+            pipeline: None,
+            groups: Default::default(),
+            dirty: 0,
+            sizes_dirty: false,
+            sizes_scratch: SmallU32::default(),
+            immediates: Vec::new(),
+            immediates_dirty: false,
+            index: None,
+            vertex: Default::default(),
+            vertex_mask: 0,
+            vertex_clobbered: 0,
+            swaps: SWAPS.load(Ordering::Relaxed),
         }
+    }
+
+    fn bound_groups(&self) -> u32 {
+        self.groups.iter().enumerate().filter(|(_, g)| g.group.is_some()).fold(0, |m, (i, _)| m | 1 << i)
     }
 
     /// Rebinds bound buffers whose storage a write swapped since they were bound.
@@ -136,16 +351,31 @@ impl MetalPass {
         let swaps = SWAPS.load(Ordering::Relaxed);
         if swaps == self.swaps { return }
         self.swaps = swaps;
-        self.dirty = self.groups.iter().enumerate().filter(|(_, g)| g.is_some()).fold(0, |m, (i, _)| m | 1 << i);
-        for (slot, store, offset) in &self.vertex {
-            let raw = store.current();
+        self.dirty = self.bound_groups();
+        let mut mask = self.vertex_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(bound) = &mut self.vertex[slot] else { continue };
+            let raw = bound.store.current();
+            let bit = 1u8 << slot;
+            if Arc::ptr_eq(&bound.raw, &raw) && (self.vertex_clobbered & bit) == 0 {
+                continue;
+            }
             // SAFETY: as in `set_vertex_buffer`.
-            unsafe { self.raw.setVertexBuffer_offset_atIndex(Some(&raw.raw), *offset as usize, vertex_slot(*slot)) };
-            self.keep.push(raw);
+            unsafe { self.raw.setVertexBuffer_offset_atIndex(Some(&raw.raw), bound.offset as usize, vertex_slot(slot as u32)) };
+            #[cfg(test)]
+            note_vertex_bind();
+            self.keep.push(raw.clone());
+            bound.raw = raw;
+            self.vertex_clobbered &= !bit;
         }
         if let Some((store, raw, ..)) = &mut self.index {
-            *raw = store.current();
-            self.keep.push(raw.clone());
+            let current = store.current();
+            if !Arc::ptr_eq(raw, &current) {
+                *raw = current;
+                self.keep.push(raw.clone());
+            }
         }
     }
 
@@ -157,40 +387,75 @@ impl MetalPass {
         while self.dirty != 0 {
             let index = self.dirty.trailing_zeros() as usize;
             self.dirty &= self.dirty - 1;
-            let (Some((group, offsets)), Some(bases)) = (&self.groups[index], layout.bases.get(index)) else { continue };
-            apply(&self.raw, group, offsets, bases, &mut self.keep);
+            let (Some(group), Some(bases)) = (&self.groups[index].group, layout.bases.get(index)) else { continue };
+            apply(
+                &self.raw,
+                group,
+                self.groups[index].offsets.as_slice(),
+                bases,
+                &mut self.keep,
+                &mut self.vertex_clobbered,
+            );
             self.sizes_dirty = true;
         }
         if std::mem::take(&mut self.sizes_dirty) {
             for (s, sized) in pipeline.sized.iter().enumerate() {
                 let Some(slot) = layout.stages[s].sizes_buffer else { continue };
                 if sized.is_empty() { continue }
-                let sizes: Vec<u32> = sized.iter().map(|b| {
-                    let group = self.groups.get(b.group as usize).and_then(Option::as_ref);
-                    group.and_then(|(g, _)| g.sizes.iter().find(|(at, _)| *at == b.binding)).map_or(0, |&(_, size)| size)
-                }).collect();
-                bytes(&self.raw, s, &sizes, slot);
+                self.sizes_scratch.clear();
+                for b in sized {
+                    let size = self
+                        .groups
+                        .get(b.group as usize)
+                        .and_then(|slot| slot.group.as_ref())
+                        .and_then(|g| g.sizes.iter().find(|(at, _)| *at == b.binding))
+                        .map_or(0, |&(_, size)| size);
+                    self.sizes_scratch.push(size);
+                }
+                bytes(&self.raw, s, self.sizes_scratch.as_slice(), slot, &mut self.vertex_clobbered);
             }
         }
-        if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty() {
+        // No more than the layout declares, whatever `set_immediates` wrote past it.
+        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty() {
             for s in 0..2 {
-                if let Some(slot) = layout.stages[s].immediates_buffer { bytes(&self.raw, s, &self.immediates, slot); }
+                if let Some(slot) = layout.stages[s].immediates_buffer {
+                    bytes(&self.raw, s, immediates, slot, &mut self.vertex_clobbered);
+                }
             }
         }
     }
 }
 
 /// Sets `data` inline at buffer `slot` of stage `s` (0 vertex, 1 fragment).
-fn bytes<T: Copy>(raw: &Obj<dyn MTLRenderCommandEncoder>, s: usize, data: &[T], slot: u8) {
+fn bytes<T: Copy>(
+    raw: &Obj<dyn MTLRenderCommandEncoder>,
+    s: usize,
+    data: &[T],
+    slot: u8,
+    vertex_clobbered: &mut u8,
+) {
     let ptr = NonNull::from(data).cast();
     let len = std::mem::size_of_val(data);
     // SAFETY: Metal copies `len` bytes from `ptr` before returning.
     unsafe {
-        if s == 0 { raw.setVertexBytes_length_atIndex(ptr, len, slot as usize) } else { raw.setFragmentBytes_length_atIndex(ptr, len, slot as usize) }
+        if s == 0 {
+            raw.setVertexBytes_length_atIndex(ptr, len, slot as usize);
+            note_vertex_slot_clobber(slot as usize, vertex_clobbered);
+        } else {
+            raw.setFragmentBytes_length_atIndex(ptr, len, slot as usize);
+        }
     }
 }
 
-fn apply(raw: &Obj<dyn MTLRenderCommandEncoder>, group: &GroupRaw, offsets: &[u32], bases: &[Counts; 3], keep: &mut Keep) {
+fn apply(
+    raw: &Obj<dyn MTLRenderCommandEncoder>,
+    group: &GroupRaw,
+    offsets: &[u32],
+    bases: &[Counts; 3],
+    keep: &mut Keep,
+    vertex_clobbered: &mut u8,
+) {
     for (s, binds) in group.stages[..2].iter().enumerate() {
         let base = bases[s];
         // SAFETY: slots come from the pipeline layout the shaders were compiled against, and the
@@ -200,7 +465,12 @@ fn apply(raw: &Obj<dyn MTLRenderCommandEncoder>, group: &GroupRaw, offsets: &[u3
                 let offset = (b.offset + b.dynamic.map_or(0, |i| u64::from(offsets[i]))) as usize;
                 let at = usize::from(base.buffers + b.slot);
                 let buffer = b.store.current();
-                if s == 0 { raw.setVertexBuffer_offset_atIndex(Some(&buffer.raw), offset, at) } else { raw.setFragmentBuffer_offset_atIndex(Some(&buffer.raw), offset, at) }
+                if s == 0 {
+                    raw.setVertexBuffer_offset_atIndex(Some(&buffer.raw), offset, at);
+                    note_vertex_slot_clobber(at, vertex_clobbered);
+                } else {
+                    raw.setFragmentBuffer_offset_atIndex(Some(&buffer.raw), offset, at);
+                }
                 keep.push(buffer);
             }
             for (slot, texture) in &binds.textures {
@@ -228,14 +498,43 @@ impl RenderPassInterface for MetalPass {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
         let next = &pipeline.as_custom::<RenderPipeline>().expect("a Metal render pipeline").raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        let Some(state) = &next.state else { return };
+        // A pipeline an error scope caught has no state: the pass draws nothing until a valid one
+        // is set, and the pipeline it would have drawn with is unbound with it, as compute does.
+        let Some(state) = &next.state else {
+            if let Some(prev) = self.pipeline.take() {
+                // The field says what the encoder has bound, so any non-default state the next
+                // valid pipeline would compare against (depth stencil, depth clip) is reset with
+                // it. Metal forbids `setDepthStencilState:nil`, so reset with the cached default.
+                if prev.depth_stencil.is_some() {
+                    let shared = self.rec.lock().shared_arc();
+                    self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
+                    self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+                }
+                if prev.depth_clip != MTLDepthClipMode::Clip {
+                    self.raw.setDepthClipMode(MTLDepthClipMode::Clip);
+                }
+            }
+            return;
+        };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
         self.raw.setRenderPipelineState(state);
         self.raw.setCullMode(next.cull);
         self.raw.setFrontFacingWinding(next.winding);
         self.raw.setTriangleFillMode(next.fill);
+        if let Some((ds, bias)) = &next.depth_stencil {
+            self.raw.setDepthStencilState(Some(ds));
+            self.raw.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
+        } else if self.pipeline.as_ref().is_some_and(|p| p.depth_stencil.is_some()) {
+            let shared = self.rec.lock().shared_arc();
+            self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
+            self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+        }
+        let prev_clip = self.pipeline.as_ref().map_or(MTLDepthClipMode::Clip, |p| p.depth_clip);
+        if next.depth_clip != prev_clip {
+            self.raw.setDepthClipMode(next.depth_clip);
+        }
         if relayout {
-            self.dirty = self.groups.iter().enumerate().filter(|(_, g)| g.is_some()).fold(0, |m, (i, _)| m | 1 << i);
+            self.dirty = self.bound_groups();
             // Zeroed for a new layout, as wgpu-core does.
             self.immediates.clear();
             self.immediates.resize(next.layout.immediates as usize, 0);
@@ -248,10 +547,17 @@ impl RenderPassInterface for MetalPass {
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
         let index = index as usize;
         if index >= GROUPS { super::unsupported!("bind group {index}") }
-        let Some(group) = group else { self.groups[index] = None; return };
+        let Some(group) = group else {
+            self.groups[index].group = None;
+            self.groups[index].offsets.clear();
+            return;
+        };
         let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
-        if let Some((bound, bound_offsets)) = &self.groups[index]
-            && Arc::ptr_eq(bound, group) && bound_offsets[..] == *offsets { return }
+        if self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
+            && self.groups[index].offsets.as_slice() == offsets
+        {
+            return;
+        }
         for (tex, range) in &group.lazy_views {
             if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
                 let effects = lazy.step(Event::Read(*range));
@@ -263,7 +569,8 @@ impl RenderPassInterface for MetalPass {
         }
         self.keep.push(group.clone());
         for uses in &group.texture_uses { self.keep.use_texture(uses); }
-        self.groups[index] = Some((group.clone(), offsets.to_vec()));
+        self.groups[index].group = Some(group.clone());
+        self.groups[index].offsets.set_slice(offsets);
         self.dirty |= 1 << index;
     }
     fn set_index_buffer(&mut self, buffer: &DispatchBuffer, format: wgpu::IndexFormat, offset: wgpu::BufferAddress, _: Option<wgpu::BufferSize>) {
@@ -277,19 +584,54 @@ impl RenderPassInterface for MetalPass {
         self.index = Some((store, raw, offset, kind, stride));
     }
     fn set_vertex_buffer(&mut self, slot: u32, buffer: Option<&DispatchBuffer>, offset: wgpu::BufferAddress, _: Option<wgpu::BufferSize>) {
-        let store = buffer.map(|b| b.as_custom::<MetalBuffer>().expect("a Metal buffer").store.clone());
-        let raw = store.as_ref().map(|s| s.current());
+        let slot_idx = slot as usize;
+        if slot_idx >= VERTEX_SLOTS { super::unsupported!("vertex buffer slot {slot}") }
+        let bit = 1u8 << slot_idx;
+        let Some(buffer) = buffer else {
+            if self.vertex[slot_idx].is_none() && (self.vertex_clobbered & bit) == 0 {
+                return;
+            }
+            // SAFETY: the slot is one the pipeline's vertex descriptor reads.
+            unsafe { self.raw.setVertexBuffer_offset_atIndex(None, offset as usize, vertex_slot(slot)) };
+            #[cfg(test)]
+            note_vertex_bind();
+            self.vertex[slot_idx] = None;
+            self.vertex_mask &= !bit;
+            self.vertex_clobbered &= !bit;
+            return;
+        };
+        let store = &buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store;
+        if (self.vertex_clobbered & bit) == 0
+            && let Some(bound) = &self.vertex[slot_idx]
+            && Arc::ptr_eq(&bound.store, store)
+            && bound.offset == offset
+            && SWAPS.load(Ordering::Relaxed) == self.swaps
+        {
+            return;
+        }
+        let raw = store.current();
+        if (self.vertex_clobbered & bit) == 0
+            && let Some(bound) = &self.vertex[slot_idx]
+            && Arc::ptr_eq(&bound.raw, &raw)
+            && bound.offset == offset
+        {
+            return;
+        }
         // SAFETY: the slot is one the pipeline's vertex descriptor reads; the buffer stays alive
         // in the keep list.
-        unsafe { self.raw.setVertexBuffer_offset_atIndex(raw.as_ref().map(|b| &*b.raw), offset as usize, vertex_slot(slot)) };
-        if let Some(raw) = raw { self.keep.push(raw); }
-        self.vertex.retain(|(at, ..)| *at != slot);
-        if let Some(store) = store { self.vertex.push((slot, store, offset)); }
+        unsafe { self.raw.setVertexBuffer_offset_atIndex(Some(&raw.raw), offset as usize, vertex_slot(slot)) };
+        #[cfg(test)]
+        note_vertex_bind();
+        self.keep.push(raw.clone());
+        self.vertex[slot_idx] = Some(VertexSlot { store: store.clone(), raw, offset });
+        self.vertex_mask |= bit;
+        self.vertex_clobbered &= !bit;
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         let at = offset as usize;
-        if self.immediates.len() < at + data.len() { self.immediates.resize(at + data.len(), 0); }
-        self.immediates[at..at + data.len()].copy_from_slice(data);
+        let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
+        if self.immediates.len() < end { self.immediates.resize(end, 0); }
+        self.immediates[at..end].copy_from_slice(data);
         self.immediates_dirty = true;
     }
     fn set_blend_constant(&mut self, c: wgpu::Color) {

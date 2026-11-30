@@ -580,10 +580,11 @@ fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
+    let aliases = fonts::aliases::FamilyAliases::default();
     for family in ["Noto Sans Symbols 2", "Noto Sans Symbols2"] {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         collection.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
-        assert_eq!(system_fonts::present_families(&mut collection, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
+        assert_eq!(system_fonts::present_families(&mut collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
     }
     let pos = |name: &str| system_fonts::LINUX_SYMBOL_FAMILIES.iter().position(|f| *f == name);
     assert!(pos("Noto Sans Symbols 2") < pos("Noto Color Emoji"));
@@ -604,8 +605,9 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
     for family in ["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"] {
         noto_only.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
     }
+    let aliases = fonts::aliases::FamilyAliases::default();
     assert_eq!(
-        system_fonts::present_families(&mut noto_only, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&mut noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"],
     );
 
@@ -615,7 +617,7 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
         both.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
     }
     assert_eq!(
-        system_fonts::present_families(&mut both, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&mut both, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["DejaVu Sans", "Noto Sans"],
     );
 
@@ -641,9 +643,11 @@ fn with_sfnt_table(font: &[u8], tag: [u8; 4]) -> Vec<u8> {
     let num = u16::from_be_bytes([font[4], font[5]]) as usize;
     let dir_end = 12 + num * 16;
     let mut records: Vec<[u8; 16]> = font[12..dir_end]
-        .chunks_exact(16)
-        .map(|chunk| {
-            let mut rec: [u8; 16] = chunk.try_into().unwrap();
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|&rec| {
+            let mut rec = rec;
             let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) + 16;
             rec[8..12].copy_from_slice(&off.to_be_bytes());
             rec
@@ -653,7 +657,7 @@ fn with_sfnt_table(font: &[u8], tag: [u8; 4]) -> Vec<u8> {
     added[0..4].copy_from_slice(&tag);
     let end = (font.len() as u32) + 16;
     added[8..12].copy_from_slice(&end.to_be_bytes());
-    let at = records.partition_point(|rec| &rec[0..4] < &tag[..]);
+    let at = records.partition_point(|rec| rec[0..4] < tag[..]);
     records.insert(at, added);
     let mut out = Vec::with_capacity(font.len() + 16);
     out.extend_from_slice(&font[0..4]);

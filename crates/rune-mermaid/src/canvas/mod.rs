@@ -1,11 +1,13 @@
 //! Vector canvas, text measurement, geometry primitives and scene assembly for [`crate::render`].
 
+pub(crate) mod code;
 pub(crate) mod drawing;
 pub(crate) mod hover;
 mod ink;
 pub(crate) mod parts;
 pub(crate) mod scenes;
 pub(crate) mod shape;
+pub(crate) mod svg;
 
 use rune::{Align, Color, El, LineCap, Shape, TextHighlight, TextStyle, Transition, canvas, col, el, text};
 
@@ -14,7 +16,7 @@ use hover::{Hover, Spot, Trace};
 use parts::{LabelKey, Mark, Names, Piece, pieces};
 
 /// The card's padding on each side.
-const CARD_PAD: f32 = 16.0;
+pub(crate) const CARD_PAD: f32 = 16.0;
 
 type Marks<'a> = Option<&'a dyn Fn(&str) -> Vec<TextHighlight>>;
 
@@ -33,44 +35,53 @@ fn fit(width: f32, paint: &DiagramStyle) -> f32 {
     if width <= room(paint) { 1.0 } else { (room(paint) / width).max(paint.min_scale.clamp(0.0, 1.0)) }
 }
 
-/// Text measured for a diagram: its size, and whether it wraps at [`WRAP`].
+/// Text measured for a diagram: its size, whether it wraps at [`WRAP`], and which of it is
+/// code ([`code::split`]).
 #[derive(Clone, Default)]
 pub(crate) struct Measured {
     pub text: String,
     pub size: [f32; 2],
     pub wrap: bool,
+    pub code: code::Code,
 }
 
 /// Labels wider than this wrap.
 const WRAP: f32 = 200.0;
+/// Code wraps later: a broken line of code reads worse than a long one.
+const CODE_WRAP: f32 = 320.0;
 
 pub(crate) fn measure(s: &str, font: TextStyle) -> Measured {
-    measure_wrap(s, font, WRAP)
+    let m = measure_wrap(s, font, WRAP);
+    if m.wrap && m.code.whole { measure_wrap(s, font, CODE_WRAP) } else { m }
 }
 
 pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     if s.is_empty() {
         return Measured::default();
     }
-    let (w, h) = rune::text::measure(s, &[], font, None);
+    let (text, code) = code::split(s);
+    let spans = code.spans(font, None);
+    let (w, h) = rune::text::measure(&text, &spans, font, None);
     if w <= max_w {
-        return Measured { text: s.to_owned(), size: [w, h], wrap: false };
+        return Measured { text, size: [w, h], wrap: false, code };
     }
-    let (w, h) = rune::text::measure(s, &[], font, Some(max_w));
-    Measured { text: s.to_owned(), size: [w, h], wrap: true }
+    let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
+    Measured { text, size: [w, h], wrap: true, code }
 }
 
 /// [`measure`], wrapped to the narrowest width that takes as few lines, so the lines come out
 /// even and none is a lone word.
 pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
     let mut m = measure(s, font);
-    if !m.wrap {
+    // Code breaks where its line runs out, as an editor wraps it, not into even lines.
+    if !m.wrap || m.code.whole {
         return m;
     }
+    let spans = m.code.spans(font, None);
     let (mut lo, mut hi) = (0.0, m.size[0]);
     while hi - lo > 1.0 {
         let mid = (lo + hi) / 2.0;
-        let (w, h) = rune::text::measure(s, &[], font, Some(mid));
+        let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
         if h > m.size[1] + 0.5 {
             lo = mid;
         } else {
@@ -104,6 +115,7 @@ pub(crate) enum Op {
 
 pub(crate) struct Label {
     pub text: String,
+    pub code: code::Code,
     pub at: [f32; 2],
     pub size: [f32; 2],
     pub font: TextStyle,
@@ -202,7 +214,7 @@ impl Canvas {
 
     pub(crate) fn label_at(&mut self, m: &Measured, at: [f32; 2], font: TextStyle, color: Color, align: Align) {
         if !m.text.is_empty() {
-            self.labels.push(Label { text: m.text.clone(), at, size: m.size, font, color, wrap: m.wrap, align });
+            self.labels.push(Label { text: m.text.clone(), code: m.code.clone(), at, size: m.size, font, color, wrap: m.wrap, align });
         }
     }
 
@@ -259,6 +271,7 @@ impl Canvas {
             return None;
         }
         ink::flatten(&mut self.ops, &mut self.traces, paint.surface);
+        let pill = code_pill(paint);
         let b = self.drawn();
         // Store full-size drawing; Scene::el fits each destination before animating it.
         // Labels scale without changing font metrics. Lines scale with everything else, as an
@@ -279,6 +292,7 @@ impl Canvas {
         let size = [full[0] * scale, full[1] * scale];
         let lit = self.hover.map_or(Color::TRANSPARENT, |h| h.1);
         Some(Scene {
+            pill,
             title: None,
             size,
             full,
@@ -288,8 +302,8 @@ impl Canvas {
             label_keys,
             hovers,
             lit,
-            #[cfg(test)]
             ops: self.ops,
+            ops_offset: [pad - b[0], pad - b[1]],
         })
     }
 }
@@ -311,9 +325,12 @@ pub(crate) struct Scene {
     pub(crate) hovers: Vec<Spot>,
     /// The hover colour.
     lit: Color,
+    /// What code inside a prose label sits on.
+    pill: Color,
     /// What the pieces draw, in the diagram's own points.
-    #[cfg(test)]
     pub(crate) ops: Vec<Op>,
+    /// Translation from `ops` coordinates into `0..full` coordinates.
+    pub(crate) ops_offset: [f32; 2],
 }
 
 impl Scene {
@@ -380,7 +397,10 @@ impl Scene {
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
-            let t = text(l.text.clone()).font(l.font).color(color).align(l.align).w(l.size[0] + 2.0);
+            let mut t = text(l.text.clone()).font(l.font).color(color).align(l.align).w(l.size[0] + 2.0);
+            if !l.code.is_empty() {
+                t = t.spans(l.code.spans(l.font, Some(self.pill))).span_radius(3.0);
+            }
             if l.wrap { t.wrap() } else { t }
         };
         // Labels and hover groups are placed by offset, as pieces are ([`Piece::el`]).
@@ -419,10 +439,15 @@ impl Scene {
     }
 }
 
-/// Points between a diagram's title and its drawing.
-const TITLE_GAP: f32 = 12.0;
+/// What code inside a prose label sits on: a faint wash of the text colour.
+pub(crate) fn code_pill(paint: &DiagramStyle) -> Color {
+    paint.text.alpha(if paint.surface.to_oklab()[0] < 0.5 { 0.09 } else { 0.07 })
+}
 
-fn title_font(paint: &DiagramStyle) -> TextStyle {
+/// Points between a diagram's title and its drawing.
+pub(crate) const TITLE_GAP: f32 = 12.0;
+
+pub(crate) fn title_font(paint: &DiagramStyle) -> TextStyle {
     TextStyle { size: paint.font.size + 1.0, line_height: paint.font.line_height + 2.0, weight: 600.0, ..paint.font }
 }
 

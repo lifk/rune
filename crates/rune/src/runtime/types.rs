@@ -12,12 +12,28 @@ pub(super) enum RowLayout {
     Horizontal,
 }
 
+/// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
+/// re-measures (window resize, memo reuse, virtual remount) keep the reserved placeholder box
+/// instead of measuring the current live string.
+#[derive(Clone)]
+pub(in crate::runtime) struct LivePlaceholder {
+    /// Cased authored placeholder string (matching `TextSpec::content` before latching).
+    pub(in crate::runtime) content: String,
+    /// Placeholder `TextSpec::shape` key at the flattened scale.
+    pub(in crate::runtime) shape: Option<(u32, u64)>,
+    /// Authored placeholder `inline_boxes` (empty when the text has no `El::inline` children).
+    pub(in crate::runtime) inline_boxes: Vec<crate::text::InlineBoxRun>,
+    /// Cached unwrapped `(scale_bits, width, height)` in logical points for `!spec.wrap`.
+    pub(in crate::runtime) single_line_size: Option<(u32, f32, f32)>,
+}
+
 /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
 /// specs, kept behind `Cold<NodeCold>` so common nodes stay under four hundred bytes.
 #[derive(Clone)]
 pub(crate) struct NodeCold {
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) ride_bottom: Option<f32>,
     pub label: Option<std::borrow::Cow<'static, str>>,
     pub(super) live: Vec<crate::live::Bound>,
     /// The run a cell measures and draws from (see `El::advance_in`).
@@ -25,6 +41,9 @@ pub(crate) struct NodeCold {
     /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
     pub(super) tabular_layout: Option<Rc<crate::text::TabularGlyphs>>,
     pub(super) live_text_seen: Option<u128>,
+    /// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
+    /// re-measures keep the reserved placeholder size.
+    pub(super) live_placeholder: Option<Box<LivePlaceholder>>,
     pub(super) looping: Option<Box<rune_motion::LoopSpec>>,
     pub(super) loop_times: Option<u32>,
     pub(super) frame_motion: Option<Box<rune_motion::Anim>>,
@@ -54,13 +73,17 @@ pub(crate) struct NodeCold {
     pub(super) pixel_aspect: Option<f32>,
     /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
     pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
-    pub(super) material: Option<crate::SystemMaterial>,
+    pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     /// `El::help`.
     pub(crate) help: Option<String>,
+    /// Per-keycap icons for `El::help_keys`.
+    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// `El::help_when_truncated`.
     pub(crate) help_cut: bool,
     /// `El::help_side`.
     pub(super) help_side: Option<crate::Side>,
+    /// `El::help_delay`.
+    pub(super) help_delay: Option<f64>,
     /// `El::help_open`.
     pub(super) help_open: bool,
     /// `El::data`.
@@ -73,11 +96,13 @@ impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
         trace_name: None,
         trace_namespace: None,
+        ride_bottom: None,
         label: None,
         live: Vec::new(),
         run_layout: None,
         tabular_layout: None,
         live_text_seen: None,
+        live_placeholder: None,
         looping: None,
         loop_times: None,
         frame_motion: None,
@@ -101,8 +126,10 @@ impl crate::cold::Empty for NodeCold {
         aspect_fit: None,
         material: None,
         help: None,
+        help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
+        help_delay: None,
         help_open: false,
         data: Vec::new(),
         #[cfg(debug_assertions)]
@@ -177,6 +204,8 @@ pub(crate) struct Node {
     pub(super) ime_cursor: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     pub(super) ime_option_as_alt: crate::OptionAsAlt,
+    /// `El::ime_purpose`.
+    pub(super) ime_purpose: crate::ImePurpose,
     /// Participates in its parent's normal flow (`position != Absolute && display != None`).
     pub(super) in_flow: bool,
     /// Exiting in-flow child whose main-axis slot is collapsing analytically (`hold_layout`).
@@ -263,6 +292,7 @@ impl Node {
             window_drag: crate::el::WindowDrag::None,
             ime_cursor: false,
             ime_option_as_alt: crate::OptionAsAlt::None,
+            ime_purpose: crate::ImePurpose::Normal,
             in_flow: old.in_flow,
             collapsing: false,
             moved_stub: true,
@@ -270,11 +300,15 @@ impl Node {
         }
     }
 
-    /// Its hover track's curves: its own `El::hover_motion`, else the inherited
-    /// `El::hover_motion_within` pair.
+    /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
+    /// `El::hover_motion_within` pair, else a theme/token default (`El::token_hover_motion`).
     #[inline]
     pub(super) fn hover_motion(&self) -> Option<(Anim, Anim)> {
-        self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
+        if self.vis.hover_motion_default {
+            self.hover_within.as_deref().or(self.vis.hover_motion.as_deref()).copied()
+        } else {
+            self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
+        }
     }
 
     #[inline]
@@ -323,115 +357,6 @@ impl AnimSource {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Inh {
-    pub(super) opacity: f32,
-    pub(super) paint_opacity: f32,
-    /// `El::stuck_fade`: how much of a stuck header's first child (its title) shows.
-    pub(super) first_fade: f32,
-    pub(super) clip: [f32; 4],
-    pub(super) fade: [f32; 4],
-    pub(super) fade_origin: [f32; 4],
-    /// Paint clips are consumed by isolation; logical clips remain for hit tests/inspection.
-    pub(super) paint_clip: [f32; 4],
-    pub(super) paint_fade: [f32; 4],
-    pub(super) paint_fade_origin: [f32; 4],
-    pub(super) rounded: Option<([f32; 4], [f32; 4])>,
-    /// Ancestors' scales, composed: a point `x` (points, with `dx`/`dy` applied) draws at
-    /// `anchor_to + (x - anchor) * scale`. The anchors differ when scales nest.
-    pub(super) scale: f32,
-    pub(super) anchor: [f32; 2],
-    pub(super) anchor_to: [f32; 2],
-    pub(super) blur: f32,
-    /// Vertical offset in points from scroll viewports and growth rows above.
-    pub(super) dy: f32,
-    /// Horizontal offset in points: a matched flight centring its scaled children.
-    pub(super) dx: f32,
-    /// The part of `dx`/`dy` from flights' covers above. A flight nested in another travels its
-    /// own root-space path, so it drops this.
-    pub(super) cover: [f32; 2],
-    /// The clip, fade and fade origin outside the nearest flight above, for a flight nested in it.
-    pub(super) outer: Option<[[f32; 4]; 3]>,
-    pub(super) mark: u32,
-    /// The nearest hover group's hover amount (0-1), for `group_*` styles.
-    pub(super) group: f32,
-    /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
-    pub(super) pressed: f32,
-    pub(super) press_to: Option<Color>,
-    /// `opacity` with each `El::group_opacity` at its hovered level: a press where the pointer
-    /// hovers the group finds what the hover shows, before a frame has drawn it.
-    pub(super) hit_opacity: f32,
-    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
-    pub(super) group_rect: [f32; 4],
-    /// How `scale` is changing, which decides how text rasterizes under it.
-    pub(super) scale_motion: ScaleMotion,
-    /// `(scale, anchor, anchor_to)` of the ancestors whose scales hold still from the root down,
-    /// as an app-wide zoom does, stopping at the first that moves. Launches and text rasterizing
-    /// keep this part.
-    pub(super) still: (f32, [f32; 2], [f32; 2]),
-    /// `(scale, anchor, anchor_to)` of the ancestors whose scales the app holds or drives (still
-    /// or live), stopping at the first whose scale animates on its own (an entrance, press,
-    /// static scale spring or cover). Matched flights land at this scale.
-    pub(super) held: (f32, [f32; 2], [f32; 2]),
-    /// True once an ancestor above had its own animating scale so descendants stop updating `held`.
-    pub(super) held_moving: bool,
-    /// Composed resting target scale when a `P_SCALE` track drives this subtree (no live scale).
-    pub(super) scale_target: f32,
-    /// True while an ancestor's own `P_SCALE` track is animating without a live scale.
-    pub(super) scale_tracked: bool,
-    /// Inside an active `El::cache` scope: do not cull children against the window viewport.
-    pub(super) in_cache: bool,
-    /// Inside an elided or off-screen `El::cache` scope: skip primitive emission.
-    pub(super) skip_paint: bool,
-    /// Inside an `El::anchored` overlay whose anchor could not be resolved: suppress paint and hits.
-    pub(super) anchor_hidden: bool,
-    /// Ancestors' `El::rotate` layers, composed, as an index into `turn_scratch` plus one
-    /// (0: none): where this subtree's device pixels land. An index keeps `Inh` small.
-    pub(super) turn: u32,
-    /// Accumulated `(current - target)` residual of any animating `El::press_offset` here or above (points).
-    pub(super) press_off_by: [f32; 2],
-    pub(super) snap: pixel_snap::Inherit,
-}
-
-/// How a subtree's scale is changing. Text under a still scale rasterizes at its scaled size.
-/// Under a live zoom gesture it steps through logarithmic $2^{1/4}$ buckets and lands on the
-/// exact resting scale once still; under a short spring it samples its rest-size glyphs.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ScaleMotion {
-    #[default]
-    Still,
-    /// Bound to a live scale that is actively changing: rasterize at $2^{1/4}$ octave buckets.
-    Live,
-    Moving,
-}
-
-impl ScaleMotion {
-    /// The scale text under `sc` rasterizes at. It draws at `sc`, filtered, when they differ.
-    /// Moving text rasterizes at `rest`, the scale of its nearest still ancestor (an app's zoom,
-    /// say), so text that moves inside a zoomed window stays as crisp as at rest and doesn't
-    /// sharpen when the motion ends.
-    pub(super) fn raster(self, sc: f32, rest: f32) -> f32 {
-        let k = match self {
-            ScaleMotion::Still => sc,
-            ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
-            ScaleMotion::Moving => rest,
-        };
-        // A tiny or huge raster isn't worth its atlas space; sample the rest size instead.
-        if (1.0 / 16.0..=4.0).contains(&k) { k } else { 1.0 }
-    }
-}
-
-impl Default for Inh {
-    fn default() -> Self {
-        Inh { opacity: 1.0, paint_opacity: 1.0, first_fade: 1.0, clip: NO_CLIP, fade: [0.0; 4], fade_origin: NO_CLIP,
-            paint_clip: NO_CLIP, paint_fade: [0.0; 4], paint_fade_origin: NO_CLIP, rounded: None,
-            scale: 1.0, anchor: [0.0; 2], anchor_to: [0.0; 2], blur: 0.0, dy: 0.0, dx: 0.0, cover: [0.0; 2], outer: None, mark: 0, group: 0.0, pressed: 0.0, press_to: None,
-            hit_opacity: 1.0, group_rect: [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
-            scale_motion: ScaleMotion::Still, still: (1.0, [0.0; 2], [0.0; 2]), held: (1.0, [0.0; 2], [0.0; 2]), held_moving: false, scale_target: 1.0, scale_tracked: false, in_cache: false, skip_paint: false, anchor_hidden: false, turn: 0,
-            press_off_by: [0.0; 2], snap: Default::default() }
-    }
-}
-
 /// Where a glide goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum GlideTo {
@@ -466,6 +391,9 @@ pub(crate) struct ScrollState {
     pub(super) far_from_bottom: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
+    /// Content shrank out from under a reader who had scrolled up, clamping them to its new
+    /// end: they stay there without following it until a hand or a glide moves them.
+    pub(super) let_down: bool,
     /// The horizontal offset the last frame drew the content at, in points.
     pub(crate) drawn_x: f32,
     /// Where it drew the vertical offset, and the pinned end's hold (`scroll_drawn`).
@@ -617,6 +545,11 @@ pub enum TitlebarAction {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
+    /// View commits run since the runtime started. In debug builds, one self-check commit runs a
+    /// quarter second after the last commit on the next event whose handler called
+    /// [`Tx::live_only`](crate::Tx::live_only) unless
+    /// [`Runtime::check_live_only`](crate::Runtime::check_live_only)`(false)` was called (release
+    /// builds never check), so a test counting commits turns the check off.
     pub commits: u64,
     pub layout_nodes: usize,
     pub glyphs: usize,
@@ -646,10 +579,22 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_key_up: bool,
     pub(in crate::runtime) has_any_press: bool,
     pub(in crate::runtime) has_link_hover: bool,
+    pub(in crate::runtime) has_link_help: bool,
+    pub(in crate::runtime) has_icon_help: bool,
     pub(in crate::runtime) has_pointer_lock: bool,
+    pub(in crate::runtime) has_hover_alone: bool,
+    pub(in crate::runtime) has_hover_share: bool,
+    pub(in crate::runtime) has_hover_change: bool,
+    pub(in crate::runtime) has_group_motion: bool,
+    pub(in crate::runtime) has_hover_or_press_visuals: bool,
+    pub(in crate::runtime) has_live_pixels: bool,
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
+    /// Bumped whenever `nodes` may be replaced or renumbered, and its value at the last build:
+    /// equal, `built_ids` still names `nodes` without comparing them.
+    nodes_gen: u64,
+    built_nodes_gen: u64,
     /// The last commit's node buffer, emptied, for the next flatten to fill: an app of a few
     /// thousand elements otherwise maps and faults in megabytes every commit.
     pub(in crate::runtime) spare_nodes: Vec<Node>,
@@ -664,9 +609,13 @@ pub(crate) struct TreeState {
     /// Whether this runtime has an attached playground (`hooks.playground.is_some()`).
     pub(crate) has_playground: bool,
     pub(in crate::runtime) exit_mask: exit_mask::Mask,
-    key_index: key_index::KeyIndex,
+    pub(in crate::runtime) key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
     pub(in crate::runtime) fade_stops: [f32; 2],
+    /// Incremented on each `build()`, for invalidating cached hover snapshots.
+    pub(in crate::runtime) build_gen: u64,
+    /// The nodes each frame's scans visit (`node_lists.rs`).
+    pub(in crate::runtime) lists: super::node_lists::KeptLists,
 }
 
 impl TreeState {
@@ -688,43 +637,44 @@ impl TreeState {
             has_key_up: false,
             has_any_press: false,
             has_link_hover: false,
+            has_link_help: false,
+            has_icon_help: false,
             has_pointer_lock: false,
+            has_hover_alone: false,
+            has_hover_share: false,
+            has_hover_change: false,
+            has_group_motion: false,
+            has_hover_or_press_visuals: false,
+            has_live_pixels: false,
             built: false,
             has_playground: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),
             built_ids: Vec::new(),
+            nodes_gen: 0,
+            built_nodes_gen: u64::MAX,
             aspect_snap: Vec::new(),
             next_id: 1,
             app_root: 0,
             exit_mask: Default::default(),
             key_index: Default::default(),
             fade_stops: [0.0; 2],
+            build_gen: 0,
+            lists: Default::default(),
         }
     }
 
     /// Whether any node in the tree is `El::sticky_top` or `El::sticky_bottom`.
     #[inline]
-    pub(crate) fn has_sticky(&self) -> bool {
-        self.has_sticky
-    }
-
+    pub(crate) fn has_sticky(&self) -> bool { self.has_sticky }
     #[inline]
-    pub(super) fn has_drawn_layout(&self) -> bool {
-        self.has_drawn_layout
-    }
-
+    pub(super) fn has_drawn_layout(&self) -> bool { self.has_drawn_layout }
     #[inline]
-    pub(super) fn is_built(&self) -> bool {
-        self.built
-    }
-
+    pub(super) fn is_built(&self) -> bool { self.built }
     /// Marks this tree as hosting a live playground so [`Self::app_root`] tracks the story root.
     #[inline]
-    pub(super) fn attach_playground(&mut self) {
-        self.has_playground = true;
-    }
+    pub(super) fn attach_playground(&mut self) { self.has_playground = true }
 
     /// The node the app's view returned: the first, or with the playground attached, the one
     /// above its bar or on its stage. Root handlers (window focus, paste, file drops) are there.
@@ -765,24 +715,45 @@ impl TreeState {
     /// `self.nodes` changed without a commit: kept per-node answers no longer hold.
     #[inline]
     pub(super) fn nodes_replaced(&mut self) {
+        self.nodes_changed();
         self.key_index.forget();
         self.exit_mask.forget();
+        self.lists.forget();
+    }
+
+    /// `nodes` may be replaced or their ids renumbered.
+    #[inline]
+    pub(in crate::runtime) fn nodes_changed(&mut self) { self.nodes_gen = self.nodes_gen.wrapping_add(1); }
+    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
+    #[inline]
+    pub(in crate::runtime) fn nodes_gen(&self) -> u64 { self.nodes_gen }
+
+    /// Whether `nodes` are the nodes the last build indexed its scratch by.
+    #[inline]
+    pub(in crate::runtime) fn built_matches(&self) -> bool {
+        let same = || self.nodes.iter().map(|n| n.id).eq(self.built_ids.iter().copied());
+        if self.nodes_gen == self.built_nodes_gen {
+            debug_assert!(same(), "nodes changed since the build without `nodes_changed`");
+            return true;
+        }
+        same()
+    }
+
+    /// A build indexed its scratch by `nodes`.
+    #[inline]
+    pub(in crate::runtime) fn note_built(&mut self) {
+        if self.nodes_gen == self.built_nodes_gen { return; }
+        self.built_ids.clear();
+        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
+        self.built_nodes_gen = self.nodes_gen;
     }
 
     #[inline]
-    pub(super) fn index_of_id(&self, id: NodeId) -> Option<usize> {
-        self.node_index.get(&id).copied()
-    }
-
+    pub(super) fn index_of_id(&self, id: NodeId) -> Option<usize> { self.node_index.get(&id).copied() }
     #[inline]
-    pub(super) fn node_by_id(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(*self.node_index.get(&id)?)
-    }
-
+    pub(super) fn node_by_id(&self, id: NodeId) -> Option<&Node> { self.nodes.get(*self.node_index.get(&id)?) }
     #[inline]
-    pub(super) fn id_of_path(&self, path: &str) -> Option<NodeId> {
-        self.path_ids.get(path).copied()
-    }
+    pub(super) fn id_of_path(&self, path: &str) -> Option<NodeId> { self.path_ids.get(path).copied() }
 
     /// Current node index for `path`, verified against `self.nodes` so stale ids return `None`.
     #[inline]

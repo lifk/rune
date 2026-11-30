@@ -62,8 +62,8 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
             "{step}: ElementInfo[{i}] identity/state",
         );
         assert_eq!(
-            (a.rect, a.target, a.visible, a.opacity.to_bits(), a.scale.to_bits(), a.hover.to_bits(), a.press.to_bits(), a.moving),
-            (b.rect, b.target, b.visible, b.opacity.to_bits(), b.scale.to_bits(), b.hover.to_bits(), b.press.to_bits(), b.moving),
+            (a.rect, a.target, a.visible, a.opacity.to_bits(), a.layer_opacity.to_bits(), a.scale.to_bits(), a.backdrop_blur.to_bits(), a.hover.to_bits(), a.press.to_bits(), a.moving),
+            (b.rect, b.target, b.visible, b.opacity.to_bits(), b.layer_opacity.to_bits(), b.scale.to_bits(), b.backdrop_blur.to_bits(), b.hover.to_bits(), b.press.to_bits(), b.moving),
             "{step}: ElementInfo[{i}] ({}) geometry/motion",
             a.path,
         );
@@ -142,7 +142,7 @@ fn card_body(i: usize, ver: u32, use_memo: bool) -> El {
                 .w_full()
                 .selectable(true),
         ])
-        .children((ver % 2 == 0).then(|| {
+        .children(ver.is_multiple_of(2).then(|| {
             text("Optional footer note").key("footer").font(TextStyle::new(11.0, 400.0)).color(Color::WHITE.alpha(0.6)).transition(Transition::opacity())
         }))
 }
@@ -341,6 +341,7 @@ fn hover_press_focus_selection_env_blend_and_hot_clear_match_fresh_build() {
         rt.set_system_scroller_overlay(false);
     });
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "reduced-motion", |rt| rt.set_system_reduced_motion(true));
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "reduced-transparency", |rt| rt.set_system_reduced_transparency(true));
 
     let before_hot = rt_m.commit.memo_builds();
     rt_m.commit.clear_memo();
@@ -553,12 +554,12 @@ fn move_harness_view(s: &MoveHarness, cx: &mut Cx<MoveHarness>) -> El {
     let dark = cx.env().system_dark;
     let hdr_rect = cx.layout("dyn-hdr").unwrap_or([0.0; 4]);
     let caret = cx.caret("editor").unwrap_or([0.0; 4]);
-    let card_bg = if dark && s.theme_ver % 2 == 0 {
+    let card_bg = if dark && s.theme_ver.is_multiple_of(2) {
         Color { r: 0.13, g: 0.15, b: 0.20, a: 1.0 }
     } else {
         Color { r: 0.88, g: 0.89, b: 0.93, a: 1.0 }
     };
-    let ink = if dark && s.theme_ver % 2 == 0 { Color::WHITE } else { Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 } };
+    let ink = if dark && s.theme_ver.is_multiple_of(2) { Color::WHITE } else { Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 } };
 
     // Styled memo cards with shadows, gradients, radial stops, outlines and selectable text,
     // exercising `apply`'s paint-track `prev_node` path whenever `skip_spans` is bypassed.
@@ -961,4 +962,31 @@ fn region_virtual_list_keeps_rows_when_parent_gains_scroll_x_or_reuse_skips() {
         rt.update(|s, _| s.dim = true);
     });
     assert!(rt_m.find("row-0/lbl").is_some(), "rows stay mounted when region gains opacity");
+}
+
+#[test]
+fn memo_reused_node_mid_scale_spring_back_to_one_keeps_scale_track() {
+    struct S { use_memo: bool, zoomed: bool, tick: u32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = if s.zoomed { 1.25 } else { 1.0 };
+        col().w_full().h_full().gap(8.0).children([
+            text(format!("t={}", s.tick)).key("hdr"),
+            maybe_memo(s.use_memo, "badge", s.zoomed, || {
+                el().size(80.0, 32.0).fill(Color::WHITE).scale(k)
+            }),
+        ])
+    }
+    let mut memo_rt = Runtime::new(S { use_memo: true, zoomed: true, tick: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    let mut fresh_rt = Runtime::new(S { use_memo: false, zoomed: true, tick: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    step_both(&mut memo_rt, &mut fresh_rt, 0.0, "mount-1.25", |_| {});
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "spring-to-1.0-start", |rt| rt.update(|s, _| s.zoomed = false));
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "mid-spring", |_| {});
+    let mid = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().scale;
+    assert!(mid > 1.02 && mid < 1.24, "expected mid-spring scale, got {mid}");
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "memo-reused-mid-spring", |rt| rt.update(|s, _| s.tick += 1));
+    let after = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().scale;
+    assert!(after > 1.01, "memo reuse mid-spring must keep P_SCALE instead of popping to 1.0: {after}");
+    for f in 0..45 {
+        step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, &format!("settle-{f}"), |_| {});
+    }
 }

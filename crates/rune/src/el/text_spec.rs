@@ -5,6 +5,38 @@ use crate::el::{Align, LinkFn, LinkHoverFn, LinkSecondaryFn};
 use crate::text::{Link, Span};
 use crate::tok::TextStyle;
 
+/// What [`TextSpec::extract_slice`] reads from a text's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Extract {
+    /// The authored string, before [`El::text_case`](crate::El::text_case), not the shown one.
+    pub authored: bool,
+    /// Leaves out [`El::uncopied`](crate::El::uncopied) bytes.
+    pub drop_uncopied: bool,
+    /// Says a replaced inline image by its `InlineImage::label`, if it has one.
+    pub labels: bool,
+}
+
+impl Extract {
+    /// Copying: the authored text without its uncopied bytes.
+    pub(crate) const COPY: Extract = Extract { authored: true, drop_uncopied: true, labels: false };
+    /// A screen reader: the authored text without its uncopied bytes, images by their labels.
+    pub(crate) const SPOKEN: Extract = Extract { authored: true, drop_uncopied: true, labels: true };
+    /// An exported page: the authored text (CSS `text-transform` supplies visual casing) without
+    /// its uncopied bytes, images by their labels.
+    pub(crate) const EXPORT: Extract = Self::SPOKEN;
+}
+
+/// Where [`TextSpec::resolved_link_href`] takes an address from for a link with no
+/// [`Link::href`](crate::Link::href).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkIds {
+    /// Its id, relative paths too: an exported page, where the id is a link beside it.
+    Relative,
+    /// Its id only when it's a web or mail address (`open_url::check`): HTML that leaves the
+    /// app, where an opaque id means nothing.
+    Absolute,
+}
+
 /// A text element's record. What most texts set stays inline; what few set (links, rings,
 /// pills, copy rules, a run to measure in, live text) waits behind `cold`, allocated on the
 /// first write, so building a plain text allocates one small block.
@@ -67,6 +99,9 @@ impl TextFlags {
     /// [`El::selectable`](crate::El::selectable) gave the element its `Cursor::Text`, which an
     /// [`El::selection_enabled`](crate::El::selection_enabled)`(false)` subtree takes back.
     pub(crate) const SELECTABLE_CURSOR: u8 = 1 << 1;
+    /// [`El::link_menu`](crate::El::link_menu)`(false)`: suppress Rune's default Open Link / Copy Link
+    /// context menu on inline [`Link`] spans.
+    pub(crate) const NO_LINK_MENU: u8 = 1 << 2;
 
     #[inline(always)]
     pub(crate) const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
@@ -114,6 +149,8 @@ pub(crate) struct InlineAnchor {
 pub(crate) struct TextCold {
     /// Plain live run. Layout is measured from the authored placeholder before latching it.
     pub(crate) live: Option<crate::LiveText>,
+    /// App-positioned glyph-less text layer (`rune::positioned_text`), shared via `Arc`.
+    pub(crate) positioned: Option<crate::text::PositionedText>,
     pub(crate) links: Vec<Link>,
     pub(crate) on_link: Option<LinkFn>,
     pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
@@ -177,6 +214,7 @@ pub(crate) struct TextCold {
 impl Empty for TextCold {
     const EMPTY: &'static Self = &TextCold {
         live: None,
+        positioned: None,
         links: Vec::new(),
         on_link: None,
         on_link_secondary: None,
@@ -246,6 +284,29 @@ impl TextSpec {
         }
     }
 
+    /// A glyph-less positioned text layer backed by `positioned` (selectable by default,
+    /// leaving `content` empty so view builds copy zero bytes).
+    pub(crate) fn new_positioned(positioned: crate::text::PositionedText) -> TextSpec {
+        let mut spec = TextSpec::new(String::new());
+        spec.selectable = true;
+        spec.flags.set(TextFlags::SELECTABLE_CURSOR, true);
+        spec.cold.positioned = Some(positioned);
+        spec
+    }
+
+    /// The backing `PositionedText`, when this text was created with `rune::positioned_text`.
+    #[inline(always)]
+    pub(crate) fn positioned(&self) -> Option<&crate::text::PositionedText> {
+        self.cold.positioned.as_ref()
+    }
+
+    /// The text's content bytes: `positioned.text()` when backed by `PositionedText`, else
+    /// `self.content`.
+    #[inline(always)]
+    pub(crate) fn content_str(&self) -> &str {
+        self.cold.positioned.as_ref().map_or(self.content.as_str(), crate::text::PositionedText::text)
+    }
+
     #[inline(always)]
     pub(crate) const fn greedy(&self) -> bool { self.flags.has(TextFlags::GREEDY) }
 
@@ -278,7 +339,7 @@ impl TextSpec {
 impl std::fmt::Debug for TextSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TextSpec")
-            .field("content", &if self.redacted { "[redacted]" } else { &self.content })
+            .field("content", &if self.redacted { "[redacted]" } else { self.content_str() })
             .field("style", &self.style)
             .field("color", &self.color)
             .field("align", &self.align)
@@ -303,6 +364,9 @@ pub(crate) fn wipe_string(s: &mut String) {
 pub(crate) fn wipe_links(links: &mut Vec<Link>) {
     for link in links.iter_mut() {
         wipe_string(&mut link.id);
+        if let Some(href) = &mut link.href {
+            wipe_string(href);
+        }
         if let Some(label) = &mut link.label {
             wipe_string(label);
         }
@@ -409,13 +473,13 @@ impl TextSpec {
 
     /// The string as authored, before [`El::text_case`](crate::El::text_case).
     pub(crate) fn source_text(&self) -> &str {
-        self.source.as_ref().map_or(&self.content, |s| &s.text)
+        self.source.as_ref().map_or_else(|| self.content_str(), |s| &s.text)
     }
 
     /// The authored text of `content[start..end]`.
     pub(crate) fn source_slice(&self, start: u32, end: u32) -> Option<&str> {
         match &self.source {
-            None => self.content.get(start as usize..end as usize),
+            None => self.content_str().get(start as usize..end as usize),
             Some(s) => s.text.get(s.source(start, false) as usize..s.source(end, true) as usize),
         }
     }
@@ -426,14 +490,70 @@ impl TextSpec {
         if self.redacted {
             return None;
         }
+        // An empty range copies nothing, even inside a cased character whose authored form
+        // `source_slice` would widen it to.
+        if end <= start {
+            return Some(String::new());
+        }
+        self.extract_slice(start, end, Extract::COPY).map(std::borrow::Cow::into_owned)
+    }
+
+    /// The replaced inline images (`InlineImage::label`) that say a label in place of their
+    /// bytes: `(start, end, label)` in `content`.
+    pub(crate) fn labelled_images(&self) -> impl Iterator<Item = (u32, u32, &str)> {
+        self.cold.pills.iter().filter_map(|p| {
+            let label = p.bare.as_deref().filter(|b| b.replace.is_some())?.label.as_deref()?;
+            Some((p.start, p.end, label))
+        })
+    }
+
+    /// `content[start..end]` as `how` reads it: the authored or the shown string, with or
+    /// without its [`El::uncopied`](crate::El::uncopied) bytes, a labelled inline image by its
+    /// label or its bytes. Borrowed when nothing in the range is left out or replaced; `None`
+    /// when a piece's ends aren't on character boundaries.
+    pub(crate) fn extract_slice(&self, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'_, str>> {
+        let slice = |a: u32, b: u32| if how.authored {
+            self.source_slice(a, b)
+        } else {
+            self.content.get(a as usize..b as usize)
+        };
+        let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > start && a < end;
+        let mut cuts: Vec<(u32, u32, Option<&str>)> = Vec::new();
+        if how.labels {
+            cuts.extend(self.labelled_images().map(|(a, b, l)| (a, b, Some(l))).filter(within));
+        }
+        if how.drop_uncopied {
+            cuts.extend(self.cold.uncopied.iter().map(|&(a, b)| (a, b, None)).filter(within));
+        }
+        if cuts.is_empty() {
+            return slice(start, end).map(std::borrow::Cow::Borrowed);
+        }
+        cuts.sort_by_key(|c| c.0);
         let mut out = String::new();
         let mut at = start;
-        for &(a, b) in self.cold.uncopied.iter().filter(|r| r.1 > start && r.0 < end) {
-            if a > at { out.push_str(self.source_slice(at, a)?); }
-            at = at.max(b);
+        for (a, b, label) in cuts {
+            // Wholly inside what an earlier cut took.
+            if b <= at { continue; }
+            if a > at { out.push_str(slice(at, a.min(end))?); }
+            if let Some(label) = label { out.push_str(label); }
+            at = b;
         }
-        if at < end { out.push_str(self.source_slice(at, end)?); }
-        Some(out)
+        if at < end { out.push_str(slice(at, end)?); }
+        Some(std::borrow::Cow::Owned(out))
+    }
+
+    /// Where inline link `link` goes, checked by [`crate::open_url::check_href`]: its
+    /// [`Link::href`](crate::Link::href) when set, else its id as `ids` allows. `None` for a
+    /// redacted text or an address that isn't safe to emit as an `<a href>`.
+    pub(crate) fn resolved_link_href(&self, link: &Link, ids: LinkIds) -> Option<String> {
+        if self.redacted {
+            return None;
+        }
+        match (link.href.as_deref(), ids) {
+            (Some(href), _) => crate::open_url::check_href(href).ok(),
+            (None, LinkIds::Relative) => crate::open_url::check_href(&link.id).ok(),
+            (None, LinkIds::Absolute) => crate::open_url::check(&link.id).ok(),
+        }
     }
 
     /// Masks `self.content` in place and zeroizes the plain string (for layout of a hidden
@@ -533,6 +653,10 @@ impl TextSpec {
             for f in &mut cold.line_fills {
                 (f.start, f.end) = (source.shown(f.start, false), source.shown(f.end, true));
             }
+            // Flatten moves pills onto their marked content before case changes byte lengths.
+            for p in &mut cold.pills {
+                (p.start, p.end) = (source.shown(p.start, false), source.shown(p.end, true));
+            }
         }
         self.content = shown;
         self.source = Some(Box::new(source));
@@ -614,3 +738,32 @@ pub(crate) enum Elide {
     /// [`El::truncate_head`](crate::El::truncate_head) and [`El::elide_head`](crate::El::elide_head): keeps the end.
     Head,
 }
+
+impl crate::El {
+    /// Whether right-clicking (or pressing the context-menu key on) an inline [`Link`] span with
+    /// a real address opens Rune's default Open Link / Copy Link context menu (`true` by default).
+    ///
+    /// The default menu appears only for non-redacted `role("link")` spans that carry an explicit
+    /// [`Link::href`] or an `id` passing [`crate::open_url::check`] (`http:`, `https:`,
+    /// `mailto:`), and yields to [`El::on_link_secondary`] and any element or ancestor
+    /// [`El::on_secondary_press`]. Pass `false` to opt out while keeping plain selectable-text
+    /// Copy.
+    ///
+    /// ```
+    /// use rune::{Link, text};
+    ///
+    /// let _plain = text("See https://example.com")
+    ///     .link(Link::new(4..23, "https://example.com"))
+    ///     .link_menu(false);
+    /// ```
+    pub fn link_menu(mut self, on: bool) -> Self {
+        if let Some(t) = &mut self.text {
+            t.flags.set(TextFlags::NO_LINK_MENU, !on);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+#[path = "text_spec_tests.rs"]
+mod tests;

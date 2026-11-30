@@ -5,7 +5,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, 
 
 use crate::{Acts, Kit, State};
 
-fn kit_rich_style(k: &Kit) -> RichStyle {
+pub(crate) fn kit_rich_style(k: &Kit) -> RichStyle {
     RichStyle {
         link: k.c.text_accent,
         code_fg: None,
@@ -19,7 +19,7 @@ fn kit_rich_style(k: &Kit) -> RichStyle {
 /// Shared shell painting (text-input.css:5-75, textarea.css): the base fill, input elevation,
 /// hover overlay, a 1 point focus or invalid ring just inside the box in place of the shadow
 /// (or the kit's own radius and ring, `Kit::metrics.field`), disabled dimming.
-fn shell(k: &Kit, e: El, state: State, invalid: bool, focused: bool) -> El {
+pub(crate) fn shell(k: &Kit, e: El, state: State, invalid: bool, focused: bool) -> El {
     let c = &k.c;
     let m = k.field_metrics();
     let hover = state == State::Hover && !invalid && !focused;
@@ -46,6 +46,67 @@ fn shell(k: &Kit, e: El, state: State, invalid: bool, focused: bool) -> El {
     }
 }
 
+/// Shared field chrome for `TextInput` and `TextArea`: a plain field draws only a forced-colors
+/// focus outline (honouring both live focus and `State::Focus`) plus disabled dimming, while a
+/// boxed field delegates to [`shell`].
+pub(crate) fn field_shell(k: &Kit, e: El, plain: bool, state: State, invalid: bool, focused: bool) -> El {
+    let disabled = state == State::Disabled;
+    if plain {
+        // A contrast theme shows the ring a plain field (a palette's search) otherwise leaves
+        // off: its look is a fill the theme doesn't keep apart (`search-list.css`).
+        let e = match k.forced {
+            Some(highlight) if (focused || state == State::Focus) && !disabled => e.outline(2.0, 2.0, highlight),
+            _ => e,
+        };
+        return k.disabled_dim(e, disabled);
+    }
+    shell(k, e, state, invalid && !disabled, focused && !disabled)
+}
+
+/// Shared inner `text_input` setup for `TextInput`, `TextArea` and `TextField`.
+pub(crate) fn editor_input(
+    k: &Kit,
+    edit: &TextEdit,
+    style: TextStyle,
+    ink: Color,
+    placeholder: String,
+    hint: Color,
+) -> El {
+    text_input(edit, style)
+        .key("input")
+        .color(ink)
+        .rich_style(kit_rich_style(k))
+        .placeholder(placeholder, hint)
+        .caret(ink, k.selection())
+}
+
+/// Shared trailing accessory wrapper inside a single-line field's box.
+pub(crate) fn trailing_slot(t: El) -> El {
+    row().key("trailing").self_center().center_y().child(t)
+}
+
+pub(crate) struct ActionButton<'a> {
+    pub(crate) key: &'static str,
+    pub(crate) label: rune::Label<'a>,
+    pub(crate) glyph: &'static Icon,
+    pub(crate) side: f32,
+    pub(crate) radius: f32,
+    pub(crate) icon_color: Color,
+}
+
+/// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
+pub(crate) fn action_button(k: &Kit, spec: ActionButton<'_>, disabled: bool, acts: Acts) -> El {
+    let b = row()
+        .key(spec.key)
+        .role("button")
+        .label(rune::labels::label(spec.label))
+        .size(spec.side, spec.side)
+        .center()
+        .radius(spec.radius)
+        .child(icon(spec.glyph, 16.0).color(spec.icon_color))
+        .disabled(disabled);
+    if disabled { b } else { acts.apply(k.interactive(b.hit()), true) }
+}
 
 /// The rich-text builders every field forwards to its inner text element.
 macro_rules! rich_forwarders {
@@ -83,6 +144,11 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.pill_image(image));
             self
         }
+        /// See [`El::pill_inline_image`](rune::El::pill_inline_image).
+        pub fn pill_inline_image(mut self, image: impl Fn(&str) -> Option<rune::InlineImage> + 'static) -> Self {
+            self.edits.visual(move |e| e.pill_inline_image(image));
+            self
+        }
         /// See [`El::pill_style`](rune::El::pill_style).
         pub fn pill_style(mut self, style: impl Fn(&str) -> rune::PillStyle + 'static) -> Self {
             self.edits.visual(move |e| e.pill_style(style));
@@ -96,6 +162,16 @@ macro_rules! rich_forwarders {
         /// See [`El::pill_copy_text`](rune::El::pill_copy_text).
         pub fn pill_copy_text(mut self, f: impl Fn(&str) -> Option<String> + 'static) -> Self {
             self.edits.visual(move |e| e.pill_copy_text(f));
+            self
+        }
+        /// Virtual keyboard layout and input mode hint ([`El::input_mode`](rune::El::input_mode)).
+        pub fn input_mode(mut self, mode: rune::InputMode) -> Self {
+            self.edits.visual(move |e| e.input_mode(mode));
+            self
+        }
+        /// Browser and OS autofill hint ([`El::autofill`](rune::El::autofill), HTML `autocomplete`).
+        pub fn autofill(mut self, hint: rune::Autofill) -> Self {
+            self.edits.visual(move |e| e.autofill(hint));
             self
         }
     };
@@ -213,6 +289,60 @@ macro_rules! field_hook_forwarders {
             self.edits.pill_secondary(f);
             self
         }
+        /// Extend or customize the inner editor's built-in context menu across every platform
+        /// ([`El::field_menu`](rune::El::field_menu)). Skipped when disabled.
+        pub fn field_menu<S: 'static>(
+            mut self,
+            build: impl Fn(&mut S, &rune::FieldMenuContext, rune::PopupMenu) -> rune::PopupMenu + 'static,
+            on_pick: impl Fn(&mut S, &str, &rune::FieldMenuContext, &mut Tx) + 'static,
+        ) -> Self {
+            self.edits.field_menu(build, on_pick);
+            self
+        }
+        /// Called when the focused inner editor loses focus: the window losing focus (another
+        /// app, a hidden window), Tab, a click elsewhere or `Tx::focus` moving it off, so a form
+        /// can commit a half-typed value. Use [`Self::on_focus_change`] for in-window focus gain
+        /// and loss that stays silent on window deactivation and return. Return stays
+        /// [`Self::on_submit`]. An open IME composition is finished first. Not called for a field
+        /// removed from the view while focused. Skipped when disabled. Keys are untouched: held
+        /// modifiers still release ([`El::on_focus_lost`](rune::El::on_focus_lost)).
+        /// ```
+        /// # use rune::TextEdit;
+        /// # use rune_kit::{Kit, TextArea, TextField, TextInput};
+        /// # struct App { edit: TextEdit, saved: String }
+        /// # impl App { fn commit(&mut self) { self.saved = self.edit.text.clone(); } }
+        /// # let s = App { edit: TextEdit::default(), saved: String::new() };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        #[doc = concat!($ctor, ".on_edit(|s: &mut App| &mut s.edit).on_submit(|s: &mut App, _| s.commit()).on_blur(|s: &mut App, _| s.commit()).build(&k)")]
+        /// # ;
+        /// ```
+        pub fn on_blur<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+            self.edits.blur(f);
+            self
+        }
+        /// Called with `true` when the inner editor gains focus and `false` when focus leaves it
+        /// inside the window: Tab, pointer clicks, assistive technology, programmatic
+        /// [`Tx::focus`](rune::Tx::focus)/[`Tx::blur`](rune::Tx::blur), modal autofocus/return,
+        /// and disabling or removing the field while focused
+        /// ([`El::on_focus_change`](rune::El::on_focus_change)). Stays silent on window
+        /// deactivation and return (use [`Self::on_blur`] when window deactivation should also
+        /// notify). Read [`Tx::focus_visible`](rune::Tx::focus_visible) inside the callback to
+        /// distinguish keyboard focus from pointer focus. Skipped when disabled.
+        /// ```
+        /// # use rune::TextEdit;
+        /// # use rune_kit::{Kit, TextArea, TextField, TextInput};
+        /// # struct App { edit: TextEdit, active: bool }
+        /// # let s = App { edit: TextEdit::default(), active: false };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        #[doc = concat!($ctor, ".on_edit(|s: &mut App| &mut s.edit).on_focus_change(|s: &mut App, focused, _| s.active = focused).build(&k)")]
+        /// # ;
+        /// ```
+        pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+            self.edits.focus_change(f);
+            self
+        }
     };
 }
 
@@ -257,6 +387,19 @@ impl EditActs {
     fn pill_secondary<S: 'static>(&mut self, f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_pill_secondary(f)));
     }
+    fn field_menu<S: 'static>(
+        &mut self,
+        build: impl Fn(&mut S, &rune::FieldMenuContext, rune::PopupMenu) -> rune::PopupMenu + 'static,
+        on_pick: impl Fn(&mut S, &str, &rune::FieldMenuContext, &mut Tx) + 'static,
+    ) {
+        self.handlers.push(Box::new(move |e: El| e.field_menu(build, on_pick)));
+    }
+    fn blur<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
+        self.handlers.push(Box::new(move |e: El| e.on_focus_lost(f)));
+    }
+    fn focus_change<S: 'static>(&mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) {
+        self.handlers.push(Box::new(move |e: El| e.on_focus_change(f)));
+    }
     fn secondary_press<S: 'static>(&mut self, f: impl Fn(&mut S, rune::PointerPress, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_secondary_press(f)));
     }
@@ -278,7 +421,7 @@ impl EditActs {
 
 /// What assistive technology reads for a field's editor: its name (the label, else the
 /// placeholder), a description, and whether it can be used.
-fn name_field(e: El, label: Option<&str>, placeholder: &str, description: Option<&str>, disabled: bool) -> El {
+pub(crate) fn name_field(e: El, label: Option<&str>, placeholder: &str, description: Option<&str>, disabled: bool) -> El {
     let e = match label.filter(|l| !l.is_empty()).or(Some(placeholder).filter(|p| !p.is_empty())) {
         Some(name) => e.label(name),
         None => e,
@@ -294,6 +437,7 @@ fn name_field(e: El, label: Option<&str>, placeholder: &str, description: Option
 /// name the editor itself for assistive technology.
 pub struct TextInput {
     edit: TextEdit,
+    secure: bool,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -318,11 +462,10 @@ pub struct TextInput {
 
 impl TextInput {
     pub fn secure(mut self) -> Self {
-        self.edit.set_secure(true);
+        self.secure = true;
         self
     }
     pub fn revealed(mut self, revealed: bool) -> Self {
-        self.edit.set_revealed(revealed);
         self.edits.visual(move |e| e.revealed(revealed));
         self
     }
@@ -374,6 +517,7 @@ impl TextInput {
     pub fn new(edit: &TextEdit) -> TextInput {
         TextInput {
             edit: edit.clone(),
+            secure: false,
             label: None,
             description: None,
             placeholder: String::new(),
@@ -520,16 +664,7 @@ impl TextInput {
         self.active = key.map(Into::into);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         self.edits.edit(f);
         self
@@ -556,19 +691,17 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
-        let field = text_input(&self.edit, style)
+        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
             .single_line()
-            .key("input")
             .grow(1.0)
             .shrink()
-            .min_w(0.0)
-            .color(ink)
-            .rich_style(kit_rich_style(k))
-            .placeholder(self.placeholder.clone(), hint)
-            .caret(ink, k.selection());
+            .min_w(0.0);
         let mut field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(self.invalid)
             .read_only(self.read_only);
+        if self.secure {
+            field = field.secure();
+        }
         if let Some(mode) = self.auto_complete {
             field = field.auto_complete(mode);
         }
@@ -598,40 +731,31 @@ impl TextInput {
             None => e.w_full(),
         };
         if let Some(t) = self.trailing {
-            e = e.child(row().key("trailing").self_center().center_y().child(t));
+            e = e.child(trailing_slot(t));
         }
-        if (self.copy && !self.edit.is_secure()) || self.clear {
-            let (glyph, side, radius) =
-                if self.clear { (k.glyph.clear, 28.0, k.radius.md) } else { (k.glyph.copy, 20.0, k.radius.sm) };
-            let mut b = row()
-                .key("action")
-                .role("button")
-                .label(if self.clear { "Clear" } else { "Copy" })
-                .size(side, side)
-                .self_center()
-                .center()
-                .radius(radius)
-                // Inside, clear of the field's edge it sits on (`text-input.css`, opencode#64909).
-                .focus_ring(2.0, -2.0, c.border_focus)
-                .child(icon(glyph, 16.0).color(c.icon_muted))
-                .disabled(disabled);
+        if (self.copy && !(self.secure || self.edit.is_secure())) || self.clear {
+            let (label, glyph, side, radius) = if self.clear {
+                (rune::Label::Clear, k.glyph.clear, 28.0, k.radius.md)
+            } else {
+                (rune::Label::Copy, k.glyph.copy, 20.0, k.radius.sm)
+            };
+            let mut b = action_button(
+                k,
+                ActionButton { key: "action", label, glyph, side, radius, icon_color: c.icon_muted },
+                disabled,
+                self.copy_acts,
+            )
+            .self_center()
+            // Inside, clear of the field's edge it sits on (`text-input.css`, opencode#64909).
+            .focus_ring(2.0, -2.0, c.border_focus);
             if self.clear {
                 b = b.mr(-m.padding_x);
             }
-            if !disabled {
-                b = self.copy_acts.apply(k.interactive(b.hit()), true);
-            }
             e = e.child(b);
         }
-        if self.plain {
-            // A contrast theme shows the ring a plain field (a palette's search) otherwise leaves
-            // off: its look is a fill the theme doesn't keep apart (`search-list.css`).
-            let e = match k.forced {
-                Some(highlight) if self.edit.focused && !disabled => e.outline(2.0, 2.0, highlight),
-                _ => e,
-            };
-            return k.disabled_dim(e, disabled);
-        }
-        shell(k, e, self.state, self.invalid && !disabled, self.edit.focused && !disabled)
+        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
     }
 }
+
+#[cfg(test)]
+mod tests;

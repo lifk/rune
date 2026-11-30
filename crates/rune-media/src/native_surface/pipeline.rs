@@ -1,14 +1,83 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod completion;
+#[cfg(not(target_arch = "wasm32"))]
 mod frame;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod frame_tests;
+mod importer;
+
+pub use importer::ImportedSurface;
+pub use importer::SurfaceImporter;
 
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use importer::Imported;
 use rune_core::Blend;
-use std::collections::HashMap;
 
 /// The video pass's shader; on Windows its DX12 bytecode ships precompiled (`dxbc.rs`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const WGSL: &str = include_str!("video.wgsl");
 
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub struct Building(std::convert::Infallible);
+
+/// Standalone pipeline, also used by Rune's renderer. Uninhabited on `wasm32` where native
+/// video surfaces are unsupported, so `Option<SurfaceRenderer>` is zero-sized and `video.wgsl`
+/// is omitted from web builds.
+#[cfg(target_arch = "wasm32")]
+pub struct SurfaceRenderer(std::convert::Infallible);
+
+#[cfg(target_arch = "wasm32")]
+impl SurfaceRenderer {
+    pub fn new(_: &wgpu::Device, _: wgpu::TextureFormat) -> Self {
+        panic!("native surfaces are unsupported on web")
+    }
+    #[doc(hidden)]
+    pub fn build(_: &wgpu::Device, _: wgpu::TextureFormat, _: Box<dyn FnOnce() + Send>) -> Building {
+        panic!("native surfaces are unsupported on web")
+    }
+    #[doc(hidden)]
+    pub fn finish(_: &wgpu::Device, _: &Building) -> Option<Self> {
+        None
+    }
+    pub fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn set_output_scale(&mut self, _: f32) { match self.0 {} }
+    pub fn srgb_blend(&self) -> bool { match self.0 {} }
+    #[doc(hidden)]
+    pub fn set_staging(&mut self, _: rune_staging::Staging) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn add_format(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn add_plus_lighter(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) { match self.0 {} }
+    pub fn surface_texture(&mut self, _: &wgpu::Queue, _: &NativeSurface) -> Result<Option<ImportedSurface>, String> { match self.0 {} }
+    #[doc(hidden)]
+    pub fn adopt_importer(&mut self, _: SurfaceImporter) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn note_frame_submitted(&self) { match self.0 {} }
+    pub fn prepare(&mut self, _: &wgpu::Device, _: &wgpu::Queue, _: &[SurfaceDraw], _: (u32, u32)) { match self.0 {} }
+    pub fn len(&self) -> usize { match self.0 {} }
+    pub fn is_empty(&self) -> bool { match self.0 {} }
+    #[doc(hidden)]
+    pub fn draws_nothing(&self) -> bool { match self.0 {} }
+    pub fn timestamp_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> { match self.0 {} }
+    #[doc(hidden)]
+    pub fn draw_main(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn draw_isolated(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
+    pub fn before_instance(&self, _: usize) -> u32 { match self.0 {} }
+    #[doc(hidden)]
+    pub fn target(&self, _: &wgpu::Queue, _: usize, _: [f32; 4]) { match self.0 {} }
+    pub fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: usize) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn draw_format(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat) { match self.0 {} }
+    #[doc(hidden)]
+    pub fn draw_blended(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
+    pub fn submit(&self, _: &wgpu::Queue, _: wgpu::CommandEncoder) -> wgpu::SubmissionIndex { match self.0 {} }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn blend_state(blend: Blend) -> wgpu::BlendState {
     match blend {
         Blend::SourceOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
@@ -24,8 +93,8 @@ fn blend_state(blend: Blend) -> wgpu::BlendState {
 }
 
 /// A renderer whose pipeline compiles on a thread of its own (`SurfaceRenderer::build`).
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct Building {
     format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
@@ -36,28 +105,29 @@ pub struct Building {
     punch: std::sync::Mutex<Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>>,
 }
 
-pub(crate) struct Imported {
-    frame: Arc<Frame>,
-    textures: [wgpu::Texture; 2],
-}
+#[cfg(not(target_arch = "wasm32"))]
 struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
     before: u32,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    /// The same draw bound for an isolated layer: scale 1.0 (1.0 = SDR white), because the layer
-    /// is scaled when it is composited into an HDR window. Present only while the window scales.
-    bind_layer: Option<wgpu::BindGroup>,
-    uniform_layer: Option<wgpu::Buffer>,
+    /// Last uniform bytes uploaded to `uniform` and the `Staging::lost()` generation at upload
+    /// time, so identical frames skip redundant GPU writes while staying coherent with
+    /// `SurfaceRenderer::target` viewport updates and dropped staging encoders.
+    uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
-    /// Bind groups this draw made for other textures, newest last: a decoder cycles a few, so
-    /// a new picture in one it drew before binds with no allocation.
-    binds: Vec<([wgpu::Texture; 2], wgpu::BindGroup)>,
+    /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
+    /// few, so a new picture in one it drew before binds with no allocation.
+    binds: Vec<([wgpu::Texture; 2], ImageFilter, wgpu::BindGroup)>,
     /// Its place is punched out of the window's pixels, for the clip's own layer underneath.
     punch: bool,
     /// It was drawn inside an isolated layer, where a punch can't reach the window.
     isolated: std::sync::atomic::AtomicBool,
+    /// Its uniform bound for an isolated layer on an HDR window: the same bytes with output
+    /// scale 1.0 (1.0 = SDR white), because the window pass scales the layer when it
+    /// composites it. Present only while the window scales.
+    layer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 /// Clears a video's place by its coverage, colour and alpha alike: the window's pixels there go
@@ -72,27 +142,93 @@ const CLEAR: wgpu::BlendComponent = wgpu::BlendComponent { src_factor: wgpu::Ble
 // a query set for every queued frame. Timing may be omitted; rendering never waits.
 #[cfg(not(target_arch = "wasm32"))]
 const TIMING_SLOTS: u32 = 8;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const TIMESTAMP_BYTES: u64 = 16;
+
+/// Reusable GPU buffers for one deferred timestamp resolve + readback pair.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct TimingBuffers {
+    pub(super) resolve: wgpu::Buffer,
+    pub(super) readback: wgpu::Buffer,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct TimingPool {
     queries: wgpu::QuerySet,
     free: std::sync::Mutex<Vec<u32>>,
+    /// Pooled `(resolve, readback)` pairs, lazily allocated and capped at `TIMING_SLOTS`.
+    buffers: std::sync::Mutex<Vec<TimingBuffers>>,
+    #[cfg(test)]
+    allocated_buffers: std::sync::atomic::AtomicUsize,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl TimingPool {
     fn take(self: &Arc<Self>) -> Option<Arc<TimingSlot>> {
-        self.free.lock().unwrap().pop().map(|start| Arc::new(TimingSlot { pool: self.clone(), start }))
+        self.free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map(|start| Arc::new(TimingSlot { pool: self.clone(), start }))
+    }
+
+    /// Acquires a pooled `(resolve, readback)` buffer pair of at least `size` bytes, creating
+    /// fresh buffers only when none in the pool fits.
+    fn acquire_buffers(&self, device: &wgpu::Device, size: u64) -> TimingBuffers {
+        let pooled = {
+            let mut free = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            free.iter()
+                .rposition(|b| b.resolve.size() >= size && b.readback.size() >= size)
+                .map(|i| free.swap_remove(i))
+        };
+        if let Some(buffers) = pooled {
+            return buffers;
+        }
+        #[cfg(test)]
+        self.allocated_buffers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video timestamps"),
+            size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video timestamp readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        TimingBuffers { resolve, readback }
+    }
+
+    /// Returns an unmapped, GPU-idle buffer pair to the pool, dropping overflow outside the lock.
+    fn recycle_buffers(&self, buffers: TimingBuffers) {
+        let overflow = {
+            let mut free = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if free.len() < TIMING_SLOTS as usize {
+                free.push(buffers);
+                None
+            } else {
+                Some(buffers)
+            }
+        };
+        drop(overflow);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 struct TimingSlot {
     pool: Arc<TimingPool>,
     start: u32,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for TimingSlot {
     fn drop(&mut self) {
-        self.pool.free.lock().unwrap().push(self.start);
+        self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.start);
     }
 }
 
 /// Standalone pipeline, also used by Rune's renderer. A frame must be submitted through `submit`
 /// for timing notifications; texture lifetimes are safe even with ordinary wgpu submission.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SurfaceRenderer {
     /// The queue timestamp resolves go to, held here so their callbacks hold it weakly.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -102,8 +238,6 @@ pub struct SurfaceRenderer {
     /// Timestamp resolves a completion callback couldn't submit yet (`completion::Parked`).
     #[cfg(not(target_arch = "wasm32"))]
     resolves: Arc<completion::Parked<completion::Resolve>>,
-    #[cfg(target_os = "linux")]
-    dmabuf: Option<linux::Importer>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     device: wgpu::Device,
     timing_pool: Option<Arc<TimingPool>>,
@@ -115,7 +249,8 @@ pub struct SurfaceRenderer {
     additive: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    cache: HashMap<usize, Arc<Imported>>,
+    sampler_nearest: wgpu::Sampler,
+    importer: SurfaceImporter,
     draws: Vec<Prepared>,
     /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
     /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
@@ -130,42 +265,21 @@ pub struct SurfaceRenderer {
     output_scale: f32,
     /// The owning `Renderer`'s uploads, when it has one; queue writes otherwise.
     staging: Option<rune_staging::Staging>,
-    #[cfg(target_os = "macos")]
-    importer: Option<macos::Importer>,
-    #[cfg(target_os = "windows")]
-    shared: Option<windows::Importer>,
+    #[cfg(test)]
+    uniform_writes: std::sync::atomic::AtomicUsize,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for SurfaceRenderer {
     fn drop(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Release the queue before joining so any in-flight completion callback won't submit
-            // another timestamp resolve to a renderer that is going away.
-            self.timing_queue.take();
-            self.completion.stop();
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(dmabuf) = &mut self.dmabuf {
-            dmabuf.stop();
-        }
+        // Release the queue before joining so any in-flight completion callback won't submit
+        // another timestamp resolve to a renderer that is going away.
+        self.timing_queue.take();
+        self.completion.stop();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SurfaceRenderer {
-    #[cfg(target_arch = "wasm32")]
-    pub fn new(_: &wgpu::Device, _: wgpu::TextureFormat) -> Self {
-        panic!("native surfaces are unsupported on web")
-    }
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)]
-    pub fn build(_: &wgpu::Device, _: wgpu::TextureFormat, _: Box<dyn FnOnce() + Send>) -> Building {
-        panic!("native surfaces are unsupported on web")
-    }
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)]
-    pub fn finish(_: &wgpu::Device, _: &Building) -> Option<Self> {
-        None
-    }
 
     /// Creates a native surface renderer targeting `format`.
     ///
@@ -225,7 +339,7 @@ impl SurfaceRenderer {
         };
         let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline);
         // The punch arrives on this later.
-        renderer.punch_building = building.punch.lock().unwrap().take();
+        renderer.punch_building = crate::lock::lock(&building.punch).take();
         Some(renderer)
     }
 
@@ -239,6 +353,9 @@ impl SurfaceRenderer {
                     count: TIMING_SLOTS * 2,
                 }),
                 free: std::sync::Mutex::new((0..TIMING_SLOTS).map(|i| i * 2).collect()),
+                buffers: std::sync::Mutex::new(Vec::new()),
+                #[cfg(test)]
+                allocated_buffers: std::sync::atomic::AtomicUsize::new(0),
             })
         });
         let resolves = Arc::new(completion::Parked::default());
@@ -249,12 +366,20 @@ impl SurfaceRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("video nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         Self {
             timing_queue: std::sync::OnceLock::new(),
             completion,
             resolves,
-            #[cfg(target_os = "linux")]
-            dmabuf: None,
             device: device.clone(),
             timing_pool,
             queries: None,
@@ -265,7 +390,8 @@ impl SurfaceRenderer {
             additive: None,
             layout,
             sampler,
-            cache: HashMap::new(),
+            sampler_nearest,
+            importer: SurfaceImporter::new(device),
             draws: Vec::new(),
             punched: Vec::new(),
             punch: None,
@@ -273,10 +399,8 @@ impl SurfaceRenderer {
             srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
             output_scale: 1.0,
             staging: None,
-            #[cfg(target_os = "macos")]
-            importer: None,
-            #[cfg(target_os = "windows")]
-            shared: None,
+            #[cfg(test)]
+            uniform_writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -324,6 +448,7 @@ impl SurfaceRenderer {
         self.srgb_blend = enabled;
     }
 
+    #[doc(hidden)]
     pub fn set_output_scale(&mut self, scale: f32) {
         self.output_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     }
@@ -337,6 +462,9 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn set_staging(&mut self, staging: rune_staging::Staging) {
         self.staging = Some(staging);
+        for p in &mut self.draws {
+            p.uniform_cache.get_mut().unwrap_or_else(|e| e.into_inner()).invalidate();
+        }
     }
 
     fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: Blend) -> wgpu::RenderPipeline {
@@ -422,9 +550,75 @@ impl SurfaceRenderer {
         }
     }
 
+    /// Imports `surface`'s current frame onto this renderer's GPU device, sharing the
+    /// per-device texture cache with [`Self::prepare`].
+    ///
+    /// Returns `Ok(None)` when `surface` holds no frame, `Ok(Some(_))` with the imported GPU
+    /// texture plane(s) and colour/orientation metadata, or `Err` on import failure.
+    pub fn surface_texture(
+        &mut self,
+        queue: &wgpu::Queue,
+        surface: &NativeSurface,
+    ) -> Result<Option<ImportedSurface>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let res = self.importer.import_with(queue, surface, Some(&self.completion));
+        #[cfg(target_arch = "wasm32")]
+        let res = self.importer.import_with(queue, surface);
+        res
+    }
+
+    /// Transfers an existing per-device [`SurfaceImporter`] (from a compositor that sampled a
+    /// surface before any `El::native_surface` built this renderer) so both paths share one cache.
+    #[doc(hidden)]
+    pub fn adopt_importer(&mut self, #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut importer: SurfaceImporter) {
+        #[cfg(not(target_arch = "wasm32"))]
+        importer.stop_own_completion();
+        self.importer = importer;
+    }
+
+    /// Advances the importer's frame generation after a plain submission that bypassed [`Self::submit`].
+    #[doc(hidden)]
+    pub fn note_frame_submitted(&self) {
+        self.importer.note_frame_submitted();
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn live_planes(&self) -> usize {
-        self.importer.as_ref().map_or(0, |i| i.live_planes.load(std::sync::atomic::Ordering::SeqCst))
+        self.importer.live_planes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept_bind_counts(&self) -> Vec<usize> {
+        self.draws.iter().map(|d| d.binds.len()).collect()
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(super) fn windows_importer(&self) -> Option<&windows::Importer> {
+        self.importer.windows_importer()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_import_count(&self) -> usize {
+        self.importer.cached_len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn uniform_writes(&self) -> usize {
+        self.uniform_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn timing_buffer_allocations(&self) -> usize {
+        self.timing_pool
+            .as_ref()
+            .map_or(0, |p| p.allocated_buffers.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_timing_buffers(&self) -> usize {
+        self.timing_pool
+            .as_ref()
+            .map_or(0, |p| p.buffers.lock().unwrap_or_else(|e| e.into_inner()).len())
     }
 
     #[cfg(target_os = "windows")]

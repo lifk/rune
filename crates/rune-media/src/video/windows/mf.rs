@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR};
 
@@ -20,6 +20,11 @@ use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR};
 const MF_VERSION: u32 = 0x0002_0070;
 /// 100 ns units per second, Media Foundation's clock.
 pub(super) const TICKS: f64 = 10_000_000.0;
+/// Software decoder worker-thread cap (`CODECAPI_AVDecNumWorkerThreads`). Left at its default
+/// (`-1`), Microsoft's H.264 decoder (`msmpeg2vdec.dll`) spawns up to 16 threads per reader and
+/// can deadlock inside `IMFSourceReader::ReadSample` after `SetCurrentPosition` when multiple
+/// readers seek concurrently in the same process.
+const DECODER_WORKER_THREADS: u32 = 2;
 
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type CreateAttributes = unsafe extern "system" fn(*mut *mut core::ffi::c_void, u32) -> HRESULT;
@@ -67,10 +72,9 @@ fn load() -> Result<Library, String> {
     }
 }
 
-/// A DLL from System32 only, never the app's folder or the current directory.
+/// A DLL from System32 only, never the app's folder or the current directory, cached process-wide.
 pub(super) fn system_library(name: &str) -> Option<HMODULE> {
-    // SAFETY: loads a system DLL by name; the handle is kept for the process's life.
-    unsafe { LoadLibraryExW(&HSTRING::from(name), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+    rune_gpu::d3d11_interop::load_system_dll(name)
 }
 
 /// `name` from `module` as a function of type `F`.
@@ -188,8 +192,100 @@ pub(super) struct Sound {
     pub rate: u32,
 }
 
+/// Streaming lifecycle of one `IMFSourceReader` for seek-time reset decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReaderState {
+    /// Fresh `IMFSourceReader` before any `ReadSample`; seeking repositions in place.
+    Fresh,
+    /// `ReadSample` has started the decoder MFT's streaming pipeline.
+    Streaming { hardware_video: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReaderEvent {
+    Read,
+    HardwareConfirmed,
+    Seek { has_video: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SeekAction {
+    /// Call `IMFSourceReader::SetCurrentPosition` on the current reader.
+    InPlace,
+    /// Release and recreate `IMFSourceReader` on the same `IMFMediaSource` before seeking so
+    /// `msmpeg2vdec.dll`'s `ThreadedDecode` worker never races flush/drain in
+    /// `CMFSampleList::WaitForMoreData`.
+    RebuildThenSeek,
+}
+
+pub(super) fn step_reader(state: &mut ReaderState, event: ReaderEvent) -> Option<SeekAction> {
+    match (*state, event) {
+        (ReaderState::Fresh, ReaderEvent::Read) => {
+            *state = ReaderState::Streaming { hardware_video: false };
+            None
+        }
+        (ReaderState::Streaming { .. }, ReaderEvent::Read) => None,
+        (ReaderState::Fresh | ReaderState::Streaming { .. }, ReaderEvent::HardwareConfirmed) => {
+            *state = ReaderState::Streaming { hardware_video: true };
+            None
+        }
+        (ReaderState::Fresh, ReaderEvent::Seek { .. })
+        | (ReaderState::Streaming { hardware_video: true }, ReaderEvent::Seek { .. })
+        | (ReaderState::Streaming { hardware_video: false }, ReaderEvent::Seek { has_video: false }) => Some(SeekAction::InPlace),
+        (ReaderState::Streaming { hardware_video: false }, ReaderEvent::Seek { has_video: true }) => {
+            *state = ReaderState::Fresh;
+            Some(SeekAction::RebuildThenSeek)
+        }
+    }
+}
+
+/// Owns an `IMFMediaSource` and its active `IMFSourceReader`, disconnected on reader release
+/// (`MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN`) so software video seeks can replace
+/// the reader on the same open media source without reopening files or network streams.
+pub(super) struct Reader {
+    lib: &'static Library,
+    /// Released before `source` is shut down in `Drop`.
+    reader: Option<IMFSourceReader>,
+    source: IMFMediaSource,
+    manager: Option<IMFDXGIDeviceManager>,
+    video: Option<u32>,
+    audio: Option<u32>,
+    state: ReaderState,
+}
+
+impl Reader {
+    /// Marks this reader as backed by a DXVA hardware video decoder so subsequent seeks stay
+    /// in place without recreating the hardware decoder session.
+    pub(super) fn confirm_hardware(&mut self) {
+        let _ = step_reader(&mut self.state, ReaderEvent::HardwareConfirmed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw(&self) -> &IMFSourceReader {
+        self.reader.as_ref().expect("live source reader")
+    }
+
+    fn rebuild(&mut self) -> Result<(), String> {
+        // Release the old reader (and its `msmpeg2vdec.dll` instance) before creating a new one.
+        self.reader = None;
+        let decode = self.manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
+        let reader = build_reader(self.lib, &self.source, decode, self.video, self.audio)?;
+        self.reader = Some(reader);
+        Ok(())
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.reader = None;
+        // SAFETY: `MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN` kept `source` alive
+        // across reader releases; now that no reader holds it, shut it down cleanly.
+        unsafe { self.source.Shutdown() }.ok();
+    }
+}
+
 pub(super) struct Opened {
-    pub reader: IMFSourceReader,
+    pub reader: Reader,
     /// The video stream's index, which reads from any stream report.
     pub video: Option<u32>,
     pub picture: Option<Picture>,
@@ -209,10 +305,8 @@ pub(super) enum Decode<'a> {
     Cpu,
 }
 
-/// Reads `source` and sets up the streams `kind` plays: for video the first video stream as
-/// NV12 and, when `audio`, the first audio stream as float; for audio only the audio stream.
-pub(super) fn open(lib: &Library, source: &IMFMediaSource, kind: Kind, decode: Decode<'_>, audio: bool) -> Result<Opened, String> {
-    let attributes = lib.attributes(4)?;
+fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: Decode<'_>) -> Result<IMFSourceReader, String> {
+    let attributes = lib.attributes(5)?;
     // SAFETY: plain attribute writes on an object this thread owns.
     unsafe {
         if let Decode::Gpu(manager) = decode {
@@ -221,39 +315,124 @@ pub(super) fn open(lib: &Library, source: &IMFMediaSource, kind: Kind, decode: D
         }
         // Converts a decoder's other output (P010, YUY2, interlaced) to progressive NV12.
         attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(|e| e.message())?;
+        // Keep `source` alive when the reader is released so software seeks can swap in a fresh
+        // reader; `Reader::drop` shuts `source` down once done.
+        attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1).map_err(|e| e.message())?;
     }
-    let reader = lib.reader(source, &attributes)?;
-    // SAFETY: stream selection and type negotiation on the reader this thread made.
+    lib.reader(source, &attributes)
+}
+
+fn build_reader(
+    lib: &Library,
+    source: &IMFMediaSource,
+    decode: Decode<'_>,
+    video: Option<u32>,
+    audio: Option<u32>,
+) -> Result<IMFSourceReader, String> {
+    let reader = create_raw_reader(lib, source, decode)?;
+    // SAFETY: stream selection and type negotiation on the fresh reader this thread owns.
     unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
-        let (video, audio_index) = streams(&reader);
-        let (video, picture) = match video.filter(|_| kind == Kind::Video) {
-            Some(index) => {
-                reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
-                let wanted = lib.media_type()?;
-                wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
-                wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
-                reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
-                (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(|e| e.message())?)?))
-            }
-            None if kind == Kind::Video => return Err("no playable video track".into()),
-            None => (None, None),
-        };
-        let mut has_sound = audio_index.is_some();
-        let (audio, sound) = match audio_index.filter(|_| audio || kind == Kind::Audio) {
-            Some(index) => match sound(lib, &reader, index) {
-                Ok(sound) => (Some(index), Some(sound)),
-                Err(e) if kind == Kind::Audio => return Err(e),
-                Err(_) => {
-                    has_sound = false;
-                    (None, None)
+        if let Some(index) = video {
+            reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+            let wanted = lib.media_type()?;
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+            reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
+            cap_decoder_threads(&reader, index);
+        }
+        if let Some(index) = audio {
+            let _ = sound(lib, &reader, index)?;
+        }
+    }
+    Ok(reader)
+}
+
+/// Reads `source` and sets up the streams `kind` plays: for video the first video stream as
+/// NV12 and, when `audio`, the first audio stream as float; for audio only the audio stream.
+/// Takes ownership of `source` and shuts it down when the returned `Reader` drops (or on error).
+pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode<'_>, audio: bool) -> Result<Opened, String> {
+    let manager = match decode {
+        Decode::Gpu(m) => Some(m.clone()),
+        Decode::Cpu => None,
+    };
+    struct Setup {
+        raw: IMFSourceReader,
+        video: Option<u32>,
+        picture: Option<Picture>,
+        audio: Option<u32>,
+        sound: Option<Sound>,
+        has_sound: bool,
+        duration: f64,
+    }
+    let setup = (|| -> Result<Setup, String> {
+        let reader = create_raw_reader(lib, &source, decode)?;
+        // SAFETY: stream selection and type negotiation on the reader this thread made.
+        unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
+            let (video, audio_index) = streams(&reader);
+            let (video, picture) = match video.filter(|_| kind == Kind::Video) {
+                Some(index) => {
+                    reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+                    let wanted = lib.media_type()?;
+                    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
+                    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+                    reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
+                    cap_decoder_threads(&reader, index);
+                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(|e| e.message())?)?))
                 }
-            },
-            None if kind == Kind::Audio => return Err("no playable audio track".into()),
-            None => (None, None),
-        };
-        let duration = duration(&reader);
-        Ok(Opened { reader, video, picture, audio, sound, has_sound, duration })
+                None if kind == Kind::Video => return Err("no playable video track".into()),
+                None => (None, None),
+            };
+            let mut has_sound = audio_index.is_some();
+            let (audio, sound) = match audio_index.filter(|_| audio || kind == Kind::Audio) {
+                Some(index) => match sound(lib, &reader, index) {
+                    Ok(sound) => (Some(index), Some(sound)),
+                    Err(e) if kind == Kind::Audio => return Err(e),
+                    Err(_) => {
+                        has_sound = false;
+                        (None, None)
+                    }
+                },
+                None if kind == Kind::Audio => return Err("no playable audio track".into()),
+                None => (None, None),
+            };
+            let duration = duration(&reader);
+            Ok(Setup { raw: reader, video, picture, audio, sound, has_sound, duration })
+        }
+    })();
+    match setup {
+        Ok(Setup { raw, video, picture, audio, sound, has_sound, duration }) => {
+            let reader = Reader { lib, reader: Some(raw), source, manager, video, audio, state: ReaderState::Fresh };
+            Ok(Opened { reader, video, picture, audio, sound, has_sound, duration })
+        }
+        Err(e) => {
+            // SAFETY: open failed before `Reader` took ownership; shut down `source` now.
+            unsafe { source.Shutdown() }.ok();
+            Err(e)
+        }
+    }
+}
+
+/// Caps the video decoder MFT's internal worker threads before streaming starts.
+unsafe fn cap_decoder_threads(reader: &IMFSourceReader, stream: u32) {
+    let Ok(ex) = reader.cast::<IMFSourceReaderEx>() else { return };
+    for index in 0..4 {
+        let mut category = GUID::zeroed();
+        let mut transform = None;
+        // SAFETY: querying transforms on a live reader this thread owns.
+        if unsafe { ex.GetTransformForStream(stream, index, Some(&mut category), &mut transform) }.is_err() {
+            break;
+        }
+        if category == MFT_CATEGORY_VIDEO_DECODER
+            && let Some(transform) = transform
+            // SAFETY: reading the live transform's attribute store before streaming starts.
+            && let Ok(attrs) = unsafe { transform.GetAttributes() }
+        {
+            // SAFETY: best-effort codec attribute write; unsupported codecs return an error.
+            unsafe { attrs.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, DECODER_WORKER_THREADS) }.ok();
+            break;
+        }
     }
 }
 
@@ -313,13 +492,8 @@ unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
         let mut area = MFVideoArea::default();
         let bytes = std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>());
         let crop = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) {
-            Ok(()) if area.Area.cx > 0 && area.Area.cy > 0 => {
-                let (x, y) = (area.OffsetX.value.max(0) as u32 & !1, area.OffsetY.value.max(0) as u32 & !1);
-                let w = (area.Area.cx as u32).min(coded.0 - x) & !1;
-                let h = (area.Area.cy as u32).min(coded.1 - y) & !1;
-                (x, y, w.max(2), h.max(2))
-            }
-            _ => (0, 0, coded.0 & !1, coded.1 & !1),
+            Ok(()) => super::machine::clamp_aperture(coded, area.OffsetX.value, area.OffsetY.value, area.Area.cx, area.Area.cy),
+            Err(_) => (0, 0, coded.0 & !1, coded.1 & !1),
         };
         let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
         // Unknown matrices follow the picture's size, as browsers do: SD is BT.601.
@@ -369,13 +543,17 @@ unsafe fn duration(reader: &IMFSourceReader) -> f64 {
 }
 
 /// Moves the reader to `seconds`; it lands on the key frame at or before it.
-pub(super) fn seek(reader: &IMFSourceReader, seconds: f64) -> Result<(), String> {
+pub(super) fn seek(reader: &mut Reader, seconds: f64) -> Result<(), String> {
+    if step_reader(&mut reader.state, ReaderEvent::Seek { has_video: reader.video.is_some() }) == Some(SeekAction::RebuildThenSeek) {
+        reader.rebuild()?;
+    }
+    let raw = reader.reader.as_ref().ok_or("no active source reader")?;
     let mut at = PROPVARIANT::default();
     // SAFETY: a VT_I8 PROPVARIANT owns nothing, so it needs no clearing.
     unsafe {
         (*at.Anonymous.Anonymous).vt = VT_I8;
         (*at.Anonymous.Anonymous).Anonymous.hVal = (seconds.max(0.0) * TICKS) as i64;
-        reader.SetCurrentPosition(&GUID::zeroed(), &at).map_err(|e| format!("seek: {}", e.message()))
+        raw.SetCurrentPosition(&GUID::zeroed(), &at).map_err(|e| format!("seek: {}", e.message()))
     }
 }
 
@@ -559,55 +737,54 @@ pub(super) struct Read {
     pub sample: Option<IMFSample>,
 }
 
-pub(super) fn read(reader: &IMFSourceReader, stream: u32) -> Result<Read, String> {
+pub(super) fn read(reader: &mut Reader, stream: u32) -> Result<Read, String> {
+    let _ = step_reader(&mut reader.state, ReaderEvent::Read);
+    let raw = reader.reader.as_ref().ok_or("no active source reader")?;
     let (mut index, mut flags, mut time, mut sample) = (0u32, 0u32, 0i64, None);
     // SAFETY: a blocking read into locals.
-    unsafe { reader.ReadSample(stream, 0, Some(&mut index), Some(&mut flags), Some(&mut time), Some(&mut sample)) }
+    unsafe { raw.ReadSample(stream, 0, Some(&mut index), Some(&mut flags), Some(&mut time), Some(&mut sample)) }
         .map_err(|e| format!("decode: {}", e.message()))?;
     Ok(Read { stream: index, flags: flags as i32, time: time as f64 / TICKS, sample })
 }
 
 /// A system-memory NV12 sample as packed planes of `picture.crop`'s size.
 pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFrame, String> {
-    // SAFETY: the buffer is locked for the copy and unlocked after it.
+    // SAFETY: the buffer is locked for the copy, bounds-checked against `avail`, and unlocked after.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().map_err(|e| e.message())?;
-        let (mut base, mut pitch, mut len) = (std::ptr::null_mut(), 0i32, 0u32);
+        let (mut base, mut start, mut pitch, mut len) = (std::ptr::null_mut(), std::ptr::null_mut(), 0i32, 0u32);
         let two_d = buffer.cast::<IMF2DBuffer2>().ok();
-        let locked = match &two_d {
-            Some(b) => {
-                let mut start = std::ptr::null_mut();
-                b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut base, &mut pitch, &mut start, &mut len).is_ok()
-            }
-            None => false,
-        };
+        let locked = two_d.as_ref().is_some_and(|b| {
+            b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut base, &mut pitch, &mut start, &mut len).is_ok()
+        });
         if !locked {
             buffer.Lock(&mut base, None, Some(&mut len)).map_err(|e| e.message())?;
-            pitch = picture.coded.0 as i32;
+            pitch = i32::try_from(picture.coded.0).unwrap_or(0);
         }
-        let pitch = pitch.unsigned_abs() as usize;
-        let (x, y, w, h) = picture.crop;
-        let (w, h, x, y) = (w as usize, h as usize, x as usize, y as usize);
-        // The luma plane's height from the buffer itself (NV12 is 1.5 planes of luma): the media
-        // type's coded height can differ from what the decoder wrote (1088 against 1080 rows), and
-        // reading chroma from there leaves the top rows without colour, a green band.
-        let rows = match len as usize * 2 / (3 * pitch.max(1)) {
-            0 => picture.coded.1 as usize,
-            rows => rows.max(y + h),
+        let avail = if locked && !start.is_null() {
+            (base as usize).checked_sub(start as usize).and_then(|off| (len as usize).checked_sub(off))
+        } else {
+            Some(len as usize)
         };
-        let mut luma = Vec::with_capacity(w * h);
-        let mut chroma = Vec::with_capacity(w * h / 2);
-        for row in y..y + h {
-            luma.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch + x), w));
-        }
-        let uv = base.add(rows * pitch);
-        for row in y / 2..(y + h) / 2 {
-            chroma.extend_from_slice(std::slice::from_raw_parts(uv.add(row * pitch + x), w));
-        }
+        let res = match avail.filter(|_| !base.is_null()).and_then(|a| super::machine::nv12_luma_rows(pitch, a, picture.coded.1, picture.crop)) {
+            Some(rows) => {
+                let (pitch, (x, y, w, h)) = (pitch as usize, (picture.crop.0 as usize, picture.crop.1 as usize, picture.crop.2 as usize, picture.crop.3 as usize));
+                let (mut luma, mut chroma) = (Vec::with_capacity(w * h), Vec::with_capacity(w * h / 2));
+                for row in y..y + h {
+                    luma.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch + x), w));
+                }
+                let uv = base.add(rows * pitch);
+                for row in y / 2..(y + h) / 2 {
+                    chroma.extend_from_slice(std::slice::from_raw_parts(uv.add(row * pitch + x), w));
+                }
+                Ok(ByteFrame { width: w as u32, height: h as u32, format: picture.format, color: picture.color, planes: [luma, chroma] })
+            }
+            None => Err("decoded NV12 buffer is smaller than picture".into()),
+        };
         match &two_d {
             Some(b) if locked => { b.Unlock2D().ok(); }
             _ => { buffer.Unlock().ok(); }
         }
-        Ok(ByteFrame { width: w as u32, height: h as u32, format: picture.format, color: picture.color, planes: [luma, chroma] })
+        res
     }
 }

@@ -74,6 +74,14 @@ required-features = ["markdown", "frame-profile"]
 name = "layout_text_cost"
 required-features = ["markdown", "frame-profile"]
 
+[[example]]
+name = "mermaid_snap"
+required-features = ["mermaid"]
+
+[[example]]
+name = "markdown_large_bench"
+required-features = ["markdown"]
+
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
 procwatch = { workspace = true }
@@ -91,7 +99,14 @@ name = "a11y"
 name = "integration"
 
 [[test]]
+name = "labels"
+
+[[test]]
 name = "markdown"
+required-features = ["markdown"]
+
+[[test]]
+name = "rest_memory"
 required-features = ["markdown"]
 
 [[test]]

@@ -136,6 +136,7 @@ impl RuntimeCore {
         let edge = self.laid_edge_scroll(app);
         if edge.repaint { animating |= self.build(); }
         animating |= edge.queued;
+        self.laid_autoscroll();
         self.report_at_bottom();
         animating |= self.report_visible_rows();
         self.report_layout();
@@ -153,6 +154,8 @@ impl RuntimeCore {
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
         animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
+        // A launch that lands fast still leaves its input's placeholder fading back in.
+        animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);
         animating |= source(self.text_fill_due(), AnimSource::TEXT_FILL);
         if !animating && raster_check::on() {
             self.check_resting_raster();
@@ -191,7 +194,7 @@ impl RuntimeCore {
                 (scroll.requests.has_keeps() && scroll.requests.keeps().any(|k| k.hold.as_ref().is_some_and(|h| h.path == tree.nodes[i].path)))
                     || tree.nodes[i].sticky.as_ref().and_then(|s| s.edge).is_some()
             },
-            |i| std::iter::successors(Some(i), |&p| tree.nodes[p].parent).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
+            |i| !scene.exiting().is_empty() && std::iter::successors(Some(i), |&p| tree.nodes[p].parent).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
         );
     }
 }

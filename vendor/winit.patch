@@ -2591,3 +2591,1914 @@ index 7e15d5f24..3cdcecfd3 100644
      // Called by EventProcessor when a VisibilityNotify event is received
      pub(crate) fn visibility_notify(&self) {
          let mut shared_state = self.shared_state_lock();
+diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
+index 8b1ccc364..942b78512 100644
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -338,6 +338,8 @@ impl OutputHandler for WinitState {
+ 
+     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+         self.monitors.lock().unwrap().push(MonitorHandle::new(output));
++        // Rune: wake `AboutToWait` in case `wl_surface.enter` arrived before `wl_output.done`.
++        self.dispatched_events = true;
+     }
+ 
+     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {
+@@ -355,6 +357,8 @@ impl OutputHandler for WinitState {
+         let removed = MonitorHandle::new(removed);
+         if let Some(pos) = monitors.iter().position(|output| output == &removed) {
+             monitors.remove(pos);
++            // Rune: wake `AboutToWait` even when the compositor sent no `wl_surface.leave`.
++            self.dispatched_events = true;
+         }
+     }
+ }
+@@ -377,6 +381,8 @@ impl CompositorHandler for WinitState {
+         _: &WlSurface,
+         _: &WlOutput,
+     ) {
++        // Rune: wake `AboutToWait` so output-presence hooks see entry at scale 1 without resize.
++        self.dispatched_events = true;
+     }
+ 
+     fn surface_leave(
+@@ -386,6 +392,8 @@ impl CompositorHandler for WinitState {
+         _: &WlSurface,
+         _: &WlOutput,
+     ) {
++        // Rune: wake `AboutToWait` so output-presence hooks see leave without resize.
++        self.dispatched_events = true;
+     }
+ 
+     fn scale_factor_changed(
+diff --git a/src/platform_impl/linux/wayland/window/mod.rs b/src/platform_impl/linux/wayland/window/mod.rs
+index d37580a1d..91583669e 100644
+--- a/src/platform_impl/linux/wayland/window/mod.rs
++++ b/src/platform_impl/linux/wayland/window/mod.rs
+@@ -659,7 +659,13 @@ impl Window {
+     #[inline]
+     pub fn current_monitor(&self) -> Option<MonitorHandle> {
+         let data = self.window.wl_surface().data::<SurfaceData>()?;
+-        data.outputs().next().map(MonitorHandle::new)
++        // Rune: compositors like Sway may destroy a `wl_output` global without sending
++        // `wl_surface.leave`, leaving a dead output at index 0 of `SurfaceData::outputs`.
++        // Skip removed outputs so `current_monitor` returns `None` or the next live output.
++        let monitors = self.monitors.lock().unwrap();
++        data.outputs()
++            .find(|output| monitors.iter().any(|m| m.proxy == *output))
++            .map(MonitorHandle::new)
+     }
+ 
+     #[inline]
+diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
+index a8181f950..0a1c7c179 100644
+--- a/src/platform_impl/windows/event_loop.rs
++++ b/src/platform_impl/windows/event_loop.rs
+@@ -1186,6 +1186,13 @@ unsafe fn public_window_callback_inner(
+                 result = ProcResult::DefWindowProc(wparam);
+                 return;
+             }
++            if window_flags.intersects(
++                WindowFlags::MARKER_BORDERLESS_FULLSCREEN
++                    | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
++            ) {
++                result = ProcResult::Value(0);
++                return;
++            }
+ 
+             let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+ 
+diff --git a/src/platform_impl/windows/window.rs b/src/platform_impl/windows/window.rs
+index 85dfb5e32..7f9020934 100644
+--- a/src/platform_impl/windows/window.rs
++++ b/src/platform_impl/windows/window.rs
+@@ -32,10 +32,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+ use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect, GetCursorPos,
+-    GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowTextLengthW,
+-    GetWindowTextW, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, RegisterClassExW,
+-    SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity,
+-    SetWindowPlacement, SetWindowPos, SetWindowTextW, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
++    GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
++    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW,
++    RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem,
++    SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
++    WINDOWPLACEMENT,
+     CW_USEDEFAULT, FLASHWINFO, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY,
+     GWLP_HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
+     HTTOPLEFT, HTTOPRIGHT, MENU_ITEM_STATE, MFS_DISABLED, MFS_ENABLED, MF_BYCOMMAND, NID_READY,
+@@ -65,7 +66,7 @@ use crate::platform_impl::platform::ime::ImeContext;
+ use crate::platform_impl::platform::keyboard::KeyEventBuilder;
+ use crate::platform_impl::platform::monitor::{self, MonitorHandle};
+ use crate::platform_impl::platform::window_state::{
+-    CursorFlags, SavedWindow, WindowFlags, WindowState,
++    CursorFlags, FullscreenBounds, SavedWindow, WindowFlags, WindowState,
+ };
+ use crate::platform_impl::platform::{util, Fullscreen, SelectedCursor, WindowId};
+ use crate::window::{
+@@ -776,8 +777,49 @@ impl Window {
+                 PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+             }
+ 
+-            // Update window style
+-            WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
++            // Save window bounds before touching styles so restored geometry matches the framed
++            // window and switching between fullscreen modes keeps the original windowed bounds.
++            let bounds = match &fullscreen {
++                Some(fullscreen) => {
++                    if old_fullscreen.is_none() {
++                        let (placement, rect) = unsafe {
++                            let mut placement: WINDOWPLACEMENT = mem::zeroed();
++                            placement.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
++                            GetWindowPlacement(window, &mut placement);
++                            let mut rect: RECT = mem::zeroed();
++                            GetWindowRect(window, &mut rect);
++                            (placement, rect)
++                        };
++                        window_state.lock().unwrap().saved_window =
++                            Some(SavedWindow { placement, rect });
++                    }
++
++                    let monitor = match &fullscreen {
++                        Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
++                        Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
++                        Fullscreen::Borderless(None) => monitor::current_monitor(window),
++                    };
++
++                    let position: (i32, i32) = monitor.position().into();
++                    let size: (u32, u32) = monitor.size().into();
++                    FullscreenBounds::Rect(RECT {
++                        left: position.0,
++                        top: position.1,
++                        right: position.0 + size.0 as i32,
++                        bottom: position.1 + size.1 as i32,
++                    })
++                },
++                None => window_state
++                    .lock()
++                    .unwrap()
++                    .saved_window
++                    .take()
++                    .map_or(FullscreenBounds::FrameOnly, FullscreenBounds::Restore),
++            };
++
++            // Update styles and bounds atomically so DWM never composes a frame between the
++            // style change and the move/resize.
++            WindowState::set_fullscreen_flags(window_state.lock().unwrap(), window, bounds, |f| {
+                 f.set(
+                     WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+                     matches!(fullscreen, Some(Fullscreen::Exclusive(_))),
+@@ -788,59 +830,11 @@ impl Window {
+                 );
+             });
+ 
+-            // Mark as fullscreen window wrt to z-order
+-            //
+-            // this needs to be called before the below fullscreen SetWindowPos as this itself
+-            // will generate WM_SIZE messages of the old window size that can race with what we set
+-            // below
++            // Mark as fullscreen window wrt to z-order after styles and bounds are already final,
++            // matching Chromium's FullscreenHandler::ProcessFullscreen.
+             unsafe {
+                 taskbar_mark_fullscreen(window, fullscreen.is_some());
+-            }
+-
+-            // Update window bounds
+-            match &fullscreen {
+-                Some(fullscreen) => {
+-                    // Save window bounds before entering fullscreen
+-                    let placement = unsafe {
+-                        let mut placement = mem::zeroed();
+-                        GetWindowPlacement(window, &mut placement);
+-                        placement
+-                    };
+-
+-                    window_state.lock().unwrap().saved_window = Some(SavedWindow { placement });
+-
+-                    let monitor = match &fullscreen {
+-                        Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
+-                        Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
+-                        Fullscreen::Borderless(None) => monitor::current_monitor(window),
+-                    };
+-
+-                    let position: (i32, i32) = monitor.position().into();
+-                    let size: (u32, u32) = monitor.size().into();
+-
+-                    unsafe {
+-                        SetWindowPos(
+-                            window,
+-                            0,
+-                            position.0,
+-                            position.1,
+-                            size.0 as i32,
+-                            size.1 as i32,
+-                            SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
+-                        );
+-                        InvalidateRgn(window, 0, false.into());
+-                    }
+-                },
+-                None => {
+-                    let mut window_state_lock = window_state.lock().unwrap();
+-                    if let Some(SavedWindow { placement }) = window_state_lock.saved_window.take() {
+-                        drop(window_state_lock);
+-                        unsafe {
+-                            SetWindowPlacement(window, &placement);
+-                            InvalidateRgn(window, 0, false.into());
+-                        }
+-                    }
+-                },
++                InvalidateRgn(window, 0, false.into());
+             }
+         });
+     }
+diff --git a/src/platform_impl/windows/window_state.rs b/src/platform_impl/windows/window_state.rs
+index bfe251b1c..e717562c5 100644
+--- a/src/platform_impl/windows/window_state.rs
++++ b/src/platform_impl/windows/window_state.rs
+@@ -7,17 +7,19 @@ use bitflags::bitflags;
+ use std::io;
+ use std::sync::MutexGuard;
+ use windows_sys::Win32::Foundation::{HWND, RECT};
+-use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
++use windows_sys::Win32::Graphics::Gdi::{InvalidateRgn, MonitorFromRect, MONITOR_DEFAULTTONULL};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
+-    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST,
+-    HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SWP_ASYNCWINDOWPOS,
+-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER,
+-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+-    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+-    WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE,
+-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
++    SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
++    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE,
++    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
++    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
++    SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
++    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW,
++    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
++    WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
++    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
++    WS_SYSMENU, WS_VISIBLE,
+ };
+ 
+ /// Contains information about states and the window that the callback is going to use.
+@@ -61,6 +63,16 @@ pub(crate) struct WindowState {
+ #[derive(Clone)]
+ pub struct SavedWindow {
+     pub placement: WINDOWPLACEMENT,
++    pub rect: RECT,
++}
++
++/// Bounds applied atomically with a fullscreen style change so Windows never composes an
++/// intermediate frame with fullscreen styles at windowed bounds or windowed styles at
++/// fullscreen bounds.
++pub(crate) enum FullscreenBounds {
++    Rect(RECT),
++    Restore(SavedWindow),
++    FrameOnly,
+ }
+ 
+ #[derive(Clone)]
+@@ -196,6 +208,22 @@ impl WindowState {
+         old_flags.apply_diff(window, new_flags);
+     }
+ 
++    pub fn set_fullscreen_flags<F>(
++        mut this: MutexGuard<'_, Self>,
++        window: HWND,
++        bounds: FullscreenBounds,
++        f: F,
++    ) where
++        F: FnOnce(&mut WindowFlags),
++    {
++        let old_flags = this.window_flags;
++        f(&mut this.window_flags);
++        let new_flags = this.window_flags;
++
++        drop(this);
++        old_flags.apply_fullscreen_diff(window, new_flags, bounds);
++    }
++
+     pub fn set_window_flags_in_place<F>(&mut self, f: F)
+     where
+         F: FnOnce(&mut WindowFlags),
+@@ -308,6 +336,8 @@ impl WindowFlags {
+             WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+         ) {
+             style &= !WS_OVERLAPPEDWINDOW;
++            style_ex &=
++                !(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+         }
+ 
+         (style, style_ex)
+@@ -433,6 +463,107 @@ impl WindowFlags {
+         }
+     }
+ 
++    /// Applies fullscreen style and bounds changes together so the frame is recalculated once at
++    /// the target rectangle instead of once at the old rectangle before moving.
++    fn apply_fullscreen_diff(
++        mut self,
++        window: HWND,
++        mut new: WindowFlags,
++        bounds: FullscreenBounds,
++    ) {
++        self = self.mask();
++        new = new.mask();
++
++        let z_order_changed =
++            (self ^ new).intersects(WindowFlags::ALWAYS_ON_TOP | WindowFlags::ALWAYS_ON_BOTTOM);
++        let (insert_after, z_flag) = if z_order_changed {
++            let hwnd_after = match (
++                new.contains(WindowFlags::ALWAYS_ON_TOP),
++                new.contains(WindowFlags::ALWAYS_ON_BOTTOM),
++            ) {
++                (true, false) => HWND_TOPMOST,
++                (false, false) => HWND_NOTOPMOST,
++                (false, true) => HWND_BOTTOM,
++                (true, true) => unreachable!(),
++            };
++            (hwnd_after, 0)
++        } else {
++            (0, SWP_NOZORDER)
++        };
++
++        let (style, style_ex) = new.to_window_styles();
++        let entering = new.intersects(
++            WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
++        );
++        let activate_flag = if entering { 0 } else { SWP_NOACTIVATE };
++
++        unsafe {
++            SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 1, 0);
++
++            if !new.contains(WindowFlags::MINIMIZED) {
++                SetWindowLongW(window, GWL_STYLE, style as i32);
++                SetWindowLongW(window, GWL_EXSTYLE, style_ex as i32);
++            }
++
++            match bounds {
++                FullscreenBounds::Rect(r) => {
++                    SetWindowPos(
++                        window,
++                        insert_after,
++                        r.left,
++                        r.top,
++                        r.right - r.left,
++                        r.bottom - r.top,
++                        z_flag | activate_flag | SWP_FRAMECHANGED,
++                    );
++                },
++                FullscreenBounds::Restore(saved) => {
++                    let monitor_exists =
++                        MonitorFromRect(&saved.rect, MONITOR_DEFAULTTONULL) != 0;
++                    if can_restore_rect_directly(
++                        saved.placement.showCmd,
++                        saved.rect,
++                        monitor_exists,
++                    ) {
++                        SetWindowPos(
++                            window,
++                            insert_after,
++                            saved.rect.left,
++                            saved.rect.top,
++                            saved.rect.right - saved.rect.left,
++                            saved.rect.bottom - saved.rect.top,
++                            z_flag | SWP_NOACTIVATE | SWP_FRAMECHANGED,
++                        );
++                    } else {
++                        SetWindowPlacement(window, &saved.placement);
++                        SetWindowPos(
++                            window,
++                            insert_after,
++                            0,
++                            0,
++                            0,
++                            0,
++                            z_flag | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
++                        );
++                    }
++                },
++                FullscreenBounds::FrameOnly => {
++                    SetWindowPos(
++                        window,
++                        insert_after,
++                        0,
++                        0,
++                        0,
++                        0,
++                        z_flag | SWP_NOMOVE | SWP_NOSIZE | activate_flag | SWP_FRAMECHANGED,
++                    );
++                },
++            }
++
++            SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
++        }
++    }
++
+     pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
+         unsafe {
+             let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+@@ -551,3 +682,62 @@ impl CursorFlags {
+         Ok(())
+     }
+ }
++
++/// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`
++/// (normal window on a still-attached monitor), or must delegate to `SetWindowPlacement`
++/// (maximized/minimized state or a disconnected monitor).
++fn can_restore_rect_directly(show_cmd: u32, rect: RECT, monitor_exists: bool) -> bool {
++    show_cmd != SW_SHOWMAXIMIZED as u32
++        && show_cmd != SW_SHOWMINIMIZED as u32
++        && rect.right > rect.left
++        && rect.bottom > rect.top
++        && monitor_exists
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fullscreen_styles_strip_frame_and_edge_bits_and_restore_on_exit() {
++        let base = WindowFlags::RESIZABLE
++            | WindowFlags::MINIMIZABLE
++            | WindowFlags::MAXIMIZABLE
++            | WindowFlags::CLOSABLE
++            | WindowFlags::VISIBLE
++            | WindowFlags::MARKER_DECORATIONS;
++
++        let (win_style, win_ex) = base.to_window_styles();
++        assert_eq!(win_style & WS_CAPTION, WS_CAPTION);
++        assert_eq!(win_style & WS_SIZEBOX, WS_SIZEBOX);
++        assert_eq!(win_ex & WS_EX_WINDOWEDGE, WS_EX_WINDOWEDGE);
++
++        for marker in [
++            WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
++            WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
++        ] {
++            let (fs_style, fs_ex) = (base | marker).to_window_styles();
++            assert_eq!(fs_style & WS_OVERLAPPEDWINDOW, 0);
++            assert_eq!(
++                fs_ex & (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE),
++                0
++            );
++        }
++
++        // Clearing the fullscreen marker restores every windowed style and extended-style edge bit.
++        let restored = (base | WindowFlags::MARKER_BORDERLESS_FULLSCREEN)
++            - WindowFlags::MARKER_BORDERLESS_FULLSCREEN;
++        assert_eq!(restored.to_window_styles(), (win_style, win_ex));
++    }
++
++    #[test]
++    fn direct_restore_requires_normal_valid_rect_on_live_monitor() {
++        let valid = RECT { left: 100, top: 80, right: 720, bottom: 720 };
++        assert!(can_restore_rect_directly(SW_RESTORE as u32, valid, true));
++        assert!(!can_restore_rect_directly(SW_SHOWMAXIMIZED as u32, valid, true));
++        assert!(!can_restore_rect_directly(SW_SHOWMINIMIZED as u32, valid, true));
++        assert!(!can_restore_rect_directly(SW_RESTORE as u32, valid, false));
++        let empty = RECT { left: 100, top: 80, right: 100, bottom: 720 };
++        assert!(!can_restore_rect_directly(SW_RESTORE as u32, empty, true));
++    }
++}
+diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
+index 942b78512..33d49f099 100644
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -161,7 +161,10 @@ impl WinitState {
+         };
+ 
+         let output_state = OutputState::new(globals, queue_handle);
+-        let monitors = output_state.outputs().map(MonitorHandle::new).collect();
++        let mut monitors = Vec::new();
++        for output in output_state.outputs() {
++            upsert_monitor(&mut monitors, MonitorHandle::new(output), same_monitor);
++        }
+ 
+         let seat_state = SeatState::new(globals, queue_handle);
+ 
+@@ -337,7 +340,12 @@ impl OutputHandler for WinitState {
+     }
+ 
+     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+-        self.monitors.lock().unwrap().push(MonitorHandle::new(output));
++        let mut monitors = self.monitors.lock().unwrap();
++        let output = MonitorHandle::new(output);
++        // Rune: `WinitState::new` seeds `monitors` from `output_state.outputs()`, and sctk's
++        // initial `wl_output.done` invokes `new_output` for that same output. Deduplicate so
++        // `monitors` never holds duplicate entries for one `wl_output`.
++        upsert_monitor(&mut monitors, output, same_monitor);
+         // Rune: wake `AboutToWait` in case `wl_surface.enter` arrived before `wl_output.done`.
+         self.dispatched_events = true;
+     }
+@@ -345,19 +353,15 @@ impl OutputHandler for WinitState {
+     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {
+         let mut monitors = self.monitors.lock().unwrap();
+         let updated = MonitorHandle::new(updated);
+-        if let Some(pos) = monitors.iter().position(|output| output == &updated) {
+-            monitors[pos] = updated
+-        } else {
+-            monitors.push(updated)
+-        }
++        upsert_monitor(&mut monitors, updated, same_monitor);
+     }
+ 
+     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, removed: WlOutput) {
+         let mut monitors = self.monitors.lock().unwrap();
+         let removed = MonitorHandle::new(removed);
+-        if let Some(pos) = monitors.iter().position(|output| output == &removed) {
+-            monitors.remove(pos);
+-            // Rune: wake `AboutToWait` even when the compositor sent no `wl_surface.leave`.
++        // Rune: remove every matching entry with `retain` so a duplicate can never leave a stale
++        // monitor behind, and wake `AboutToWait` even without `wl_surface.leave`.
++        if remove_monitor(&mut monitors, &removed, same_monitor) {
+             self.dispatched_events = true;
+         }
+     }
+@@ -466,3 +470,77 @@ sctk::delegate_registry!(WinitState);
+ sctk::delegate_shm!(WinitState);
+ sctk::delegate_xdg_shell!(WinitState);
+ sctk::delegate_xdg_window!(WinitState);
++
++/// Rune: compares two Wayland monitor handles by proxy identity first and global `wl_output`
++/// identifier second, so duplicate entries for one output always match.
++fn same_monitor(a: &MonitorHandle, b: &MonitorHandle) -> bool {
++    a.proxy == b.proxy || a == b
++}
++
++/// Rune: inserts `item` into `monitors` or replaces its first match in place, removing any extra
++/// duplicates so `WinitState.monitors` never holds duplicate entries for one `wl_output`.
++fn upsert_monitor<T>(monitors: &mut Vec<T>, item: T, mut same: impl FnMut(&T, &T) -> bool) {
++    if let Some(pos) = monitors.iter().position(|existing| same(existing, &item)) {
++        monitors[pos] = item;
++        let mut idx = pos + 1;
++        while idx < monitors.len() {
++            if same(&monitors[idx], &monitors[pos]) {
++                monitors.remove(idx);
++            } else {
++                idx += 1;
++            }
++        }
++    } else {
++        monitors.push(item);
++    }
++}
++
++/// Rune: removes every entry in `monitors` matching `removed`, returning whether any entry was
++/// removed.
++fn remove_monitor<T>(
++    monitors: &mut Vec<T>,
++    removed: &T,
++    mut same: impl FnMut(&T, &T) -> bool,
++) -> bool {
++    let before = monitors.len();
++    monitors.retain(|existing| !same(existing, removed));
++    monitors.len() != before
++}
++
++#[cfg(test)]
++mod rune_monitor_tests {
++    use super::{remove_monitor, upsert_monitor};
++
++    #[test]
++    fn new_output_deduplicates_seeded_monitor_and_destroy_empties_list() {
++        // Mirrors startup on Sway 1.12: WinitState::new seeds [58], then sctk calls new_output(58).
++        let mut monitors = vec![58u32];
++        upsert_monitor(&mut monitors, 58, |a, b| a == b);
++        assert_eq!(monitors, vec![58]);
++
++        assert!(remove_monitor(&mut monitors, &58, |a, b| a == b));
++        assert!(monitors.is_empty());
++        assert!(!remove_monitor(&mut monitors, &58, |a, b| a == b));
++    }
++
++    #[test]
++    fn destroy_retains_only_other_monitors_even_with_duplicates() {
++        let mut monitors = vec![58u32, 59, 58];
++        assert!(remove_monitor(&mut monitors, &58, |a, b| a == b));
++        assert_eq!(monitors, vec![59]);
++
++        let mut dup_only = vec![58u32, 58];
++        assert!(remove_monitor(&mut dup_only, &58, |a, b| a == b));
++        assert!(dup_only.is_empty());
++    }
++
++    #[test]
++    fn upsert_strips_any_extra_duplicates_in_place() {
++        let mut monitors = vec![58u32, 59, 58];
++        upsert_monitor(&mut monitors, 58, |a, b| a == b);
++        assert_eq!(monitors, vec![58, 59]);
++
++        upsert_monitor(&mut monitors, 60, |a, b| a == b);
++        assert_eq!(monitors, vec![58, 59, 60]);
++    }
++}
+diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
+index fb28071f2..9f57af5d8 100644
+--- a/src/platform/wayland.rs
++++ b/src/platform/wayland.rs
+@@ -33,6 +33,12 @@ pub trait ActiveEventLoopExtWayland {
+     /// had no events. Foreign Wayland queues sharing the display (such as layer-shell overlays)
+     /// dispatch on that turn without background reader threads. Off by default; no-op on X11.
+     fn set_wake_on_wayland_read(&self, wake: bool);
++
++    /// Rune: drops Wayland `WindowState` entries for every `Window` already dropped so their
++    /// `xdg_toplevel`, `xdg_surface`, `wl_surface` and decoration subsurfaces queue destroy
++    /// requests on the connection immediately, rather than waiting for the next event-loop
++    /// iteration (which never runs once the loop is exiting). No-op on X11.
++    fn reap_closed_wayland_windows(&self);
+ }
+ 
+ impl ActiveEventLoopExtWayland for ActiveEventLoop {
+@@ -45,6 +51,11 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
+     fn set_wake_on_wayland_read(&self, wake: bool) {
+         self.p.set_wake_on_wayland_read(wake);
+     }
++
++    #[inline]
++    fn reap_closed_wayland_windows(&self) {
++        self.p.reap_closed_wayland_windows();
++    }
+ }
+ 
+ /// Additional methods on [`EventLoop`] that are specific to Wayland.
+diff --git a/src/platform_impl/linux/mod.rs b/src/platform_impl/linux/mod.rs
+index 0071dfee2..0369552a3 100644
+--- a/src/platform_impl/linux/mod.rs
++++ b/src/platform_impl/linux/mod.rs
+@@ -882,6 +882,17 @@ impl ActiveEventLoop {
+         }
+     }
+ 
++    /// Rune: drops Wayland `WindowState` entries for already-dropped windows; no-op on X11.
++    #[inline]
++    pub fn reap_closed_wayland_windows(&self) {
++        match *self {
++            #[cfg(wayland_platform)]
++            ActiveEventLoop::Wayland(ref evlp) => evlp.reap_closed_wayland_windows(),
++            #[cfg(x11_platform)]
++            ActiveEventLoop::X(_) => {},
++        }
++    }
++
+     pub fn create_custom_cursor(&self, cursor: CustomCursorSource) -> CustomCursor {
+         x11_or_wayland!(match self; ActiveEventLoop(evlp) => evlp.create_custom_cursor(cursor))
+     }
+diff --git a/src/platform_impl/linux/wayland/event_loop/mod.rs b/src/platform_impl/linux/wayland/event_loop/mod.rs
+index f73e50056..9342b0286 100644
+--- a/src/platform_impl/linux/wayland/event_loop/mod.rs
++++ b/src/platform_impl/linux/wayland/event_loop/mod.rs
+@@ -206,6 +206,13 @@ impl<T: 'static> EventLoop<T> {
+         // `run_on_demand` calls but if they have only just dropped their
+         // windows we need to make sure those last requests are sent to the
+         // compositor.
++        match &self.window_target.p {
++            PlatformActiveEventLoop::Wayland(window_target) => {
++                window_target.reap_closed_wayland_windows();
++            },
++            #[cfg(x11_platform)]
++            PlatformActiveEventLoop::X(_) => unreachable!(),
++        }
+         let _ = self.roundtrip().map_err(EventLoopError::Os);
+ 
+         exit
+@@ -664,6 +671,32 @@ impl ActiveEventLoop {
+         self.state.borrow_mut().wake_on_wayland_read = wake;
+     }
+ 
++    /// Rune: drops Wayland `WindowState` entries for every `Window` already dropped, queuing
++    /// `xdg_toplevel.destroy`, `xdg_surface.destroy`, `wl_surface.destroy` and frame-subsurface
++    /// destruction immediately. Drops `WindowState`s outside any `RefCell` borrow.
++    pub(crate) fn reap_closed_wayland_windows(&self) {
++        let removed: Vec<_> = {
++            let state = self.state.borrow();
++            let mut window_requests = state.window_requests.borrow_mut();
++            let closed: Vec<WindowId> = window_requests
++                .iter()
++                .filter_map(|(&id, req)| req.take_closed().then_some(id))
++                .collect();
++            if closed.is_empty() {
++                return;
++            }
++            let mut windows = state.windows.borrow_mut();
++            closed
++                .into_iter()
++                .filter_map(|id| {
++                    drop(window_requests.remove(&id));
++                    windows.remove(&id)
++                })
++                .collect()
++        };
++        drop(removed);
++    }
++
+     pub(crate) fn set_control_flow(&self, control_flow: ControlFlow) {
+         self.control_flow.set(control_flow)
+     }
+diff --git a/src/platform_impl/linux/wayland/seat/mod.rs b/src/platform_impl/linux/wayland/seat/mod.rs
+index eaecd93b3..1ecf2dbd5 100644
+--- a/src/platform_impl/linux/wayland/seat/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/mod.rs
+@@ -158,10 +158,6 @@ impl SeatHandler for WinitState {
+             },
+         };
+ 
+-        if let Some(text_input) = seat_state.text_input.take() {
+-            text_input.destroy();
+-        }
+-
+         match capability {
+             SeatCapability::Touch => {
+                 if let Some(touch) = seat_state.touch.take() {
+@@ -214,12 +210,23 @@ impl SeatHandler for WinitState {
+         _queue_handle: &QueueHandle<Self>,
+         seat: WlSeat,
+     ) {
+-        let _ = self.seats.remove(&seat.id());
++        // Rune: `zwp_text_input_v3` belongs to the `wl_seat`, not to any individual capability,
++        // so keep it alive across capability changes and destroy it only when the seat is removed.
++        if let Some(text_input) = self.seats.remove(&seat.id()).and_then(|seat| seat.text_input) {
++            self.on_text_input_destroy(&text_input);
++            text_input.destroy();
++        }
+         self.on_keyboard_destroy(&seat.id());
+     }
+ }
+ 
+ impl WinitState {
++    fn on_text_input_destroy(&mut self, text_input: &ZwpTextInputV3) {
++        for window in self.windows.get_mut().values() {
++            window.lock().unwrap().text_input_left(text_input);
++        }
++    }
++
+     fn on_keyboard_destroy(&mut self, seat: &ObjectId) {
+         for (window_id, window) in self.windows.get_mut() {
+             let mut window = window.lock().unwrap();
+diff --git a/src/platform_impl/mod.rs b/src/platform_impl/mod.rs
+index 3bfce6887..f8afa7246 100644
+--- a/src/platform_impl/mod.rs
++++ b/src/platform_impl/mod.rs
+@@ -1,78 +1,81 @@
+-use crate::monitor::{MonitorHandle as RootMonitorHandle, VideoModeHandle as RootVideoModeHandle};
+-use crate::window::Fullscreen as RootFullscreen;
+-
+-#[cfg(android_platform)]
+-mod android;
+-#[cfg(ios_platform)]
+-mod ios;
+-#[cfg(any(x11_platform, wayland_platform))]
+-mod linux;
+-#[cfg(macos_platform)]
+-mod macos;
+-#[cfg(orbital_platform)]
+-mod orbital;
+-#[cfg(web_platform)]
+-mod web;
+-#[cfg(windows_platform)]
+-mod windows;
+-
+-#[cfg(android_platform)]
+-use android as platform;
+-#[cfg(ios_platform)]
+-use ios as platform;
+-#[cfg(any(x11_platform, wayland_platform))]
+-use linux as platform;
+-#[cfg(macos_platform)]
+-use macos as platform;
+-#[cfg(orbital_platform)]
+-use orbital as platform;
+-#[cfg(web_platform)]
+-use web as platform;
+-#[cfg(windows_platform)]
+-use windows as platform;
+-
+-pub use self::platform::*;
+-
+-/// Helper for converting between platform-specific and generic
+-/// [`VideoModeHandle`]/[`MonitorHandle`]
+-#[derive(Clone, Debug, PartialEq, Eq)]
+-pub(crate) enum Fullscreen {
+-    Exclusive(VideoModeHandle),
+-    Borderless(Option<MonitorHandle>),
+-}
+-
+-impl From<RootFullscreen> for Fullscreen {
+-    fn from(f: RootFullscreen) -> Self {
+-        match f {
+-            RootFullscreen::Exclusive(mode) => Self::Exclusive(mode.video_mode),
+-            RootFullscreen::Borderless(Some(handle)) => Self::Borderless(Some(handle.inner)),
+-            RootFullscreen::Borderless(None) => Self::Borderless(None),
+-        }
+-    }
+-}
+-
+-impl From<Fullscreen> for RootFullscreen {
+-    fn from(f: Fullscreen) -> Self {
+-        match f {
+-            Fullscreen::Exclusive(video_mode) => {
+-                Self::Exclusive(RootVideoModeHandle { video_mode })
+-            },
+-            Fullscreen::Borderless(Some(inner)) => {
+-                Self::Borderless(Some(RootMonitorHandle { inner }))
+-            },
+-            Fullscreen::Borderless(None) => Self::Borderless(None),
+-        }
+-    }
+-}
+-
+-#[cfg(all(
+-    not(ios_platform),
+-    not(windows_platform),
+-    not(macos_platform),
+-    not(android_platform),
+-    not(x11_platform),
+-    not(wayland_platform),
+-    not(web_platform),
+-    not(orbital_platform),
+-))]
+-compile_error!("The platform you're compiling for is not supported by winit");
++use crate::monitor::{MonitorHandle as RootMonitorHandle, VideoModeHandle as RootVideoModeHandle};
++use crate::window::Fullscreen as RootFullscreen;
++
++#[cfg(android_platform)]
++mod android;
++#[cfg(ios_platform)]
++mod ios;
++#[cfg(any(x11_platform, wayland_platform))]
++mod linux;
++#[cfg(macos_platform)]
++mod macos;
++#[cfg(all(test, not(macos_platform)))]
++#[path = "macos/swipe.rs"]
++mod macos_swipe_tests;
++#[cfg(orbital_platform)]
++mod orbital;
++#[cfg(web_platform)]
++mod web;
++#[cfg(windows_platform)]
++mod windows;
++
++#[cfg(android_platform)]
++use android as platform;
++#[cfg(ios_platform)]
++use ios as platform;
++#[cfg(any(x11_platform, wayland_platform))]
++use linux as platform;
++#[cfg(macos_platform)]
++use macos as platform;
++#[cfg(orbital_platform)]
++use orbital as platform;
++#[cfg(web_platform)]
++use web as platform;
++#[cfg(windows_platform)]
++use windows as platform;
++
++pub use self::platform::*;
++
++/// Helper for converting between platform-specific and generic
++/// [`VideoModeHandle`]/[`MonitorHandle`]
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum Fullscreen {
++    Exclusive(VideoModeHandle),
++    Borderless(Option<MonitorHandle>),
++}
++
++impl From<RootFullscreen> for Fullscreen {
++    fn from(f: RootFullscreen) -> Self {
++        match f {
++            RootFullscreen::Exclusive(mode) => Self::Exclusive(mode.video_mode),
++            RootFullscreen::Borderless(Some(handle)) => Self::Borderless(Some(handle.inner)),
++            RootFullscreen::Borderless(None) => Self::Borderless(None),
++        }
++    }
++}
++
++impl From<Fullscreen> for RootFullscreen {
++    fn from(f: Fullscreen) -> Self {
++        match f {
++            Fullscreen::Exclusive(video_mode) => {
++                Self::Exclusive(RootVideoModeHandle { video_mode })
++            },
++            Fullscreen::Borderless(Some(inner)) => {
++                Self::Borderless(Some(RootMonitorHandle { inner }))
++            },
++            Fullscreen::Borderless(None) => Self::Borderless(None),
++        }
++    }
++}
++
++#[cfg(all(
++    not(ios_platform),
++    not(windows_platform),
++    not(macos_platform),
++    not(android_platform),
++    not(x11_platform),
++    not(wayland_platform),
++    not(web_platform),
++    not(orbital_platform),
++))]
++compile_error!("The platform you're compiling for is not supported by winit");
+
+[showing lines 1668-2879 of 2879; full output saved to C:\Users\Lukem\.local\share\opencode\shell\b84e0663fe79315e404fe46aaa5a6e5b063639de\sh_222f267ec001lhv4vLhoQQEZ6f.out]
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 121770380..3fd072ab4 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -31,6 +31,7 @@ use crate::event::{
+ };
+ use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
+ use crate::platform::macos::OptionAsAlt;
++use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};
+ 
+ #[derive(Debug)]
+ struct CursorState {
+@@ -44,23 +45,6 @@ impl Default for CursorState {
+     }
+ }
+ 
+-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+-enum ImeState {
+-    #[default]
+-    /// The IME events are disabled, so only `ReceivedCharacter` is being sent to the user.
+-    Disabled,
+-
+-    /// The ground state of enabled IME input. It means that both Preedit and regular keyboard
+-    /// input could be start from it.
+-    Ground,
+-
+-    /// The IME is in preedit.
+-    Preedit,
+-
+-    /// The text was just committed, so the next input from the keyboard must be ignored.
+-    Committed,
+-}
+-
+ bitflags::bitflags! {
+     #[derive(Debug, Clone, Copy, PartialEq)]
+     struct ModLocationMask: u8 {
+@@ -119,7 +103,7 @@ pub struct ViewState {
+     modifiers: Cell<Modifiers>,
+     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
+     tracking_rect: Cell<Option<NSTrackingRectTag>>,
+-    ime_state: Cell<ImeState>,
++    ime: Cell<MacosIme>,
+     input_source: RefCell<String>,
+ 
+     /// True iff the application wants IME events.
+@@ -127,10 +111,6 @@ pub struct ViewState {
+     /// Can be set using `set_ime_allowed`
+     ime_allowed: Cell<bool>,
+ 
+-    /// True if the current key event should be forwarded
+-    /// to the application, even during IME
+-    forward_key_to_app: Cell<bool>,
+-
+     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+     accepts_first_mouse: bool,
+ 
+@@ -319,19 +299,13 @@ declare_class!(
+             // Update marked text.
+             *self.ivars().marked_text.borrow_mut() = marked_text;
+ 
++            let has_marked_text = unsafe { self.hasMarkedText() };
+             // Notify IME is active if application still doesn't know it.
+-            if self.ivars().ime_state.get() == ImeState::Disabled {
++            if self.with_ime(|ime| ime.set_marked_text(has_marked_text)) {
+                 *self.ivars().input_source.borrow_mut() = self.current_input_source();
+                 self.queue_event(WindowEvent::Ime(Ime::Enabled));
+             }
+ 
+-            if unsafe { self.hasMarkedText() } {
+-                self.ivars().ime_state.set(ImeState::Preedit);
+-            } else {
+-                // In case the preedit was cleared, set IME into the Ground state.
+-                self.ivars().ime_state.set(ImeState::Ground);
+-            }
+-
+             let cursor_range = if string.is_empty() {
+                 // An empty string basically means that there's no preedit, so indicate that by
+                 // sending a `None` cursor range.
+@@ -364,10 +338,7 @@ declare_class!(
+             input_context.discardMarkedText();
+ 
+             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+-            if self.is_ime_enabled() {
+-                // Leave the Preedit self.ivars()
+-                self.ivars().ime_state.set(ImeState::Ground);
+-            } else {
++            if !self.with_ime(MacosIme::unmark_text) {
+                 tracing::warn!("Expected to have IME enabled when receiving unmarkText");
+             }
+         }
+@@ -439,35 +410,26 @@ declare_class!(
+                 unsafe { &*string }.to_string()
+             };
+ 
+-            let is_control = string.chars().next().is_some_and(|c| c.is_control());
+-
+-            // Commit only if we have marked text.
+-            if unsafe { self.hasMarkedText() } && self.is_ime_enabled() && !is_control {
++            // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
++            // and let `MacosIme` forward a follow-up `insertText:` (e.g. Space ending a Telex word
++            // or punctuation after a Korean syllable) in the same `keyDown:`.
++            let has_marked_text = unsafe { self.hasMarkedText() };
++            if self.with_ime(|ime| ime.insert_text(has_marked_text, &string))
++                == InsertTextAction::CommitMarked
++            {
++                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+-                self.ivars().ime_state.set(ImeState::Committed);
+             }
+         }
+ 
+         // Basically, we're sent this message whenever a keyboard event that doesn't generate a "human
+         // readable" character happens, i.e. newlines, tabs, and Ctrl+C.
+         #[method(doCommandBySelector:)]
+-        fn do_command_by_selector(&self, _command: Sel) {
++        fn do_command_by_selector(&self, command: Sel) {
+             trace_scope!("doCommandBySelector:");
+-            // We shouldn't forward any character from just committed text, since we'll end up sending
+-            // it twice with some IMEs like Korean one. We'll also always send `Enter` in that case,
+-            // which is not desired given it was used to confirm IME input.
+-            if self.ivars().ime_state.get() == ImeState::Committed {
+-                return;
+-            }
+-
+-            self.ivars().forward_key_to_app.set(true);
+-
+-            if unsafe { self.hasMarkedText() } && self.ivars().ime_state.get() == ImeState::Preedit
+-            {
+-                // Leave preedit so that we also report the key-up for this key.
+-                self.ivars().ime_state.set(ImeState::Ground);
+-            }
++            let has_marked_text = unsafe { self.hasMarkedText() };
++            self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:)));
+         }
+     }
+ 
+@@ -481,14 +443,13 @@ declare_class!(
+                 if *prev_input_source != current_input_source && self.is_ime_enabled() {
+                     *prev_input_source = current_input_source;
+                     drop(prev_input_source);
+-                    self.ivars().ime_state.set(ImeState::Disabled);
++                    self.with_ime(MacosIme::disable);
+                     self.queue_event(WindowEvent::Ime(Ime::Disabled));
+                 }
+             }
+ 
+             // Get the characters from the event.
+-            let old_ime_state = self.ivars().ime_state.get();
+-            self.ivars().forward_key_to_app.set(false);
++            let old_ime_state = self.with_ime(MacosIme::begin_key_down);
+             let event = replace_event(event, self.option_as_alt());
+ 
+             // The `interpretKeyEvents` function might call
+@@ -502,7 +463,7 @@ declare_class!(
+                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
+ 
+                 // If the text was committed we must treat the next keyboard event as IME related.
+-                if self.ivars().ime_state.get() == ImeState::Committed {
++                if self.ivars().ime.get().state() == ImeState::Committed {
+                     // Remove any marked text, so normal input can continue.
+                     *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                 }
+@@ -510,18 +471,7 @@ declare_class!(
+ 
+             self.update_modifiers(&event, false);
+ 
+-            let had_ime_input = match self.ivars().ime_state.get() {
+-                ImeState::Committed => {
+-                    // Allow normal input after the commit.
+-                    self.ivars().ime_state.set(ImeState::Ground);
+-                    true
+-                }
+-                ImeState::Preedit => true,
+-                // `key_down` could result in preedit clear, so compare old and current state.
+-                _ => old_ime_state != self.ivars().ime_state.get(),
+-            };
+-
+-            if !had_ime_input || self.ivars().forward_key_to_app.get() {
++            if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
+                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
+                 self.queue_event(WindowEvent::KeyboardInput {
+                     device_id: DEVICE_ID,
+@@ -539,10 +489,7 @@ declare_class!(
+             self.update_modifiers(&event, false);
+ 
+             // We want to send keyboard input when we are currently in the ground state.
+-            if matches!(
+-                self.ivars().ime_state.get(),
+-                ImeState::Ground | ImeState::Disabled
+-            ) {
++            if self.ivars().ime.get().should_emit_key_up() {
+                 self.queue_event(WindowEvent::KeyboardInput {
+                     device_id: DEVICE_ID,
+                     event: create_key_event(&event, false, false),
+@@ -872,10 +819,9 @@ impl WinitView {
+             modifiers: Default::default(),
+             phys_modifiers: Default::default(),
+             tracking_rect: Default::default(),
+-            ime_state: Default::default(),
++            ime: Default::default(),
+             input_source: Default::default(),
+             ime_allowed: Default::default(),
+-            forward_key_to_app: Default::default(),
+             marked_text: Default::default(),
+             accepts_first_mouse,
+             _ns_window: WeakId::new(&window.retain()),
+@@ -919,8 +865,15 @@ impl WinitView {
+         self.window().backingScaleFactor() as f64
+     }
+ 
++    fn with_ime<R>(&self, f: impl FnOnce(&mut MacosIme) -> R) -> R {
++        let mut ime = self.ivars().ime.get();
++        let out = f(&mut ime);
++        self.ivars().ime.set(ime);
++        out
++    }
++
+     fn is_ime_enabled(&self) -> bool {
+-        !matches!(self.ivars().ime_state.get(), ImeState::Disabled)
++        self.ivars().ime.get().is_enabled()
+     }
+ 
+     fn current_input_source(&self) -> String {
+@@ -965,8 +918,7 @@ impl WinitView {
+         // Clear markedText
+         *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+ 
+-        if self.ivars().ime_state.get() != ImeState::Disabled {
+-            self.ivars().ime_state.set(ImeState::Disabled);
++        if self.with_ime(MacosIme::disable) {
+             self.queue_event(WindowEvent::Ime(Ime::Disabled));
+         }
+     }
+diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
+new file mode 100644
+index 000000000..34fb47608
+--- /dev/null
++++ b/src/platform_impl/macos_ime.rs
+@@ -0,0 +1,472 @@
++//! Rune: pure-Rust state machine for macOS `NSTextInputClient` / `keyDown:` IME transitions,
++//! used by `platform_impl::macos::view::WinitView` and unit-tested on all platforms.
++
++/// Per-view IME lifecycle state.
++#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
++pub(crate) enum ImeState {
++    #[default]
++    /// The IME events are disabled.
++    Disabled,
++
++    /// The ground state of enabled IME input. Both preedit and regular keyboard input can start
++    /// from here.
++    Ground,
++
++    /// The IME is in preedit.
++    Preedit,
++
++    /// The text was just committed; resets to `Ground` when the enclosing `keyDown:` finishes.
++    Committed,
++}
++
++/// Phase within a single `keyDown:` -> `interpretKeyEvents:` call.
++#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
++enum KeyDownPhase {
++    #[default]
++    Idle,
++
++    /// Marked text was committed via `insertText:replacementRange:` during this `keyDown:`.
++    /// Stays set even if `unmarkText` or empty `setMarkedText:` subsequently transitions
++    /// `ImeState` to `Ground` within the same `interpretKeyEvents:` call.
++    Committed,
++}
++
++/// Decision returned by [`MacosIme::insert_text`].
++#[derive(Debug, Eq, PartialEq, Clone, Copy)]
++pub(crate) enum InsertTextAction {
++    /// Commit the marked text: clear `marked_text`, emit empty `Ime::Preedit`, emit `Ime::Commit`.
++    CommitMarked,
++    /// Do not emit an IME event; any follow-up key forwarding is recorded on the state machine.
++    None,
++}
++
++/// Tracks macOS `WinitView` IME state across `setMarkedText:`, `unmarkText`,
++/// `insertText:replacementRange:`, `doCommandBySelector:`, `keyDown:`, and `keyUp:`.
++#[derive(Debug, Default, Clone, Copy)]
++pub(crate) struct MacosIme {
++    state: ImeState,
++    key_down_phase: KeyDownPhase,
++    forward_key_to_app: bool,
++}
++
++impl MacosIme {
++    pub(crate) fn state(&self) -> ImeState {
++        self.state
++    }
++
++    pub(crate) fn is_enabled(&self) -> bool {
++        !matches!(self.state, ImeState::Disabled)
++    }
++
++    /// Transitions to `Disabled`, returning whether IME was previously enabled.
++    pub(crate) fn disable(&mut self) -> bool {
++        let was_enabled = self.is_enabled();
++        self.state = ImeState::Disabled;
++        self.key_down_phase = KeyDownPhase::Idle;
++        self.forward_key_to_app = false;
++        was_enabled
++    }
++
++    /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
++    /// Returns the `ImeState` prior to `interpretKeyEvents:`.
++    pub(crate) fn begin_key_down(&mut self) -> ImeState {
++        self.key_down_phase = KeyDownPhase::Idle;
++        self.forward_key_to_app = false;
++        self.state
++    }
++
++    /// Called from `setMarkedText:selectedRange:replacementRange:` after updating `marked_text`.
++    /// Returns `true` if `Ime::Enabled` should be emitted first.
++    pub(crate) fn set_marked_text(&mut self, has_marked_text: bool) -> bool {
++        let emit_enabled = self.state == ImeState::Disabled;
++        if has_marked_text {
++            self.state = ImeState::Preedit;
++            self.forward_key_to_app = false;
++        } else {
++            // Preserve `key_down_phase` so a trailing `insertText:` or `doCommandBySelector:`
++            // after commit + `setMarkedText("")` in the same `interpretKeyEvents:` still sees
++            // that this key committed marked text.
++            self.state = ImeState::Ground;
++        }
++        emit_enabled
++    }
++
++    /// Called from `unmarkText` after clearing `marked_text`.
++    /// Returns `true` if IME was enabled.
++    pub(crate) fn unmark_text(&mut self) -> bool {
++        if self.is_enabled() {
++            // Preserve `key_down_phase` across `unmarkText` inside the same `keyDown:`.
++            self.state = ImeState::Ground;
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Called from `insertText:replacementRange:` before clearing `marked_text`.
++    pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
++        let is_control = text.chars().next().is_some_and(|c| c.is_control());
++
++        if has_marked_text && self.is_enabled() && !is_control {
++            self.state = ImeState::Committed;
++            self.key_down_phase = KeyDownPhase::Committed;
++            return InsertTextAction::CommitMarked;
++        }
++
++        // After committing marked text in the same `keyDown:`, a follow-up `insertText:` with
++        // non-empty, non-control text (such as Space ending a Vietnamese Telex word, or ASCII
++        // punctuation/digits after a Korean syllable) means the input method committed the
++        // preedit and let AppKit deliver the triggering key. Forward it as `KeyboardInput`.
++        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !is_control {
++            self.forward_key_to_app = true;
++        }
++
++        InsertTextAction::None
++    }
++
++    /// Called from `doCommandBySelector:`.
++    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) {
++        if self.key_down_phase == KeyDownPhase::Committed && is_noop {
++            return;
++        }
++
++        self.forward_key_to_app = true;
++
++        if has_marked_text && self.state == ImeState::Preedit {
++            // Leave preedit so that we also report the key-up for this key.
++            self.state = ImeState::Ground;
++        }
++    }
++
++    /// Called at the end of `keyDown:` after `interpretKeyEvents:`.
++    /// Returns `true` if `WindowEvent::KeyboardInput` (Pressed) should be queued.
++    pub(crate) fn finish_key_down(&mut self, old_state: ImeState) -> bool {
++        let committed_in_key_down = self.key_down_phase == KeyDownPhase::Committed;
++        self.key_down_phase = KeyDownPhase::Idle;
++        let forward = self.forward_key_to_app;
++        self.forward_key_to_app = false;
++
++        let had_ime_input = match self.state {
++            ImeState::Committed => {
++                // Allow normal input after the commit.
++                self.state = ImeState::Ground;
++                true
++            },
++            ImeState::Preedit => true,
++            // `keyDown:` could have committed and then received `unmarkText` / empty
++            // `setMarkedText:` (returning to `Ground`), or cleared an existing preedit.
++            _ => committed_in_key_down || old_state != self.state,
++        };
++
++        !had_ime_input || forward
++    }
++
++    /// Returns `true` if `keyUp:` should emit `WindowEvent::KeyboardInput` (Released).
++    pub(crate) fn should_emit_key_up(&self) -> bool {
++        matches!(self.state, ImeState::Ground | ImeState::Disabled)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{ImeState, InsertTextAction, MacosIme};
++
++    #[derive(Debug, Default)]
++    struct Harness {
++        ime: MacosIme,
++        marked: String,
++        events: Vec<String>,
++    }
++
++    impl Harness {
++        fn has_marked(&self) -> bool {
++            !self.marked.is_empty()
++        }
++
++        fn set_marked_text(&mut self, text: &str) {
++            self.marked = text.to_owned();
++            if self.ime.set_marked_text(self.has_marked()) {
++                self.events.push("enabled".to_owned());
++            }
++            self.events.push(format!("preedit:{text}"));
++        }
++
++        fn unmark_text(&mut self) {
++            self.marked.clear();
++            self.events.push("preedit:".to_owned());
++            let _ = self.ime.unmark_text();
++        }
++
++        fn insert_text(&mut self, text: &str) {
++            let action = self.ime.insert_text(self.has_marked(), text);
++            if action == InsertTextAction::CommitMarked {
++                self.marked.clear();
++                self.events.push("preedit:".to_owned());
++                self.events.push(format!("commit:{text}"));
++            }
++        }
++
++        fn do_command(&mut self, is_noop: bool) {
++            self.ime.do_command_by_selector(self.has_marked(), is_noop);
++        }
++
++        fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
++            let old = self.ime.begin_key_down();
++            interpret(self);
++            if self.ime.state() == ImeState::Committed {
++                self.marked.clear();
++            }
++            if self.ime.finish_key_down(old) {
++                self.events.push(format!("key_down:{label}"));
++            }
++        }
++
++        fn key_up(&mut self, label: &str) {
++            if self.ime.should_emit_key_up() {
++                self.events.push(format!("key_up:{label}"));
++            }
++        }
++    }
++
++    #[test]
++    fn telex_space_after_commit_with_unmark_forwards_space() {
++        let mut h = Harness::default();
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.key_up("j");
++        h.events.clear();
++
++        // Telex commits the marked word, clears marked text, and AppKit delivers Space via a
++        // second `insertText:`.
++        h.key_down("Space", |h| {
++            h.insert_text("việt");
++            assert!(!h.has_marked(), "insertText: must clear marked text immediately");
++            h.unmark_text();
++            h.insert_text(" ");
++        });
++        h.key_up("Space");
++
++        assert_eq!(
++            h.events,
++            vec!["preedit:", "commit:việt", "preedit:", "key_down:Space", "key_up:Space"]
++        );
++        assert_eq!(h.ime.state(), ImeState::Ground);
++    }
++
++    #[test]
++    fn telex_space_after_commit_without_unmark_forwards_space() {
++        let mut h = Harness::default();
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++
++        // Telex commits the marked word and AppKit immediately calls `insertText(" ")` with no
++        // intervening `unmarkText`.
++        h.key_down("Space", |h| {
++            h.insert_text("việt");
++            h.insert_text(" ");
++        });
++        h.key_up("Space");
++
++        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Space", "key_up:Space"]);
++    }
++
++    #[test]
++    fn telex_commit_already_including_space_does_not_double_space() {
++        let mut h = Harness::default();
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++
++        // Single `insertText("việt ")` with no follow-up `insertText:` emits only the commit.
++        h.key_down("Space", |h| {
++            h.insert_text("việt ");
++        });
++
++        assert_eq!(h.events, vec!["preedit:", "commit:việt "]);
++    }
++
++    #[test]
++    fn telex_punctuation_and_return_after_commit_forward_trigger_key() {
++        let mut h = Harness::default();
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++
++        h.key_down(".", |h| {
++            h.insert_text("việt");
++            h.set_marked_text("");
++            h.insert_text(".");
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:việt", "preedit:", "key_down:."]);
++
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++
++        h.key_down("Return", |h| {
++            h.insert_text("việt");
++            h.do_command(false);
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Return"]);
++    }
++
++    #[test]
++    fn chinese_pinyin_space_commit_does_not_insert_trailing_space() {
++        let mut h = Harness::default();
++        h.key_down("o", |h| h.set_marked_text("ni hao"));
++        h.events.clear();
++
++        // Simplified Chinese Pinyin confirms candidate #1 on Space and consumes the key:
++        // `insertText("你好")` (optionally followed by empty `setMarkedText("")`), with no
++        // follow-up `insertText(" ")`.
++        h.key_down("Space", |h| {
++            h.insert_text("你好");
++            h.set_marked_text("");
++        });
++
++        assert_eq!(h.events, vec!["preedit:", "commit:你好", "preedit:"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++    }
++
++    #[test]
++    fn chinese_pinyin_number_and_japanese_return_commits_do_not_forward_key() {
++        let mut h = Harness::default();
++        h.key_down("o", |h| h.set_marked_text("ni hao"));
++        h.events.clear();
++
++        h.key_down("1", |h| {
++            h.insert_text("你好");
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:你好"]);
++
++        // Japanese Hiragana converts on Space (still Preedit) and confirms on Return (no newline).
++        h.key_down("n", |h| h.set_marked_text("にほん"));
++        h.events.clear();
++        h.key_down("Space", |h| h.set_marked_text("日本"));
++        h.key_up("Space");
++        assert_eq!(h.events, vec!["preedit:日本"]);
++        assert_eq!(h.ime.state(), ImeState::Preedit);
++
++        h.events.clear();
++        h.key_down("Return", |h| h.insert_text("日本"));
++        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++    }
++
++    #[test]
++    fn japanese_escape_cancels_preedit_without_forwarding_escape() {
++        let mut h = Harness::default();
++        h.key_down("n", |h| h.set_marked_text("にほん"));
++        h.events.clear();
++
++        h.key_down("Escape", |h| h.set_marked_text(""));
++        assert_eq!(h.events, vec!["preedit:"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++    }
++
++    #[test]
++    fn korean_idle_space_emits_single_space_even_with_trailing_clear() {
++        let mut h = Harness::default();
++        // Enter Ground state (IME previously used).
++        h.key_down("a", |h| h.set_marked_text("ㅁ"));
++        h.key_down("Return", |h| h.insert_text("ㅁ"));
++        assert_eq!(h.ime.state(), ImeState::Ground);
++        h.events.clear();
++
++        // Korean IME pressing Space with no composition: `setMarkedText(" ")` -> `insertText(" ")`
++        // -> optional `setMarkedText("")`. Must not also emit `KeyboardInput(Space)`.
++        h.key_down("Space", |h| {
++            h.set_marked_text(" ");
++            h.insert_text(" ");
++            h.set_marked_text("");
++        });
++        assert_eq!(h.events, vec!["preedit: ", "preedit:", "commit: ", "preedit:"]);
++    }
++
++    #[test]
++    fn korean_punctuation_and_syllable_handoff_work() {
++        let mut h = Harness::default();
++        h.key_down("d", |h| h.set_marked_text("강"));
++        h.events.clear();
++
++        // Korean syllable + '.': commits syllable, clears preedit, then AppKit delivers '.'.
++        h.key_down(".", |h| {
++            h.set_marked_text("강");
++            h.insert_text("강");
++            h.set_marked_text("");
++            h.insert_text(".");
++        });
++        assert_eq!(
++            h.events,
++            vec!["preedit:강", "preedit:", "commit:강", "preedit:", "key_down:."]
++        );
++
++        // Syllable boundary: commits "ㄴ" and starts composing "ㄷ" in the same `keyDown:`.
++        h.key_down("s", |h| h.set_marked_text("ㄴ"));
++        h.events.clear();
++        h.key_down("e", |h| {
++            h.set_marked_text("ㄴ");
++            h.insert_text("ㄴ");
++            h.set_marked_text("");
++            h.set_marked_text("ㄷ");
++        });
++        h.key_up("e");
++        assert_eq!(
++            h.events,
++            vec!["preedit:ㄴ", "preedit:", "commit:ㄴ", "preedit:", "preedit:ㄷ"]
++        );
++        assert_eq!(h.ime.state(), ImeState::Preedit);
++    }
++
++    #[test]
++    fn dead_key_space_and_fallback_and_noop_guards() {
++        let mut h = Harness::default();
++        h.key_down("Opt+E", |h| h.set_marked_text("´"));
++        h.events.clear();
++
++        // Dead key + Space commits standalone accent without inserting a trailing space.
++        h.key_down("Space", |h| h.insert_text("´"));
++        assert_eq!(h.events, vec!["preedit:", "commit:´"]);
++
++        // Dead key + non-combining key committing via two `insertText:` calls forwards the key.
++        h.key_down("Opt+E", |h| h.set_marked_text("´"));
++        h.events.clear();
++        h.key_down("x", |h| {
++            h.insert_text("´");
++            h.insert_text("x");
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:´", "key_down:x"]);
++
++        // `noop:` selector right after commit is ignored; in Ground/Disabled it still forwards.
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++        h.key_down("Return", |h| {
++            h.insert_text("việt");
++            h.do_command(true);
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:việt"]);
++
++        h.events.clear();
++        h.key_down("Cmd+A", |h| h.do_command(true));
++        assert_eq!(h.events, vec!["key_down:Cmd+A"]);
++
++        // Empty or control follow-up `insertText:` after commit does not forward.
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++        h.key_down("Return", |h| {
++            h.insert_text("việt");
++            h.insert_text("");
++            h.insert_text("\r");
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:việt"]);
++
++        // Plain typing in Ground and Disabled continues to forward `KeyboardInput`.
++        h.events.clear();
++        h.key_down("a", |h| h.insert_text("a"));
++        h.key_up("a");
++        assert_eq!(h.events, vec!["key_down:a", "key_up:a"]);
++
++        assert!(h.ime.disable());
++        assert!(!h.ime.disable());
++        h.events.clear();
++        h.key_down("b", |h| h.insert_text("b"));
++        h.key_up("b");
++        assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
++    }
++}
+diff --git a/src/platform_impl/mod.rs b/src/platform_impl/mod.rs
+index 061adc666..3117be4ff 100644
+--- a/src/platform_impl/mod.rs
++++ b/src/platform_impl/mod.rs
+@@ -9,6 +9,8 @@ mod ios;
+ mod linux;
+ #[cfg(macos_platform)]
+ mod macos;
++#[cfg(any(macos_platform, test))]
++pub(crate) mod macos_ime;
+ #[cfg(all(test, not(macos_platform)))]
+ #[path = "macos/swipe.rs"]
+ mod macos_swipe_tests;
+diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
+index ce78af014..16be23e6b 100644
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -48,6 +48,7 @@ pub struct EventProcessor {
+     pub dnd: Dnd,
+     pub ime_receiver: ImeReceiver,
+     pub ime_event_receiver: ImeEventReceiver,
++    pub pending_ime_events: VecDeque<(XWindow, ImeEvent)>,
+     pub randr_event_offset: u8,
+     pub devices: RefCell<HashMap<DeviceId, Device>>,
+     pub xi2ext: ExtensionInformation,
+@@ -75,16 +76,17 @@ pub struct EventProcessor {
+ }
+ 
+ impl EventProcessor {
+-    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
+-    where
+-        F: FnMut(&RootAEL, Event<T>),
+-    {
+-        self.process_xevent(xev, &mut callback);
++    pub fn has_pending_ime_events(&self) -> bool {
++        !self.pending_ime_events.is_empty()
++    }
+ 
++    pub fn process_ime_requests(&mut self) {
+         let window_target = Self::window_target_mut(&mut self.target);
++        let mut handled = false;
+ 
+         // Handle IME requests.
+         while let Ok(request) = self.ime_receiver.try_recv() {
++            handled = true;
+             let ime = match window_target.ime.as_mut() {
+                 Some(ime) => ime,
+                 None => continue,
+@@ -100,8 +102,27 @@ impl EventProcessor {
+             }
+         }
+ 
+-        // Drain IME events.
+-        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
++        if handled {
++            let _ = window_target.xconn.flush_requests();
++        }
++
++        while let Ok(item) = self.ime_event_receiver.try_recv() {
++            self.pending_ime_events.push_back(item);
++        }
++    }
++
++    pub fn drain_ime<T: 'static, F>(&mut self, mut callback: F)
++    where
++        F: FnMut(&RootAEL, Event<T>),
++    {
++        self.process_ime_requests();
++
++        // Drain the IME events buffered so far without unbounded re-entrancy.
++        let count = self.pending_ime_events.len();
++        for _ in 0..count {
++            let Some((window, event)) = self.pending_ime_events.pop_front() else {
++                break;
++            };
+             let window_id = mkwid(window as xproto::Window);
+             let event = match event {
+                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
+@@ -126,6 +147,21 @@ impl EventProcessor {
+ 
+             callback(&self.target, Event::WindowEvent { window_id, event });
+         }
++
++        self.process_ime_requests();
++    }
++
++    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
++    where
++        F: FnMut(&RootAEL, Event<T>),
++    {
++        // Apply any queued IME requests before evaluating `is_ime_allowed` / `XFilterEvent`
++        // for this X event so the first key after `set_ime_allowed(true)` is not missed.
++        self.drain_ime(&mut callback);
++
++        self.process_xevent(xev, &mut callback);
++
++        self.drain_ime(&mut callback);
+     }
+ 
+     /// XFilterEvent tells us when an event has been discarded by the input method.
+diff --git a/src/platform_impl/linux/x11/ime/callbacks.rs b/src/platform_impl/linux/x11/ime/callbacks.rs
+index fa0fa5c6f..af70bafe7 100644
+--- a/src/platform_impl/linux/x11/ime/callbacks.rs
++++ b/src/platform_impl/linux/x11/ime/callbacks.rs
+@@ -139,6 +139,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+             }
+             result.map_err(ReplaceImError::ContextCreationFailed)?
+         };
++        if unsafe { (*inner).focused_windows.contains(window) } {
++            let _ = new_context.focus(xconn);
++        }
+         new_contexts.insert(*window, Some(new_context));
+     }
+ 
+@@ -151,6 +154,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+         (*inner).is_destroyed = false;
+         (*inner).is_fallback = is_fallback;
+     }
++    let _ = xconn.flush_requests();
+     Ok(())
+ }
+ 
+diff --git a/src/platform_impl/linux/x11/ime/inner.rs b/src/platform_impl/linux/x11/ime/inner.rs
+index da1ccf401..8918686c3 100644
+--- a/src/platform_impl/linux/x11/ime/inner.rs
++++ b/src/platform_impl/linux/x11/ime/inner.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::mem;
+ use std::sync::Arc;
+ 
+@@ -23,6 +23,7 @@ pub(crate) struct ImeInner {
+     pub im: Option<InputMethod>,
+     pub potential_input_methods: PotentialInputMethods,
+     pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
++    pub focused_windows: HashSet<ffi::Window>,
+     // WARNING: this is initially zeroed!
+     pub destroy_callback: ffi::XIMCallback,
+     pub event_sender: ImeEventSender,
+@@ -43,6 +44,7 @@ impl ImeInner {
+             im: None,
+             potential_input_methods,
+             contexts: HashMap::new(),
++            focused_windows: HashSet::new(),
+             destroy_callback: unsafe { mem::zeroed() },
+             event_sender,
+             is_destroyed: false,
+diff --git a/src/platform_impl/linux/x11/ime/mod.rs b/src/platform_impl/linux/x11/ime/mod.rs
+index 0a419c8d5..56d934b98 100644
+--- a/src/platform_impl/linux/x11/ime/mod.rs
++++ b/src/platform_impl/linux/x11/ime/mod.rs
+@@ -153,6 +153,7 @@ impl Ime {
+     }
+ 
+     pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.remove(&window);
+         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
+             unsafe {
+                 self.inner.destroy_ic_if_necessary(context.ic)?;
+@@ -164,17 +165,21 @@ impl Ime {
+     }
+ 
+     pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.insert(window);
+         if self.is_destroyed() {
+             return Ok(false);
+         }
+         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+-            context.focus(&self.xconn).map(|_| true)
++            context.focus(&self.xconn)?;
++            let _ = self.xconn.flush_requests();
++            Ok(true)
+         } else {
+             Ok(false)
+         }
+     }
+ 
+     pub fn unfocus(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.remove(&window);
+         if self.is_destroyed() {
+             return Ok(false);
+         }
+@@ -199,17 +204,35 @@ impl Ime {
+             return;
+         }
+ 
+-        if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+-            if allowed == context.is_allowed() {
+-                return;
++        let prev_spot = match self.inner.contexts.get(&window) {
++            Some(Some(context)) if allowed == context.is_allowed() => return,
++            Some(Some(context)) => {
++                (context.ic_spot.x != 0 || context.ic_spot.y != 0).then_some(context.ic_spot)
++            },
++            _ => None,
++        };
++
++        let was_focused = self.inner.focused_windows.contains(&window);
++
++        // Remove context for that window without dropping its focus tracking.
++        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
++            unsafe {
++                let _ = self.inner.destroy_ic_if_necessary(context.ic);
+             }
+         }
+ 
+-        // Remove context for that window.
+-        let _ = self.remove_context(window);
+-
+-        // Create new context supporting IME input.
+-        let _ = self.create_context(window, allowed);
++        // Create new context supporting IME input and restore focus/spot immediately so the
++        // replacement XIC is active before the next KeyPress arrives.
++        if self.create_context(window, allowed).is_ok() {
++            if let Some(spot) = prev_spot {
++                self.send_xim_spot(window, spot.x, spot.y);
++            }
++            if was_focused {
++                let _ = self.focus(window);
++            } else {
++                let _ = self.xconn.flush_requests();
++            }
++        }
+     }
+ 
+     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {
+diff --git a/src/platform_impl/linux/x11/mod.rs b/src/platform_impl/linux/x11/mod.rs
+index f29b314a7..d52539a48 100644
+--- a/src/platform_impl/linux/x11/mod.rs
++++ b/src/platform_impl/linux/x11/mod.rs
+@@ -318,6 +318,7 @@ impl<T: 'static> EventLoop<T> {
+             randr_event_offset,
+             ime_receiver,
+             ime_event_receiver,
++            pending_ime_events: VecDeque::new(),
+             xi2ext,
+             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
+             xmodmap,
+@@ -436,6 +437,7 @@ impl<T: 'static> EventLoop<T> {
+ 
+     fn has_pending(&mut self) -> bool {
+         self.event_processor.poll()
++            || self.event_processor.has_pending_ime_events()
+             || self.user_receiver.has_incoming()
+             || self.redraw_receiver.has_incoming()
+     }
+@@ -517,6 +519,9 @@ impl<T: 'static> EventLoop<T> {
+             callback(Event::Resumed, &self.event_processor.target);
+         }
+ 
++        // Apply any IME requests/events queued in Resumed or buffered from the previous turn.
++        self.drain_ime(callback);
++
+         // Process all pending events
+         self.drain_events(callback);
+ 
+@@ -568,10 +573,27 @@ impl<T: 'static> EventLoop<T> {
+             }
+         }
+ 
++        // Apply IME requests queued during UserEvent / RedrawRequested immediately so the
++        // replacement XIC is created, focused, and flushed before the loop sleeps in poll.
++        self.drain_ime(callback);
++
+         // This is always the last event we dispatch before poll again
+         {
+             callback(Event::AboutToWait, &self.event_processor.target);
+         }
++
++        // Apply any IME requests queued inside AboutToWait without dispatching callbacks after
++        // AboutToWait; resulting ImeEvents wake the next iteration via `has_pending`.
++        self.event_processor.process_ime_requests();
++    }
++
++    fn drain_ime<F>(&mut self, callback: &mut F)
++    where
++        F: FnMut(Event<T>, &RootAEL),
++    {
++        self.event_processor.drain_ime(|window_target, event| {
++            callback(event, window_target);
++        });
+     }
+ 
+     fn drain_events<F>(&mut self, callback: &mut F)

@@ -354,6 +354,7 @@ impl WheelLock {
 
     /// A vertical delta `dy` at (x, y) at `now` scrolled viewport `id` (`moved`: it moved it);
     /// `continued`, as part of the run, or else starting one.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn ran_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, moved: bool, continued: bool) {
         match &mut self.vertical {
             Some(run) if continued => run.at = now,
@@ -486,38 +487,12 @@ impl requests::ScrollTables {
     pub(super) fn step_x_state(&mut self, id: NodeId, overflow: f64, dt: f32, catch_up: bool, scale: f64, land_wheel: bool) -> bool {
         let Some(st) = self.scrolls.get_mut(&id) else { return false };
         st.x.max = overflow.max(0.0);
-        let mut moving = false;
-        match st.x.motion {
-            XMotion::Glide { v, aim } => {
-                let before = st.x.offset;
-                let mut glide = Some(v);
-                moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.x.offset, &mut glide, aim.min(st.x.max), dt);
-                st.x.motion = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim });
-                if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-            }
-            XMotion::Momentum(v) if v.abs() > 1.0 => {
-                let before = st.x.offset;
-                let decay = (-SCROLL_DECAY * dt).exp();
-                st.x.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-                let edge = st.x.offset <= 0.0 || st.x.offset >= st.x.max;
-                st.x.motion = if edge { XMotion::Rest } else { XMotion::Momentum(v * decay) };
-                if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Momentum); }
-                moving = true;
-            }
-            XMotion::Momentum(_) => st.x.motion = XMotion::Rest,
-            XMotion::Wheel(mut curve) => {
-                let before = st.x.offset;
-                curve.follow(st.x.offset);
-                if curve.target() > st.x.max { curve.retarget(st.x.max, scale); }
-                if land_wheel { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
-                st.x.offset = scroll_wheel::on_grid_or_end(curve.value(), st.x.max, scale);
-                curve.applied(st.x.offset);
-                st.moved();
-                if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Direct); }
-                if curve.done() { st.x.motion = XMotion::Rest; } else { st.x.motion = XMotion::Wheel(curve); moving = true; }
-            }
-            XMotion::Rest => {}
-        }
+        let frame = mode::XFrame { spring: st.spring, dt, catch_up, scale, land_wheel };
+        let max = st.x.max;
+        let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
+        if stepped.wheel { st.moved(); }
+        if let Some(source) = stepped.source { st.note_source(source); }
+        let moving = stepped.moving;
         let clamped = st.x.offset.clamp(0.0, st.x.max);
         if (clamped - st.x.offset).abs() > 1e-6 {
             st.x.offset = clamped;
@@ -614,6 +589,7 @@ impl RuntimeCore {
     /// Scrolls the horizontal viewport latched for `gesture` (or the innermost one at (x, y)) by
     /// `dx` points: 1:1, or for whole notches of a wheel eased there as the vertical axis does
     /// (`Self::wheel_notch`).
+    #[allow(clippy::too_many_arguments)]
     fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.release_hover_hold();
         self.dismiss_help();
@@ -638,7 +614,7 @@ impl RuntimeCore {
             st.x.motion = XMotion::Wheel(curve);
             st.moved();
             log_event!(self, "wheel-x-notch {dx:.1}");
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
             return;
         }
         st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
@@ -647,7 +623,7 @@ impl RuntimeCore {
         log_event!(self, "wheel-x {dx:.1}");
         if st.x.offset != before {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
         }
     }
 
@@ -665,7 +641,7 @@ impl RuntimeCore {
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.x.motion = XMotion::Momentum(st.x.toward(f64::from(vx)) as f32);
             log_event!(self, "fling-x {vx:.0}");
-            if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }
+            if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }
     }
 

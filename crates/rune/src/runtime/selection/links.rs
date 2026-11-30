@@ -106,6 +106,9 @@ fn link_hit_candidates<'a>(
                 out.push(LinkHitCandidate::WholeLine(piece, lr.start, lr.end));
             }
             for run in line.runs() {
+                if crate::text::is_hidden_size(run.font_size()) {
+                    continue;
+                }
                 let mut cx = (m.inline_min_coord
                     + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset)) as f64;
                 for cl in run.visual_clusters() {
@@ -114,6 +117,18 @@ fn link_hit_candidates<'a>(
                         out.push(LinkHitCandidate::ShapedByte(piece, cl.text_range().start));
                     }
                     cx += adv;
+                }
+            }
+            if !plain {
+                for item in line.items() {
+                    if let parley::PositionedLayoutItem::InlineBox(ib) = item
+                        && crate::text::replaced_pill_index(ib.id).is_some()
+                        && ib.width > 0.0
+                        && near_x(ib.x as f64, (ib.x + ib.width) as f64)
+                        && let Some(meta) = piece.layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
+                    {
+                        out.push(LinkHitCandidate::ShapedByte(piece, meta.index));
+                    }
                 }
             }
             if line.break_reason() == parley::BreakReason::Explicit && lr.end > lr.start {
@@ -202,7 +217,7 @@ impl RuntimeCore {
     /// Node `i`'s border box as drawn this frame (points, x0 y0 x1 y1).
     pub(crate) fn drawn_box(&self, i: usize) -> [f32; 4] {
         self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+            .map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Inline font-metric boxes `(x0, y0, x1, y1)` in window points for each `(start, end)` byte
@@ -210,7 +225,16 @@ impl RuntimeCore {
     fn span_inline_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
-        let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return Vec::new() };
+        let Some(spec) = &n.text else { return Vec::new() };
+        if let Some(pt) = spec.positioned() {
+            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let mut out = Vec::new();
+            for (k, (start, end)) in spans.enumerate() {
+                pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
+            }
+            return out;
+        }
+        let Some(laid) = &n.text_layout else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = origin(n, spec, flow, rect, s, z);
@@ -233,7 +257,16 @@ impl RuntimeCore {
     fn span_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
-        let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return Vec::new() };
+        let Some(spec) = &n.text else { return Vec::new() };
+        if let Some(pt) = spec.positioned() {
+            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            let mut out = Vec::new();
+            for (k, start, end) in spans {
+                pt.for_each_range_box(start as usize, end as usize, |r| out.push((k, tf.rect_x0y0x1y1(r))));
+            }
+            return out;
+        }
+        let Some(laid) = &n.text_layout else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = origin(n, spec, flow, rect, s, z);
@@ -275,7 +308,7 @@ impl RuntimeCore {
     pub(crate) fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (n.text.as_deref(), n.text_layout.as_ref()) else { return Vec::new() };
-        let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.label.is_some() || b.help.is_some());
+        let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()));
         if !spec.cold.pills.iter().any(said) { return Vec::new(); }
         let flow = laid.view();
         let s = self.env.scale;
@@ -333,9 +366,25 @@ impl RuntimeCore {
         spans: impl IntoIterator<Item = (u32, u32)>,
     ) -> Option<usize> {
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (n.text.as_deref(), n.text_layout.as_ref()) else { return None };
+        let spec = n.text.as_deref()?;
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
         if !ux.is_finite() || !uy.is_finite() { return None; }
+        if let Some(pt) = spec.positioned() {
+            let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+            let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
+            for (k, (start, end)) in spans.into_iter().enumerate() {
+                let mut matched = false;
+                pt.for_each_range_box(start as usize, end as usize, |r| {
+                    let b = tf.rect_x0y0x1y1(r);
+                    if contains([b[0] - scroll_x, b[1], b[2] - scroll_x, b[3]], ux, uy) {
+                        matched = true;
+                    }
+                });
+                if matched { return Some(k); }
+            }
+            return None;
+        }
+        let laid = n.text_layout.as_ref()?;
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -374,6 +423,42 @@ impl RuntimeCore {
         self.span_at(i, x, y, 0.0, spec.cold.links.iter().map(|l| (l.start, l.end)))
     }
 
+    /// Index of the replaced pill (`El::pill_inline_image`) in text field `i` whose inline image
+    /// box contains window point `(x, y)` (shifted left by `scroll_x` window points), if any.
+    fn replaced_pill_at(&self, i: usize, x: f32, y: f32, scroll_x: f32) -> Option<usize> {
+        let n = &self.tree.nodes[i];
+        let spec = n.text.as_deref()?;
+        let is_replaced = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_some());
+        if !spec.cold.pills.iter().any(is_replaced) { return None; }
+        let laid = n.text_layout.as_ref()?;
+        let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
+        if !ux.is_finite() || !uy.is_finite() { return None; }
+        let flow = laid.view();
+        let s = self.env.scale;
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        let [ox, oy] = origin(n, spec, flow, rect, s, z);
+        let px = s / z.max(1e-4);
+        if !(px > 0.0 && px.is_finite() && ox.is_finite() && oy.is_finite()) { return None; }
+        let py = (uy - oy) * px;
+        let margin = (spec.style.line_px() * s * 4.0).max(128.0);
+        let mut found = Vec::new();
+        for piece in flow.pieces_in(py - margin, py + margin) {
+            let pills = piece.pills(&spec.cold.pills);
+            found.clear();
+            crate::text::bare_icons(piece.layout, &pills, s, [0.0, piece.y], &mut found);
+            for &(k, at, size) in &found {
+                if !is_replaced(&pills[k]) { continue; }
+                let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
+                if contains(r, ux, uy) {
+                    if piece.is_whole() { return Some(k); }
+                    let start = piece.content(pills[k].start as usize) as u32;
+                    return spec.cold.pills.iter().position(|p| p.start == start && is_replaced(p));
+                }
+            }
+        }
+        None
+    }
+
     /// The id of the `Mark::Pill` in text field `i` under window point `(x, y)`, if any.
     pub(in crate::runtime) fn input_pill_at(&self, i: usize, x: f32, y: f32) -> Option<String> {
         let n = &self.tree.nodes[i];
@@ -383,6 +468,11 @@ impl RuntimeCore {
         if pills.is_empty() { return None; }
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
         let scroll_x = if input.single_line { self.edit.input_scroll.get(&n.path).copied().unwrap_or(0.0) * z } else { 0.0 };
+        if let Some(k) = self.replaced_pill_at(i, x, y, scroll_x)
+            && let Some(&(_, _, id)) = pills.get(k)
+        {
+            return Some(id.to_owned());
+        }
         self.span_at(i, x, y, scroll_x, pills.iter().map(|&(s, e, _)| (s, e)))
             .map(|k| pills[k].2.to_owned())
     }
@@ -417,7 +507,7 @@ impl RuntimeCore {
         let path = &self.tree.nodes[i].path;
         let hovered = self.pointer.pos.filter(|_| self.pointer.hovered.as_deref() == Some(path))
             .and_then(|(x, y)| self.link_at(i, x, y));
-        let pressed = self.pointer.press_held().filter(|h| h.path == *path && h.inside()).and_then(|h| h.link).filter(|&k| hovered == Some(k));
+        let pressed = self.pointer.press_held().filter(|h| h.path == *path && h.inside() && !h.moved).and_then(|h| h.link).filter(|&k| hovered == Some(k));
         let focused = self.edit.link_focus().filter(|_| self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(path));
         (hovered, pressed, focused)
     }
@@ -449,7 +539,7 @@ impl RuntimeCore {
     /// Pointer up on text `path` of a press with `button` that began on its link `k`: ending on
     /// the same link activates it.
     pub(in crate::runtime) fn link_up(&mut self, path: &str, k: usize, x: f32, y: f32, button: crate::PointerButton) {
-        let Some(i) = self.tree.nodes.iter().position(|n| n.path == path) else { return };
+        let Some(i) = self.tree.find_path(path, |_| true) else { return };
         if self.link_at(i, x, y) == Some(k) {
             self.frame.queue.push(Action::Link(path.to_owned(), k, button));
         }
@@ -545,9 +635,8 @@ impl RuntimeCore {
         });
         let exiting = || {
             url.is_none().then(|| {
-                self.tree.nodes.iter()
-                    .find(|n| n.path == path)
-                    .and_then(|n| n.text.as_deref()?.cold.on_link_hover.clone())
+                self.tree.find_path(path, |_| true)
+                    .and_then(|i| self.tree.nodes[i].text.as_deref()?.cold.on_link_hover.clone())
             }).flatten()
         };
         let Some(f) = live.or(gone).or_else(exiting) else { return false };
@@ -618,7 +707,7 @@ impl RuntimeCore {
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
                 let words = (!spec.redacted).then(|| spec.source_slice(l.start, l.end).map(str::to_owned)).flatten();
                 elements.push(ElementInfo {
-                    stuck: 0.0,
+                    backdrop_blur: 0.0, stuck: 0.0,
                     material_fallback: false,
                     border_color: None,
                     description: None,
@@ -695,7 +784,7 @@ impl RuntimeCore {
         let mut visit = |i: usize| {
             let n = &nodes[i];
             let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
-            if !n.parent.is_none_or(|p| super::in_scope(&nodes[p].path, scope)) {
+            if !super::in_scope(&n.path, scope) {
                 return;
             }
             for (_, r) in self.span_inline_boxes(
@@ -730,7 +819,7 @@ impl RuntimeCore {
         let mut visit = |i: usize| {
             let n = &nodes[i];
             if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
-            if !n.parent.is_none_or(|p| super::in_scope(&nodes[p].path, scope)) {
+            if !super::in_scope(&n.path, scope) {
                 return;
             }
             for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
@@ -787,7 +876,7 @@ impl RuntimeCore {
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
                 let words = spec.source_slice(h.start, h.end).map(str::to_owned);
                 elements.push(ElementInfo {
-                    stuck: 0.0,
+                    backdrop_blur: 0.0, stuck: 0.0,
                     material_fallback: false,
                     border_color: None,
                     description: None,

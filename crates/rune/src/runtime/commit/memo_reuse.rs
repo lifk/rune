@@ -32,6 +32,7 @@ pub(crate) struct FlattenedMemo {
 
 pub(crate) struct PendingFlat {
     pub(in crate::runtime) built_id: u64,
+    pub(in crate::runtime) is_list: bool,
     pub(in crate::runtime) start: usize,
     pub(in crate::runtime) len: usize,
     pub(in crate::runtime) inherited: InheritedFlatten,
@@ -131,6 +132,7 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) old_cursor: usize,
     pub(in crate::runtime) committing: bool,
     pub(in crate::runtime) committed: &'a HashMap<u64, FlattenedMemo>,
+    pub(in crate::runtime) committed_lists: &'a HashMap<u64, FlattenedMemo>,
     pub(in crate::runtime) pending: Vec<PendingFlat>,
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
     pub(in crate::runtime) taken_paths: Vec<(u32, u32)>,
@@ -162,8 +164,8 @@ fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
 fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> bool {
     let crate::el::VisualCold {
         surface, surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, blur_motion,
-        clip, clip_radius, clip_corners, cutouts, icon, icon_inked, icon_one_color, gradient, radial, outline, shape,
-        grid, pixels, pixels_fit, pixels_wrap, pixels_tint, image_filter, effect, backdrop_blur, hover_motion, hover_within, press_motion,
+        clip, clip_radius, clip_corners, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, gradient, radial, outline, shape, shape_builder,
+        grid, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
         origin, rotate_motion, child_exit, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
         hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, paint_contain, motion_snaps, hairline, offset, paint_alpha, layer_opacity, blur, rotate, mark, mirror_rtl, paint_order,
@@ -181,9 +183,9 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
             (Some((ia, ca)), Some((ib, cb))) => std::ptr::eq(*ia, *ib) && ca == cb,
             _ => false,
         }
-        && a.icon_inked == *icon_inked && a.icon_one_color == *icon_one_color
+        && a.icon_inked == *icon_inked && a.icon_one_color == *icon_one_color && a.icon_stroke_scale == *icon_stroke_scale
         && opt_box_eq(&a.gradient, gradient) && opt_box_eq(&a.radial, radial)
-        && a.outline == *outline && opt_rc_eq(&a.shape, shape)
+        && a.outline == *outline && opt_rc_eq(&a.shape, shape) && opt_rc_eq(&a.shape_builder, shape_builder)
         // A grid built again from the same rows is the same grid.
         && match (&a.grid, grid) {
             (None, None) => true,
@@ -195,8 +197,8 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
             (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
             _ => false,
         }
-        && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && a.image_filter == *image_filter && a.effect == *effect && a.backdrop_blur == *backdrop_blur
-        && opt_rc_eq(&a.hover_motion, hover_motion) && opt_rc_eq(&a.hover_within, hover_within)
+        && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur
+        && opt_rc_eq(&a.hover_motion, hover_motion) && a.hover_motion_default == *hover_motion_default && opt_rc_eq(&a.hover_within, hover_within)
         && match (&a.press_motion, press_motion) {
             (None, None) => true,
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
@@ -231,12 +233,13 @@ pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
         && (crate::cold::Cold::ptr_eq(&a.cold, cold) || same_visual_cold(&a.cold, cold))
 }
 
-fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold) -> bool {
+fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
     let crate::el::ElCold {
-        focus, looping, loop_times, trace_name, trace_namespace, role, label, live, above, above_boundary, motion, frame_motion, opacity_motion, lead,
-        animated_changes, option_as_alt, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_items, glide, input, time_scale, help, help_cut, help_side, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
+        focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, motion, frame_motion, opacity_motion, lead,
+        animated_changes, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_rows,
+        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
         expanded_memo: _,
+        virtual_flat: _,
         #[cfg(debug_assertions)]
         scroll_source: _,
         #[cfg(debug_assertions)]
@@ -251,6 +254,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold) -> bool {
         && a.loop_times == *loop_times
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
+        && a.ride_bottom.map(f32::to_bits) == ride_bottom.map(f32::to_bits)
         && a.role == *role
         && a.label == *label
         && a.live.is_empty()
@@ -263,6 +267,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold) -> bool {
         && a.lead == *lead
         && a.animated_changes == *animated_changes
         && a.option_as_alt == *option_as_alt
+        && a.ime_purpose == *ime_purpose
         && a.window_resize == *window_resize
         && opt_box_eq(&a.transition, transition)
         && opt_box_eq(&a.transition_motion, transition_motion)
@@ -275,7 +280,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold) -> bool {
         && a.scroll_edges == *scroll_edges
         && opt_box_eq(&a.growth, growth)
         && a.virtual_estimate == *virtual_estimate
-        && opt_rc_eq(&a.virtual_rows, virtual_rows)
+        && (opt_rc_eq(&a.virtual_rows, virtual_rows) || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
         && a.virtual_rows_version == *virtual_rows_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_overscan == *virtual_overscan
@@ -285,8 +290,10 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold) -> bool {
         && input.is_none()
         && a.time_scale == *time_scale
         && a.help == *help
+        && a.help_icons == *help_icons
         && a.help_cut == *help_cut
         && a.help_side == *help_side
+        && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_open == *help_open
         && a.list_disc == *list_disc
         && a.material == *material
@@ -323,10 +330,14 @@ fn same_drop(
         (Some(x), Some(y)) => {
             opt_rc_eq(&x.on_drop, &y.on_drop)
                 && opt_rc_eq(&x.accepts, &y.accepts)
+                && opt_rc_eq(&x.accepts_drag, &y.accepts_drag)
+                && opt_rc_eq(&x.feedback, &y.feedback)
                 && opt_rc_eq(&x.on_hover, &y.on_hover)
                 && opt_rc_eq(&x.on_reject, &y.on_reject)
                 && opt_rc_eq(&x.on_reject_hover, &y.on_reject_hover)
                 && opt_rc_eq(&x.on_move, &y.on_move)
+                && opt_rc_eq(&x.on_hover_within, &y.on_hover_within)
+                && opt_rc_eq(&x.on_move_within, &y.on_move_within)
         }
         _ => false,
     }
@@ -341,6 +352,7 @@ fn same_handlers(
     }
     let crate::el::Handlers {
         on_a11y_action,
+        custom_a11y_actions,
         on_paste,
         on_window_focus,
         on_spellcheck,
@@ -364,6 +376,7 @@ fn same_handlers(
         drag_out,
         drag_threshold,
         touch_at_once,
+        touch_drag_axis,
         edge_drags,
         press_on_down,
         on_drag_start,
@@ -390,6 +403,12 @@ fn same_handlers(
     a.modal.is_none()
         && modal.is_none()
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
+        && match (&a.custom_a11y_actions, custom_a11y_actions) {
+            (None, None) => true,
+            (Some(xa), Some(xb)) => xa.len() == xb.len()
+                && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label && Rc::ptr_eq(&x.handler, &y.handler)),
+            _ => false,
+        }
         && match (&a.on_paste, on_paste) {
             (None, None) => true,
             (Some(pa), Some(pb)) => pa.rich == pb.rich && Rc::ptr_eq(&pa.call, &pb.call),
@@ -420,6 +439,7 @@ fn same_handlers(
         && opt_rc_eq(&a.drag_out, drag_out)
         && a.drag_threshold == *drag_threshold
         && a.touch_at_once == *touch_at_once
+        && a.touch_drag_axis == *touch_drag_axis
         && match (&a.edge_drags, edge_drags) {
             (None, None) => true,
             (Some(ea), Some(eb)) => ea.same(eb),
@@ -482,11 +502,29 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
     a.set(ignored, false);
     b.set(ignored, false);
 
+    let expanded_virtual_root = expanded && cold.virtual_rows.is_some();
+    let same_style = if expanded_virtual_root {
+        let bp = style.padding();
+        let pt = |p: taffy::style::LengthPercentage| match p.expand() {
+            taffy::style::ExpandedLengthPercentage::Length(x) => Some(x),
+            _ => None,
+        };
+        if let (Some(top), Some(bottom)) = (pt(bp.top), pt(bp.bottom)) {
+            let mut s = el.style.clone();
+            s.set_pad_top(top);
+            s.set_pad_bottom(bottom);
+            s == *style
+        } else {
+            el.style == *style
+        }
+    } else {
+        el.style == *style
+    };
     (expanded || (el.children.is_empty() && el.memo_children().is_some_and(|mc| Rc::ptr_eq(mc, &built.children))))
         && el.role == *role
         && a == b
         && el.vis_flags == *vis_flags
-        && el.style == *style
+        && same_style
         && same_visual(&el.vis, vis)
         && match (&el.text, text) {
             (None, None) => true,
@@ -497,7 +535,7 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         && el.scale == *scale
         && cold.live.is_empty()
         && cold.input.is_none()
-        && (crate::cold::Cold::ptr_eq(&el.cold, cold) || same_el_cold(&el.cold, cold))
+        && (crate::cold::Cold::ptr_eq(&el.cold, cold) || same_el_cold(&el.cold, cold, expanded_virtual_root))
 }
 
 pub(in crate::runtime) fn inherited_for(
@@ -546,24 +584,35 @@ fn path_matches(old_path: &str, parent_path: &str, key: Option<&str>, index: usi
     }
 }
 
+/// Whether freshly flattened virtual-row nodes can be reused across commits without breaking
+/// secure-text, modal, anchor, aspect-fit, or non-virtual growth invariants.
+pub(in crate::runtime) fn nodes_reusable(slice: &[Node]) -> bool {
+    slice.iter().all(|n| {
+        !n.is_secure()
+            && !n.virtual_items
+            && n.handlers.get().is_none_or(|h| h.modal.is_none())
+            && n.cold.get().is_none_or(|c| {
+                c.aspect_fit.is_none()
+                    && c.above.is_none()
+                    && (c.growth.is_none() || n.virtual_list)
+            })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn try_reuse_memo(
+fn reuse_flattened_slice(
+    flat: &FlattenedMemo,
+    allow_rebase: bool,
     el: &El,
     parent: Option<usize>,
     parent_path: &str,
     index: usize,
-    motion: Spring,
-    in_row: RowLayout,
-    scale: f32,
+    inherited: InheritedFlatten,
+    hover_within: Option<Rc<(Anim, Anim)>>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> Option<SlotId> {
-    let built = el.memo_built()?;
-    if !built.reusable {
-        return None;
-    }
-    let flat = ctx.committed.get(&built.id)?;
     let end = flat.start.checked_add(flat.len)?;
     if flat.len == 0 || end > ctx.old_present_len || end > ctx.old_nodes.len() {
         return None;
@@ -572,12 +621,11 @@ pub(in crate::runtime) fn try_reuse_memo(
     if old_slice[0].is_moved_stub() || old_slice[0].path.is_empty() || old_slice[0].id != flat.root_id || old_slice[flat.len - 1].id != flat.last_id {
         return None;
     }
-    let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
     // By value: a view that sets `hover_motion_within` above the memo builds a new pair each time.
     if flat.inherited != inherited || flat.hover_within.as_deref() != hover_within.as_deref() {
         return None;
     }
-    if el.key != old_slice[0].key || !same_root_el(el, built, false) {
+    if el.key != old_slice[0].key {
         return None;
     }
     if !old_slice.iter().all(|old| !old.is_moved_stub() && !old.path.is_empty() && taffy.can_reuse(old.id.0, old.taffy)) {
@@ -591,11 +639,14 @@ pub(in crate::runtime) fn try_reuse_memo(
 
     let old_root_path = old_slice[0].path.as_str();
     let same_path = path_matches(old_root_path, parent_path, el.key.as_deref(), index);
-    if !same_path && built.has_path_bind {
+    if !same_path && !allow_rebase {
         return None;
     }
     let new_start = nodes.len();
-    let moved = same_path && ctx.committing;
+    // Keep `old_nodes` intact (don't leave moved stubs) if a reused virtual row holds an input,
+    // so `sync_requested_focus` and `apply` still see the prior commit's `old.input`.
+    let has_input = old_slice.iter().any(|old| old.input.is_some());
+    let moved = same_path && ctx.committing && !has_input;
     let root_taffy = old_slice[0].taffy;
 
     if moved {
@@ -701,13 +752,8 @@ pub(in crate::runtime) fn try_reuse_memo(
     if same_path {
         ctx.old_cursor = end;
     }
-    ctx.pending.push(PendingFlat {
-        built_id: built.id,
-        start: new_start,
-        len: flat.len,
-        inherited,
-        hover_within,
-    });
+    // `flat` already lives in `committed` / `committed_lists`; `commit_flattened` rebases it
+    // (and any nested memos inside it) in place from this `ReusedSpan` without re-inserting it.
     ctx.reused.push(ReusedSpan {
         new_start,
         old_start: flat.start,
@@ -716,6 +762,47 @@ pub(in crate::runtime) fn try_reuse_memo(
         moved,
     });
     Some(root_taffy)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn try_reuse_memo(
+    el: &El,
+    parent: Option<usize>,
+    parent_path: &str,
+    index: usize,
+    motion: Spring,
+    in_row: RowLayout,
+    scale: f32,
+    taffy: &mut LayoutEngine,
+    nodes: &mut Vec<Node>,
+    ctx: &mut MemoFlattenCtx<'_>,
+) -> Option<SlotId> {
+    let built = el.memo_built()?;
+    if !built.reusable || !same_root_el(el, built, false) {
+        return None;
+    }
+    let flat = ctx.committed.get(&built.id)?;
+    let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
+    reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn try_reuse_virtual_list(
+    el: &El,
+    list_id: u64,
+    parent: Option<usize>,
+    parent_path: &str,
+    index: usize,
+    motion: Spring,
+    in_row: RowLayout,
+    scale: f32,
+    taffy: &mut LayoutEngine,
+    nodes: &mut Vec<Node>,
+    ctx: &mut MemoFlattenCtx<'_>,
+) -> Option<SlotId> {
+    let flat = ctx.committed_lists.get(&list_id)?;
+    let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
+    reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
 }
 
 /// Puts `moved` slices and individually taken paths back into `old_nodes` with their pre-pass
@@ -767,27 +854,55 @@ impl crate::memo::MemoCache {
             self.reused_scratch = reused;
             return;
         };
-        // Nested memos inside an outer memo that was reused whole stay live at their rebased index.
-        if !self.flattened.is_empty() {
-            self.flattened.retain(|_, flat| {
-                let Some(span) = reused.iter().find(|s| {
-                    flat.start >= s.old_start && flat.start + flat.len <= s.old_start + s.len
-                }) else {
-                    return false;
-                };
-                flat.start = span.new_start + (flat.start - span.old_start);
-                if !span.same_path {
-                    flat.root_id = nodes[flat.start].id;
-                    flat.last_id = nodes[flat.start + flat.len - 1].id;
+        // Reused memos, virtual lists, and nested memos inside them stay live at their rebased
+        // index. `reused` spans are pairwise disjoint in `old_start..old_start + len` (each old
+        // slot is claimed at most once per commit), so sorting by `old_start` (skipped when
+        // already ordered) turns lookup into O(log R) binary search instead of an O(N * R) scan.
+        if !self.flattened.is_empty() || !self.flattened_lists.is_empty() {
+            if reused.iter().any(|s| s.len == 0) {
+                reused.retain(|s| s.len > 0);
+            }
+            if reused.is_empty() {
+                self.flattened.clear();
+                self.flattened_lists.clear();
+            } else {
+                if !reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start) {
+                    reused.sort_unstable_by_key(|s| s.old_start);
                 }
-                true
-            });
+                debug_assert!(reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start));
+                let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
+                    if map.is_empty() {
+                        return;
+                    }
+                    map.retain(|_, flat| {
+                        let idx = reused.partition_point(|s| s.old_start <= flat.start);
+                        if idx == 0 {
+                            return false;
+                        }
+                        let span = &reused[idx - 1];
+                        if flat.start + flat.len > span.old_start + span.len {
+                            return false;
+                        }
+                        if span.new_start != span.old_start {
+                            flat.start = span.new_start + (flat.start - span.old_start);
+                        }
+                        if !span.same_path {
+                            flat.root_id = nodes[flat.start].id;
+                            flat.last_id = nodes[flat.start + flat.len - 1].id;
+                        }
+                        true
+                    });
+                };
+                rebase(&mut self.flattened);
+                rebase(&mut self.flattened_lists);
+            }
         }
         for p in pending.drain(..) {
             if p.len == 0 || p.start + p.len > present_len {
                 continue;
             }
-            self.flattened.insert(
+            let target = if p.is_list { &mut self.flattened_lists } else { &mut self.flattened };
+            target.insert(
                 p.built_id,
                 FlattenedMemo {
                     start: p.start,
@@ -809,19 +924,23 @@ impl crate::memo::MemoCache {
         self.present_len = remap
             .get(..self.present_len.min(remap.len()))
             .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
-        self.flattened.retain(|_, flat| {
-            let Some(new_start) = remap.get(flat.start).copied().flatten() else {
-                return false;
-            };
-            let Some(new_last) = remap.get(flat.start + flat.len - 1).copied().flatten() else {
-                return false;
-            };
-            if new_last + 1 != new_start + flat.len {
-                return false;
-            }
-            flat.start = new_start;
-            true
-        });
+        let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
+            map.retain(|_, flat| {
+                let Some(new_start) = remap.get(flat.start).copied().flatten() else {
+                    return false;
+                };
+                let Some(new_last) = remap.get(flat.start + flat.len - 1).copied().flatten() else {
+                    return false;
+                };
+                if new_last + 1 != new_start + flat.len {
+                    return false;
+                }
+                flat.start = new_start;
+                true
+            });
+        };
+        rebase(&mut self.flattened);
+        rebase(&mut self.flattened_lists);
     }
 }
 
@@ -831,3 +950,6 @@ mod tests;
 #[cfg(test)]
 #[path = "../memo_reuse_live_text_tests.rs"]
 mod live_text_tests;
+#[cfg(test)]
+#[path = "../memo_reuse_scaling_tests.rs"]
+mod scaling_tests;

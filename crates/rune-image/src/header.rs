@@ -9,7 +9,7 @@
 //! and ISOBMFF container). SVG is handled separately before this check. The same Chrome list
 //! applies in Safari and Firefox so an app accepts and refuses the same formats in every
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
-use super::{ImageError, MAX_ALLOC, MAX_SIDE, avif};
+use super::{ImageError, ImageLimits, avif};
 
 /// 12-byte JPEG XL ISOBMFF container signature box (ISO/IEC 18181-2).
 const JXL_CONTAINER_SIG: [u8; 12] = [
@@ -22,6 +22,12 @@ pub(super) const MAX_AVIS_FRAMES: u32 = 3_600;
 /// Maximum single-play duration (in seconds) accepted in a web AVIF sequence (`avis`).
 pub(super) const MAX_AVIS_DURATION_SECS: u64 = 300;
 
+// Image headers are untrusted, so every fixed-width read goes through a checked slice.
+pub(crate) fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> { bytes.get(at..at.checked_add(N)?)?.try_into().ok() }
+pub(crate) fn be_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_be_bytes(bytes_at(bytes, at)?)) }
+pub(crate) fn be_u64(bytes: &[u8], at: usize) -> Option<u64> { Some(u64::from_be_bytes(bytes_at(bytes, at)?)) }
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(bytes_at(bytes, at)?)) }
+
 /// Checks the declared dimensions in `bytes` against [`MAX_SIDE`] and [`MAX_ALLOC`] before
 /// handing encoded image bytes to the browser's decoder.
 ///
@@ -32,58 +38,63 @@ pub(super) const MAX_AVIS_DURATION_SECS: u64 = 300;
 /// zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
 /// `createImageBitmap`.
 pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
+    check_with_limits(bytes, ImageLimits::new())
+}
+
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        check_png(bytes)
+        check_png(bytes, limits)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
-        check_jpeg(bytes)
+        check_jpeg(bytes, limits)
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        check_gif(bytes)
+        check_gif(bytes, limits)
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        check_webp(bytes)
+        check_webp(bytes, limits)
     } else if bytes.starts_with(b"BM") {
-        check_bmp(bytes)
+        check_bmp(bytes, limits)
     } else if is_ico(bytes) {
-        check_ico(bytes)
+        check_ico(bytes, limits)
     } else if let Some(kind) = avif_kind(bytes) {
         match kind {
-            AvifKind::Still => avif::check_limits(bytes),
-            AvifKind::Sequence => check_avis(bytes),
+            AvifKind::Still => avif::check_limits_with(bytes, limits),
+            AvifKind::Sequence => check_avis(bytes, limits),
         }
     } else if bytes.starts_with(&[0xff, 0x0a]) {
-        check_jxl_codestream(bytes)
+        check_jxl_codestream(bytes, limits)
     } else if bytes.starts_with(&JXL_CONTAINER_SIG) {
-        check_jxl_container(bytes)
+        check_jxl_container(bytes, limits)
     } else {
         Err(ImageError("unsupported image format (web accepts only formats Chrome decodes)".into()))
     }
 }
 
-fn check_dimensions(w: u32, h: u32) -> Result<(), ImageError> {
+fn check_dimensions(w: u32, h: u32, limits: ImageLimits) -> Result<(), ImageError> {
     if w == 0 || h == 0 {
         return Err(ImageError(format!("{w}×{h} has zero dimension")));
     }
-    if w > MAX_SIDE || h > MAX_SIDE {
-        return Err(ImageError(format!("{w}×{h} is over {MAX_SIDE} pixels a side")));
+    if w > limits.max_side() || h > limits.max_side() {
+        return Err(ImageError(format!("{w}×{h} is over {} pixels a side", limits.max_side())));
     }
-    if (u64::from(w) * u64::from(h)).saturating_mul(4) > MAX_ALLOC {
+    if !limits.fits(w, h, 4) {
         return Err(ImageError(format!("{w}×{h} exceeds maximum decoded size")));
     }
     Ok(())
 }
 
-fn check_png(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_png(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid PNG header".into());
     let head = bytes.get(..24).ok_or_else(invalid)?;
-    let ihdr_len = u32::from_be_bytes(head[8..12].try_into().unwrap());
+    let ihdr_len = be_u32(head, 8).ok_or_else(invalid)?;
     if ihdr_len != 13 || &head[12..16] != b"IHDR" {
         return Err(invalid());
     }
-    let w = u32::from_be_bytes(head[16..20].try_into().unwrap());
-    let h = u32::from_be_bytes(head[20..24].try_into().unwrap());
-    check_dimensions(w, h)
+    let w = be_u32(head, 16).ok_or_else(invalid)?;
+    let h = be_u32(head, 20).ok_or_else(invalid)?;
+    check_dimensions(w, h, limits)
 }
 
-fn check_jpeg(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_jpeg(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid JPEG header".into());
     let mut i = 2usize;
     while i < bytes.len() {
@@ -104,7 +115,7 @@ fn check_jpeg(bytes: &[u8]) -> Result<(), ImageError> {
                 if len < 8 { return Err(invalid()); }
                 let h = u32::from(u16::from_be_bytes([seg[3], seg[4]]));
                 let w = u32::from(u16::from_be_bytes([seg[5], seg[6]]));
-                return check_dimensions(w, h);
+                return check_dimensions(w, h, limits);
             }
             // All other markers carry a 2-byte big-endian length (including the 2 length bytes).
             _ => {
@@ -118,12 +129,12 @@ fn check_jpeg(bytes: &[u8]) -> Result<(), ImageError> {
     Err(invalid())
 }
 
-fn check_gif(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_gif(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid GIF header".into());
     let head = bytes.get(..10).ok_or_else(invalid)?;
     let w = u32::from(u16::from_le_bytes([head[6], head[7]]));
     let h = u32::from(u16::from_le_bytes([head[8], head[9]]));
-    check_dimensions(w, h)?;
+    check_dimensions(w, h, limits)?;
     // If the stream continues past the Logical Screen Descriptor, also bound the first image
     // descriptor so a small logical screen cannot hide an oversized frame.
     if bytes.len() < 13 { return Ok(()); }
@@ -151,7 +162,7 @@ fn check_gif(bytes: &[u8]) -> Result<(), ImageError> {
                 let desc = i.checked_add(10).and_then(|end| bytes.get(i + 1..end)).ok_or_else(invalid)?;
                 let fw = u32::from(u16::from_le_bytes([desc[4], desc[5]]));
                 let fh = u32::from(u16::from_le_bytes([desc[6], desc[7]]));
-                return check_dimensions(fw, fh);
+                return check_dimensions(fw, fh, limits);
             }
             _ => break,
         }
@@ -159,20 +170,20 @@ fn check_gif(bytes: &[u8]) -> Result<(), ImageError> {
     Ok(())
 }
 
-fn check_webp(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_webp(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid WebP header".into());
     let (first_fourcc, first_payload, mut pos) = read_riff_chunk(bytes, 12).ok_or_else(invalid)?;
     match &first_fourcc {
-        b"VP8 " => check_vp8(first_payload),
-        b"VP8L" => check_vp8l(first_payload),
+        b"VP8 " => check_vp8(first_payload, limits),
+        b"VP8L" => check_vp8l(first_payload, limits),
         b"VP8X" => {
-            check_vp8x(first_payload)?;
+            check_vp8x(first_payload, limits)?;
             // Also bound any bitstream or animation frame chunks inside the extended container.
             while let Some((fourcc, payload, next)) = read_riff_chunk(bytes, pos) {
                 match &fourcc {
-                    b"VP8 " => check_vp8(payload)?,
-                    b"VP8L" => check_vp8l(payload)?,
-                    b"ANMF" => check_webp_anmf(payload)?,
+                    b"VP8 " => check_vp8(payload, limits)?,
+                    b"VP8L" => check_vp8l(payload, limits)?,
+                    b"ANMF" => check_webp_anmf(payload, limits)?,
                     _ => {}
                 }
                 pos = next;
@@ -185,8 +196,8 @@ fn check_webp(bytes: &[u8]) -> Result<(), ImageError> {
 
 fn read_riff_chunk(bytes: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     let header = bytes.get(pos..pos.checked_add(8)?)?;
-    let fourcc: [u8; 4] = header[0..4].try_into().unwrap();
-    let size = usize::try_from(u32::from_le_bytes(header[4..8].try_into().unwrap())).ok()?;
+    let fourcc: [u8; 4] = bytes_at(header, 0)?;
+    let size = usize::try_from(le_u32(header, 4)?).ok()?;
     let start = pos + 8;
     let avail = bytes.len() - start;
     let payload = &bytes[start..start + size.min(avail)];
@@ -194,17 +205,17 @@ fn read_riff_chunk(bytes: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> 
     Some((fourcc, payload, next))
 }
 
-fn check_vp8(data: &[u8]) -> Result<(), ImageError> {
+fn check_vp8(data: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid WebP VP8 header".into());
-    if data.len() < 10 || data[0] & 1 != 0 || &data[3..6] != &[0x9d, 0x01, 0x2a] {
+    if data.len() < 10 || data[0] & 1 != 0 || data[3..6] != [0x9d, 0x01, 0x2a] {
         return Err(invalid());
     }
     let w = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
     let h = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
-    check_dimensions(w, h)
+    check_dimensions(w, h, limits)
 }
 
-fn check_vp8l(data: &[u8]) -> Result<(), ImageError> {
+fn check_vp8l(data: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid WebP VP8L header".into());
     if data.len() < 5 || data[0] != 0x2f {
         return Err(invalid());
@@ -212,26 +223,26 @@ fn check_vp8l(data: &[u8]) -> Result<(), ImageError> {
     let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
     let w = (bits & 0x3fff) + 1;
     let h = ((bits >> 14) & 0x3fff) + 1;
-    check_dimensions(w, h)
+    check_dimensions(w, h, limits)
 }
 
-fn check_vp8x(data: &[u8]) -> Result<(), ImageError> {
+fn check_vp8x(data: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     if data.len() < 10 { return Err(ImageError("invalid WebP VP8X header".into())); }
     let w = 1 + u24_le(&data[4..7]);
     let h = 1 + u24_le(&data[7..10]);
-    check_dimensions(w, h)
+    check_dimensions(w, h, limits)
 }
 
-fn check_webp_anmf(data: &[u8]) -> Result<(), ImageError> {
+fn check_webp_anmf(data: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     if data.len() < 16 { return Err(ImageError("invalid WebP ANMF chunk".into())); }
     let w = 1 + u24_le(&data[6..9]);
     let h = 1 + u24_le(&data[9..12]);
-    check_dimensions(w, h)?;
+    check_dimensions(w, h, limits)?;
     let mut pos = 16usize;
     while let Some((fourcc, payload, next)) = read_riff_chunk(data, pos) {
         match &fourcc {
-            b"VP8 " => check_vp8(payload)?,
-            b"VP8L" => check_vp8l(payload)?,
+            b"VP8 " => check_vp8(payload, limits)?,
+            b"VP8L" => check_vp8l(payload, limits)?,
             _ => {}
         }
         pos = next;
@@ -243,14 +254,14 @@ fn u24_le(bytes: &[u8]) -> u32 {
     u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16)
 }
 
-fn check_bmp(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_bmp(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let dib = bytes.get(14..).ok_or_else(|| ImageError("invalid BMP header".into()))?;
-    check_bmp_dib(dib, false)
+    check_bmp_dib(dib, false, limits)
 }
 
-fn check_bmp_dib(dib: &[u8], ico_halved_height: bool) -> Result<(), ImageError> {
+fn check_bmp_dib(dib: &[u8], ico_halved_height: bool, limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid BMP header".into());
-    let size = u32::from_le_bytes(dib.get(..4).ok_or_else(invalid)?.try_into().unwrap());
+    let size = le_u32(dib, 0).ok_or_else(invalid)?;
     let (w, mut h) = if size == 12 {
         let head = dib.get(4..8).ok_or_else(invalid)?;
         (u32::from(u16::from_le_bytes([head[0], head[1]])), u32::from(u16::from_le_bytes([head[2], head[3]])))
@@ -264,14 +275,14 @@ fn check_bmp_dib(dib: &[u8], ico_halved_height: bool) -> Result<(), ImageError> 
         return Err(invalid());
     };
     if ico_halved_height { h /= 2; }
-    check_dimensions(w, h)
+    check_dimensions(w, h, limits)
 }
 
 fn is_ico(bytes: &[u8]) -> bool {
     bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 && matches!(bytes[2], 1 | 2) && bytes[3] == 0
 }
 
-fn check_ico(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_ico(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid ICO header".into());
     let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
     if count == 0 { return Err(invalid()); }
@@ -279,15 +290,15 @@ fn check_ico(bytes: &[u8]) -> Result<(), ImageError> {
     if dir_end > bytes.len() { return Err(invalid()); }
     for idx in 0..count {
         let entry = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
-        let size = usize::try_from(u32::from_le_bytes(entry[8..12].try_into().unwrap())).map_err(|_| invalid())?;
-        let offset = usize::try_from(u32::from_le_bytes(entry[12..16].try_into().unwrap())).map_err(|_| invalid())?;
+        let size = usize::try_from(le_u32(entry, 8).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let offset = usize::try_from(le_u32(entry, 12).ok_or_else(invalid)?).map_err(|_| invalid())?;
         if size == 0 { return Err(invalid()); }
         let end = offset.checked_add(size).filter(|&end| end <= bytes.len()).ok_or_else(invalid)?;
         let payload = &bytes[offset..end];
         if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
-            check_png(payload)?;
+            check_png(payload, limits)?;
         } else {
-            check_bmp_dib(payload, true)?;
+            check_bmp_dib(payload, true, limits)?;
         }
     }
     Ok(())
@@ -302,12 +313,12 @@ fn avif_kind(bytes: &[u8]) -> Option<AvifKind> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
     }
-    let size32 = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let size32 = be_u32(bytes, 0)?;
     let (hdr, end) = match size32 {
         0 => (8usize, bytes.len()),
         1 => {
             let wide = bytes.get(8..16)?;
-            let size = usize::try_from(u64::from_be_bytes(wide.try_into().unwrap())).ok()?;
+            let size = usize::try_from(be_u64(wide, 0)?).ok()?;
             if size < 16 { return None; }
             (16, size.min(bytes.len()))
         }
@@ -324,29 +335,31 @@ fn avif_kind(bytes: &[u8]) -> Option<AvifKind> {
     }
     // Check up to 32 compatible brands, matching Chromium's AVIF sniffer.
     if payload.len() >= 12
-        && payload[8..].chunks_exact(4).take(32).any(|brand| brand == b"avis")
+        && payload[8..].as_chunks::<4>().0.iter().take(32).any(|brand| brand == b"avis")
     {
         return Some(AvifKind::Sequence);
     }
     None
 }
 
-fn read_bmff_box<'a>(
-    bytes: &'a [u8],
+type BmffBox<'a> = ([u8; 4], &'a [u8], usize); // kind, payload and the position after it
+
+fn read_bmff_box(
+    bytes: &[u8],
     pos: usize,
     invalid: impl Fn() -> ImageError,
-) -> Result<Option<([u8; 4], &'a [u8], usize)>, ImageError> {
+) -> Result<Option<BmffBox<'_>>, ImageError> {
     if pos >= bytes.len() {
         return Ok(None);
     }
     let header = pos.checked_add(8).and_then(|end| bytes.get(pos..end)).ok_or_else(&invalid)?;
-    let size32 = u32::from_be_bytes(header[0..4].try_into().unwrap());
-    let kind: [u8; 4] = header[4..8].try_into().unwrap();
+    let size32 = be_u32(header, 0).ok_or_else(&invalid)?;
+    let kind: [u8; 4] = bytes_at(header, 4).ok_or_else(&invalid)?;
     let (payload_start, end) = match size32 {
         0 => (pos + 8, bytes.len()),
         1 => {
             let wide = pos.checked_add(16).and_then(|end| bytes.get(pos + 8..end)).ok_or_else(&invalid)?;
-            let size64 = u64::from_be_bytes(wide.try_into().unwrap());
+            let size64 = be_u64(wide, 0).ok_or_else(&invalid)?;
             if size64 < 16 { return Err(invalid()); }
             let size = usize::try_from(size64).map_err(|_| invalid())?;
             let end = pos.checked_add(size).filter(|&end| end <= bytes.len()).ok_or_else(&invalid)?;
@@ -361,7 +374,7 @@ fn read_bmff_box<'a>(
     Ok(Some((kind, &bytes[payload_start..end], end)))
 }
 
-fn check_avis(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_avis(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid AVIF sequence header".into());
     let mut pos = 0usize;
     let mut saw_ftyp = false;
@@ -384,7 +397,7 @@ fn check_avis(bytes: &[u8]) -> Result<(), ImageError> {
                     return Err(ImageError("AVIF sequence metadata exceeds header scan limit".into()));
                 }
                 saw_meta = true;
-                check_avis_meta(payload)?;
+                check_avis_meta(payload, limits)?;
             }
             b"moov" => {
                 if saw_moov { return Err(invalid()); }
@@ -392,7 +405,7 @@ fn check_avis(bytes: &[u8]) -> Result<(), ImageError> {
                     return Err(ImageError("AVIF sequence metadata exceeds header scan limit".into()));
                 }
                 saw_moov = true;
-                valid_av01_tracks = check_avis_moov(payload)?;
+                valid_av01_tracks = check_avis_moov(payload, limits)?;
             }
             // Skip media data and auxiliary boxes without scanning their payload.
             _ => {}
@@ -404,7 +417,7 @@ fn check_avis(bytes: &[u8]) -> Result<(), ImageError> {
     Ok(())
 }
 
-fn check_avis_meta(data: &[u8]) -> Result<(), ImageError> {
+fn check_avis_meta(data: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid AVIF sequence meta box".into());
     let head = data.get(..4).ok_or_else(invalid)?;
     if head != [0, 0, 0, 0] { return Err(invalid()); }
@@ -422,9 +435,9 @@ fn check_avis_meta(data: &[u8]) -> Result<(), ImageError> {
                         if &pkind == b"ispe" {
                             let ispe = ppayload.get(..12).ok_or_else(invalid)?;
                             if ispe[..4] != [0, 0, 0, 0] { return Err(invalid()); }
-                            let w = u32::from_be_bytes(ispe[4..8].try_into().unwrap());
-                            let h = u32::from_be_bytes(ispe[8..12].try_into().unwrap());
-                            check_dimensions(w, h)?;
+                            let w = be_u32(ispe, 4).ok_or_else(invalid)?;
+                            let h = be_u32(ispe, 8).ok_or_else(invalid)?;
+                            check_dimensions(w, h, limits)?;
                         }
                     }
                 }
@@ -456,16 +469,16 @@ fn read_bmff_timescale_duration(
         0 => {
             let d = payload.get(..20).ok_or_else(&invalid)?;
             (
-                u32::from_be_bytes(d[12..16].try_into().unwrap()),
-                u64::from(u32::from_be_bytes(d[16..20].try_into().unwrap())),
+                be_u32(d, 12).ok_or_else(&invalid)?,
+                u64::from(be_u32(d, 16).ok_or_else(&invalid)?),
                 u64::from(u32::MAX),
             )
         }
         1 => {
             let d = payload.get(..32).ok_or_else(&invalid)?;
             (
-                u32::from_be_bytes(d[20..24].try_into().unwrap()),
-                u64::from_be_bytes(d[24..32].try_into().unwrap()),
+                be_u32(d, 20).ok_or_else(&invalid)?,
+                be_u64(d, 24).ok_or_else(&invalid)?,
                 u64::MAX,
             )
         }
@@ -475,7 +488,7 @@ fn read_bmff_timescale_duration(
     Ok((ts, finite))
 }
 
-fn check_avis_moov(data: &[u8]) -> Result<usize, ImageError> {
+fn check_avis_moov(data: &[u8], limits: ImageLimits) -> Result<usize, ImageError> {
     let invalid = || ImageError("invalid AVIF sequence moov box".into());
     let mut pos = 0usize;
     let mut valid_av01_tracks = 0usize;
@@ -486,16 +499,15 @@ fn check_avis_moov(data: &[u8]) -> Result<usize, ImageError> {
                 let (ts, finite) = read_bmff_timescale_duration(payload, invalid)?;
                 if let Some(dur) = finite { check_avis_duration(ts, dur)?; }
             }
-            b"trak" => {
-                if check_avis_track(payload)? { valid_av01_tracks += 1; }
-            }
+            b"trak"
+                if check_avis_track(payload, limits)? => { valid_av01_tracks += 1; }
             _ => {}
         }
     }
     Ok(valid_av01_tracks)
 }
 
-fn check_avis_track(data: &[u8]) -> Result<bool, ImageError> {
+fn check_avis_track(data: &[u8], limits: ImageLimits) -> Result<bool, ImageError> {
     let invalid = || ImageError("invalid AVIF sequence track".into());
     let mut pos = 0usize;
     let mut timescale: Option<u32> = None;
@@ -513,10 +525,10 @@ fn check_avis_track(data: &[u8]) -> Result<bool, ImageError> {
                     _ => return Err(invalid()),
                 };
                 let d = payload.get(..need).ok_or_else(invalid)?;
-                let w_fp = u32::from_be_bytes(d[off..off + 4].try_into().unwrap());
-                let h_fp = u32::from_be_bytes(d[off + 4..off + 8].try_into().unwrap());
+                let w_fp = be_u32(d, off).ok_or_else(invalid)?;
+                let h_fp = be_u32(d, off + 4).ok_or_else(invalid)?;
                 if w_fp != 0 || h_fp != 0 {
-                    check_dimensions(w_fp.saturating_add(0xffff) >> 16, h_fp.saturating_add(0xffff) >> 16)?;
+                    check_dimensions(w_fp.saturating_add(0xffff) >> 16, h_fp.saturating_add(0xffff) >> 16, limits)?;
                 }
             }
             b"mdia" => {
@@ -535,7 +547,7 @@ fn check_avis_track(data: &[u8]) -> Result<bool, ImageError> {
                             while let Some((nkind, npayload, nnext)) = read_bmff_box(mpayload, np, invalid)? {
                                 np = nnext;
                                 if &nkind == b"stbl" {
-                                    check_avis_stbl(npayload, &mut has_av01, &mut stsz_frames, &mut stts)?;
+                                    check_avis_stbl(npayload, &mut has_av01, &mut stsz_frames, &mut stts, limits)?;
                                 }
                             }
                         }
@@ -570,6 +582,7 @@ fn check_avis_stbl(
     has_av01: &mut bool,
     stsz_frames: &mut Option<u32>,
     stts: &mut Option<(u32, u128)>,
+    limits: ImageLimits,
 ) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid AVIF sequence sample table".into());
     let mut pos = 0usize;
@@ -585,15 +598,15 @@ fn check_avis_stbl(
                         let dims = epayload.get(24..28).ok_or_else(invalid)?;
                         let w = u32::from(u16::from_be_bytes([dims[0], dims[1]]));
                         let h = u32::from(u16::from_be_bytes([dims[2], dims[3]]));
-                        check_dimensions(w, h)?;
+                        check_dimensions(w, h, limits)?;
                         *has_av01 = true;
                     }
                 }
             }
             b"stsz" => {
                 let head = payload.get(..12).ok_or_else(invalid)?;
-                let sample_size = u32::from_be_bytes(head[4..8].try_into().unwrap());
-                let sample_count = u32::from_be_bytes(head[8..12].try_into().unwrap());
+                let sample_size = be_u32(head, 4).ok_or_else(invalid)?;
+                let sample_count = be_u32(head, 8).ok_or_else(invalid)?;
                 if sample_count == 0 || sample_count > MAX_AVIS_FRAMES {
                     return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
                 }
@@ -607,7 +620,7 @@ fn check_avis_stbl(
             }
             b"stts" => {
                 let head = payload.get(..8).ok_or_else(invalid)?;
-                let entry_count = u32::from_be_bytes(head[4..8].try_into().unwrap());
+                let entry_count = be_u32(head, 4).ok_or_else(invalid)?;
                 if entry_count == 0 || entry_count > MAX_AVIS_FRAMES {
                     return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
                 }
@@ -616,9 +629,9 @@ fn check_avis_stbl(
                 if table.len() < needed { return Err(invalid()); }
                 let mut total_frames = 0u32;
                 let mut total_ticks = 0u128;
-                for chunk in table[..needed].chunks_exact(8) {
-                    let count = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
-                    let delta = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
+                for chunk in table[..needed].as_chunks::<8>().0 {
+                    let count = be_u32(chunk, 0).ok_or_else(invalid)?;
+                    let delta = be_u32(chunk, 4).ok_or_else(invalid)?;
                     total_frames = total_frames.saturating_add(count);
                     if total_frames > MAX_AVIS_FRAMES {
                         return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
@@ -667,7 +680,7 @@ impl<'a> JxlBits<'a> {
     }
 }
 
-fn check_jxl_codestream(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_jxl_codestream(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid JPEG XL header".into());
     if !bytes.starts_with(&[0xff, 0x0a]) {
         return Err(invalid());
@@ -697,7 +710,7 @@ fn check_jxl_codestream(bytes: &[u8]) -> Result<(), ImageError> {
         _ => u64::from(ysize) * 2,
     };
     let w = u32::try_from(xsize).unwrap_or(u32::MAX);
-    check_dimensions(w, ysize)
+    check_dimensions(w, ysize, limits)
 }
 
 fn append_jxl_head(buf: &mut [u8; 16], len: &mut usize, chunk: &[u8]) {
@@ -706,7 +719,7 @@ fn append_jxl_head(buf: &mut [u8; 16], len: &mut usize, chunk: &[u8]) {
     *len += take;
 }
 
-fn check_jxl_container(bytes: &[u8]) -> Result<(), ImageError> {
+fn check_jxl_container(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     let invalid = || ImageError("invalid JPEG XL container".into());
     let mut pos = JXL_CONTAINER_SIG.len();
     let mut version: Option<u32> = None;
@@ -723,7 +736,7 @@ fn check_jxl_container(bytes: &[u8]) -> Result<(), ImageError> {
             if &kind != b"ftyp" || payload.len() < 8 || &payload[0..4] != b"jxl " {
                 return Err(invalid());
             }
-            let ver = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+            let ver = be_u32(payload, 4).ok_or_else(invalid)?;
             if ver > 1 { return Err(invalid()); }
             version = Some(ver);
             continue;
@@ -732,12 +745,12 @@ fn check_jxl_container(bytes: &[u8]) -> Result<(), ImageError> {
             b"ftyp" => return Err(invalid()),
             b"jxlc" => {
                 if saw_jxlp { return Err(invalid()); }
-                return check_jxl_codestream(payload);
+                return check_jxl_codestream(payload, limits);
             }
             b"jxlp" => {
                 if saw_last_jxlp || payload.len() < 4 { return Err(invalid()); }
                 saw_jxlp = true;
-                let raw = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+                let raw = be_u32(payload, 0).ok_or_else(invalid)?;
                 let is_last = (raw & 0x8000_0000) != 0;
                 let idx = raw & 0x7fff_ffff;
                 let chunk = &payload[4..];
@@ -768,14 +781,14 @@ fn check_jxl_container(bytes: &[u8]) -> Result<(), ImageError> {
                 }
                 // Signature (2 B) + maximum SizeHeader (68 bits = 9 B) fits in 11 bytes.
                 if codestream_len >= 11 {
-                    return check_jxl_codestream(&codestream[..codestream_len]);
+                    return check_jxl_codestream(&codestream[..codestream_len], limits);
                 }
             }
             _ => {}
         }
     }
     if codestream_len > 0 {
-        check_jxl_codestream(&codestream[..codestream_len])
+        check_jxl_codestream(&codestream[..codestream_len], limits)
     } else {
         Err(invalid())
     }

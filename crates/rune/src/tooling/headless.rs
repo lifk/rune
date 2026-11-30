@@ -14,7 +14,6 @@ mod app;
 #[path = "headless/frame.rs"]
 mod frame;
 use app::{HeadlessApp, TypedHeadlessApp};
-pub(in crate::tooling) use frame::{step_window_frame, take_window_frame};
 use frame::{FrameShot, HeadlessFrame, HeadlessLoop};
 
 #[cfg(test)]
@@ -62,6 +61,39 @@ impl HeadlessPrep {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct HeadlessWake(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl HeadlessWake {
+    fn waker(&self) -> crate::runtime::Waker {
+        let inner = self.0.clone();
+        Arc::new(move || {
+            let (lock, cvar) = &*inner;
+            if let Ok(mut notified) = lock.lock() {
+                *notified = true;
+                cvar.notify_one();
+            }
+        })
+    }
+
+    /// Waits up to `dur` for a wake notification, returning `true` when woken by a
+    /// notification (including one already pending) and `false` on timeout or a zero wait
+    /// with no pending notification.
+    pub(super) fn wait_timeout(&self, dur: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.0;
+        let Ok(mut notified) = lock.lock() else { return false };
+        if *notified {
+            *notified = false;
+            return true;
+        }
+        if dur.is_zero() {
+            return false;
+        }
+        let Ok((mut guard, _)) = cvar.wait_timeout(notified, dur) else { return false };
+        std::mem::replace(&mut *guard, false)
+    }
+}
+
 struct HeadlessConfig {
     launched: Instant,
     state_ms: f64,
@@ -70,21 +102,24 @@ struct HeadlessConfig {
     chrome: Chrome,
     titlebar: Option<crate::Titlebar>,
     fit_height: bool,
+    resize_anchor: crate::ResizeAnchor,
     app_options: crate::WindowOptions,
     min_size: Option<(f32, f32)>,
     on_ready: Option<crate::app::OnWindow>,
     on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    observability: crate::frame::stage::HostObservability,
     shared_core: Arc<SharedCore>,
     shortcuts_core: Arc<crate::shortcuts::HubCore>,
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
+    wake: HeadlessWake,
 }
 
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(secs) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    if let Some(wait) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()).and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok()) {
+        std::thread::sleep(wait);
     }
     crate::time::now()
 }
@@ -162,46 +197,60 @@ fn try_headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, 
         return Ok(());
     }
     let prep = HeadlessPrep::begin(&args, app.spec.size);
-    let (chrome, titlebar, fit_height) = (app.chrome, app.titlebar, app.fit_content_height);
+    let (chrome, titlebar, fit_height, resize_anchor) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor);
     let app_options = app.window_options.clone();
     let comp = app.compositor.take();
-    let (on_close_request, on_close, on_reopen, on_open_url, on_open_files) = (
-        app.on_close_request, app.on_close, app.on_reopen, app.on_open_url, app.on_open_files,
+    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+        app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
     );
     let on_ready = app.on_ready.take();
     let on_frame_encoded = app.on_frame_encoded.take();
+    let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some("main"));
+    let settle_ready = app.settle_ready.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     crate::credentials::note_headless_runtime();
-    let (spec, state, shared, runtime) = app.into_parts(args.scene.as_deref());
-    let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
-    let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-    let state_ms = launched.elapsed().as_secs_f64() * 1000.0;
-    let mut rt = runtime_for(&spec, state, prep.size, Env::new(prep.dark, prep.scale), Arc::new(|| {}));
+    let wake = HeadlessWake::default();
+    let (spec, mut rt, shared, shortcuts, menus, state_ms) = {
+        let _startup = observability.scope_stages(None);
+        let (spec, state, shared, mut runtime) = app.into_parts(args.scene.as_deref());
+        runtime.respect_user_font_smoothing = false;
+        if let Some(mode) = args.font_smoothing { runtime.font_smoothing = mode; }
+        shared.core.connect(wake.waker());
+        let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
+        let menus = crate::native_menu::MenuGuard::attach(&shared, true);
+        let state_ms = launched.elapsed().as_secs_f64() * 1000.0;
+        let rt = runtime_for_configured(&spec, state, prep.size, Env::new(prep.dark, prep.scale), wake.waker(), Some(runtime));
+        (spec, rt, shared, shortcuts, menus, state_ms)
+    };
     if let Some(attach) = attach_playground {
         attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), false);
     }
-    rt.configure(runtime);
     let config = HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
-        min_size: spec.min_size, on_ready, on_frame_encoded,
-        shared_core: shared.core.clone(), shortcuts_core: shared.shortcuts.core.clone(), shortcuts, menus,
+        launched, state_ms, args, transparent, chrome, titlebar, fit_height, resize_anchor, app_options,
+        min_size: spec.min_size, on_ready, on_frame_encoded, observability,
+        shared_core: shared.core.clone(), shortcuts_core: shared.shortcuts.core.clone(), shortcuts, menus, wake,
     };
-    let mut typed = TypedHeadlessApp { rt, shared, comp, on_close_request, on_close, on_reopen, on_open_url, on_open_files };
+    let mut typed = TypedHeadlessApp { rt, shared, comp, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready };
     run_headless(prep, config, &mut typed)
 }
 
 fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn HeadlessApp) -> Result<(), String> {
     let HeadlessPrep { source, script, timeline, scale, size, dark, mut writer } = prep;
     let HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
-        min_size, on_ready, on_frame_encoded, shared_core, shortcuts_core, shortcuts, mut menus,
+        launched, state_ms, args, transparent, chrome, titlebar, fit_height, resize_anchor, app_options,
+        min_size, on_ready, on_frame_encoded, observability, shared_core, shortcuts_core, shortcuts, mut menus, wake,
     } = config;
     // A `--realtime` run stands in for a window, so it starts the app's live work as one does.
     let mut on_ready = on_ready.filter(|_| args.realtime);
-    let mut reports = crate::frame::encoded::FrameReports::new(on_frame_encoded, Some("main"));
+    let mut reports = crate::frame::encoded::FrameReports::with_presented_seq(
+        on_frame_encoded,
+        observability.wants_stages(),
+        Some("main"),
+    );
     app.rt_mut().headless_chrome(chrome, titlebar, app_options.borderless);
     app.rt_mut().transparent = transparent;
-    app.rt_mut().host.fit_height = fit_height;
+    app.rt_mut().host.set_fit_height(fit_height);
+    app.rt_mut().host.set_resize_anchor(resize_anchor);
     if let Some(bars) = args.scroll_bars { app.rt_mut().set_system_scroll_bars(bars); }
     // Only limits the app set: the canvas opens at any size, below the default minimum too.
     let limits = (app_options.min_size.or(min_size).unwrap_or((0.0, 0.0)), app_options.max_size);
@@ -217,7 +266,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     let desktop = desktop(&args, source.as_ref());
     let opened = desktop.open_at(app_options.position, size);
     app.rt_mut().set_window_origin((opened[0], opened[1]));
-    let Timeline { fps, dt, start_frame, frames, snap_frame, last_frame } = timeline;
+    let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     reports.set_refresh(Some(fps));
 
     let t0 = crate::time::now();
@@ -253,14 +302,15 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     });
     app.rt_mut().frame.enable_trace_channels(trace.is_some());
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
-    let gate = gate_out.as_ref().map(|_| app.new_gate(fps as f64));
+    let gate = gate_out.as_ref().map(|_| app.new_gate(fps));
     app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
     let mut strip: Vec<Vec<u8>> = Vec::new();
-    let crops_px: Vec<[u32; 4]> = args.crops.iter().map(|c| c.map(|v| (v * scale).round() as u32)).collect();
+    let crops_px = strip::crops_px(&args.crops, scale, (wp, hp)).unwrap_or_else(|e| die(&e));
     let gap = (4.0 * scale) as u32;
     let wall = crate::time::now();
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
+    let mut drag_target = None;
     // Events at t = 0 find keys and hit elements in a laid-out first frame, as input reaches a
     // real window only once it has drawn. That frame mounts the initial state with any queued
     // updates; frame 0 then draws the events' effects.
@@ -320,6 +370,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         start_frame,
         frames,
         snap_frame,
+        tree_frames,
         dt,
         shared_core: &shared_core,
         desktop: &desktop,
@@ -339,6 +390,8 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         idle: true,
         early_place: None,
         placed: None,
+        wake,
+        settle_outcome: None,
         snap_crop: &snap_crop,
         cpu_boot: &cpu_boot,
         loop_check: super::loop_check::Tally::default(),
@@ -364,18 +417,43 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         let real_t = k as f64 * dt;
         #[cfg(not(target_arch = "wasm32"))]
         if args.realtime {
-            let ahead = real_t - wall.elapsed().as_secs_f64();
-            if ahead > 0.0 { std::thread::sleep(std::time::Duration::from_secs_f64(ahead)); }
+            let deadline = std::time::Duration::try_from_secs_f64(real_t).ok().and_then(|wait| wall.checked_add(wait)).unwrap_or_else(|| die(&format!("--realtime frame {k}: {real_t} s is beyond the clock")));
+            wait_realtime_tick(&state.wake, deadline, || {
+                if let Some(place) = take_requests(app, &mut menus) {
+                    state.early_place = Some(place);
+                }
+            });
         }
-        let frame_start = crate::time::now();
+        let mut frame_start = crate::time::now();
         let script_before = next_ev;
         #[cfg(feature = "frame-profile")]
         let events0 = next_ev;
         while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
             let e = &script[next_ev];
             next_ev += 1;
-            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_)) { g.input("script"); }
-            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down).unwrap_or_else(|msg| die(&format!("script: {msg}")));
+            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) { g.input("script"); }
+            if let Kind::AwaitKey { key, wait_s } = &e.kind {
+                let waited = await_key(
+                    app,
+                    &state.wake,
+                    |app| {
+                        if let Some(place) = take_requests(app, &mut menus) {
+                            state.early_place = Some(place);
+                        }
+                        app.frame(0.0);
+                        app.open_popup_headless();
+                    },
+                    key,
+                    *wait_s,
+                )
+                .map_err(|msg| format!("script: {msg}"))?;
+                if waited {
+                    frame_start = crate::time::now();
+                }
+                continue;
+            }
+            if e.kind.is_down() { drag_target = None; }
+            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down, &mut drag_target).unwrap_or_else(|msg| die(&format!("script: {msg}")));
             match &e.kind {
                 Kind::Mark(name) if args.realtime => {
                     use std::io::Write as _;
@@ -385,7 +463,9 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 Kind::Mark(_) => {}
                 // The one window always shows here.
                 Kind::Reopen => app.run_reopen(),
+                Kind::Power(event) => app.run_power(*event),
                 Kind::CloseRequest => { let _ = app.run_close_request(); }
+                Kind::QuitRequest(reason) => { let _ = app.run_quit_request(reason.unwrap_or(crate::QuitReason::User)); }
                 Kind::OpenUrl(url) => app.run_open_url(url),
                 Kind::OpenFiles(paths) => app.run_open_files(paths),
                 Kind::Shortcut(shortcut) => shortcuts_core.fire(shortcut).unwrap_or_else(|e| die(&format!("script shortcut: {e}"))),
@@ -396,6 +476,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 &Kind::Resize(dw, dh) => eased_input::step_resize(app.rt_mut(), &mut resize_from, (dw, dh), scale),
                 kind => {
                     if kind.is_down() { last_down = (x, y); }
+                    if kind.is_up() { drag_target = None; }
                     app.script_input(kind, (x, y));
                 }
             }
@@ -414,9 +495,13 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         // Frame 0 has drawn: a window runs `on_ready` after its first frame.
         if k == 1 && let Some(mut ready) = on_ready.take() { ready(&crate::WindowHandle::new("main")); }
         let requested_place = take_requests(app, &mut menus);
+        let seq = state.reports.next_seq();
+        let _stage_scope = observability.scope_stages(seq);
         let mut host = HeadlessFrame {
             state: &mut state,
             app,
+            shortcuts: &shortcuts,
+            menus: &mut menus,
             deliver: &mut deliver,
             k,
             real_t,
@@ -426,6 +511,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
             want_pixels: false,
             first_pixels: false,
             encoded_stamp: None,
+            redraw_stage: crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Redraw),
             #[cfg(feature = "frame-profile")]
             fp_alloc0: alloc0,
             #[cfg(feature = "frame-profile")]
@@ -481,7 +567,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     );
     // The tail, on a line of its own so that readers of the line above keep working: p99 over every frame, and how many
     // frames after the first (which holds the first layout and the pipelines) cost more CPU than one frame's time.
-    let budget_ms = 1000.0 / fps as f64;
+    let budget_ms = 1000.0 / fps;
     eprintln!(
         "rune: frame cpu p99 {:.3} ms, over budget {} of {} frames after the first ({budget_ms:.2} ms a frame at {fps} fps)",
         q(&mut sorted, 0.99),
@@ -512,7 +598,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
 }
 
 /// Which frames a headless run renders and dumps.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Timeline {
     pub fps: f64,
     pub dt: f64,
@@ -520,6 +606,8 @@ pub(crate) struct Timeline {
     /// Frames dumped from `start_frame` (0 when nothing is dumped).
     pub frames: usize,
     pub snap_frame: usize,
+    /// `(frame, index)` pairs from `--tree-at`, in argument order.
+    pub tree_frames: Vec<(usize, usize)>,
     pub last_frame: usize,
 }
 
@@ -568,8 +656,13 @@ impl Timeline {
             script_end + 1.0
         });
         let snap_frame = (snap_t * fps).round() as usize;
-        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1);
-        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, last_frame })
+        let tree_frames: Vec<(usize, usize)> = args.tree_at.iter().enumerate().map(|(i, spec)| {
+            let t = match spec { TreeTime::Seconds(s) => *s, TreeTime::Mark(m) => resolve(m)? };
+            Ok(((t * fps).round() as usize, i))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
+        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
+        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
     }
 }
 
@@ -642,6 +735,38 @@ pub(super) fn traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) -
     }).collect()
 }
 
+/// Maximum sleep interval between element checks while a keyed script event waits (`wait_s`).
+const AWAIT_KEY_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Waits up to `wait_s` wall seconds for an element with `key` to exist, pumping zero-dt frames
+/// with the clock stopped so queued updates and `poll` land deterministically. Checks `find`
+/// rather than `find_shown` so an element that exists but is clipped or scrolled out of view
+/// still reports its own visibility error in `script_point`. Returns `Ok(true)` if it waited,
+/// `Ok(false)` if the element was already present.
+fn await_key(
+    app: &mut dyn HeadlessApp,
+    wake: &HeadlessWake,
+    mut pump: impl FnMut(&mut dyn HeadlessApp),
+    key: &str,
+    wait_s: f64,
+) -> Result<bool, String> {
+    if app.rt().find(key).is_some() {
+        return Ok(false);
+    }
+    let deadline = script::wait_until(crate::time::now(), wait_s)?;
+    loop {
+        pump(app);
+        if app.rt().find(key).is_some() {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            return Err(format!("no element with key {key:?} after {wait_s} s"));
+        }
+        wake.wait_timeout(remaining.min(AWAIT_KEY_POLL_STEP));
+    }
+}
+
 /// Lists visible text, icons and controls whose drawn rect comes within 4 pt of a traffic light.
 fn report_traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) {
     let overlaps = traffic_light_overlaps(rt, lights);
@@ -650,3 +775,30 @@ fn report_traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) {
     }
     eprintln!("rune: chrome: traffic lights at {:?}, {} overlapping elements", lights[0].map(r2), overlaps.len());
 }
+
+/// Waits until `deadline` on the wall clock for a `--realtime` frame tick, waking early on
+/// `wake` notifications to run `on_wake` (draining queued updates and requests) before waiting
+/// out whatever time remains until `deadline`.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_realtime_tick(
+    wake: &HeadlessWake,
+    deadline: Instant,
+    mut on_wake: impl FnMut(),
+) {
+    loop {
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if wake.wait_timeout(remaining) {
+            on_wake();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "headless/await_key_tests.rs"]
+mod await_key_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/realtime_tests.rs"]
+mod realtime_tests;

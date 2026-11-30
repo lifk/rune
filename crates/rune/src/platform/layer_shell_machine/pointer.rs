@@ -12,6 +12,22 @@ pub(crate) const WHEEL_LINE_POINTS: f32 = 120.0;
 /// (matches `vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs`).
 pub(crate) const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
 
+/// Rescales a non-precise layer-shell [`WheelInput`] (`axis_value120` / `axis_discrete`) from
+/// [`WHEEL_LINE_POINTS`] to `wheel_line`, leaving touchpad / continuous (`precise == true`)
+/// deltas untouched.
+#[cfg_attr(not(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test)), allow(dead_code))]
+pub(crate) fn apply_wheel_line(mut wheel: WheelInput, wheel_line: Option<f32>) -> WheelInput {
+    if !wheel.precise && let Some(line) = wheel_line {
+        if wheel.dx != 0.0 {
+            wheel.dx = (wheel.dx / WHEEL_LINE_POINTS) * line;
+        }
+        if wheel.dy != 0.0 {
+            wheel.dy = (wheel.dy / WHEEL_LINE_POINTS) * line;
+        }
+    }
+    wheel
+}
+
 /// Maps a Linux `input-event-codes.h` pointer button code to Rune's [`crate::PointerButton`],
 /// matching winit's `wayland_button_to_winit` and `window::pointer_button`.
 pub(crate) fn button_from_linux(code: u32) -> crate::PointerButton {
@@ -31,6 +47,17 @@ pub(crate) fn button_from_linux(code: u32) -> crate::PointerButton {
         BTN_EXTRA | BTN_FORWARD => crate::PointerButton::Forward,
         other => crate::PointerButton::Other(other as u16),
     }
+}
+
+/// The most a wire coordinate or scroll delta may move something: a million points, far past any
+/// display, so a hostile or broken compositor's huge value can't reach a transform.
+pub(crate) const CLEAN_WIRE_LIMIT: f32 = 1e6;
+
+/// A Wayland wire `f64` (surface coordinate, touch position, or axis delta) as a finite `f32`
+/// bounded by [`CLEAN_WIRE_LIMIT`]: `NaN` and infinities become `0.0`, so nothing downstream is
+/// poisoned by a value the protocol allows and no display can show.
+pub(crate) fn clean_wire(value: f64) -> f32 {
+    if value.is_finite() { (value as f32).clamp(-CLEAN_WIRE_LIMIT, CLEAN_WIRE_LIMIT) } else { 0.0 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +128,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             return Effects::none();
         }
         Event::Axis { axis, value } => {
-            state.pending_mut().axis_mut(axis).absolute += value;
+            // Sanitized per event so a NaN or 1e300 can never reach the frame's delta.
+            state.pending_mut().axis_mut(axis).absolute += f64::from(clean_wire(value));
             return Effects::none();
         }
         Event::AxisSource(source) => {

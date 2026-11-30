@@ -69,6 +69,8 @@ pub use controls::checkbox::Checkbox;
 pub use controls::color_picker::ColorPicker;
 pub use controls::color_picker::Hsv;
 pub use controls::field::Field;
+pub use controls::number_field::NumberField;
+pub use controls::number_field::NumberFieldState;
 pub use controls::radio::RadioGroup;
 pub use controls::radio::RadioItem;
 pub use controls::radio::RadioSurface;
@@ -107,6 +109,10 @@ pub use markdown::Markdown;
 pub use markdown::MarkdownStyle;
 #[cfg(feature = "markdown")]
 pub use markdown::QuoteFrame;
+#[cfg(feature = "markdown")]
+pub use markdown::TableShrink;
+#[cfg(feature = "markdown")]
+pub use markdown::TaskActiveMark;
 #[cfg(feature = "markdown")]
 pub use notes::Note;
 pub use overlays::combobox::Combobox;
@@ -157,6 +163,8 @@ pub use shell::Sidebar;
 pub use shell::SidebarHeader;
 pub use shell::SidebarRow;
 pub use shell::SidebarSection;
+pub use shell::SplitAxis;
+pub use shell::SplitPane;
 pub use shell::SplitView;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
@@ -175,8 +183,20 @@ pub use tokens::kit::Type;
 pub use tokens::metrics::ButtonMetrics;
 pub use tokens::metrics::BySize;
 pub use tokens::metrics::CheckboxColors;
+pub use tokens::metrics::DialogMetrics;
 pub use tokens::metrics::FieldMetrics;
+pub use tokens::metrics::IconButtonMetrics;
+pub use tokens::metrics::KeybindMetrics;
+pub use tokens::metrics::MenuMetrics;
 pub use tokens::metrics::Metrics;
+pub use tokens::metrics::PopoverMetrics;
+pub use tokens::metrics::PopupBackdrop;
+pub use tokens::metrics::PopupRowMetrics;
+pub use tokens::metrics::ProgressMetrics;
+pub use tokens::metrics::SegmentedMetrics;
+pub use tokens::metrics::SelectMetrics;
+pub use tokens::metrics::StandardSwitchMetrics;
+pub use tokens::metrics::SwitchLook;
 pub use tokens::metrics::SwitchMetrics;
 pub use tokens::metrics::TextAreaMetrics;
 pub use tokens::palette::PaletteFocus;
@@ -271,7 +291,8 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
         return Color::TRANSPARENT;
     }
     let srgb = rune::theme::blends_srgb();
-    let (enc, dec): (fn(f32) -> f32, fn(f32) -> f32) =
+    type ChannelOp = fn(f32) -> f32;
+    let (enc, dec): (ChannelOp, ChannelOp) =
         if srgb { (rune::theme::srgb_encode, rune::theme::srgb_decode) } else { (|c| c, |c| c) };
     let mix = |t: f32, b: f32| dec((enc(t) * top.a + enc(b) * bottom.a * (1.0 - top.a)) / a);
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }

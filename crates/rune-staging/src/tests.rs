@@ -361,3 +361,125 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     assert_eq!(kept_oversized(&st2), (0, 0), "trim_oversized drops returned and free oversized chunks");
     assert_eq!(kept_normal_bytes(&st2), CHUNK, "trim_oversized keeps normal <= 4 MiB chunks");
 }
+
+#[test]
+fn write_texture_rect_writes_unaligned_subrects_without_clobbering_neighbors() {
+    let Some((device, queue)) = gpu() else { return };
+    let (w, h) = (32u32, 16u32);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("staging rect test"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let st = Staging::new(&device, &queue);
+    // Two unaligned-width sub-rectangles on the same rows: 13x7 at (2, 3) and 11x7 at (17, 3).
+    let left = [200u8, 40, 20, 255].repeat(13 * 7);
+    let right = [30u8, 180, 240, 255].repeat(11 * 7);
+    st.write_texture_rect(&tex, 2, 3, 13, 7, &left);
+    st.write_texture_rect(&tex, 17, 3, 11, 7, &right);
+    flush_and_wait(&device, &queue, &st);
+
+    // Update only the left sub-rectangle; right sub-rectangle on the same rows must stay intact.
+    let left2 = [10u8, 220, 90, 255].repeat(13 * 7);
+    st.write_texture_rect(&tex, 2, 3, 13, 7, &left2);
+    flush_and_wait(&device, &queue, &st);
+
+    let bpr = padded_row_bytes(w, 4);
+    let rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging rect readback"),
+        size: u64::from(bpr) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    let slice = rb.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let pixels = unpad_rows(&slice.get_mapped_range().unwrap(), w as usize * 4, h, bpr);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        pixels[i..i + 4].try_into().unwrap()
+    };
+    assert_eq!(px(0, 0), [0, 0, 0, 0], "untouched corner stays zero");
+    assert_eq!(px(2, 3), [10, 220, 90, 255], "updated left rect top-left");
+    assert_eq!(px(14, 9), [10, 220, 90, 255], "updated left rect bottom-right");
+    assert_eq!(px(15, 5), [0, 0, 0, 0], "gap between rects stays zero");
+    assert_eq!(px(17, 3), [30, 180, 240, 255], "untouched right rect top-left preserved");
+    assert_eq!(px(27, 9), [30, 180, 240, 255], "untouched right rect bottom-right preserved");
+}
+
+/// Texture writes a texture can't take return without staging or panicking: rows of a combined
+/// depth-stencil format (no single block size), and rectangles past mip 0 or whose ends
+/// overflow. A rectangle that just fits still stages.
+#[test]
+fn texture_writes_out_of_range_or_without_a_block_size_stage_nothing() {
+    let Some((device, queue)) = gpu() else { return };
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("staging depth-stencil"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let st = Staging::new(&device, &queue);
+    st.write_texture_rows(&depth, 0, &[0; 16 * 4 * 2]);
+    st.write_texture_rect(&depth, 0, 0, 4, 4, &[0; 4 * 4 * 4]);
+    let tex = texture(&device, 32, 16);
+    let px = [7u8; 8 * 8 * 4];
+    for (x, y, w, h) in [(30, 0, 4, 4), (0, 14, 4, 4), (32, 0, 1, 1), (u32::MAX, 0, 1, 1), (0, u32::MAX, 1, 1)] {
+        st.write_texture_rect(&tex, x, y, w, h, &px);
+    }
+    // Rows from 15: two rows of 32 texels reach past the 16-row texture.
+    st.write_texture_rows(&tex, 15, &[7; 32 * 4 * 2]);
+    assert!(!st.is_pending(), "nothing staged");
+    assert_eq!(st.stats().writes, 0);
+    st.write_texture_rect(&tex, 28, 12, 4, 4, &px);
+    assert!(st.is_pending(), "a rectangle at the far corner stages");
+    flush_and_wait(&device, &queue, &st);
+    assert_eq!(st.stats().writes, 1);
+}
+
+/// Row strides, buffer sizes and unpadding can't overflow or read past the data.
+#[test]
+fn row_math_saturates_and_unpad_stops_at_the_data() {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let max = u32::MAX / align * align;
+    assert_eq!(padded_row_bytes(u32::MAX, 4), max, "saturates to the largest aligned stride");
+    assert_eq!(padded_row_bytes(u32::MAX / 4 + 1, 4), max);
+    assert_eq!(padded_row_bytes(64, 4), 256, "unchanged where it fits");
+    let data = [1u8, 2, 3, 4, 9, 9, 9, 9, 5, 6];
+    assert_eq!(unpad_rows(&data, 4, 3, 8), [1, 2, 3, 4], "the second row isn't whole: stops there");
+    assert_eq!(unpad_rows(&data, 4, u32::MAX, u32::MAX), [1, 2, 3, 4]);
+    assert!(unpad_rows(&data, usize::MAX, 2, 8).is_empty());
+}
+
+/// Growing to a count past the largest power of two keeps the count, and the buffer's size
+/// saturates instead of wrapping to a small buffer: the device refuses it as a validation error.
+#[test]
+fn grow_buffer_past_the_largest_power_of_two_saturates() {
+    let Some((device, _queue)) = gpu() else { return };
+    let mut grow = GrowBuffer::new(&device, "grow test", wgpu::BufferUsages::STORAGE, 16, 4, 64);
+    let count = (usize::MAX >> 1) + 2;
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    assert!(grow.ensure(&device, count));
+    let err = block_on(scope.pop());
+    assert_eq!(grow.capacity(), count);
+    assert!(err.is_some(), "a buffer of saturated size is refused");
+}

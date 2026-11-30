@@ -6,8 +6,9 @@
 //! spaces or control characters. The check runs when the handler calls `open_url`; the open
 //! itself happens once the handler's frame is done.
 //!
-//! macOS asks `NSWorkspace`, Windows `ShellExecuteW`, Linux runs `xdg-open`. Headless runs and
-//! tests never open anything: they keep the requests for [`crate::Runtime::take_url_requests`].
+//! macOS asks `NSWorkspace`, Windows `ShellExecuteW`, Linux runs `xdg-open`, and Android sends
+//! `Intent.ACTION_VIEW`. Headless runs and tests never open anything: they keep the requests for
+//! [`crate::Runtime::take_url_requests`].
 //!
 //! [`Tx::open_url_then`](crate::Tx::open_url_then) also hands the app what came of the open, on
 //! a later frame, for an inline error or a link to copy instead.
@@ -79,22 +80,26 @@ impl crate::Tx {
     /// or [`OpenUrlError::Failed`] when it couldn't, so the app can show an inline error or
     /// the link to copy. A link refused here returns its error and `on_result` never runs.
     ///
-    /// What "took the link" means differs: macOS and Windows say whether a handler opened it;
-    /// Linux whether `xdg-open` started, not whether it found a browser. The web can't see a
+    /// What "took the link" means differs: macOS, Windows, and Android say whether a handler
+    /// opened it; Linux whether `xdg-open` started, not whether it found a browser. The web can't see a
     /// blocked tab, since a tab opened without an opener is never handed back; it fails a link
     /// asked for outside a click or key press, which browsers block, and reports `Ok(())` for
     /// the rest. Headless runs and tests record the link and report `Ok(())`.
     ///
-    /// ```ignore
+    /// ```
+    /// # use rune::{Tx, el};
+    /// # struct App { link_error: Option<String> }
+    /// # let _ = el()
     /// .on_press_tx(|_: &mut App, tx: &mut Tx| {
     ///     let _ = tx.open_url_then("https://example.com/", |s: &mut App, result, _| {
     ///         s.link_error = result.err().map(|e| e.to_string());
     ///     });
     /// })
+    /// # ;
     /// ```
     pub fn open_url_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.open_urls.push(Link { url, same_tab: false, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -103,7 +108,7 @@ impl crate::Tx {
     /// `same_tab_router` handles, or one the browser loads, reports `Ok(())`.
     pub fn open_url_same_tab_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.open_urls.push(Link { url, same_tab: true, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 }
@@ -116,6 +121,13 @@ fn opened<S: 'static>(on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &
     Opened(std::rc::Rc::new(std::cell::Cell::new(Some(f))))
 }
 
+/// Whether `url` starts with a URI scheme (`scheme:...`) before any `/`, `?` or `#`,
+/// excluding scheme-relative `//...` references.
+pub(crate) fn has_scheme(url: &str) -> bool {
+    let url = url.trim();
+    !url.starts_with("//") && url.find([':', '/', '?', '#']).is_some_and(|i| url.as_bytes()[i] == b':')
+}
+
 /// The link to open, trimmed and with a lowercase scheme, or why it can't be.
 pub(crate) fn check(url: &str) -> Result<String, OpenUrlError> { check_link(url, false) }
 
@@ -126,6 +138,17 @@ pub(crate) fn check_same_tab(url: &str) -> Result<String, OpenUrlError> { check_
 /// `check` for a web `<a href>` (the accessibility mirror and `--html` export): `http:`,
 /// `https:`, `mailto:`, or a relative path/query/fragment that isn't scheme-relative (`//`).
 pub(crate) fn check_href(url: &str) -> Result<String, OpenUrlError> { check_link(url, true) }
+
+/// `check` for a display-only web `<img src>` (`El::web_image`): `http:`, `https:`, or a
+/// relative path/query/fragment that isn't scheme-relative (`//`). Rejects `mailto:` and
+/// non-HTTP schemes.
+pub(crate) fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
+    let checked = check_link(url, true)?;
+    if checked.starts_with("mailto:") {
+        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
+    }
+    Ok(checked)
+}
 
 fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
     let url = url.trim();
@@ -321,7 +344,12 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
     Ok(())
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
+#[cfg(target_os = "android")]
+fn open(url: &str) -> Result<(), OpenUrlError> {
+    crate::platform::android::open_url(url).map_err(OpenUrlError::Failed)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
 fn open(_: &str) -> Result<(), OpenUrlError> { Err(OpenUrlError::Failed("this platform can't open links".into())) }
 
 #[cfg(test)]

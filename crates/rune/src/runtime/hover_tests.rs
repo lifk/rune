@@ -238,7 +238,7 @@ fn overhanging_child_keeps_its_hover_group_lit_and_blocks_row_underneath() {
 fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_hover_child() {
     struct S;
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        let root = col().key("root").size(300.0, 120.0).on_press(|_: &mut S| {})
+        col().key("root").size(300.0, 120.0).on_press(|_: &mut S| {})
             .child(
                 col().key("row-0").size(300.0, 40.0).hover(Color::WHITE.alpha(0.1)).hover_group_shared("g0")
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -252,8 +252,7 @@ fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_h
             )
             .child(el().key("peer-0").size(100.0, 20.0).hover_group_shared("g0").hover_motion(Anim::INSTANT, Anim::INSTANT))
             .child(el().key("peer-1").size(100.0, 20.0).hover_group_shared("g1").hover_motion(Anim::INSTANT, Anim::INSTANT))
-            .child(el().key("cover").absolute(80.0, 0.0).size(40.0, 40.0).hit());
-        root
+            .child(el().key("cover").absolute(80.0, 0.0).size(40.0, 40.0).hit())
     }
     let mut rt = Runtime::new(S, view, (300.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -718,4 +717,204 @@ fn hover_and_press_replacements_drive_tracks_groups_motion_and_memo_without_comm
     rt.frame(0.2);
     assert_eq!(rt.scene.store().target(id, P_HOVER).unwrap_or(0.0), 0.0);
     assert_eq!(rt.scene.store().target(id, P_PRESS).unwrap_or(0.0), 0.0);
+}
+
+#[test]
+fn token_hover_and_press_motion_respect_explicit_within_and_memo_reuse() {
+    let slow: Anim = rune_motion::Curve::linear(0.4).into();
+    let fast = Anim::INSTANT;
+
+    // 1. Accessors and before/after call order on El.
+    let pre_h = el().hover_motion(fast, fast).token_hover_motion(slow, slow);
+    assert_eq!(pre_h.hover_motion_curves(), Some((fast, fast)));
+    let post_h = el().token_hover_motion(slow, slow).hover_motion(fast, fast);
+    assert_eq!(post_h.hover_motion_curves(), Some((fast, fast)));
+    let pre_p = el().press_motion(fast, fast).token_press_motion(slow, slow);
+    assert_eq!(pre_p.press_motion_curves(), Some((fast, fast)));
+    let post_p = el().token_press_motion(slow, slow).press_motion(fast, fast);
+    assert_eq!(post_p.press_motion_curves(), Some((fast, fast)));
+
+    // 2. Runtime precedence: explicit hover_motion > hover_motion_within > token_hover_motion,
+    // and toggling token vs explicit on a memo root invalidates reuse.
+    #[derive(Clone, Copy)]
+    struct S {
+        explicit_on_within: bool,
+    }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let slow = rune_motion::Curve::linear(0.4);
+        let tok_only = el()
+            .key("tok-only")
+            .size(60.0, 24.0)
+            .hover(Color::WHITE.alpha(0.2))
+            .token_hover_motion(slow, slow);
+        let base = crate::memo("within-btn", 0u32, || {
+            el().size(60.0, 24.0).hover(Color::WHITE.alpha(0.2))
+        });
+        let child = if s.explicit_on_within {
+            base.hover_motion(slow, slow)
+        } else {
+            base.token_hover_motion(slow, slow)
+        };
+        let in_within = el()
+            .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+            .child(child);
+        crate::col().w(200.0).h(120.0).child(tok_only).child(in_within)
+    };
+
+    let mut rt = Runtime::new(S { explicit_on_within: false }, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    // Without hover_motion_within, token_hover_motion drives the 0.4 s linear enter.
+    let (x, y) = rt.find("tok-only").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.2);
+    let tok_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tok-only")).unwrap().id;
+    let mid = rt.scene.get(tok_id, P_HOVER).unwrap_or(0.0);
+    assert!((mid - 0.5).abs() < 0.08, "token_hover_motion drives 0.4 s linear enter: got {mid}");
+
+    // Inside hover_motion_within(INSTANT), token_hover_motion yields to hover_motion_within.
+    let (wx, wy) = rt.find("within-btn").unwrap();
+    rt.pointer_move(wx, wy);
+    rt.frame(1.0 / 120.0);
+    let wid = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("within-btn")).unwrap().id;
+    assert_eq!(rt.scene.get(wid, P_HOVER).unwrap_or(0.0), 1.0, "hover_motion_within beats token_hover_motion");
+
+    // Flipping the memoized child from token_hover_motion(slow) to explicit hover_motion(slow)
+    // invalidates memo reuse so explicit hover_motion now beats hover_motion_within(INSTANT).
+    rt.pointer_move(190.0, 110.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scene.get(wid, P_HOVER).unwrap_or(0.0), 0.0);
+    rt.update(|s, _| s.explicit_on_within = true);
+    rt.frame(0.0);
+    rt.pointer_move(wx, wy);
+    rt.frame(0.2);
+    let mid_explicit = rt.scene.get(wid, P_HOVER).unwrap_or(0.0);
+    assert!(
+        (mid_explicit - 0.5).abs() < 0.08,
+        "explicit hover_motion beats hover_motion_within after memo update: got {mid_explicit}"
+    );
+}
+
+#[test]
+fn hovered_node_scrolled_offscreen_resets_hover_track() {
+    for custom in [false, true] {
+        let mut rt = Runtime::new(State { custom, growth: false, rows: 40 }, view, (240.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(60.0, 15.0);
+        rt.frame(1.0 / 120.0);
+
+        let row0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
+        let grp0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("group-0")).unwrap();
+        let (row0_id, grp0_id) = (rt.tree.nodes[row0_idx].id, rt.tree.nodes[grp0_idx].id);
+        assert!(rt.paint.seen()[row0_idx], "row-0 starts visible");
+        assert_eq!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0), 1.0, "row-0 starts hovered");
+        assert_eq!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0), 1.0, "group-0 starts hovered");
+
+        // Scroll far enough down in one step that row-0 and group-0 leave the viewport outright.
+        rt.wheel(60.0, 15.0, -500.0);
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.paint.seen()[row0_idx], "row-0 scrolled offscreen (paint.seen == false)");
+        assert!(!rt.paint.seen()[grp0_idx], "group-0 scrolled offscreen (paint.seen == false)");
+        assert_eq!(
+            rt.scene.store().target(row0_id, P_HOVER).unwrap_or(0.0),
+            0.0,
+            "offscreen hovered row-0 must retarget P_HOVER to 0.0 (custom={custom})"
+        );
+        assert_eq!(
+            rt.scene.store().target(grp0_id, P_HOVER).unwrap_or(0.0),
+            0.0,
+            "offscreen hovered group-0 must retarget P_HOVER to 0.0 (custom={custom})"
+        );
+
+        // Advance past the 0.1s hover exit curve while row-0 stays offscreen: value reaches 0.0.
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.paint.seen()[row0_idx]);
+        assert!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "row-0 P_HOVER decayed to 0.0 offscreen");
+        assert!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "group-0 P_HOVER decayed to 0.0 offscreen");
+    }
+}
+
+#[test]
+fn dropping_hover_group_and_press_capabilities_resets_tracks_and_unpins_active_tracks() {
+    struct S {
+        interactive: bool,
+        show_exit: bool,
+    }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let mut tab = el().key("tab").size(80.0, 28.0);
+        let mut badge = el().key("badge").size(20.0, 20.0);
+        if s.interactive {
+            let inst = Anim::INSTANT;
+            badge = badge.group_opacity(0.0, 1.0).group_motion(inst, inst);
+            tab = tab
+                .hover_group()
+                .hover(Color::WHITE.alpha(0.2))
+                .press(Color::WHITE.alpha(0.4))
+                .press_scale(0.92)
+                .press_offset(2.0, 3.0)
+                .press_motion(inst, inst)
+                .on_press(|_: &mut S| {});
+        }
+        let mut root = crate::col().w(200.0).h(140.0).child(tab.child(badge));
+        if s.show_exit {
+            root = root.child(
+                el().key("exiting-btn")
+                    .size(80.0, 28.0)
+                    .hover(Color::WHITE.alpha(0.3))
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    };
+
+    let mut rt = Runtime::new(S { interactive: true, show_exit: false }, view, (200.0, 140.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    let (tx, ty) = rt.find("tab").unwrap();
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    let tab_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tab")).unwrap().id;
+    let badge_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
+    assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(1.0));
+    assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(1.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(1.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_SCALE), Some(0.92));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OX), Some(2.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OY), Some(3.0));
+    assert!(!rt.pointer.active_tracks_empty());
+
+    // Live nodes drop all hover/group/press capabilities while tracks are non-rest (leaving zero
+    // interactive nodes in the tree): every track snaps to rest and active_tracks drains to empty.
+    rt.update(|s, _| s.interactive = false);
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(0.0), "dropped hover resets P_HOVER");
+    assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(0.0), "dropped group_motion resets P_GROUP_LIT");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(0.0), "dropped press resets P_PRESS");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_SCALE), Some(1.0), "dropped press_scale resets P_PRESS_SCALE");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OX), Some(0.0), "dropped press_offset resets P_PRESS_OX");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OY), Some(0.0), "dropped press_offset resets P_PRESS_OY");
+    assert!(rt.pointer.active_tracks_empty(), "active_tracks must not stay pinned after capabilities drop");
+
+    // Neighbouring case: an exiting hovered element keeps its hover tint while fading out, then
+    // unpins active_tracks once pruned.
+    rt.update(|s, _| s.show_exit = true);
+    rt.frame(1.0 / 60.0);
+    let (ex, ey) = rt.find("exiting-btn").unwrap();
+    rt.pointer_move(ex, ey);
+    rt.frame(1.0 / 60.0);
+    let exit_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("exiting-btn")).unwrap().id;
+    assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0));
+    rt.update(|s, _| s.show_exit = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0), "exiting hovered node keeps P_HOVER mid-exit");
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pointer.active_tracks_empty(), "active_tracks clears once exiting node prunes");
 }

@@ -7,9 +7,22 @@ use crate::el::{
     VisibleRowsFn, WindowFocusFn,
 };
 
+/// One custom accessibility action registered via [`crate::El::a11y_action`].
+#[derive(Clone)]
+pub(crate) struct CustomA11yAction {
+    pub id: String,
+    pub label: String,
+    pub handler: PressFn,
+}
+
 #[derive(Clone)]
 pub(crate) struct Handlers {
     pub on_a11y_action: Option<A11yActionFn>,
+    /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
+    /// Action interface, web mirror action buttons), boxed so elements without them pay one
+    /// pointer inside `Cold<Handlers>`.
+    #[allow(clippy::box_collection, reason = "boxed so an element without custom actions pays one pointer, not a Vec's three")]
+    pub custom_a11y_actions: Option<Box<Vec<CustomA11yAction>>>,
     pub on_paste: Option<PasteFn>,
     pub on_window_focus: Option<WindowFocusFn>,
     /// `El::on_spellcheck`: the app's spell checking setting and what flips it.
@@ -44,6 +57,8 @@ pub(crate) struct Handlers {
     pub drag_threshold: Option<f32>,
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
+    /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
+    pub touch_drag_axis: Option<bool>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::press_on_down`.
@@ -146,6 +161,7 @@ impl Handlers {
 impl Empty for Handlers {
     const EMPTY: &'static Self = &Handlers {
         on_a11y_action: None,
+        custom_a11y_actions: None,
         on_paste: None,
         on_window_focus: None,
         on_spellcheck: None,
@@ -169,6 +185,7 @@ impl Empty for Handlers {
         drag_out: None,
         drag_threshold: None,
         touch_at_once: false,
+        touch_drag_axis: None,
         edge_drags: None,
         press_on_down: false,
         on_drag_start: None,

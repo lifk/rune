@@ -39,8 +39,9 @@ pub(super) struct Contact {
 pub(super) enum Mode {
     /// Still within `TOUCH_SLOP`: lifting here is a tap. `scroll` is the vertical viewport
     /// under the finger, held until the pan picks its axis; `edge` holds the innermost matching
-    /// `El::on_edge_drag` claimant for each physical edge whose zone the finger landed in.
-    Pending { scroll: Option<NodeId>, edge: super::edge_drag::EdgeCandidates },
+    /// `El::on_edge_drag` claimant for each physical edge whose zone the finger landed in;
+    /// `tap_focus` records whether lifting as a tap should commit deferred focus and selection.
+    Pending { scroll: Option<NodeId>, edge: super::edge_drag::EdgeCandidates, tap_focus: bool },
     /// Landed on a bare `.window_drag()` region and still within `TOUCH_SLOP`: holds the drag
     /// until the finger moves past the slop, so taps, double-taps and long presses still work.
     WindowDragPending,
@@ -245,7 +246,7 @@ impl TouchState {
     pub(super) fn single_slop_query(&self, id: u64, pos: (f32, f32)) -> Option<((f32, f32), bool, Option<NodeId>)> {
         let Self::Single(f) = *self else { return None };
         if f.id != id { return None; }
-        let Mode::Pending { scroll, edge } = f.mode else { return None };
+        let Mode::Pending { scroll, edge, .. } = f.mode else { return None };
         let (dx, dy) = (pos.0 - f.origin.0, pos.1 - f.origin.1);
         if dx.hypot(dy) <= TOUCH_SLOP {
             return None;
@@ -261,6 +262,7 @@ impl TouchState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SlopResolution {
     pub(super) press_drags: bool,
+    pub(super) drag_axis: Option<bool>,
     pub(super) across: Option<NodeId>,
 }
 
@@ -284,10 +286,14 @@ pub(super) enum TouchEffect {
     BeginPan { origin: (f32, f32), horizontal: bool, vertical: Option<NodeId> },
     PanMove { scroll: NodeId, along: f32 },
     EndScroll { scroll: Option<NodeId>, velocity: f32 },
+    BeginTouchSelectionDrag { origin: (f32, f32) },
+    CommitTap((f32, f32)),
+    CommitWindowDragTap,
     PointerMove((f32, f32)),
     PointerUp((f32, f32)),
     PointerLeave,
     ReleaseWithoutClick,
+    CancelDrag,
     CancelPointer,
     EdgeDrag { node: NodeId, edge: crate::SwipeEdge, phase: crate::Phase, origin: (f32, f32), pos: (f32, f32), cancelled: bool },
     CommitHold { origin: (f32, f32) },
@@ -414,7 +420,7 @@ fn step_single_move(
         f.mode = Mode::WindowDragging;
         effects.push(TouchEffect::StartWindowDrag);
         effects.push(TouchEffect::CancelHold);
-    } else if let Mode::Pending { scroll, edge } = f.mode
+    } else if let Mode::Pending { scroll, edge, .. } = f.mode
         && dx.hypot(dy) > TOUCH_SLOP
         && let Some((node, swipe_edge)) = super::edge_drag::moves_away_edge(dx, dy)
             .and_then(|e| edge[e.index()].map(|node| (node, e)))
@@ -431,13 +437,23 @@ fn step_single_move(
             pos: f.origin,
             cancelled: false,
         });
-    } else if let Mode::Pending { scroll, .. } = f.mode
+    } else if let Mode::Pending { scroll, tap_focus, .. } = f.mode
         && dx.hypot(dy) > TOUCH_SLOP
     {
         let horizontal_bias = dx.abs() > dy.abs();
-        let res = slop.unwrap_or(SlopResolution { press_drags: false, across: None });
-        if res.press_drags {
+        let res = slop.unwrap_or(SlopResolution { press_drags: false, drag_axis: None, across: None });
+        if res.press_drags && res.drag_axis.is_none_or(|want_x| want_x == horizontal_bias) {
             f.mode = Mode::Drag;
+        } else if res.press_drags {
+            effects.push(TouchEffect::CancelDrag);
+            let pan = if horizontal_bias { res.across.map(|id| (id, true)) } else { scroll.map(|id| (id, false)) };
+            if let Some((id, horizontal)) = pan {
+                effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, vertical: scroll });
+                f.mode = Mode::Pan { scroll: id, horizontal };
+            } else {
+                effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
+                f.mode = Mode::Cancelled;
+            }
         } else {
             effects.push(TouchEffect::BeginPan {
                 origin: f.origin,
@@ -447,7 +463,12 @@ fn step_single_move(
             f.mode = match (horizontal_bias.then_some(res.across).flatten(), scroll) {
                 (Some(id), _) => Mode::Pan { scroll: id, horizontal: true },
                 (None, Some(id)) => Mode::Pan { scroll: id, horizontal: false },
-                (None, None) => Mode::Drag,
+                (None, None) => {
+                    if tap_focus {
+                        effects.push(TouchEffect::BeginTouchSelectionDrag { origin: f.origin });
+                    }
+                    Mode::Drag
+                }
             };
         }
         effects.push(TouchEffect::CancelHold);
@@ -499,12 +520,20 @@ fn step_single_end(
         effects.push(TouchEffect::CancelPointer);
         return effects;
     }
-    if matches!(f.mode, Mode::Menu | Mode::WindowDragPending | Mode::Edge { .. } | Mode::Cancelled) {
+    if f.mode == Mode::WindowDragPending {
+        effects.push(TouchEffect::CommitWindowDragTap);
+        effects.push(TouchEffect::ReleaseWithoutClick);
+        return effects;
+    }
+    if matches!(f.mode, Mode::Menu | Mode::Edge { .. } | Mode::Cancelled) {
         effects.push(TouchEffect::ReleaseWithoutClick);
         return effects;
     }
     // A pan cancelled the press, so its release clicks nothing.
     let release_pos = if pan { f.origin } else { pos };
+    if matches!(f.mode, Mode::Pending { tap_focus: true, .. }) {
+        effects.push(TouchEffect::CommitTap(release_pos));
+    }
     if f.mode == Mode::Drag {
         effects.push(TouchEffect::PointerMove(release_pos));
     }

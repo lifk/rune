@@ -1,8 +1,10 @@
 //! Redrawing part of a frame: the renderer keeps the window's last frame in a texture of its own
 //! (`Retained`), redraws only the rectangles that changed into it, and copies it to the
-//! drawable. wgpu treats a drawable as holding nothing when it's acquired (a `LoadOp::Load` into
-//! it loads zeros), so the frame can't be drawn over the drawable itself; the copy costs the GPU
-//! a few hundred microseconds where the whole frame's raster costs milliseconds.
+//! drawable (or blits it with a fullscreen triangle without filtering or blending when the
+//! drawable lacks `COPY_DST`, such as WebGL2). wgpu treats a drawable as holding nothing when
+//! it's acquired (a `LoadOp::Load` into it loads zeros), so the frame can't be drawn over the
+//! drawable itself; the copy or blit costs the GPU a few hundred microseconds where the whole
+//! frame's raster costs milliseconds.
 //!
 //! The window arms the rectangles before the frame draws (`arm_damage`); `draw` (and so a
 //! compositor's `Frame::draw_ui`) redraws only them when nothing but the instances draws there,
@@ -16,30 +18,142 @@ use super::*;
 /// Rectangles a frame redraws at most.
 pub(crate) const MAX_RECTS: usize = 4;
 
+/// Fullscreen exact-texel blit shader used when the presentation drawable lacks `COPY_DST`
+/// (for example WebGL2 canvas targets): copies every texel via `textureLoad` with no filtering
+/// and no blending.
+pub(super) const BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var source: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4(points[index], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) point: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(source, vec2<i32>(point.xy), 0);
+}
+"#;
+
+/// How `draw_armed` updated the kept frame.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDraw {
+    /// The kept frame was already current, so only the armed rectangles were redrawn and the
+    /// swap chain may present only those rectangles (`Present1` dirty rects on Windows).
+    Partial,
+    /// The kept frame was behind (first frame, or the previous frame drew whole — e.g. with a
+    /// native surface, blur, effect or turned layer): the whole frame was drawn into the kept
+    /// frame to bring it current, so the swap chain must present the whole window on this frame.
+    Whole,
+}
+
 /// What the armed rectangles came to.
-pub(super) type Drawn = Result<(), &'static str>;
+pub(crate) type Drawn = Result<KeptDraw, &'static str>;
+
+/// Cached fullscreen blit pipeline for targets without `COPY_DST`.
+struct Blit {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+}
+
+impl Blit {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("damage blit source"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("damage blit"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("damage blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("damage blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { layout, pipeline, format }
+    }
+
+    fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("damage blit source"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        })
+    }
+}
 
 /// The window's last frame, and whether it's current.
 pub(super) struct Retained {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    view_format: wgpu::TextureFormat,
+    blit_bind: Option<wgpu::BindGroup>,
     current: bool,
 }
+
+/// Target metadata shared by partial-frame arming helpers.
+#[derive(Clone, Copy)]
+struct DamageTarget {
+    clear: [f32; 4],
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    copy_dst: bool,
+}
+
+type PaintKey = (u64, (u32, u32));
+type PaintCache<T> = Option<(PaintKey, T)>;
 
 /// The renderer's side of a partial frame.
 #[derive(Default)]
 pub(super) struct DamageState {
     retained: Option<Retained>,
+    blit: Option<Blit>,
     armed: Vec<[u32; 4]>,
     /// For each armed rectangle, the instances whose quads reach it (`arm_cycle`), when only
     /// those are drawn there; empty: every instance is.
     runs: Vec<Vec<std::ops::Range<u32>>>,
     /// The paint and target size `arm_cycle` last found its rectangles and runs for, and them.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    cycle: Option<((u64, (u32, u32)), Result<Cull, &'static str>)>,
+    cycle: PaintCache<Result<Cull, &'static str>>,
     /// The paint and target size `arm_loop` last found the units of, and them.
     #[cfg(target_os = "windows")]
-    loop_units: Option<((u64, (u32, u32)), Result<std::sync::Arc<Units>, &'static str>)>,
+    loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
     /// Whether a run of the armed rectangles holds a layer's scope.
     layers_reached: bool,
     clear: [f32; 4],
@@ -51,18 +165,91 @@ pub(super) struct DamageState {
     pub(super) pixel: Option<super::pixel_check::Check>,
 }
 
+/// The damage state. After a frame panicked holding it, the kept frame may not hold what the state
+/// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
+fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
+    damage.lock().unwrap_or_else(|poisoned| {
+        let mut d = poisoned.into_inner();
+        if let Some(r) = d.retained.as_mut() { r.current = false; }
+        d.armed.clear();
+        d.runs.clear();
+        d.drawn = None;
+        damage.clear_poison();
+        d
+    })
+}
+
 impl Renderer {
+    /// The damage state, recovered when a frame panicked holding it: the kept frame may not hold
+    /// what the state says, so it's marked behind and nothing stays armed (`lock`). Only the loop
+    /// pixel check, which exists where partial frames do, takes it.
+    #[cfg(target_os = "windows")]
+    pub(super) fn lock_damage(&self) -> std::sync::MutexGuard<'_, DamageState> {
+        lock(&self.damage)
+    }
+
+    /// Drops the retained frame and blit pipeline after the renderer's target format changed
+    /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
+    pub(super) fn invalidate_damage(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        d.retained = None;
+        d.blit = None;
+        d.armed.clear();
+        d.runs.clear();
+        d.drawn = None;
+    }
+
+    /// Drops the retained full-window damage texture while the window is out of sight
+    /// (`Renderer::give_back(true, ...)`). Keeps any blit pipeline so the next armed frame
+    /// recreates only the texture and catches up whole (`KeptDraw::Whole`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn release_damage_retained(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        d.retained = None;
+        d.armed.clear();
+        d.runs.clear();
+        d.drawn = None;
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_retained_damage(&self) -> bool {
+        lock(&self.damage).retained.is_some()
+    }
+
     /// The next `draw` may redraw only `rects` (`[x, y, width, height]` each, target pixels, at
-    /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`.
-    pub(crate) fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat) {
-        let mut d = self.damage.lock().unwrap();
+    /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`. `copy_dst` is
+    /// whether the presentation target supports `COPY_DST`; when false, a fullscreen exact-texel
+    /// blit pipeline is prepared instead.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) {
+        let mut d = lock(&self.damage);
         // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
         if clear[3] != 1.0 {
             d.armed.clear();
             d.drawn = Some(Err("clear"));
             return;
         }
-        if d.retained.as_ref().is_none_or(|r| (r.texture.width(), r.texture.height()) != size || r.texture.format() != format) {
+        if size.0 == 0 || size.1 == 0 {
+            d.armed.clear();
+            d.drawn = Some(Err("size"));
+            return;
+        }
+        let needs_blit = !copy_dst;
+        if needs_blit && d.blit.as_ref().is_none_or(|b| b.format != self.format) {
+            d.blit = Some(Blit::new(device, self.format));
+            d.retained = None;
+        }
+        let reuse = d.retained.as_ref().is_some_and(|r| {
+            (r.texture.width(), r.texture.height()) == size
+                && r.texture.format() == format
+                && r.view_format == self.format
+                && (!needs_blit || r.blit_bind.is_some())
+        });
+        if !reuse {
+            let view_formats = if self.format != format { &[self.format][..] } else { &[] };
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | if needs_blit { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("last frame"),
                 size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -70,11 +257,15 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[self.format],
+                usage,
+                view_formats,
             });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(self.format), ..Default::default() });
-            d.retained = Some(Retained { texture, view, current: false });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                format: (self.format != format).then_some(self.format),
+                ..Default::default()
+            });
+            let blit_bind = needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
+            d.retained = Some(Retained { texture, view, view_format: self.format, blit_bind, current: false });
         }
         let fills: Vec<Instance> = rects.iter().take(MAX_RECTS).map(|&[x, y, w, h]| Instance {
             rect: [x as f32, y as f32, w as f32, h as f32],
@@ -100,31 +291,50 @@ impl Renderer {
         d.drawn = Some(Err("drawn by the compositor"));
     }
 
+    fn cached_by_paint<T: Clone>(
+        &self,
+        key: PaintKey,
+        slot: fn(&mut DamageState) -> &mut PaintCache<T>,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        if let Some((_, value)) = slot(&mut lock(&self.damage)).as_ref().filter(|c| c.0 == key) {
+            return value.clone();
+        }
+        let value = build();
+        *slot(&mut lock(&self.damage)) = Some((key, value.clone()));
+        value
+    }
+
+    fn arm_culled<R>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: DamageTarget,
+        plan: impl FnOnce(&Self) -> Result<(Cull, R), &'static str>,
+    ) -> Result<R, &'static str> {
+        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
+        if target.clear[3] != 1.0 { return Err("clear"); }
+        let ((draw, runs, layers), out) = plan(self)?;
+        self.arm_damage(device, queue, &draw, target.clear, target.size, target.format, target.copy_dst);
+        let mut d = lock(&self.damage);
+        d.runs = runs;
+        d.layers_reached = layers;
+        Ok(out)
+    }
+
     /// A loop-only frame (`runtime/paint/cycle.rs`): only the instances at `slots` changed since
     /// the frame the kept texture holds, and only in colour. Arms the rectangles they draw in,
     /// each with only the instances whose quads reach it (what the rest drew there stays as
     /// drawn). `Err` says why this frame draws whole.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn arm_cycle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat) -> Result<(), &'static str> {
-        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
-        if clear[3] != 1.0 { return Err("clear"); }
-        if slots.is_empty() { return Err("no slots"); }
-        self.redraws_in_place()?;
-        let key = (paint, size);
-        let cached = self.damage.lock().unwrap().cycle.as_ref().filter(|c| c.0 == key).map(|c| c.1.clone());
-        let (rects, runs, layers) = match cached {
-            Some(c) => c?,
-            None => {
-                let c = cycle_cull(instances, slots, size);
-                self.damage.lock().unwrap().cycle = Some((key, c.clone()));
-                c?
-            }
-        };
-        self.arm_damage(device, queue, &rects, clear, size, format);
-        let mut d = self.damage.lock().unwrap();
-        d.runs = runs;
-        d.layers_reached = layers;
-        Ok(())
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn arm_cycle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<(), &'static str> {
+        self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
+            if slots.is_empty() { return Err("no slots"); }
+            this.redraws_in_place()?;
+            let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size))?;
+            Ok((cull, ()))
+        })
     }
 
     /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
@@ -134,65 +344,63 @@ impl Renderer {
     /// x1, y1) to present, or why this frame draws whole.
     #[cfg(target_os = "windows")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat) -> Result<Vec<[i32; 4]>, &'static str> {
-        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
-        if clear[3] != 1.0 { return Err("clear"); }
-        self.redraws_in_place()?;
-        let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;
-        let at = |i: &u32| *i as usize;
-        // Only what differs from what the buffer holds, which is what the last frame drew (a
-        // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
-        // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
-        let patched: Vec<u32> = patched.iter().copied().filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize])).collect();
-        let patched = &patched[..];
-        let mut rects = gather(patched.iter().map(at).flat_map(|i| [&held[i], &instances[i]]), size);
-        // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
-        if rects.is_empty() { rects.push([0, 0, 1, 1]); }
-        let key = (paint, size);
-        let cached = self.damage.lock().unwrap().loop_units.as_ref().filter(|c| c.0 == key).map(|c| c.1.clone());
-        let units = match cached {
-            Some(units) => units?,
-            None => {
-                let units = units(instances, size).map(std::sync::Arc::new);
-                self.damage.lock().unwrap().loop_units = Some((key, units.clone()));
-                units?
-            }
-        };
-        let (draw, runs, layers) = cull_runs(instances, &units, &rects, patched);
-        self.arm_damage(device, queue, &draw, clear, size, format);
+    pub(crate) fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
+        let rects = self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
+            this.redraws_in_place()?;
+            let held = this.held_instances(paint, instances.len()).ok_or("buffer")?;
+            // Only what differs from what the buffer holds, which is what the last frame drew (a
+            // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
+            // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
+            let patched: Vec<u32> = patched.iter().copied()
+                .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
+                .collect();
+            let mut rects = gather(patched.iter().flat_map(|&i| [&held[i as usize], &instances[i as usize]]), size);
+            // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
+            if rects.is_empty() { rects.push([0, 0, 1, 1]); }
+            let units = this.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
+            Ok((cull_runs(instances, &units, &rects, &patched), rects))
+        })?;
         if super::pixel_check::on() { self.pixel_check_arm(device, size, format); }
-        let mut d = self.damage.lock().unwrap();
-        d.runs = runs;
-        d.layers_reached = layers;
         Ok(rects)
     }
 
     /// The armed frame redraws its rectangles over a current kept frame, and no layer is among
     /// what it draws there: `prepare` leaves the layers as the last frame planned and drew them.
     pub(super) fn cycle_leaves_layers(&self) -> bool {
-        let d = self.damage.lock().unwrap();
+        let d = lock(&self.damage);
         !d.armed.is_empty() && !d.runs.is_empty() && !d.layers_reached && d.retained.as_ref().is_some_and(|r| r.current)
     }
 
     /// After every frame: whether it redrew only the armed rectangles, or why not. A frame that
     /// drew any other way leaves the kept frame behind.
     pub(crate) fn damage_drawn(&self) -> Drawn {
-        let mut d = self.damage.lock().unwrap();
+        let mut d = lock(&self.damage);
         d.armed.clear();
         #[cfg(target_os = "windows")]
-        {
+        let stale = {
             d.looped = false;
-            if let Some(c) = d.pixel.as_mut() { c.frame_ended(); }
-        }
+            // The check may wait on the GPU to resolve: not while the damage state is locked.
+            let pixel = d.pixel.take();
+            drop(d);
+            let pixel = pixel.map(|mut c| { c.frame_ended(); c });
+            d = lock(&self.damage);
+            match pixel {
+                Some(c) if d.pixel.is_none() => { d.pixel = Some(c); None }
+                other => other,
+            }
+        };
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
+        drop(d);
+        #[cfg(target_os = "windows")]
+        drop(stale);
         drawn
     }
 
     /// Whether this frame can redraw only part of its target: nothing draws there but its own
     /// instances (no turned or blurred layer, effect slot, backdrop blur, native surface or GPU
     /// spring moves pixels the instances don't say).
-    pub(super) fn redraws_in_place(&self) -> Drawn {
+    pub(super) fn redraws_in_place(&self) -> Result<(), &'static str> {
         if !self.effects.is_empty() { return Err("effect"); }
         if self.has_backdrop_blur() { return Err("backdrop blur"); }
         if self.springs.is_some() { return Err("springs"); }
@@ -203,13 +411,14 @@ impl Renderer {
 
     /// Rectangles are armed for the next `draw` (asked before it looks up its target's texture).
     pub(super) fn armed(&self) -> bool {
-        !self.damage.lock().unwrap().armed.is_empty()
+        !lock(&self.damage).armed.is_empty()
     }
 
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
-    /// when it's behind) and copies it to `dst`. False when `draw` should draw whole.
-    pub(crate) fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::Texture) -> bool {
-        let mut guard = self.damage.lock().unwrap();
+    /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
+    pub(crate) fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
+        let dst = dst_view.texture();
+        let mut guard = lock(&self.damage);
         let d = &mut *guard;
         #[cfg(target_os = "windows")]
         let looped = std::mem::take(&mut d.looped);
@@ -227,12 +436,21 @@ impl Renderer {
         let runs = std::mem::take(&mut d.runs);
         let layers_reached = d.layers_reached;
         let clear = d.clear;
+        let can_copy = dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && d.retained.as_ref().is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+        let can_blit = !can_copy
+            && d.blit.as_ref().is_some_and(|b| b.format == self.format)
+            && d.retained.as_ref().is_some_and(|k| k.blit_bind.is_some());
+        if !can_copy && !can_blit {
+            d.drawn = Some(Err("no copy or blit"));
+            return false;
+        }
+        let blit_pipeline = can_blit.then(|| d.blit.as_ref().expect("checked").pipeline.clone());
         let (Some(quads), Some(kept)) = (self.clear_quad.get(), d.retained.as_mut()) else { return false };
         if (dst.width(), dst.height()) != (kept.texture.width(), kept.texture.height()) {
             d.drawn = Some(Err("size"));
             return false;
         }
-        #[cfg(target_os = "windows")]
         let partial = kept.current;
         if kept.current {
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
@@ -284,9 +502,33 @@ impl Renderer {
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(target_os = "windows")]
         if looped && partial && let Some(c) = d.pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept.texture, clear, &rects); }
-        let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
-        encoder.copy_texture_to_texture(kept.texture.as_image_copy(), dst.as_image_copy(), whole);
-        d.drawn = Some(Ok(()));
+        if can_copy {
+            let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
+            encoder.copy_texture_to_texture(kept.texture.as_image_copy(), dst.as_image_copy(), whole);
+        } else {
+            let pipeline = blit_pipeline.as_ref().expect("checked");
+            let bind = kept.blit_bind.as_ref().expect("checked");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("damage blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
         true
     }
 }
@@ -294,11 +536,18 @@ impl Renderer {
 /// A loop-only frame's rectangles, the runs drawn in each, and whether a layer is among them.
 type Cull = (Vec<[u32; 4]>, Vec<Vec<std::ops::Range<u32>>>, bool);
 
+fn rect_empty(b: &[i32; 4]) -> bool {
+    b[2] <= b[0] || b[3] <= b[1]
+}
+
+fn rect_union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    if rect_empty(&a) { b } else if rect_empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
+}
+
 /// The rectangles a loop-only frame redraws (each slot's quad 2 px wider, merged with those it
 /// comes within 8 px of, `MAX_RECTS` at most) and, for each, runs of what reaches it, a pixel
 /// wider still: an instance, or a layer's whole scope (its own bounds and all it holds), which
 /// `draw_layer_range` draws as one.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Result<Cull, &'static str> {
     let quads = slots.iter().map(|&s| instances.get(s as usize).ok_or("slot")).collect::<Result<Vec<_>, _>>()?;
     let rects = gather(quads.into_iter(), size);
@@ -311,20 +560,18 @@ fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Result
 /// `MAX_RECTS` at most (x0, y0, x1, y1).
 fn gather<'a>(quads: impl Iterator<Item = &'a Instance>, size: (u32, u32)) -> Vec<[i32; 4]> {
     let (w, h) = (size.0 as i32, size.1 as i32);
-    let empty = |b: &[i32; 4]| b[2] <= b[0] || b[3] <= b[1];
     let near = |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] + 8 && b[0] <= a[2] + 8 && a[1] <= b[3] + 8 && b[1] <= a[3] + 8;
-    let union = |a: [i32; 4], b: [i32; 4]| if empty(&a) { b } else if empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] };
     let mut rects: Vec<[i32; 4]> = Vec::new();
     for q in quads {
         let b = q.pixel_bounds(w, h);
-        if empty(&b) { continue; }
+        if rect_empty(&b) { continue; }
         let mut b = [(b[0] - 2).max(0), (b[1] - 2).max(0), (b[2] + 2).min(w), (b[3] + 2).min(h)];
-        while let Some(k) = rects.iter().position(|r| near(r, &b)) { b = union(b, rects.swap_remove(k)); }
+        while let Some(k) = rects.iter().position(|r| near(r, &b)) { b = rect_union(b, rects.swap_remove(k)); }
         rects.push(b);
     }
     while rects.len() > MAX_RECTS {
         let (Some(a), Some(b)) = (rects.pop(), rects.pop()) else { break };
-        rects.push(union(a, b));
+        rects.push(rect_union(a, b));
     }
     rects
 }
@@ -336,8 +583,6 @@ type Units = Vec<(std::ops::Range<u32>, [i32; 4])>;
 fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str> {
     let (w, h) = (size.0 as i32, size.1 as i32);
     let bounds = |i: &Instance| i.pixel_bounds(w, h);
-    let empty = |b: &[i32; 4]| b[2] <= b[0] || b[3] <= b[1];
-    let union = |a: [i32; 4], b: [i32; 4]| if empty(&a) { b } else if empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] };
     let mut units: Units = Vec::new();
     let mut n = 0;
     while n < instances.len() {
@@ -348,7 +593,7 @@ fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str
             while depth > 0 {
                 n += 1;
                 let i = instances.get(n).ok_or("open layer")?;
-                b = union(b, bounds(i));
+                b = rect_union(b, bounds(i));
                 match i.kind() {
                     Some(Kind::Layer) => depth += 1,
                     Some(Kind::LayerEnd) => depth -= 1,
@@ -365,12 +610,11 @@ fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str
 /// For each of `rects`, runs of the units that reach it, a pixel wider still, and of any unit
 /// holding one of `always` (ascending): instances whose bounds were found before they moved.
 fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], always: &[u32]) -> Cull {
-    let empty = |b: &[i32; 4]| b[2] <= b[0] || b[3] <= b[1];
     let holds = |u: &std::ops::Range<u32>| always.get(always.partition_point(|&a| a < u.start)).is_some_and(|&a| a < u.end);
     let runs: Vec<Vec<std::ops::Range<u32>>> = rects.iter().map(|r| {
         let mut runs: Vec<std::ops::Range<u32>> = Vec::new();
         for (unit, b) in units {
-            let reaches = !empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
+            let reaches = !rect_empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
             if !reaches && !holds(unit) { continue; }
             // A short gap is drawn through: what's in it doesn't reach the rectangle, and one
             // draw costs less than two.

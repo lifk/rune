@@ -370,10 +370,12 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         mods: Vec<crate::Mods>,
         visibility: Vec<bool>,
         close_requests: u32,
+        quit_requests: u32,
         closes: u32,
         quits: u32,
         rests: u32,
         reopens: Vec<bool>,
+        power: Vec<crate::PowerEvent>,
         urls: Vec<String>,
         files: Vec<Vec<std::path::PathBuf>>,
     }
@@ -390,10 +392,12 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         .on_modifiers(|s, m, _| { panics_once(); s.mods.push(m); })
         .on_visibility(|s, v, _| { panics_once(); s.visibility.push(v); })
         .on_close_request(|s, _| { panics_once(); s.close_requests += 1; crate::CloseResponse::Defer })
+        .on_quit_request(|s, _| { panics_once(); s.quit_requests += 1; crate::QuitResponse::Defer })
         .on_close(|s, _| { panics_once(); s.closes += 1; })
         .on_quit(|s, _| { panics_once(); s.quits += 1; })
         .on_rest(|s, _| { panics_once(); s.rests += 1; true })
         .on_reopen(|s, vis, _| { panics_once(); s.reopens.push(vis); true })
+        .on_power(|s, ev, _| { panics_once(); s.power.push(ev); })
         .on_open_url(|s, url, _| { panics_once(); s.urls.push(url.to_owned()); })
         .on_open_files(|s, paths, _| { panics_once(); s.files.push(paths.to_vec()); });
 
@@ -424,6 +428,10 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert_eq!((win.rt.state.close_requests, CALLS.get()), (1, 2), "on_close_request");
 
     CALLS.set(0);
+    assert_eq!(win.run_on_quit_request(crate::QuitReason::User), Some(crate::QuitResponse::Defer));
+    assert_eq!((win.rt.state.quit_requests, CALLS.get()), (1, 2), "on_quit_request");
+
+    CALLS.set(0);
     win.run_on_close();
     assert_eq!((win.rt.state.closes, CALLS.get()), (1, 2), "on_close");
 
@@ -440,6 +448,11 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     for f in win.shared.take_updates() { win.rt.update_if(f); }
     assert!(handled.load(Ordering::Relaxed));
     assert_eq!((win.rt.state.reopens.as_slice(), CALLS.get()), (&[true][..], 2), "on_reopen");
+
+    CALLS.set(0);
+    assert!(win.queue_on_power(crate::PowerEvent::DidWake { user: true }));
+    for f in win.shared.take_updates() { win.rt.update_if(f); }
+    assert_eq!((win.rt.state.power.as_slice(), CALLS.get()), (&[crate::PowerEvent::DidWake { user: true }][..], 2), "on_power");
 
     CALLS.set(0);
     inbox.receive("myapp://open?id=1".into());
@@ -471,6 +484,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
         cx.press_cursor(crate::el::Cursor::Pointer);
         cx.force_focus_rings();
         cx.web_focus();
+        cx.press_on_return();
         el().size(40.0, 20.0)
     }
     CALLS.set(0);
@@ -483,6 +497,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
     assert_eq!(rt.commit.defaults.press_cursor, Some(crate::el::Cursor::Pointer), "cx.press_cursor survives hot builds");
     assert!(rt.commit.defaults.force_focus_rings, "cx.force_focus_rings survives hot builds");
     assert!(rt.commit.defaults.web_focus, "cx.web_focus survives hot builds");
+    assert!(rt.commit.defaults.press_on_return, "cx.press_on_return survives hot builds");
 }
 
 #[test]
@@ -533,6 +548,42 @@ fn panicking_on_field_menu_patch_falls_back_with_owned_request() {
 }
 
 #[test]
+fn panicking_on_popup_menu_patch_falls_back_with_owned_request() {
+    #[derive(Default)]
+    struct State {
+        requests: Vec<crate::PopupMenuRequest>,
+        picks: Vec<Option<String>>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(300.0, 200.0).child(el().key("btn").size(120.0, 32.0).on_press_tx(|_: &mut State, tx: &mut crate::Tx| {
+            let menu = crate::PopupMenu::new().item(crate::PopupItem::new("ok", "OK"));
+            tx.popup_menu(menu, "btn", |s: &mut State, picked, _| s.picks.push(picked.map(str::to_owned)));
+        }))
+    }
+
+    CALLS.set(0);
+    let mut rt = crate::App::new(AppSpec::new("hot-popup-menu", (300.0, 200.0), State::default, view))
+        .on_popup_menu(|s: &mut State, req: crate::PopupMenuRequest, _| {
+            panics_once();
+            s.requests.push(req);
+        })
+        .headless_runtime((300.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().host.force_popup_menu_fallback = true;
+    rt.frame(0.0);
+
+    let (x, y) = rt.find("btn").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(CALLS.get(), 2, "startup on_popup_menu runs once after the patched one panics");
+    assert_eq!(rt.state.requests.len(), 1);
+    assert_eq!(rt.state.requests[0].menu().entries().len(), 1);
+    rt.update(|_, tx| tx.resolve_popup_menu(Some("ok")));
+    rt.frame(0.0);
+    assert_eq!(rt.state.picks, [Some("ok".to_owned())]);
+}
+
+#[test]
 fn patched_or_original_evaluates_and_reuses_non_copy_args() {
     fn record(out: &mut Vec<String>, payload: String) {
         panics_once();
@@ -550,4 +601,30 @@ fn patched_or_original_evaluates_and_reuses_non_copy_args() {
     assert_eq!(built, 1, "argument expressions must be evaluated once");
     assert_eq!(CALLS.get(), 2, "fallback runs once after panic");
     assert_eq!(out, ["payload-1"]);
+}
+
+#[test]
+fn an_unwritable_park_file_is_an_error_not_a_panic() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    // Its parent is a file, so the folder it needs cannot be made.
+    let path = blocker.join("park");
+    let caught = std::panic::catch_unwind(|| {
+        let _ = atomic_write(&path, b"parked");
+    });
+    assert!(caught.is_ok(), "a failed write is reported, not a panic");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_failed_park_write_says_what_went_wrong() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-park-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    let err = atomic_write(&blocker.join("park"), b"parked").expect_err("a write under a file must fail");
+    assert!(err.raw_os_error().is_some(), "the OS error is kept: {err}");
+    std::fs::remove_dir_all(&dir).ok();
 }

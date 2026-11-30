@@ -14,6 +14,26 @@ use crate::time::Instant;
 /// example if the window was minimized or covered as the drag ended).
 pub(crate) const LEAVING_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Minimum number of DWM desktop compositions (`DWM_TIMING_INFO::cFrame`) that must elapse
+/// after the first copy-model `Present(0, 0)` before detaching the DirectComposition root.
+///
+/// Copy-model `DXGI_SWAP_EFFECT_DISCARD` presents update the HWND redirection surface through
+/// DWM outside the D3D11 command queue, so a post-present D3D11 fence alone does not prove
+/// DWM has composed the new drag frame over the previous drag's redirection bitmap. Waiting
+/// for two composed DWM frames guarantees the previous drag's contents never flash on detach.
+pub(crate) const DETACH_DWM_FRAMES: u64 = 2;
+
+/// DirectComposition detachment phase while [`State::Dragging`] is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DcompPhase {
+    /// First drag frame presented into the copy-model HWND swap chain at DWM frame
+    /// `presented_at`; DirectComposition stays attached until `cFrame` advances by at least
+    /// [`DETACH_DWM_FRAMES`].
+    Priming { presented_at: u64 },
+    /// DirectComposition root detached; the copy-model HWND redirection surface is live.
+    Detached,
+}
+
 /// Whether a window is eligible to use the opt-in synchronized drag resize path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Eligibility {
@@ -30,6 +50,10 @@ pub(crate) struct Eligibility {
     pub handed_over: bool,
     /// Live D3D12 device is attached.
     pub d3d12_live: bool,
+    /// Hardware adapter (excludes software/WARP `wgpu::DeviceType::Cpu`).
+    pub hardware_adapter: bool,
+    /// Supported 8-bit swap-chain format (excludes 10-bit/16-bit HDR formats).
+    pub supported_format: bool,
 }
 
 impl Eligibility {
@@ -41,6 +65,8 @@ impl Eligibility {
             && self.dxgi_from_visual
             && self.handed_over
             && self.d3d12_live
+            && self.hardware_adapter
+            && self.supported_format
     }
 }
 
@@ -53,13 +79,15 @@ pub(crate) enum State {
     /// Inside `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`, waiting for the first eligible resize step.
     /// Pure moves (dragging the title bar) leave directly to `Idle` with zero GPU work.
     Entering,
-    /// Synchronized drag resize active: DirectComposition root detached, drag frames rendered into
-    /// a D3D12 shared texture and presented on a D3D11 `DXGI_SWAP_EFFECT_DISCARD` HWND swap
-    /// chain inside `WM_PAINT` (`BeginPaint`/`EndPaint`), with zero presents to the hidden
-    /// D3D12 composition swap chain.
-    Dragging { size: (u32, u32) },
+    /// Synchronized drag resize active: drag frames render into a D3D12 shared texture and
+    /// present on a D3D11 `DXGI_SWAP_EFFECT_DISCARD` HWND swap chain inside `WM_PAINT`
+    /// (`BeginPaint`/`EndPaint`), with zero presents to the hidden D3D12 composition swap chain.
+    /// DirectComposition stays attached during [`DcompPhase::Priming`] until DWM has composed at
+    /// least [`DETACH_DWM_FRAMES`] frames after the first drag present, then detaches.
+    Dragging { size: (u32, u32), dcomp: DcompPhase },
     /// `WM_EXITSIZEMOVE` received: awaiting one completed normal D3D12 flip-model frame before
-    /// re-attaching DirectComposition and freeing drag textures and the D3D11 swap chain.
+    /// re-attaching DirectComposition and freeing all drag GPU resources (including the D3D11
+    /// device).
     Leaving { attempt: Attempt, deadline: Instant },
 }
 
@@ -67,6 +95,12 @@ impl State {
     /// Whether the window is actively presenting drag frames through the D3D11 copy-model path.
     pub(crate) const fn is_dragging(self) -> bool {
         matches!(self, State::Dragging { .. })
+    }
+
+    /// Whether the window is still waiting for DWM to compose [`DETACH_DWM_FRAMES`] frames after
+    /// the first drag present before detaching DirectComposition.
+    pub(crate) const fn is_priming(self) -> bool {
+        matches!(self, State::Dragging { dcomp: DcompPhase::Priming { .. }, .. })
     }
 
     /// Whether the window is waiting for its first post-drag D3D12 flip-model frame to complete.
@@ -98,11 +132,16 @@ pub(crate) enum Event {
     EnterSizeMove { eligibility: Eligibility },
     /// A resize step arrived inside the modal size-move loop.
     Resize { size: (u32, u32), eligibility: Eligibility },
-    /// `Effect::BeginDrag` succeeded (first drag frame presented and DComp root detached).
-    DragStarted { size: (u32, u32) },
-    /// `Effect::BeginDrag` failed; fall back to normal DirectComposition presentation.
+    /// `Effect::BeginDrag` succeeded (first drag frame presented with DComp still attached and
+    /// DWM composed frame count recorded at `dwm_frame`).
+    DragStarted { size: (u32, u32), dwm_frame: u64 },
+    /// A subsequent drag frame presented while priming, reporting DWM's current composed frame
+    /// count (`None` if DWM timing became unavailable).
+    DragFramePresented { dwm_frame: Option<u64> },
+    /// `Effect::BeginDrag`, `Effect::RenderDragFrame`, or `Effect::DetachDcomp` failed; fall back
+    /// to normal DirectComposition presentation.
     DragFailed,
-    /// A redraw arrived while dragging (animation tick or unsolicited `WM_PAINT`).
+    /// A redraw arrived while dragging (modal drag tick or unsolicited `WM_PAINT`).
     Redraw,
     /// `WM_EXITSIZEMOVE` ended the modal size-move loop (normal finish or Escape cancel).
     ExitSizeMove { now: Instant },
@@ -124,13 +163,17 @@ pub(crate) enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     /// Release active video layers, lazily initialize D3D11 + shared texture + copy-model swap
-    /// chain, render and present the first drag frame in `WM_PAINT`, detach the DirectComposition
-    /// root, and turn on `WVR_VALIDRECTS` and `WM_ERASEBKGND` suppression.
+    /// chain, enable `WVR_VALIDRECTS` and `WM_ERASEBKGND` suppression, render and present the
+    /// first drag frame in `WM_PAINT`, and record DWM's composed frame count while keeping
+    /// DirectComposition attached.
     BeginDrag { size: (u32, u32) },
     /// Render one drag frame at `size` into the D3D12 shared texture and present via the D3D11
     /// copy-model swap chain inside `WM_PAINT`, with zero presents to the hidden D3D12 swap
     /// chain.
     RenderDragFrame { size: (u32, u32) },
+    /// Detach and commit the DirectComposition root on `Handover` once DWM has composed at least
+    /// [`DETACH_DWM_FRAMES`] frames after the first drag present.
+    DetachDcomp,
     /// Disable `WVR_VALIDRECTS`, reconfigure the hidden D3D12 swap chain to the final size, and
     /// schedule one normal D3D12 flip-model frame while DirectComposition stays detached.
     RequestExitFrame,
@@ -138,11 +181,10 @@ pub(crate) enum Effect {
     WakeAt(Instant),
     /// Re-attach and commit the DirectComposition root on `Handover`.
     AttachDcomp,
-    /// Free drag shared textures, shared fences, and the D3D11 copy-model swap chain, and clear
-    /// the subclass drag-sync flag.
+    /// Free all drag GPU resources (the D3D11 copy-model swap chain, shared render-target ring,
+    /// shared fences, and lazily created D3D11 device) and clear the subclass drag-sync flag so
+    /// idle windows retain zero drag GPU memory.
     ReleaseDragResources,
-    /// Drop the lazily created D3D11 device (required after D3D12 device loss / TDR).
-    DropD3d11Device,
 }
 
 /// Pure state transition for synchronized drag resize.
@@ -164,8 +206,8 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                 Effects::one(Effect::BeginDrag { size })
             }
         }
-        (State::Entering, Event::DragStarted { size }) => {
-            *state = State::Dragging { size };
+        (State::Entering, Event::DragStarted { size, dwm_frame }) => {
+            *state = State::Dragging { size, dcomp: DcompPhase::Priming { presented_at: dwm_frame } };
             Effects::none()
         }
         (State::Entering, Event::DragFailed) => {
@@ -174,42 +216,60 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         }
         (
             State::Entering,
-            Event::ExitSizeMove { .. } | Event::Handover | Event::Hide | Event::Destroy,
+            Event::ExitSizeMove { .. }
+            | Event::Handover
+            | Event::Hide
+            | Event::Destroy
+            | Event::DeviceLost,
         ) => {
             *state = State::Idle;
             Effects::none()
         }
-        (State::Entering, Event::DeviceLost) => {
-            *state = State::Idle;
-            Effects::one(Effect::DropD3d11Device)
-        }
         (State::Entering, _) => Effects::none(),
 
-        (State::Dragging { .. }, Event::Resize { size, eligibility }) => {
+        (State::Dragging { dcomp, .. }, Event::Resize { size, eligibility }) => {
             if !eligibility.allowed() || size.0 == 0 || size.1 == 0 {
                 *state = State::Idle;
                 Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
             } else {
-                *state = State::Dragging { size };
+                *state = State::Dragging { size, dcomp };
                 Effects::one(Effect::RenderDragFrame { size })
             }
         }
-        (State::Dragging { size }, Event::Redraw) => Effects::one(Effect::RenderDragFrame { size }),
+        (State::Dragging { size, .. }, Event::Redraw) => {
+            Effects::one(Effect::RenderDragFrame { size })
+        }
+        (
+            State::Dragging { size, dcomp: DcompPhase::Priming { presented_at } },
+            Event::DragFramePresented { dwm_frame },
+        ) => match dwm_frame {
+            None => {
+                *state = State::Idle;
+                Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
+            }
+            Some(now) if now < presented_at => {
+                // DWM restarted or reset its composition counter: re-baseline and keep waiting.
+                *state = State::Dragging { size, dcomp: DcompPhase::Priming { presented_at: now } };
+                Effects::none()
+            }
+            Some(now) if now.saturating_sub(presented_at) >= DETACH_DWM_FRAMES => {
+                *state = State::Dragging { size, dcomp: DcompPhase::Detached };
+                Effects::one(Effect::DetachDcomp)
+            }
+            Some(_) => Effects::none(),
+        },
         (State::Dragging { .. }, Event::ExitSizeMove { now }) => {
             let attempt = seq.next();
             let deadline = now + LEAVING_TIMEOUT;
             *state = State::Leaving { attempt, deadline };
             Effects::two(Effect::RequestExitFrame, Effect::WakeAt(deadline))
         }
-        (State::Dragging { .. }, Event::Handover | Event::Hide) => {
+        (
+            State::Dragging { .. },
+            Event::DragFailed | Event::Handover | Event::Hide | Event::DeviceLost,
+        ) => {
             *state = State::Idle;
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
-        }
-        (State::Dragging { .. }, Event::DeviceLost) => {
-            *state = State::Idle;
-            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
-            effects.push(Effect::DropD3d11Device);
-            effects
         }
         (State::Dragging { .. }, Event::Destroy) => {
             *state = State::Idle;
@@ -233,15 +293,9 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = if eligibility.allowed() { State::Entering } else { State::Idle };
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
         }
-        (State::Leaving { .. }, Event::Handover | Event::Hide) => {
+        (State::Leaving { .. }, Event::Handover | Event::Hide | Event::DeviceLost) => {
             *state = State::Idle;
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
-        }
-        (State::Leaving { .. }, Event::DeviceLost) => {
-            *state = State::Idle;
-            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
-            effects.push(Effect::DropD3d11Device);
-            effects
         }
         (State::Leaving { .. }, Event::Destroy) => {
             *state = State::Idle;

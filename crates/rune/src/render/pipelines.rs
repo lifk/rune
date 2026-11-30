@@ -2,7 +2,7 @@
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
 use super::{
-    ATLAS_START_ROWS, Blend, CLIP_WGSL, Globals, Instance, Renderer, dxbc, metallib,
+    ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
     variant,
     warmup::WarmRenderer,
@@ -14,14 +14,6 @@ use super::{
 #[inline]
 pub(super) fn default_srgb_blend(format: wgpu::TextureFormat) -> bool {
     matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm)
-}
-
-/// The byte stride between the globals block and the projection stand-in bound when no layer
-/// target is given: `size_of::<Globals>()`, rounded up to the device's uniform offset alignment.
-/// `Globals` grew past 32 bytes with the HDR slot, so the stride is not the alignment itself.
-fn globals_stride(device: &wgpu::Device) -> u64 {
-    let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
-    (std::mem::size_of::<Globals>() as u64).div_ceil(align) * align
 }
 
 impl Renderer {
@@ -57,9 +49,12 @@ impl Renderer {
         properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
         classic: bool,
     ) -> Result<WarmRenderer, ShaderError> {
+        let limits = device.limits();
+        let globals_target_offset =
+            u64::from(limits.min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: globals_stride(device) + 16,
+            size: globals_target_offset + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -95,9 +90,11 @@ impl Renderer {
                     &layouts, properties.is_some(),
                 ));
                 let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
+                // An HDR frame's shader is a runtime variant of the canonical WGSL, so the
+                // precompiled libraries (built from the canonical source) do not apply to it.
                 let hdr = format == wgpu::TextureFormat::Rgba16Float;
                 let res = if properties.is_some() {
-                    let source = format!("{CLIP_WGSL}\n{}\n{}", include_str!("../shaders/shader.wgsl"), crate::gpu::springs::SHADER);
+                    let source = format!("{}\n{}", super::uber_wgsl::classic(), crate::gpu::springs::SHADER);
                     shader_check::checked_sync(device, || {
                         let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                             label: Some("uber"),
@@ -185,13 +182,11 @@ impl Renderer {
             fills: Default::default(),
             device_key: crate::compose::DeviceKey::next(),
             max_texture_dim: {
-                let max = device.limits().max_texture_dimension_2d;
+                let max = limits.max_texture_dimension_2d;
                 crate::pixels::limit_side(max);
                 max
             },
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             clear_quad: std::sync::OnceLock::new(),
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             damage: Default::default(),
         })
     }
@@ -261,21 +256,27 @@ impl Renderer {
         let atlas_view = atlas.create_view(&Default::default());
         let image_view = images.create_view(&Default::default());
         let outline_view = outlines.map(|t| t.create_view(&Default::default()));
-        let mut entries = vec![
+        // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
+        // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
+        debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + 16);
+        let fallback_offset = globals.size() - 16;
+        let entries = [
             wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: target.unwrap_or(globals),
-                offset: if target.is_some() { 0 } else { globals_stride(device) },
+                offset: if target.is_some() { 0 } else { fallback_offset },
                 size: std::num::NonZeroU64::new(16),
             }) },
+            // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 4.
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
+            },
         ];
-        // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 4.
-        if let Some(view) = &outline_view {
-            entries.push(wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) });
-        }
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+        let count = if outline_view.is_some() { 5 } else { 4 };
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
 
     /// The pipeline that draws into a `format` target: the layer's additive one inside a
@@ -301,8 +302,10 @@ impl Renderer {
         }
         if self.layer_stats().targets > 0 { self.add_layer_format(device, format); }
         let [vw, vh] = self.target_frame(None).1;
-        if !self.backdrops.is_empty() && vw > 0 && vh > 0 {
-            self.ensure_backdrop(device, format, (vw, vh));
+        // A format that joins while backdrops are pooled gets its copy before the next draw, at
+        // the place and size of the ones the last frame made.
+        if let Some((origin, size)) = self.backdrops.first().map(|b| (b.origin, [b.texture.width(), b.texture.height()])) && vw > 0 && vh > 0 {
+            self.ensure_backdrop(device, format, origin, size);
         }
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
     }
@@ -347,6 +350,7 @@ impl Renderer {
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
         if let Some(pinned) = self.pinned.take() { self.pinned_extra.push((self.format, pinned)); }
         self.format = format;
+        self.invalidate_damage();
         self.lcd = variant::Lcd::Unbuilt;
         match self.pinned_extra.iter().position(|(f, _)| *f == format) {
             Some(i) => self.pinned = Some(self.pinned_extra.swap_remove(i).1),
@@ -355,8 +359,10 @@ impl Renderer {
         self.srgb_blend = default_srgb_blend(format);
         if self.layer_stats().targets > 0 { self.add_layer_format(device, format); }
         let [vw, vh] = self.target_frame(None).1;
-        if !self.backdrops.is_empty() && vw > 0 && vh > 0 {
-            self.ensure_backdrop(device, format, (vw, vh));
+        // A format that joins while backdrops are pooled gets its copy before the next draw, at
+        // the place and size of the ones the last frame made.
+        if let Some((origin, size)) = self.backdrops.first().map(|b| (b.origin, [b.texture.width(), b.texture.height()])) && vw > 0 && vh > 0 {
+            self.ensure_backdrop(device, format, origin, size);
         }
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);

@@ -79,6 +79,89 @@ pub enum Label<'a> {
     Quit(&'a str),
     /// A Markdown block's marker before `n` lines nested past the container bound.
     MoreNestedLines(usize),
+    /// A link's default context-menu item that activates the link (English: `"Open Link"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::OpenLink => Some("Link öffnen".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::OpenLink), "Link öffnen");
+    /// ```
+    OpenLink,
+    /// A link's default context-menu item that copies its address (English: `"Copy Link"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::CopyLink => Some("Link kopieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::CopyLink), "Link kopieren");
+    /// ```
+    CopyLink,
+    /// An opted-in image's context-menu item that saves its original source bytes or file
+    /// (English: `"Save Image As…"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::SaveImageAs => Some("Bild speichern unter…".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::SaveImageAs), "Bild speichern unter…");
+    /// ```
+    SaveImageAs,
+    /// An opted-in image's context-menu item that copies the image to the clipboard
+    /// (English: `"Copy Image"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::CopyImage => Some("Bild kopieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::CopyImage), "Bild kopieren");
+    /// ```
+    CopyImage,
+    /// An opted-in image's context-menu item that copies its URL (English: `"Copy Image Address"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::CopyImageAddress => Some("Bildadresse kopieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::CopyImageAddress), "Bildadresse kopieren");
+    /// ```
+    CopyImageAddress,
+    /// A keycap word longer than one character (`"Ctrl"`, `"Shift"`, `"Page Up"`, `"Space"`,
+    /// `"F5"`) returned by [`Shortcut::keycaps`](crate::Shortcut::keycaps),
+    /// [`Shortcut::menu_keycaps`](crate::Shortcut::menu_keycaps), and
+    /// [`modifier_keycaps`](crate::modifier_keycaps). Single characters and macOS glyphs stay
+    /// untouched so native key equivalents never pick up a translated word.
+    Key(&'a str),
+    /// A text field's clear button (English: `"Clear"`).
+    Clear,
+    /// A tab strip's close button (English: `"Close tab"`).
+    CloseTab,
+    /// A busy / in-progress status in a tab strip or sidebar row (English: `"Working"`).
+    Working,
+    /// A needs-attention status in a tab strip or sidebar row (English: `"Needs attention"`).
+    NeedsAttention,
+    /// An unread status in a tab strip or sidebar row (English: `"Unread"`).
+    Unread,
+    /// A failed status in a tab strip (English: `"Failed"`).
+    Failed,
+    /// An indeterminate spinner or loader (English: `"Loading"`).
+    Loading,
+    /// A search field's placeholder or accessible name, optionally naming what it searches
+    /// (English: `"Search"` for `None`, `"Search {name}"` for `Some(name)`).
+    Search(Option<&'a str>),
+    /// A zoom-in control (English: `"Zoom in"`).
+    ZoomIn,
+    /// A zoom-out control (English: `"Zoom out"`).
+    ZoomOut,
+    /// A zoom-to-fit control (English: `"Zoom to fit"`).
+    ZoomToFit,
+    /// A drawn pop-up or context menu's accessible name (English: `"Context menu"`).
+    ContextMenu,
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -164,6 +247,25 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::Quit(app) => format!("Quit {app}"),
         Label::MoreNestedLines(1) => "1 more nested line".into(),
         Label::MoreNestedLines(n) => format!("{n} more nested lines"),
+        Label::OpenLink => "Open Link".into(),
+        Label::CopyLink => "Copy Link".into(),
+        Label::SaveImageAs => "Save Image As…".into(),
+        Label::CopyImage => "Copy Image".into(),
+        Label::CopyImageAddress => "Copy Image Address".into(),
+        Label::Key(word) => word.into(),
+        Label::Clear => "Clear".into(),
+        Label::CloseTab => "Close tab".into(),
+        Label::Working => "Working".into(),
+        Label::NeedsAttention => "Needs attention".into(),
+        Label::Unread => "Unread".into(),
+        Label::Failed => "Failed".into(),
+        Label::Loading => "Loading".into(),
+        Label::Search(Some(name)) if !name.is_empty() => format!("Search {name}"),
+        Label::Search(_) => "Search".into(),
+        Label::ZoomIn => "Zoom in".into(),
+        Label::ZoomOut => "Zoom out".into(),
+        Label::ZoomToFit => "Zoom to fit".into(),
+        Label::ContextMenu => "Context menu".into(),
     }
 }
 

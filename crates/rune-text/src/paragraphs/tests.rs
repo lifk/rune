@@ -340,7 +340,7 @@ fn rtl_blocks_and_pills_preserve_existing_deferral_limits() {
     assert!(!as_paragraphs(&blk_tl).waiting(), "non-Paragraph blocks must not defer");
 
     // Pills disable deferral.
-    let pills = [PillChip { start: 0, end: 4, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, bare: None }];
+    let pills = [PillChip { start: 0, end: 4, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
     let mut with_pill = rich_input(&content, &spans, style, true, TextDir::Auto);
     with_pill.pills = &pills;
     let pill_tl = ts.layout_text(&with_pill, false, scale, max_w, Alignment::Start, None);
@@ -408,4 +408,401 @@ fn layout_text_and_fill_paragraphs_ignore_prev_from_older_shaped_epoch() {
         lazy_ts.fill_paragraphs(lazy_pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none(),
         "fill_paragraphs must ignore a ParagraphLayout from an older shaped_epoch",
     );
+}
+
+fn build_markdown_like_doc(lines: &[String]) -> (String, Vec<Span>) {
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let start = content.len();
+        content.push_str(line);
+        let end = content.len();
+        if line.starts_with("# ") {
+            spans.push(Span::new(start, end).size(20.0).bold());
+            // Overlapping inline italic span inside heading (tests layout_disjoint == false).
+            if end - start > 6 {
+                spans.push(Span::new(start + 2, start + 6).italic());
+            }
+        } else if line.starts_with("**") && end - start > 8 {
+            spans.push(Span::new(start, start + 4).bold());
+            spans.push(Span::new(start + 5, end).italic());
+        } else if line.starts_with("__") && end > start {
+            spans.push(Span::new(start, end).underline(Color::BLACK));
+        }
+        if i + 1 < lines.len() {
+            content.push('\n');
+        }
+    }
+    (content, spans)
+}
+
+#[test]
+fn spanned_multiline_edits_reuse_unchanged_paragraphs() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let max_w = Some(600.0 * scale);
+    let mut lines: Vec<String> = (0..220)
+        .map(|i| {
+            if i % 25 == 0 {
+                format!("# Heading {i:03} section title")
+            } else if i % 7 == 0 {
+                format!("**Bold** and italic line {i:03} in a markdown document")
+            } else if i % 11 == 0 {
+                format!("__Underlined__ line {i:03} in a markdown document")
+            } else {
+                format!("Paragraph {i:03} with plain ASCII text in a markdown document")
+            }
+        })
+        .collect();
+
+    let (content, spans) = build_markdown_like_doc(&lines);
+    let mut ts = mono_text_system();
+
+    // Initial load still defers plain ASCII interior paragraphs (#1900).
+    let tl0 = ts.layout_text(&rich_input(&content, &spans, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0);
+    assert!(pl0.waiting(), "initial spanned load should keep plain interior lines deferred");
+    assert_waiting_runs_span_free(pl0, &spans);
+
+    // Editing at the end while waiting runs still exist keeps those waiting runs and shapes only the edited line.
+    let mut lines_while_waiting = lines.clone();
+    lines_while_waiting[219].push('!');
+    let (cw, sw) = build_markdown_like_doc(&lines_while_waiting);
+    let shaped_before = ts.shaped;
+    let tlw = ts.layout_text(&rich_input(&cw, &sw, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, Some(&tl0));
+    let plw = as_paragraphs(&tlw);
+    assert!(plw.waiting(), "edit at end while waiting runs exist must keep interior runs waiting");
+    assert!(ts.shaped - shaped_before <= 2, "edit while waiting should shape only edited line, got {}", ts.shaped - shaped_before);
+
+    // Fill all waiting paragraphs, matching a settled editor after initial load.
+    let (filled, moved) = ts
+        .fill_paragraphs(pl0, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill all");
+    assert!(!moved);
+    assert!(!filled.waiting());
+    let mut cur_tl = TextLayout::Paragraphs(filled);
+
+    // Edit at start, middle (plain + spanned), end, same-length replacement, newline insert/delete.
+    type EditStep = Box<dyn Fn(&mut Vec<String>)>;
+    let edits: Vec<(&str, EditStep)> = vec![
+        ("start", Box::new(|l| l[0].push('x'))),
+        ("middle_plain", Box::new(|l| l[111].push('y'))),
+        ("middle_spanned", Box::new(|l| l[100].push('z'))),
+        ("end", Box::new(|l| l[219].push('w'))),
+        ("same_len_replace", Box::new(|l| {
+            let last = if l[111].ends_with('A') { 'B' } else { 'A' };
+            l[111].pop();
+            l[111].push(last);
+        })),
+        ("insert_newline", Box::new(|l| l.insert(112, "inserted plain line".to_string()))),
+        ("delete_newline", Box::new(|l| { l.remove(112); })),
+    ];
+
+    for (label, apply) in edits {
+        apply(&mut lines);
+        let (c, s) = build_markdown_like_doc(&lines);
+        let shaped_before = ts.shaped;
+        let next_tl = ts.layout_text(&rich_input(&c, &s, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, Some(&cur_tl));
+        let next_pl = as_paragraphs(&next_tl);
+        let shaped_delta = ts.shaped - shaped_before;
+        assert!(
+            shaped_delta <= 2,
+            "{label}: expected at most 2 reshaped paragraphs, got {shaped_delta}",
+        );
+        assert!(
+            !next_pl.waiting(),
+            "{label}: editing an already-shaped spanned document must not re-defer paragraphs",
+        );
+        assert_eq!(next_pl.paragraphs.len(), lines.len(), "{label}: paragraph count");
+
+        // Fresh layout from scratch must agree on total height and paragraph boundaries.
+        let mut fresh_ts = mono_text_system();
+        let fresh_tl = fresh_ts.layout_text(&rich_input(&c, &s, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, None);
+        let fresh_pl = as_paragraphs(&fresh_tl);
+        assert!(
+            (next_pl.height - fresh_pl.height).abs() < 0.01,
+            "{label}: height mismatch: incremental {} vs fresh {}",
+            next_pl.height,
+            fresh_pl.height,
+        );
+        cur_tl = next_tl;
+    }
+
+    // Span-only edit on one line (text unchanged): shapes only that paragraph.
+    let (c, mut s) = build_markdown_like_doc(&lines);
+    let line55_start = c.find("Paragraph 057").unwrap();
+    let line55_end = line55_start + "Paragraph 057".len();
+    s.push(Span::new(line55_start, line55_end).size(24.0).bold());
+    let prev_pl = as_paragraphs(&cur_tl).clone();
+    let shaped_before = ts.shaped;
+    let span_tl = ts.layout_text(&rich_input(&c, &s, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, Some(&cur_tl));
+    let span_pl = as_paragraphs(&span_tl);
+    assert_eq!(ts.shaped - shaped_before, 1, "adding a span on one line must shape only that paragraph");
+    assert!(!span_pl.waiting());
+    assert!(span_pl.paragraphs[57].height > prev_pl.paragraphs[57].height, "24pt span must take effect on line 57");
+    assert!(Rc::ptr_eq(&span_pl.paragraphs[0].layout, &prev_pl.paragraphs[0].layout), "line 0 layout reused");
+    assert!(Rc::ptr_eq(&span_pl.paragraphs[219].layout, &prev_pl.paragraphs[219].layout), "line 219 layout reused");
+
+    // Multi-line span edit: editing outside keeps all other paragraphs; editing inside updates only covered lines.
+    let mut multi_spans = s.clone();
+    let m_start = c.find("Paragraph 080").unwrap();
+    let m_end = c.find("Paragraph 082").unwrap() + "Paragraph 082".len();
+    multi_spans.push(Span::new(m_start, m_end).italic());
+    let multi_tl = ts.layout_text(&rich_input(&c, &multi_spans, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, Some(&span_tl));
+    let multi_pl = as_paragraphs(&multi_tl);
+    assert!(!multi_pl.waiting());
+    // Changing only underline color (no layout-attribute change) shapes nothing.
+    let mut recolored = multi_spans.clone();
+    for sp in &mut recolored {
+        if sp.underline.is_some() {
+            sp.underline = Some(Color::WHITE);
+        }
+    }
+    let shaped_before = ts.shaped;
+    let recolored_tl = ts.layout_text(&rich_input(&c, &recolored, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, Some(&multi_tl));
+    assert_eq!(ts.shaped - shaped_before, 0, "recolouring underline span must not reshape any paragraph");
+    assert!(Rc::ptr_eq(&as_paragraphs(&recolored_tl).paragraphs[57].layout, &multi_pl.paragraphs[57].layout));
+
+    // Pasting > LAZY_MIN lines into the middle of a settled spanned document keeps surrounding
+    // paragraphs and defers the newly pasted plain interior.
+    let mut pasted_lines = lines.clone();
+    let paste_block: Vec<String> = (0..120).map(|i| format!("pasted line {i:03} plain ascii")).collect();
+    pasted_lines.splice(112..112, paste_block);
+    let (pc, ps) = build_markdown_like_doc(&pasted_lines);
+    let pasted_tl = ts.layout_text(&rich_input(&pc, &ps, style, false, TextDir::Plaintext(Some(Flow::Ltr))), true, scale, max_w, Alignment::Start, Some(&cur_tl));
+    let pasted_pl = as_paragraphs(&pasted_tl);
+    assert!(pasted_pl.waiting(), "large paste into spanned doc should defer its plain ASCII interior");
+    assert_waiting_runs_span_free(pasted_pl, &ps);
+    assert!(Rc::ptr_eq(&pasted_pl.paragraphs[0].layout, &prev_pl.paragraphs[0].layout), "head preserved across large paste");
+    assert!(Rc::ptr_eq(&pasted_pl.paragraphs.last().unwrap().layout, &prev_pl.paragraphs.last().unwrap().layout), "tail preserved across large paste");
+}
+
+#[test]
+fn by_line_spanned_streaming_append_reuses_shaped_and_waiting_paragraphs() {
+    let head = "A".repeat(1500);
+    let tail: String = (0..300).map(|i| format!("line {i:03} plain ascii\n")).collect();
+    let mut content = format!("{head}\n{tail}");
+    let spans = [Span::new(0, head.len()).underline(Color::BLACK)];
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let scale = 2.0;
+    let max_w = Some(320.0 * scale);
+
+    let mut ts = mono_text_system();
+    let tl0 = ts.layout_text(&rich_input(&content, &spans, style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0);
+    assert!(pl0.waiting());
+
+    // Fill all waiting paragraphs, then append a line (simulating a scrolled/settled streaming log).
+    let (filled, moved) = ts
+        .fill_paragraphs(pl0, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill");
+    assert!(!moved);
+    let filled_tl = TextLayout::Paragraphs(filled.clone());
+
+    content.push_str("line 300 appended\n");
+    let shaped_before = ts.shaped;
+    let tl1 = ts.layout_text(&rich_input(&content, &spans, style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, Some(&filled_tl));
+    let pl1 = as_paragraphs(&tl1);
+    assert!(!pl1.waiting(), "appending one line must not re-defer already-shaped lines");
+    assert!(ts.shaped - shaped_before <= 2, "streaming append must shape only the new line, got {}", ts.shaped - shaped_before);
+    assert!(Rc::ptr_eq(&pl1.paragraphs[100].layout, &filled.paragraphs[100].layout), "interior line 100 reused");
+}
+
+#[test]
+fn paragraphs_invalidate_when_pill_switches_to_or_resizes_replaced_image() {
+    let content = "first line\noi :gato: tudo";
+    let start = content.find(":gato:").unwrap() as u32;
+    let end = start + ":gato:".len() as u32;
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+
+    let mut ts = TextSystem::default();
+    let chip = [PillChip {
+        start,
+        end,
+        icon: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    }];
+    let replaced = |w: f32, asc: f32, desc: f32| [PillChip {
+        start,
+        end,
+        icon: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: Some(Box::new(BareIcon {
+            size: 0.0,
+            gap: 0.0,
+            radius: 0.0,
+            image: None,
+            replace: Some(Replace { width: w, ascent: asc, descent: desc, rise: 0.0, bleed: 0.0 }),
+            label: None,
+            help: None,
+        })),
+    }];
+
+    fn input_with<'a>(content: &'a str, style: TextStyle, pills: &'a [PillChip]) -> TextInput<'a> {
+        let mut inp = rich_input(content, &[], style, true, TextDir::Auto);
+        inp.pills = pills;
+        inp
+    }
+
+    let tl_chip = ts.layout_text(&input_with(content, style, &chip), false, scale, Some(300.0), Alignment::Start, None);
+    let pl_chip = as_paragraphs(&tl_chip);
+
+    let r_small = replaced(18.0, 14.0, 4.0);
+    let tl_small = ts.layout_text(&input_with(content, style, &r_small), false, scale, Some(300.0), Alignment::Start, Some(&tl_chip));
+    let pl_small = as_paragraphs(&tl_small);
+    assert!(Rc::ptr_eq(&pl_small.paragraphs[0].layout, &pl_chip.paragraphs[0].layout), "unchanged first paragraph reused");
+    assert!(!Rc::ptr_eq(&pl_small.paragraphs[1].layout, &pl_chip.paragraphs[1].layout), "pill paragraph must re-shape when switching to replaced image");
+
+    let r_big = replaced(40.0, 26.0, 8.0);
+    let tl_big = ts.layout_text(&input_with(content, style, &r_big), false, scale, Some(300.0), Alignment::Start, Some(&tl_small));
+    let pl_big = as_paragraphs(&tl_big);
+    assert!(!Rc::ptr_eq(&pl_big.paragraphs[1].layout, &pl_small.paragraphs[1].layout), "pill paragraph must re-shape when replaced image size changes");
+    assert!(pl_big.paragraphs[1].height > pl_small.paragraphs[1].height + 4.0, "taller replaced image grows paragraph height");
+}
+
+#[test]
+fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let scale = 2.0;
+    let max_w = Some(480.0 * scale);
+    let mut lines: Vec<String> = (0..220).map(|i| format!("line {i:03} plain ascii content")).collect();
+    let content0 = lines.join("\n");
+
+    let mut ts = mono_text_system();
+    let tl0 = ts.layout_text(&rich_input(&content0, &[], style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0);
+    assert!(pl0.waiting(), "220-line mono doc should defer interior lines");
+
+    // Incremental edit reusing already-shaped paragraphs must record the exact same cache cost in
+    // layout_text as a zero-work fill_paragraphs pass.
+    lines[219].push('!');
+    let content1 = lines.join("\n");
+    let tl1 = ts.layout_text(&rich_input(&content1, &[], style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, Some(&tl0));
+    let pl1 = as_paragraphs(&tl1);
+    assert!(pl1.waiting(), "tail edit keeps interior lines waiting");
+    let cache_key = pl1.lazy.as_ref().expect("lazy").cache_key;
+    let cost_after_layout = ts.paragraphs.get(&cache_key).expect("cached after layout").cost;
+
+    let expected_cost = |pl: &ParagraphLayout| {
+        let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.shaped).map(|p| p.end - p.start).sum();
+        let shaped_n = pl.paragraphs.iter().filter(|p| p.shaped).count();
+        let units = shaped_bytes + shaped_n.saturating_sub(1) * 32 + pl.paragraphs.len() * size_of::<Paragraph>() / 64;
+        Entry::new((), 0, units, 0).cost
+    };
+    let want_before_fill = expected_cost(pl1);
+
+    // Zero-work fill (rows out of reach): shapes 0 new lines, replaces the cache entry.
+    let (noop_filled, noop_moved) = ts
+        .fill_paragraphs(pl1, std::time::Duration::MAX, (-1000.0, -900.0), 0.0)
+        .expect("noop fill returns layout");
+    assert!(!noop_moved);
+    let cost_after_noop = ts.paragraphs.get(&cache_key).expect("cached after noop fill").cost;
+    assert_eq!(cost_after_layout, want_before_fill, "layout_text cost must match unified shaped-bytes formula");
+    assert_eq!(cost_after_noop, cost_after_layout, "zero-work fill_paragraphs must agree with layout_text cost");
+
+    // Full fill updates cache cost to match the fully shaped layout.
+    let (full_filled, full_moved) = ts
+        .fill_paragraphs(&noop_filled, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("full fill");
+    assert!(!full_moved);
+    assert!(!full_filled.waiting());
+    assert_eq!(ts.paragraphs.get(&cache_key).expect("cached after full fill").cost, expected_cost(&full_filled));
+}
+
+#[test]
+fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let scale = 2.0;
+    let max_w = Some(480.0 * scale);
+    let content: String = (0..220).map(|i| format!("line {i:03} plain ascii content")).collect::<Vec<_>>().join("\n");
+
+    let mut ts = mono_text_system();
+    let tl0 = ts.layout_text(&rich_input(&content, &[], style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0);
+    assert!(pl0.waiting());
+
+    let indent_pt = 24.0;
+    let indent_px = line_break::indent_px(indent_pt, scale);
+    let mut indented_paras = pl0.paragraphs.clone();
+    indented_paras[0].shaped = false;
+    indented_paras[0].run = false;
+    let indented_waiting = ParagraphLayout {
+        paragraphs: indented_paras,
+        width: pl0.width,
+        full_width: pl0.full_width,
+        height: pl0.height,
+        max_width: pl0.max_width,
+        align: pl0.align,
+        text_indent: indent_pt,
+        text_indent_px: indent_px,
+        whole: pl0.whole,
+        shaped_epoch: pl0.shaped_epoch,
+        newline: pl0.newline,
+        blank_box: pl0.blank_box,
+        disjoint_spans: pl0.disjoint_spans,
+        keyed: pl0.keyed.clone(),
+        lazy: pl0.lazy.clone(),
+    };
+    let (indented_filled, _) = ts
+        .fill_paragraphs(&indented_waiting, std::time::Duration::MAX, (0.0, 200.0), 0.0)
+        .expect("fill indented waiting layout");
+    assert_eq!(indented_filled.text_indent, indent_pt, "fill_paragraphs must preserve text_indent");
+    assert_eq!(indented_filled.text_indent_px, indent_px, "fill_paragraphs must preserve text_indent_px");
+    assert!(indented_filled.paragraphs[0].shaped, "paragraph 0 should be shaped");
+    assert!(
+        (indented_filled.paragraphs[0].layout.get(0).unwrap().metrics().indent - indent_px).abs() < 0.5,
+        "paragraph 0 line 0 must keep text_indent_px={indent_px}, got {}",
+        indented_filled.paragraphs[0].layout.get(0).unwrap().metrics().indent,
+    );
+    assert_eq!(
+        indented_filled.paragraphs[1].layout.get(0).unwrap().metrics().indent,
+        0.0,
+        "subsequent paragraphs stay unindented",
+    );
+}
+
+#[test]
+fn move_line_and_newline_range_boxes_preserve_dev_invariants() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let max_w = Some(400.0);
+    let text = "alpha\n\nbeta";
+    let tl = ts.layout_text(&input(text, &[], style, TextDir::Fixed(Flow::Ltr)), true, scale, max_w, Alignment::Start, None);
+    let flow = tl.view();
+
+    // Top line up: move_line clamps to byte 0; move_line_strict returns None.
+    let (top_idx, _) = flow.move_line(2, false, None).expect("move_line up on first line returns Some((0, x))");
+    assert_eq!(top_idx, 0);
+    assert!(flow.move_line_strict(2, Affinity::Downstream, false, None).is_none());
+
+    // Bottom line down: both return None.
+    assert!(flow.move_line(text.len(), true, None).is_none());
+    assert!(flow.move_line_strict(text.len(), Affinity::Downstream, true, None).is_none());
+
+    // Middle blank line up/down lands in adjacent paragraphs.
+    let (up_i, _) = flow.move_line(6, false, None).expect("up from blank");
+    let (dn_i, _) = flow.move_line(6, true, None).expect("down from blank");
+    assert!(up_i <= 5 && dn_i >= 7, "up={up_i} dn={dn_i}");
+
+    // Selecting across all three paragraphs (including blank middle line) yields 3 boxes with
+    // positive width and non-decreasing y.
+    let boxes = flow.range_boxes(0, text.len(), false);
+    assert_eq!(boxes.len(), 3);
+    assert!(boxes.iter().all(|(bb, _)| bb.x1 > bb.x0 && bb.y1 > bb.y0));
+    assert!(boxes[0].0.y0 < boxes[1].0.y0 && boxes[1].0.y0 < boxes[2].0.y0);
 }

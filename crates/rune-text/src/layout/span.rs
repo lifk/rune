@@ -74,18 +74,12 @@ impl Span {
     /// What [`Self::affects_layout`] depends on, hashed into a layout's key.
     pub(crate) fn hash_layout(&self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-        (
-            self.start,
-            self.end,
-            self.mono,
-            self.weight.map(f32::to_bits),
-            self.size.map(f32::to_bits),
-            self.italic,
-            self.bg.is_some(),
-            self.bg.map(|_| self.bg_pad.to_bits()),
-            self.underline.is_some(),
-        )
-            .hash(h);
+        (self.start, self.end, self.layout_attr_key()).hash(h);
+    }
+
+    /// Non-range fields that affect shaping, line metrics, or decorations.
+    pub(crate) fn layout_attr_key(&self) -> (bool, Option<u32>, Option<u32>, bool, bool, Option<u32>, bool) {
+        (self.mono, self.weight.map(f32::to_bits), self.size.map(f32::to_bits), self.italic, self.bg.is_some(), self.bg.map(|_| self.bg_pad.to_bits()), self.underline.is_some())
     }
 
     /// A rounded `color` background padded by `pad` points, as inline code draws.
@@ -122,6 +116,8 @@ pub struct PillChip {
     pub fg: Option<Color>,
     pub ring: Option<(Color, f32)>,
     pub radius: Option<f32>,
+    pub pad_x: Option<f32>,
+    pub margin_x: Option<f32>,
     pub bare: Option<Box<BareIcon>>,
 }
 
@@ -155,15 +151,17 @@ pub struct BareIcon {
 }
 
 /// An image set on the baseline in place of a pill's label (see `InlineImage`): `width`
-/// points wide, `ascent` points above the baseline and `descent` below it. The label still
-/// holds its bytes, for selection and copy, but takes no room and draws nothing. The image
-/// draws `bleed` points past each edge of that box.
+/// points wide, `ascent` points above the baseline and `descent` below it, optionally shifted
+/// vertically by `rise` points (positive raises above the baseline). The label still holds its
+/// bytes, for selection and copy, but takes no room and draws nothing. The image draws `bleed`
+/// points past each edge of that box.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Replace {
     pub width: f32,
     pub ascent: f32,
     pub descent: f32,
+    pub rise: f32,
     pub bleed: f32,
 }
 
@@ -171,13 +169,15 @@ pub struct Replace {
 pub(crate) const HIDDEN_SIZE: f32 = 1e-3;
 
 /// Whether a glyph run shaped at `font_size` device px is a replaced label, which draws nothing.
-pub(crate) fn is_hidden_size(font_size: f32) -> bool {
+#[doc(hidden)]
+pub fn is_hidden_size(font_size: f32) -> bool {
     font_size <= HIDDEN_SIZE * 2.0
 }
 
 /// A pill chip's horizontal geometry in points for text of `size` points: the room before its
 /// label (outer margin, padding, then any icon and its gap) and after it (padding, margin).
 #[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PillMetrics {
     pub margin: f32,
     pub pad: f32,
@@ -190,6 +190,15 @@ impl PillMetrics {
         Self { margin: (size * 0.12).max(1.5), pad: (size * 0.36).max(3.0), icon: (size * 0.95).round(), icon_gap: (size * 0.22).max(2.0) }
     }
 
+    /// Resolves defaults with any per-chip `pad_x` / `margin_x` overrides (clamped to `>= 0.0`).
+    pub fn for_chip(&self, chip: &PillChip) -> Self {
+        Self {
+            margin: chip.margin_x.map_or(self.margin, nonneg_pt),
+            pad: chip.pad_x.map_or(self.pad, nonneg_pt),
+            ..*self
+        }
+    }
+
     /// Room before the label, inside the chip and out.
     pub fn lead(&self, icon: bool) -> f32 {
         self.margin + self.pad + if icon { self.icon + self.icon_gap } else { 0.0 }
@@ -200,9 +209,28 @@ impl PillMetrics {
     }
 }
 
-/// Tags the inline boxes around pill labels: the rest of the id is the pill's index shifted
+/// Tags the inline boxes around pill labels: the lower bits carry the pill's index shifted
 /// left once, with the low bit set on the box after the label.
 pub(crate) const PILL_BOX: u64 = 1 << 62;
+
+/// Set alongside [`PILL_BOX`] for a bare inline icon (no chip box, not a replaced image), whose
+/// leading box only needs to stay on the line of its label's first characters.
+pub(crate) const PILL_BARE: u64 = 1 << 59;
+
+/// Pill slice index stored in a [`PILL_BOX`] inline box id.
+pub(crate) const fn pill_index(id: u64) -> usize {
+    ((id & !(PILL_BOX | PILL_BARE)) >> 1) as usize
+}
+
+/// Pill slice index of a leading pill inline box (`side == 0`, not a bare inline icon).
+#[doc(hidden)]
+pub const fn replaced_pill_index(id: u64) -> Option<usize> {
+    if id & PILL_BOX != 0 && id & PILL_BARE == 0 && id & 1 == 0 {
+        Some(pill_index(id))
+    } else {
+        None
+    }
+}
 
 /// Tags the inline boxes around padded [`SpanBox`] ranges: the rest of the id is the box's index
 /// shifted left once, with the low bit set on the trailing spacer.
@@ -572,6 +600,8 @@ pub struct Link {
     #[doc(hidden)]
     pub id: String,
     #[doc(hidden)]
+    pub href: Option<String>,
+    #[doc(hidden)]
     pub role: &'static str,
     #[doc(hidden)]
     pub label: Option<String>,
@@ -592,6 +622,7 @@ impl Link {
             start: range.start as u32,
             end: range.end as u32,
             id: id.into(),
+            href: None,
             role: "link",
             label: None,
             hover: LinkPaint::default(),
@@ -599,6 +630,21 @@ impl Link {
             focused: None,
             help: None,
         }
+    }
+    /// Real address behind this link (such as an `http:`, `https:` or `mailto:` URL) when `id`
+    /// is an internal key rather than a URL. Used by Rune's default link context menu
+    /// (`Copy Link`) and accessibility metadata; an empty string sets none.
+    ///
+    /// ```
+    /// use rune_text::Link;
+    ///
+    /// let link = Link::new(0..4, "doc-42").href("https://example.com/42");
+    /// assert_eq!(link.href.as_deref(), Some("https://example.com/42"));
+    /// ```
+    pub fn href(mut self, url: impl Into<String>) -> Self {
+        let url = url.into();
+        self.href = (!url.is_empty()).then_some(url);
+        self
     }
     /// Accessibility role, such as "button" for a file chip.
     pub fn role(mut self, role: &'static str) -> Self {

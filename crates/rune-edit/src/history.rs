@@ -15,6 +15,7 @@ pub(super) struct Snapshot {
     text: Arc<Wiped>,
     anchor: usize,
     focus: usize,
+    secondary: Vec<(usize, usize)>,
     marks: Vec<MarkRange>,
     blocks: Vec<Block>,
     soft_breaks: Vec<u32>,
@@ -87,6 +88,7 @@ struct Prior {
 pub(super) struct Meta {
     anchor: usize,
     focus: usize,
+    secondary: Vec<(usize, usize)>,
     marks: Vec<MarkRange>,
     blocks: Vec<Block>,
     soft_breaks: Vec<u32>,
@@ -94,11 +96,21 @@ pub(super) struct Meta {
 
 impl Meta {
     fn of(s: &Snapshot) -> Meta {
-        Meta { anchor: s.anchor, focus: s.focus, marks: s.marks.clone(), blocks: s.blocks.clone(), soft_breaks: s.soft_breaks.clone() }
+        Meta {
+            anchor: s.anchor,
+            focus: s.focus,
+            secondary: s.secondary.clone(),
+            marks: s.marks.clone(),
+            blocks: s.blocks.clone(),
+            soft_breaks: s.soft_breaks.clone(),
+        }
     }
 
     fn bytes(&self) -> usize {
-        self.marks.len() * std::mem::size_of::<MarkRange>() + self.blocks.len() * std::mem::size_of::<Block>() + self.soft_breaks.len() * std::mem::size_of::<u32>()
+        self.secondary.len() * std::mem::size_of::<(usize, usize)>()
+            + self.marks.len() * std::mem::size_of::<MarkRange>()
+            + self.blocks.len() * std::mem::size_of::<Block>()
+            + self.soft_breaks.len() * std::mem::size_of::<u32>()
     }
 }
 
@@ -144,13 +156,15 @@ impl Change {
     /// the bytes the step wrote there.
     fn leads_to(&self, text: &str, after: bool) -> bool {
         let (len, there) = if after { (self.lens[1], &self.inserted) } else { (self.lens[0], &self.removed) };
-        text.len() == len && text.get(self.at..self.at + there.len()) == Some(there.as_str())
+        text.len() == len
+            && self.at.checked_add(there.len()).is_some_and(|end| text.get(self.at..end) == Some(there.as_str()))
     }
 
     /// The bytes of the document between this step and `next` that joining them reads: those
     /// either step touched, and any between.
     fn window(&self, next: &Change) -> (usize, usize) {
-        (self.at.min(next.at), (self.at + self.inserted.len()).max(next.at + next.removed.len()))
+        let end = |at: usize, len: usize| at.saturating_add(len);
+        (self.at.min(next.at), end(self.at, self.inserted.len()).max(end(next.at, next.removed.len())))
     }
 
     /// `next`, from this step's document after, folded into this step: one step from this one's
@@ -211,17 +225,14 @@ fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Pr
 /// bytes of each follow before what they share at the end.
 fn diff(a: &str, b: &str) -> (usize, usize, usize) {
     let (x, y) = (a.as_bytes(), b.as_bytes());
-    let n = x.len().min(y.len());
-    // In blocks first: a long document's comparison is a few memcmps.
-    let mut pre = 0;
-    while pre + 4096 <= n && x[pre..pre + 4096] == y[pre..pre + 4096] { pre += 4096; }
-    while pre < n && x[pre] == y[pre] { pre += 1; }
-    while !a.is_char_boundary(pre) { pre -= 1; }
-    let room = n - pre;
-    let mut suf = 0;
-    while suf + 4096 <= room && x[x.len() - suf - 4096..x.len() - suf] == y[y.len() - suf - 4096..y.len() - suf] { suf += 4096; }
-    while suf < room && x[x.len() - 1 - suf] == y[y.len() - 1 - suf] { suf += 1; }
-    while !a.is_char_boundary(x.len() - suf) || !b.is_char_boundary(y.len() - suf) { suf -= 1; }
+    let mut pre = rune_text::common_start(x, y);
+    while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
+        pre -= 1;
+    }
+    let mut suf = rune_text::common_end(&x[pre..], &y[pre..]);
+    while !a.is_char_boundary(x.len() - suf) || !b.is_char_boundary(y.len() - suf) {
+        suf -= 1;
+    }
     (pre, x.len() - pre - suf, y.len() - pre - suf)
 }
 
@@ -322,6 +333,7 @@ impl TextEdit {
             text: Arc::new(Wiped(self.text.clone())),
             anchor: self.anchor,
             focus: self.focus,
+            secondary: self.secondary_pairs(),
             marks: self.marks.clone(),
             blocks: self.blocks.clone(),
             soft_breaks: self.soft_breaks.clone(),
@@ -337,6 +349,7 @@ impl TextEdit {
         self.text.replace_range(at..at + len, with);
         self.anchor = meta.anchor;
         self.focus = meta.focus;
+        self.secondary = meta.secondary.iter().map(|&(a, f)| SecondaryCaret::new(a, f)).collect();
         self.marks = meta.marks.clone();
         self.blocks = meta.blocks.clone();
         self.soft_breaks = meta.soft_breaks.clone();
@@ -356,7 +369,8 @@ impl TextEdit {
             return;
         }
         let change = Change::to_text(&before, &self.text, after);
-        let prior = self.prior(&before.text, before.anchor == before.focus);
+        let all_collapsed = before.anchor == before.focus && before.secondary.iter().all(|&(a, f)| a == f);
+        let prior = self.prior(&before.text, all_collapsed);
         push_change(&mut self.history, self.rich, change, prior, kind, |s, e| before.text[s..e].to_owned());
     }
 
@@ -383,16 +397,11 @@ impl TextEdit {
             return;
         }
         // The bytes the replacement really changed, as a diff of the two documents finds them.
-        let (x, y) = (r.removed.as_bytes(), inserted.as_bytes());
-        let mut p = rune_text::common_start(x, y);
-        while !r.removed.is_char_boundary(p) || !inserted.is_char_boundary(p) { p -= 1; }
-        let room = x.len().min(y.len()) - p;
-        let mut q = rune_text::common_end(x, y).min(room);
-        while !r.removed.is_char_boundary(x.len() - q) || !inserted.is_char_boundary(y.len() - q) { q -= 1; }
+        let (p, removed_len, inserted_len) = diff(r.removed.as_str(), inserted);
         let change = Change {
             at: r.at + p,
-            removed: shared(&r.removed[p..x.len() - q]),
-            inserted: shared(&inserted[p..y.len() - q]),
+            removed: shared(&r.removed[p..p + removed_len]),
+            inserted: shared(&inserted[p..p + inserted_len]),
             lens: [r.len, self.text.len()],
             before: r.meta,
             after,
@@ -413,7 +422,14 @@ impl TextEdit {
     }
 
     fn meta_now(&self) -> Meta {
-        Meta { anchor: self.anchor, focus: self.focus, marks: self.marks.clone(), blocks: self.blocks.clone(), soft_breaks: self.soft_breaks.clone() }
+        Meta {
+            anchor: self.anchor,
+            focus: self.focus,
+            secondary: self.secondary_pairs(),
+            marks: self.marks.clone(),
+            blocks: self.blocks.clone(),
+            soft_breaks: self.soft_breaks.clone(),
+        }
     }
 
     /// What the history says of the document `text` an edit starts from, before it records.
@@ -569,7 +585,7 @@ impl TextEdit {
                 return false;
             }
             redo.clear();
-            let stored = Snapshot { text: Arc::new(Wiped(doc.to_string())), anchor: last.anchor, focus: last.focus, marks: last.marks, blocks: last.blocks, soft_breaks: last.soft_breaks };
+            let stored = Snapshot { text: Arc::new(Wiped(doc.to_string())), anchor: last.anchor, focus: last.focus, secondary: last.secondary, marks: last.marks, blocks: last.blocks, soft_breaks: last.soft_breaks };
             undo.push(Change::between(&stored, &now));
         }
         let mut h = History { undo: undo.into(), redo, bytes: 0, run: Run::Closed };
@@ -628,6 +644,7 @@ fn meta_holds(m: &Meta, text: &str) -> bool {
     let at = |n: usize| text.is_char_boundary(n);
     let lines = text.split('\n').count();
     at(m.anchor) && at(m.focus)
+        && m.secondary.iter().all(|&(a, f)| at(a) && at(f))
         && m.marks.iter().all(|r| at(r.start) && at(r.end) && r.start < r.end)
         && (m.blocks.is_empty() || m.blocks.len() == lines)
         && m.soft_breaks.iter().all(|&n| n > 0 && (n as usize) < lines)
@@ -638,7 +655,7 @@ fn change_json(c: &Change) -> serde_json::Value {
 }
 
 fn change_from(v: &serde_json::Value) -> Option<Change> {
-    let n = |k: &str| v[k].as_u64().map(|n| n as usize);
+    let n = |k: &str| v[k].as_u64().and_then(|n| usize::try_from(n).ok());
     Some(Change {
         at: n("at")?,
         removed: shared(v["r"].as_str()?),
@@ -678,13 +695,17 @@ fn meta_json(m: &Meta) -> serde_json::Value {
             Block::Numbered(l) => serde_json::json!(["n", l]),
         })
         .collect();
-    serde_json::json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": m.soft_breaks })
+    let mut out = serde_json::json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": m.soft_breaks });
+    if !m.secondary.is_empty() {
+        out["sc"] = serde_json::json!(m.secondary);
+    }
+    out
 }
 
 /// A stored document's selection, marks, blocks and soft breaks, as numbers: `meta_holds`
 /// checks them against the text they're for.
 fn meta_from(v: &serde_json::Value) -> Option<Meta> {
-    let n = |n: &serde_json::Value| n.as_u64().map(|n| n as usize);
+    let n = |n: &serde_json::Value| n.as_u64().and_then(|n| usize::try_from(n).ok());
     let marks = v["m"]
         .as_array()?
         .iter()
@@ -716,8 +737,16 @@ fn meta_from(v: &serde_json::Value) -> Option<Meta> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    let soft_breaks = v["s"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as u32)).collect::<Option<Vec<_>>>()?;
-    Some(Meta { anchor: n(&v["a"])?, focus: n(&v["f"])?, marks, blocks, soft_breaks })
+    let soft_breaks = v["s"].as_array()?.iter().map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok())).collect::<Option<Vec<_>>>()?;
+    let secondary = match v.get("sc") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(sc) => sc
+            .as_array()?
+            .iter()
+            .map(|pair| Some((n(&pair[0])?, n(&pair[1])?)))
+            .collect::<Option<Vec<_>>>()?,
+    };
+    Some(Meta { anchor: n(&v["a"])?, focus: n(&v["f"])?, secondary, marks, blocks, soft_breaks })
 }
 
 /// A version-1 snapshot, when every offset in it is on a character boundary of its text.
@@ -725,7 +754,7 @@ fn snapshot_from(v: &serde_json::Value) -> Option<Snapshot> {
     let text = v["t"].as_str()?.to_owned();
     let m = meta_from(v)?;
     if !meta_holds(&m, &text) { return None; }
-    Some(Snapshot { text: Arc::new(Wiped(text)), anchor: m.anchor, focus: m.focus, marks: m.marks, blocks: m.blocks, soft_breaks: m.soft_breaks })
+    Some(Snapshot { text: Arc::new(Wiped(text)), anchor: m.anchor, focus: m.focus, secondary: m.secondary, marks: m.marks, blocks: m.blocks, soft_breaks: m.soft_breaks })
 }
 
 #[cfg(test)]

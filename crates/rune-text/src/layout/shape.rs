@@ -11,7 +11,7 @@ use crate::fonts::fallback::{self, Route};
 use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
-    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextSystem, Trak,
+    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
     family_list, font_trak, mono_tab_stops, named_list, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
@@ -45,28 +45,55 @@ fn variations(style: TextStyle, size: f32) -> Vec<parley::FontVariation> {
     settings
 }
 
+/// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
+/// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
+/// Excludes `Extend`/`ZWJ` controls such as U+200C (ZWNJ) and U+200D (ZWJ), which attach to
+/// neighbouring clusters and must never split a shaping item.
+fn is_zero_width_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Coalesced UTF-8 byte ranges of invisible zero-width formatting controls in `text`.
+fn zero_spacing_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    if text.is_ascii() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, c) in text.char_indices() {
+        if is_zero_width_format_control(c) {
+            let end = i + c.len_utf8();
+            match ranges.last_mut() {
+                Some(last) if last.end == i => last.end = end,
+                _ => ranges.push(i..end),
+            }
+        }
+    }
+    ranges
+}
+
 impl TextSystem {
     /// `shape` is [`shape_key`] of the same text when the caller already has it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn layout_keyed(
-        &mut self,
-        shape: Option<u64>,
-        text: &str,
-        spans: &[Span],
-        blocks: &[crate::Block],
-        text_indent: f32,
-        pills: &[PillChip],
-        span_boxes: &[SpanBoxRun],
-        inline_boxes: &[InlineBoxRun],
-        style: TextStyle,
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-        wrap_anywhere: bool,
-        pretty: bool,
-        keep: Keep,
-        base: parley::BaseDirection,
-    ) -> Rc<Layout<Ink>> {
+    pub(crate) fn layout_keyed(&mut self, shape: Option<u64>, text: &str, spans: &[Span], blocks: &[crate::Block], text_indent: f32, pills: &[PillChip], span_boxes: &[SpanBoxRun], inline_boxes: &[InlineBoxRun], style: TextStyle, scale: f32, max_width: Option<f32>, align: Alignment, wrap_anywhere: bool, pretty: bool, keep: Keep, base: parley::BaseDirection) -> Rc<Layout<Ink>> {
+        let input = TextInput { shape_key: shape, blocks, text_indent, pills, span_boxes, inline_boxes, wrap_anywhere, pretty, dir: super::rich::text_dir_of(base), ..TextInput::plain(text, spans, style) };
+        self.layout_input(&input, scale, max_width, align, keep)
+    }
+
+    /// Shapes and breaks `spec` at `scale`, `max_width` and `align`, retaining the result per `keep`.
+    pub(crate) fn layout_input(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep) -> Rc<Layout<Ink>> {
+        let (shape, text, spans, blocks, text_indent, pills, span_boxes, inline_boxes, style, wrap_anywhere, pretty, base) =
+            (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut self.layout_cx, LayoutContext::new()));
@@ -94,22 +121,44 @@ impl TextSystem {
         // the pill's index in their id, so ranges that fail the checks keep no chip.
         let pm = PillMetrics::new(style.size);
         // A replaced label's box also stands on the baseline: its height and baseline in px.
-        let pills: Vec<(usize, std::ops::Range<usize>, u32, u32, Option<(f32, f32)>)> = pills
+        struct ShapedPill {
+            idx: usize,
+            range: std::ops::Range<usize>,
+            lead: f32,
+            trail: f32,
+            stands: Option<(f32, f32)>,
+            bare_icon: bool,
+        }
+        let pills: Vec<ShapedPill> = pills
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                let r = (p.start as usize).min(text.len())..(p.end as usize).min(text.len());
+            .map(|(idx, p)| {
+                let range = (p.start as usize).min(text.len())..(p.end as usize).min(text.len());
                 let replace = p.bare.as_ref().and_then(|b| b.replace);
-                let (lead, trail) = match (&p.bare, replace) {
-                    (_, Some(r)) => (r.width, 0.0),
-                    (Some(b), None) => (b.size + b.gap, 0.0),
-                    (None, None) => (pm.lead(p.has_lead_visual()), pm.trail()),
+                let bare_icon = p.bare.is_some() && replace.is_none();
+                let (lead, trail, stands) = match (&p.bare, replace) {
+                    (_, Some(r)) => {
+                        let w = if r.width.is_finite() { (r.width * scale).clamp(0.0, 1e7) } else { 0.0 };
+                        let asc = if r.ascent.is_finite() { r.ascent.max(0.0) } else { 0.0 };
+                        let desc = if r.descent.is_finite() { r.descent.max(0.0) } else { 0.0 };
+                        let rise = if r.rise.is_finite() { r.rise } else { 0.0 };
+                        let h = ((asc + desc) * scale).clamp(0.0, 1e7);
+                        let base = ((asc + rise) * scale).clamp(-1e7, 1e7);
+                        (w, 0.0, Some((h, base)))
+                    }
+                    (Some(b), None) => (((b.size + b.gap) * scale).round().max(0.0), 0.0, None),
+                    (None, None) => {
+                        let m = pm.for_chip(p);
+                        ((m.lead(p.has_lead_visual()) * scale).round().max(0.0), (m.trail() * scale).round().max(0.0), None)
+                    }
                 };
-                let stands = replace.map(|r| (((r.ascent + r.descent) * scale).round(), (r.ascent * scale).round()));
-                (i, r, (lead * scale).round() as u32, (trail * scale).round() as u32, stands)
+                ShapedPill { idx, range, lead, trail, stands, bare_icon }
             })
-            .filter(|(_, r, ..)| {
-                !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end) && !text.as_bytes()[r.clone()].contains(&b'\n')
+            .filter(|p| {
+                !p.range.is_empty()
+                    && text.is_char_boundary(p.range.start)
+                    && text.is_char_boundary(p.range.end)
+                    && !text.as_bytes()[p.range.clone()].contains(&b'\n')
             })
             .collect();
         let padded_boxes: Vec<(usize, std::ops::Range<usize>, u32, u32)> = span_boxes
@@ -127,7 +176,7 @@ impl TextSystem {
             })
             .collect();
         let indented = has_indented_blocks || !pills.is_empty() || !padded_boxes.is_empty();
-        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, text_indent, indented, style.size, scale, max_width, pretty);
+        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, text_indent, indented, style.size, scale, max_width, wrap_anywhere, pretty);
         if cache
             && let Some(prev) = self.shapes.get(&shape_key).copied()
             && let Some(Entry { value: shaped, used, .. }) = self.layouts.get(&prev)
@@ -164,6 +213,7 @@ impl TextSystem {
         } else {
             text
         };
+        let zero_spacing = zero_spacing_ranges(text);
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
             self.system_mono();
@@ -292,27 +342,29 @@ impl TextSystem {
         let emoji = self.emoji.as_slice();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
-        let with_symbols = |primary, extra: &[&'static str]| {
-            family_list(primary, system, self.sans.as_str())
+        let with_symbols = |collection: &mut parley::fontique::Collection, primary, extra: &[&'static str]| {
+            let resolved = self.family_aliases.resolve_family_names(collection, family_list(primary, system, self.sans.as_str()));
+            resolved
                 .into_iter()
                 .chain(extra.iter().chain(self.symbol_families.iter()).chain(math).chain(PLATFORM_FAMILY).map(|name| FontFamilyName::named(name)))
                 .collect::<Vec<_>>()
         };
         let sans = match style.family {
-            Family::Sans => with_symbols(self.sans.as_str(), &[]),
-            Family::Mono => with_symbols(self.mono.as_str(), mono_scripts),
+            Family::Sans => with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]),
+            Family::Mono => with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts),
             Family::Named(list) => {
-                let mut families = with_symbols(self.sans.as_str(), &[]);
-                families.splice(0..0, named_list(list));
+                let mut families = with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]);
+                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list));
+                families.splice(0..0, named);
                 families
             }
             Family::SystemMono => {
-                let mut families = with_symbols(self.mono.as_str(), mono_scripts);
+                let mut families = with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts);
                 families.splice(0..0, system.iter().map(|name| FontFamilyName::named(name)));
                 families
             }
         };
-        let mono = if has_mono_span { with_symbols(self.mono.as_str(), mono_scripts) } else { Vec::new() };
+        let mono = if has_mono_span { with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts) } else { Vec::new() };
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
@@ -476,25 +528,40 @@ impl TextSystem {
                 let v = exact_map.get(at).or_else(|| given_map.get(at)).unwrap_or(base_spacing);
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
+            // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing does not apply to invisible zero-width
+            // formatting controls. Parley otherwise adds the run's letter spacing to every
+            // non-newline atom, giving controls a non-zero (and under negative tracking or
+            // `trak` correction, negative) advance.
+            if !zero_spacing.is_empty()
+                && (base_spacing != 0.0
+                    || span_spacing.iter().any(Option::is_some)
+                    || exact.iter().any(|&(_, v)| v != 0.0)
+                    || !bold.is_empty())
+            {
+                for range in &zero_spacing {
+                    b.push(StyleProperty::LetterSpacing(0.0), range.clone());
+                }
+            }
             // Boxes before and after a pill's label make room for its chip. The label may break
             // like any text; `break_lines_with_blocks` moves a split pill whole to the next line
             // and lets it wrap only when it is wider than a line, as a browser wraps a span.
             // A replaced label shapes so small it takes no room and draws nothing (`glyph_emit`
             // skips it), and its box before it stands as tall as its image.
-            for (i, r, lead, trail, stands) in &pills {
-                if stands.is_some() {
-                    b.push(StyleProperty::FontSize(HIDDEN_SIZE / scale), r.clone());
-                    b.push(LineHeight::Absolute(0.0), r.clone());
-                    b.push(StyleProperty::LetterSpacing(0.0), r.clone());
-                    b.push(StyleProperty::WordSpacing(0.0), r.clone());
+            for p in &pills {
+                if p.stands.is_some() {
+                    b.push(StyleProperty::FontSize(HIDDEN_SIZE / scale), p.range.clone());
+                    b.push(LineHeight::Absolute(0.0), p.range.clone());
+                    b.push(StyleProperty::LetterSpacing(0.0), p.range.clone());
+                    b.push(StyleProperty::WordSpacing(0.0), p.range.clone());
                 }
-                for (side, index, width) in [(0, r.start, *lead), (1, r.end, *trail)] {
-                    let (height, baseline) = stands.filter(|_| side == 0).map_or((0.0, None), |(h, a)| (h, Some(a)));
+                let bare_bit = if p.bare_icon { PILL_BARE } else { 0 };
+                for (side, index, width) in [(0, p.range.start, p.lead), (1, p.range.end, p.trail)] {
+                    let (height, baseline) = p.stands.filter(|_| side == 0).map_or((0.0, None), |(h, a)| (h, Some(a)));
                     b.push_inline_box(parley::InlineBox {
-                        id: PILL_BOX | (*i as u64) << 1 | side,
+                        id: PILL_BOX | bare_bit | (p.idx as u64) << 1 | side,
                         kind: parley::InlineBoxKind::InFlow,
                         index,
-                        width: width as f32,
+                        width,
                         height,
                         baseline,
                         vertical_align: parley::VerticalAlign::BASELINE,
@@ -575,6 +642,9 @@ impl TextSystem {
                 let needed = spacing(trak, run.font_size() / scale);
                 let range = run.text_range();
                 if range.is_empty() {
+                    continue;
+                }
+                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) {
                     continue;
                 }
                 mismatch |= (needed - given(range.start)).abs() > 1e-4;

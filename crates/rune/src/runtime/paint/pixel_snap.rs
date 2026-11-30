@@ -38,9 +38,10 @@
 //! pixels. The gap rounds by size, not position, so the same control draws alike wherever it
 //! sits. It is decided at rest, so a glide eases into and out of it.
 
-use std::collections::HashMap;
 
 use rune_motion::{NodeId, Presented, Rect};
+
+use crate::runtime::HashMap;
 
 /// How far each edge of a moving node is from where it comes to rest (device px), and that
 /// resting rect (points), which keys its glide.
@@ -133,77 +134,6 @@ impl Glide {
     }
 }
 
-/// What a node hands its subtree for snapping.
-#[derive(Clone, Copy, Default)]
-pub(in crate::runtime) struct Inherit {
-    /// `El::pixel_snap(false)` above, or a turn: this subtree draws at its exact edges.
-    pub off: bool,
-    /// The translation in points from scrolls, sticky shifts and growth rows above, which
-    /// snaps as a whole.
-    pub rigid: [f32; 2],
-    /// `rigid` less the scrolls' offsets, the sticky shifts and the growth offsets (`row_dy`: rows'
-    /// and stacks' windows'): the paint containments' origins alone (overlays start it again at
-    /// zero). A text lays out from its exact place against this, so while rows glide or a list
-    /// scrolls it moves in whole pixels with its box, as one piece with the lines and borders
-    /// beside it, and at rest it sits against its box the same way wherever the list is.
-    pub steady: [f32; 2],
-    /// The origin in points of the paint containment above (`El::paint_contained`), which is
-    /// part of `rigid`: what draws from its own exact box rounds against it too.
-    pub contain: [f32; 2],
-    /// `El::motion_snaps` here or above: a moving box snaps where it is each frame.
-    pub steps: bool,
-    /// An `El::offset` here or above comes to rest away from zero: a translation, as a CSS
-    /// transform is, which moves a text with its box rather than laying it out again from its
-    /// exact place (`LeafBox::exact_off` is zero under it).
-    pub shifted: bool,
-    /// The nearest scaled layer above or here, as an index into this frame's layers plus one
-    /// (0: none).
-    pub layer: u32,
-    /// The parent's edges, for centring. None when it paints nothing to centre against, its
-    /// children don't share its rigid translation, or it doesn't snap on the plain grid.
-    pub parent: Option<Parent>,
-}
-
-impl Inherit {
-    /// A translation that moves the subtree as a scroll does, `by` points on `axis`: a scroll's
-    /// drawn offset, a sticky shift (which, while stuck, cancels the scroll's motion), or a page's
-    /// band. It moves the subtree's boxes, which round it with the rest of `rigid`, and not what
-    /// its text lays out against, so text moves in whole pixels with its box, as Chromium draws a
-    /// scroller's contents from its pixel-snapped offset.
-    pub(in crate::runtime) fn scroll(&mut self, axis: usize, by: f32) {
-        self.rigid[axis] += by;
-    }
-
-    /// A growth offset `dy`: a row's, which glides, or a stack's own, its virtual window's, which
-    /// moves as a scroll does. Either moves its boxes but not what its text lays out against.
-    pub(in crate::runtime) fn grow(&mut self, dy: f32) {
-        self.rigid[1] += dy;
-    }
-
-    /// `El::paint_contained` at `o` (points): its children snap against it, rounded on its own.
-    pub(in crate::runtime) fn contain_at(&mut self, o: [f32; 2]) {
-        let c = self.contain;
-        self.rigid = [self.rigid[0] - c[0] + o[0], self.rigid[1] - c[1] + o[1]];
-        self.steady = [self.steady[0] - c[0] + o[0], self.steady[1] - c[1] + o[1]];
-        self.contain = o;
-    }
-
-    /// Its bits, for `paint_keep`'s comparison of what a subtree inherits.
-    pub(in crate::runtime) fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
-        h.write_u8(self.off as u8);
-        h.write_u8(self.shifted as u8);
-        for v in self.rigid.iter().chain(&self.steady).chain(&self.contain) { h.write_u32(v.to_bits()); }
-        h.write_u32(self.layer);
-        match &self.parent {
-            Some(p) => {
-                h.write_u8(1);
-                for v in p.rest.exact.iter().chain(&p.rest.at).chain(&p.now.exact).chain(&p.now.at).chain(&p.left) { h.write_u32(v.to_bits()); }
-            }
-            None => h.write_u8(0),
-        }
-    }
-}
-
 /// A box's edges (device px, less its rigid translation): `exact`, and `at` where it draws them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::runtime) struct Rest {
@@ -233,12 +163,22 @@ impl Parent {
     pub(in crate::runtime) fn left_moving(&self) -> bool {
         self.left != [0.0; 4]
     }
+
+    /// Its bits, for `paint_keep`'s comparison of inherited snapping geometry.
+    pub(in crate::runtime) fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
+        for v in self.rest.exact.iter().chain(&self.rest.at).chain(&self.now.exact).chain(&self.now.at).chain(&self.left) {
+            h.write_u32(v.to_bits());
+        }
+    }
 }
 
 /// The glides of the nodes moving now and the scaled layers, owned by the runtime.
 #[derive(Default)]
 pub(in crate::runtime) struct Glides {
     glides: HashMap<NodeId, Glide>,
+    /// One bit per [`glide_bit`] of each node in `glides` since its last prune: a node at rest
+    /// whose bit is clear has no glide to let go of, so it skips the lookup.
+    gliding: u64,
     layers: HashMap<NodeId, Layer>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     now: Vec<LayerSnap>,
@@ -329,6 +269,7 @@ impl Glides {
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
+            self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
         }
         if !self.layers.is_empty() {
             self.layers.retain(|_, l| frame.wrapping_sub(l.seen) < KEEP);
@@ -396,7 +337,7 @@ impl Glides {
             let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, rigid, Some(p));
             return (out, Some(parent));
         }
-        if !self.glides.is_empty() {
+        if self.gliding & glide_bit(id) != 0 {
             self.glides.remove(&id);
         }
         let (out, rest) = snap(r, [0.0; 4], rigid, parent.map(|p| p.rest), |_, c| c);
@@ -503,14 +444,28 @@ impl Glides {
         });
         (g.seen, g.follow, g.parent) = (self.frame, follow, parent_rest);
         self.glides.insert(id, g);
+        self.gliding |= glide_bit(id);
         let now = Rest { exact: free, at: core::array::from_fn(|k| out[k] - round(rigid[k % 2])) };
         (out, Parent { rest, now, left: core::array::from_fn(|k| g.left(k, m.by[k], follow[k])) })
     }
 }
 
+/// Node `id`'s bit in `Glides::gliding`.
+#[inline(always)]
+fn glide_bit(id: NodeId) -> u64 {
+    1 << (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+}
+
 /// Rounds half up on the device grid, the same way at every position.
 fn round(v: f32) -> f32 {
     (v + 0.5).floor()
+}
+
+/// Quantizes a device-pixel offset onto the 1/64 px grid so adding it to a snapped integer
+/// coordinate and translating by an integer scroll shift stays bit-exact across `f32` binades.
+#[inline(always)]
+pub(in crate::runtime) fn quantize_px(v: f32) -> f32 {
+    if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
 }
 
 /// `r` (device px edges, `x0, y0, x1, y1`) snapped, and its resting edges. `motion` is how far
@@ -527,6 +482,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
     // holds still against the scroll. Back on the grid it holds, and an edge resting on a half
     // pixel rounds the same way every frame instead of flickering a pixel.
     let grid = |v: f32| (v * 64.0).round() / 64.0;
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
     for axis in 0..2 {
         let (a, b) = (axis, axis + 2);
         let (rest_a, rest_b) = (grid(r[a] - motion[a] - rigid[axis]), grid(r[b] - motion[b] - rigid[axis]));
@@ -562,7 +518,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
 pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4], f32) {
     let (ew, eh) = ((exact[2] - exact[0]).max(0.0), (exact[3] - exact[1]).max(0.0));
     let axis = usize::from(eh <= ew);
-    let extent = if axis == 1 { eh } else { ew };
+    let extent = quantize_px(if axis == 1 { eh } else { ew });
     let h = round(extent).max(1.0);
     let lo = r[axis];
     if 0.5 * h < 1.0 {
@@ -570,7 +526,7 @@ pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4
         r[axis + 2] = lo + 1.0;
         return (r, 0.5 * h);
     }
-    let pad = 0.25 * extent;
+    let pad = quantize_px(0.25 * extent);
     r[axis] = lo + pad;
     r[axis + 2] = lo + 0.5 * h + pad;
     (r, 1.0)
@@ -607,6 +563,7 @@ fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>) -> [f32; 4] {
         c
     });
     let Some(p) = parent else { return now };
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
     for axis in 0..2 {
         let (a, b) = (axis, axis + 2);
         let (ra, rb) = (r[a] - rigid[axis], r[b] - rigid[axis]);
@@ -666,5 +623,37 @@ mod layer_tests {
         assert!(to > 0.0 && to < 1.0, "easing in: {to}");
         assert_eq!(paint(&mut g, frame + 2.0 * SETTLE, b).1, 1.0);
         assert_eq!(g.layers[&id].outs[0].1, 0.0, "the old rest let go once settled");
+    }
+
+    #[test]
+    fn a_node_at_rest_lets_go_of_its_glide_and_others_keep_theirs() {
+        let (a, b, size) = (NodeId(7), NodeId(8), [800.0, 600.0]);
+        let r = [10.3, 10.3, 50.3, 50.3];
+        let m = Motion { by: [4.0, 0.0, 4.0, 0.0], rest: [12.3, 10.3, 52.3, 50.3], k: 1.0 };
+        let still = snap(r, [0.0; 4], [0.0; 2], None, |_, c| c).0;
+        let mut g = Glides::default();
+        g.begin_frame(0.0, size);
+        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+        assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
+
+        g.begin_frame(1.0 / 60.0, size);
+        g.glide(a, m, r, [0.0; 2], None);
+        assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
+        assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
+        assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
+
+        g.begin_frame(2.0 / 60.0, size);
+        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+        assert!(!g.glides.contains_key(&a), "a at rest lets go of its glide");
+
+        // Gliding again starts over from where it draws at rest, as a node that never glided.
+        let mut fresh = Glides::default();
+        fresh.begin_frame(3.0 / 60.0, size);
+        g.begin_frame(3.0 / 60.0, size);
+        assert_eq!(g.glide(a, m, r, [0.0; 2], None).0, fresh.glide(a, m, r, [0.0; 2], None).0);
+
+        // Unseen for KEEP frames, a glide goes and its bit with it.
+        for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }
+        assert!(g.glides.is_empty() && g.gliding == 0);
     }
 }

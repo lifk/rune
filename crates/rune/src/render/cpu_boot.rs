@@ -50,13 +50,64 @@ pub use fill::{FillReport, attach_text, fill_masks};
 pub(crate) use painter::UploadPlan;
 pub use painter::{CpuPainter, Painted};
 
+/// Inline storage for up to `N` atlas pages so steady-frame `Scene::new` performs zero heap
+/// allocations in the common case (0..=4 pages), spilling to `Vec` only when a scene exceeds `N`.
+#[derive(Clone)]
+enum SmallPages<T: Clone + Default, const N: usize> {
+    Inline { items: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Clone + Default, const N: usize> std::ops::Deref for SmallPages<T, N> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl<'b, T: Clone + Default, const N: usize> IntoIterator for &'b SmallPages<T, N> {
+    type Item = &'b T;
+    type IntoIter = std::slice::Iter<'b, T>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Clone + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut items = std::array::from_fn(|_| T::default());
+        let mut len = 0usize;
+        let mut iter = iter.into_iter();
+        while len < N {
+            let Some(item) = iter.next() else {
+                return Self::Inline { items, len };
+            };
+            items[len] = item;
+            len += 1;
+        }
+        let Some(extra) = iter.next() else {
+            return Self::Inline { items, len };
+        };
+        let mut v = Vec::with_capacity(N + 1 + iter.size_hint().0);
+        v.extend(items);
+        v.push(extra);
+        v.extend(iter);
+        Self::Heap(v)
+    }
+}
+
 /// One frame's draw data, borrowed from the runtime that built it.
 pub struct Scene<'a> {
     instances: &'a [Instance],
-    glyph_pages: Vec<&'a [u8]>,
+    glyph_pages: SmallPages<&'a [u8], 4>,
     /// The outline store, for glyphs drawn from their outlines (text whose scale moves).
     outlines: Option<&'a crate::text::outline::OutlineStore>,
-    images: Vec<Image<'a>>,
+    images: SmallPages<Image<'a>, 4>,
     size: (u32, u32),
     clear: [f32; 4],
     /// The frame's text draws subpixel masks blended by channel (`Atlas::lcd`).
@@ -68,42 +119,11 @@ pub struct Scene<'a> {
     /// How many times the atlas has evicted a page (`Atlas::resets`): a glyph at the same place
     /// may be another mask after one.
     atlas_resets: u64,
-    /// How the GPU that takes over rounds into half floats (layers, blur levels).
-    half: HalfRounding,
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`), matching `Globals::flags[2..4]`.
     fade_stops: [f32; 2],
     /// When true, degradable GPU-only features paint live without their GPU-only modifier while a
     /// mid-session GPU handover builds off the UI thread (`NeedsGpu::is_degradable`).
     degraded: bool,
-}
-
-/// How a GPU stores a float into an `Rgba16Float` target. Vendors differ, and a layer's pixels
-/// come out a step apart when the CPU guesses wrong, so the painter follows the adapter the
-/// window will use (`gpu::pick`, known before any device exists).
-///
-/// Measured on D3D12 (a mid-animation layer frame at 2880×1800 against each GPU's own frame of
-/// the same draw data): Intel Iris Xe and NVIDIA RTX 3080 Ti both store toward zero (rounded to
-/// nearest, 9% of that frame's pixels come out a step off; toward zero, 0.13–0.27%). D3D lets a
-/// float target's conversion round either way, so a vendor not measured takes toward zero too;
-/// if it rounds to nearest instead, layer pixels can come out a step off (two inside a nested
-/// layer), and the drift count at the hand-over says so.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum HalfRounding {
-    #[default]
-    TowardZero,
-    /// To nearest, ties to even (IEEE's default).
-    NearestEven,
-}
-
-/// PCI vendor IDs whose half-float rounding was measured.
-const MEASURED: [(u32, HalfRounding); 2] = [(0x8086, HalfRounding::TowardZero), (0x10de, HalfRounding::TowardZero)];
-
-impl HalfRounding {
-    /// The rounding of the GPU with PCI vendor ID `vendor`: measured for Intel and NVIDIA,
-    /// assumed (toward zero) for any other, AMD (0x1002) among them.
-    pub fn of_vendor(vendor: u32) -> HalfRounding {
-        MEASURED.iter().find(|m| m.0 == vendor).map_or(HalfRounding::TowardZero, |m| m.1)
-    }
 }
 
 /// A scene's switches (`Scene::flags`).
@@ -114,16 +134,15 @@ struct Flags {
     compositor: bool,
     lcd: bool,
     smoothing: Option<FontSmoothing>,
-    half: HalfRounding,
     fade_stops: [u32; 2],
     degraded: bool,
 }
 
 /// An image atlas page: RGBA8 texels, `width * 4` bytes a row.
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 pub struct Image<'a> {
     width: u32,
-    data: &'a [u8],
+    data: std::borrow::Cow<'a, [u8]>,
     /// Rows written since the renderer last uploaded the page (`ImagePage::dirty`).
     dirty: Option<(u32, u32)>,
 }
@@ -134,8 +153,17 @@ impl<'a> Scene<'a> {
     /// sRGB encoding as windows do by default.
     pub fn new(instances: &'a [Instance], atlas: &'a Atlas, images: &'a ImageAtlas, size: (u32, u32), clear: [f32; 4]) -> Self {
         let glyph_pages = (0..atlas.page_count()).filter_map(|p| atlas.page_data(p)).collect();
-        let images = images.pages.iter().map(|p| Image { width: p.width, data: &p.data, dirty: p.dirty }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), half: HalfRounding::default(), fade_stops: [0.0; 2], degraded: false }
+        let images = images.pages.iter().enumerate().map(|(index, p)| {
+            let data = if !p.data.is_empty() {
+                std::borrow::Cow::Borrowed(p.data.as_slice())
+            } else if p.is_active() {
+                std::borrow::Cow::Owned(images.read_page_rgba(index))
+            } else {
+                std::borrow::Cow::Borrowed(&[][..])
+            };
+            Image { width: p.width, data, dirty: p.dirty }
+        }).collect();
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], degraded: false }
     }
 
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`).
@@ -216,7 +244,6 @@ impl<'a> Scene<'a> {
             compositor: self.compositor,
             smoothing: self.smoothing,
             atlas_resets: self.atlas_resets,
-            half: self.half,
             fade_stops: self.fade_stops,
             degraded: self.degraded,
         }
@@ -224,13 +251,7 @@ impl<'a> Scene<'a> {
 
     /// The scene-wide switches, which a frame that only recolours keeps.
     fn flags(&self) -> Flags {
-        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, half: self.half, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], degraded: self.degraded }
-    }
-
-    /// How the GPU that will take over rounds half floats (`HalfRounding::of_vendor`).
-    pub fn half_rounding(mut self, r: HalfRounding) -> Self {
-        self.half = r;
-        self
+        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], degraded: self.degraded }
     }
 
     /// The text's font smoothing (`Runtime::font_smoothing`): Slug's coverage has no CPU form.

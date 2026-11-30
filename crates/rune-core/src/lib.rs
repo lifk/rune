@@ -18,6 +18,7 @@ pub mod main_queue;
 pub mod marks;
 pub mod prefs;
 pub mod shape;
+pub mod sync;
 pub mod task;
 pub mod theme;
 pub mod time;
@@ -26,7 +27,9 @@ pub mod tracked;
 
 pub use color::Color;
 pub use color::oklch;
+pub use color::oklch_wide;
 pub use color::oklcha;
+pub use color::oklcha_wide;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;

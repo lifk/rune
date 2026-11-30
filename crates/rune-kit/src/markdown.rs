@@ -82,6 +82,7 @@ mod image;
 mod interrupt;
 mod link_icon;
 mod links;
+mod margin;
 mod memo;
 mod parser;
 mod plain;
@@ -89,10 +90,13 @@ mod render;
 mod stream;
 mod style;
 mod table;
+mod task;
 
 pub use find::{Case, Rendered, find};
 pub use image::ImageFrame;
 pub use style::MarkdownStyle;
+pub use table::TableShrink;
+pub use task::TaskActiveMark;
 #[cfg(feature = "mermaid")] pub(crate) use style::DiagramPaint;
 
 use crate::budget::Budget;
@@ -100,19 +104,23 @@ use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkWire};
 pub use cache::parse_cached;
-#[doc(hidden)]
-pub use memo::{block_builds, reset_block_builds};
+#[cfg(test)]
+use memo::{block_builds, reset_block_builds};
 pub use highlight::{Highlight, HighlightItem};
 pub use parser::parse;
 
 use autolink::autolink_inline;
-#[allow(unused_imports)]
-use cache::{doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
 #[cfg(test)]
-use cache::{CACHE, PARSES};
-use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc, unpadded};
+use cache::stream_cached;
+use cache::{doc_cached, doc_cached_with_meta, stream_cached_with_meta};
+#[cfg(test)]
+use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS};
+use task::{TaskPaint, TaskState, active_box, active_mark};
+use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
+#[cfg(test)]
+use parser::parse_doc;
 use render::{Renderer, hash_of, rendered_keys, source_copy};
-use stream::parse_streaming;
+use stream::parse_streaming_with;
 
 /// An inline style run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -215,9 +223,10 @@ pub struct CodeFrame<'a> {
 
 impl CodeFrame<'_> {
     /// Whether at least one unwrapped line exceeds this block's inner width at `scale = 1.0`
-    /// (`MarkdownStyle::text_width` less surrounding list/quote indents, padding, and snapped
-    /// border). Computed lazily on demand and cached per `(content, font, width, font_epoch)`.
-    /// Always `false` when `text_width` is unset or `source` is empty.
+    /// (`MarkdownStyle::text_width`, capped by `MarkdownStyle::prose_width` where that caps the
+    /// block, less surrounding list/quote indents, padding, and snapped border). Computed lazily
+    /// on demand and cached per `(content, font, width, font_epoch)`. Always `false` when no width
+    /// is known or `source` is empty.
     pub fn overflows(&self) -> bool {
         self.overflows_at(1.0)
     }
@@ -279,6 +288,7 @@ pub struct Markdown {
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
+    link_menu: bool,
     link_look: Option<LinkLook>,
     link_help: Option<LinkHelp>,
     on_task: Option<TaskWire>,
@@ -290,6 +300,7 @@ pub struct Markdown {
     scroll_wide: bool,
     wrap_code: bool,
     wrap_anywhere: bool,
+    hard_breaks: bool,
     tentative: Option<rune::Direction>,
     highlighter: Highlighter,
     #[cfg(feature = "mermaid")]
@@ -311,8 +322,8 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), autolink: true, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_look: None, link_help: None, link_ring: None, code_link: None,
-            on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), autolink: true, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, code_link: None,
+            on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None, code_frame: None, diff_frame: None, code_wrap: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None }
     }
@@ -386,11 +397,11 @@ impl Markdown {
         self.streaming = on;
         self
     }
-    /// Called when a GFM task list item (`- [ ]` or `- [x]`) is clicked, or pressed with Space
-    /// while focused: `(state, block_key, marker_offset, checked)`. Enter does not toggle.
+    /// Called when a GFM task list item (`- [ ]`, `- [~]` or `- [x]`) is clicked, or pressed with
+    /// Space while focused: `(state, block_key, marker_offset, checked)`. Enter does not toggle.
     /// `block_key` is the top-level block's key ([`Self::block_keys`], or `b{index}`),
-    /// `marker_offset` is the byte offset of `[` in the source's `[ ]`/`[x]` marker, including
-    /// nested items, and `checked` is the new state. The offset refers to the source used to
+    /// `marker_offset` is the byte offset of `[` in the source's `[ ]`/`[~]`/`[x]` marker,
+    /// including nested items, and `checked` is the new state (an in-progress `[~]` checks). The offset refers to the source used to
     /// build this view, so the caller can replace `source[offset + 1..offset + 2]`.
     /// Without a handler, or with [`Self::tasks_read_only`], task checkboxes
     /// are read-only. Shares its slot with [`Self::on_task_tx`] (the later call wins).
@@ -467,6 +478,27 @@ impl Markdown {
     /// ```
     pub fn wrap_anywhere(mut self, on: bool) -> Self {
         self.wrap_anywhere = on;
+        self
+    }
+
+    /// Renders CommonMark soft line breaks (single newlines inside paragraphs, list items,
+    /// block quotes, headings and table cells) as line breaks (`'\n'`) instead of spaces
+    /// (`false` by default, following CommonMark).
+    ///
+    /// Useful for user-typed chat messages where Shift+Return inserts a single newline. Inline
+    /// code spans and code blocks are unaffected, a line break immediately after a lifted block
+    /// image is still skipped, and [`Self::copy_source`]`(true)` keeps copying the original
+    /// source unmodified.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Markdown};
+    /// # let kit = Kit::neutral(true);
+    /// let view = Markdown::new("First line\nSecond line")
+    ///     .hard_breaks(true)
+    ///     .build(&kit);
+    /// ```
+    pub fn hard_breaks(mut self, on: bool) -> Self {
+        self.hard_breaks = on;
         self
     }
 
@@ -625,13 +657,17 @@ impl Markdown {
                 style,
                 &self.block_keys,
                 &self.highlights,
-                self.autolink,
                 self.reveal.to_bits(),
-                self.tasks_read_only,
-                self.selectable,
-                self.scroll_wide,
-                self.wrap_code,
-                self.wrap_anywhere,
+                [
+                    self.autolink,
+                    self.tasks_read_only,
+                    self.link_menu,
+                    self.selectable,
+                    self.scroll_wide,
+                    self.wrap_code,
+                    self.wrap_anywhere,
+                    self.hard_breaks,
+                ],
                 self.tentative,
             ));
             return rune::memo::cached(h, || self.render_uncached(style));
@@ -643,24 +679,36 @@ impl Markdown {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let ((blocks, sources, tasks, starts, maps), meta) = match (self.autolink, self.streaming) {
-            (true, false) => doc_cached_with_meta(&self.src),
-            (true, true) => stream_cached_with_meta(&self.src),
+            (true, false) => doc_cached_with_meta(&self.src, self.hard_breaks),
+            (true, true) => stream_cached_with_meta(&self.src, self.hard_breaks),
             (false, streaming) => {
-                let (b, s, t, _, st, m) = if streaming { parse_streaming(&self.src, false) } else { parse_doc(&self.src, false) };
+                let (b, s, t, _, st, m) = if streaming {
+                    parse_streaming_with(&self.src, false, self.hard_breaks)
+                } else {
+                    parse_doc_with(&self.src, false, self.hard_breaks)
+                };
                 let meta: Rc<[Rc<memo::PreBlock>]> = b.iter().enumerate().map(|(i, blk)| memo::precompute_block(blk, m.get(i))).collect();
                 ((Rc::new(b), s.into(), t.into(), st.into(), m.into()), meta)
             }
         };
-        let keys = if self.block_keys.is_empty() { Vec::new() } else {
-            starts.iter().map(|at| self.block_keys.iter().find(|(offset, _)| offset == at)
-                .map_or_else(String::new, |(_, key)| key.clone())).collect::<Vec<_>>()
+        let keys = if self.block_keys.is_empty() {
+            Vec::new()
+        } else {
+            let mut by_start = std::collections::HashMap::with_capacity(self.block_keys.len());
+            for (offset, key) in &self.block_keys {
+                by_start.entry(*offset).or_insert(key.as_str());
+            }
+            starts
+                .iter()
+                .map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned()))
+                .collect::<Vec<_>>()
         };
         let dirs = bidi::Dirs::new(&blocks);
         let root_dir = dirs.of_slice(&blocks).or(self.tentative);
         let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code)
             .then(|| CodeWire { frame: self.code_frame, wrap: self.code_wrap, wrap_default: self.wrap_code });
-        let r = Renderer { s: style.clone(), highlights: self.highlights, reveal: self.reveal, streaming: self.streaming, on_link: self.on_link, on_link_secondary: self.on_link_secondary, on_link_hover: self.on_link_hover, link_look: self.link_look, link_help: self.link_help, link_ring: self.link_ring, code_link: self.code_link,
-            on_task: self.on_task, tasks_read_only: self.tasks_read_only, selectable: self.selectable, scroll_wide: self.scroll_wide, wrap_anywhere: self.wrap_anywhere, tentative: self.tentative,
+        let r = Renderer { s: style.clone(), highlights: self.highlights, reveal: self.reveal, streaming: self.streaming, on_link: self.on_link, on_link_secondary: self.on_link_secondary, on_link_hover: self.on_link_hover, link_menu: self.link_menu, link_look: self.link_look, link_help: self.link_help, link_ring: self.link_ring, code_link: self.code_link,
+            on_task: self.on_task, tasks_read_only: self.tasks_read_only, selectable: self.selectable, scroll_wide: self.scroll_wide, wrap_anywhere: self.wrap_anywhere, hard_breaks: self.hard_breaks, tentative: self.tentative,
             highlighter: self.highlighter, sources, next_source: Cell::new(0), next_diff: Cell::new(0), tasks, next_task: Cell::new(0),
             current_block_key: RefCell::new("b0".into()),
             #[cfg(feature = "mermaid")]
@@ -677,7 +725,15 @@ impl Markdown {
 }
 
 #[cfg(test)]
+mod hard_breaks_tests;
+#[cfg(test)]
+mod perf_tests;
+#[cfg(test)]
 mod style_tests;
+#[cfg(test)]
+mod table_tests;
+#[cfg(test)]
+mod task_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

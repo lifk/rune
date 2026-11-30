@@ -9,18 +9,13 @@ use crate::{Acts, ControlSize, Kit, RollingText, State};
 /// and `Large` sits between `Large` (28) and `ExtraLarge` (36). For an `IconButton` the names
 /// match: `Small`, `Regular` and `Large`.
 #[deprecated(note = "use `control_size(ControlSize::..)`: for a Button, Small → Regular, Normal → Large, Large → Large or ExtraLarge; for an IconButton, Small → Small, Normal → Regular, Large → Large")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(deprecated)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
     Small,
+    #[default]
     Normal,
     Large,
-}
-
-#[allow(deprecated)]
-impl Default for ButtonSize {
-    fn default() -> ButtonSize {
-        ButtonSize::Normal
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -266,16 +261,7 @@ impl Button {
         self.look = Label::Custom(Box::new(f));
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger of a menu or popover (`data-expanded`), open or not: ghost variants hold the
     /// pressed fill while open, and assistive technology reads it as expanded or collapsed.
     pub fn expanded(mut self, on: bool) -> Self {
@@ -373,10 +359,10 @@ impl Button {
         e = match self.look {
             Label::Text => {
                 let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
-                if self.show_shortcut {
-                    if let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty()) {
-                        e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).a11y_hidden());
-                    }
+                if self.show_shortcut
+                    && let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty())
+                {
+                    e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
                 }
                 e
             }
@@ -402,6 +388,10 @@ pub enum IconButtonVariant {
 }
 
 /// A square icon-only button: `IconButton::new(&icons::PLUS).build(&kit)`.
+///
+/// Per-[`ControlSize`] dimensions, corner radii and glyph sizes default to
+/// [`IconButtonMetrics::kit`](crate::IconButtonMetrics::kit) and can be themed via
+/// [`Kit::metrics`](crate::Kit::metrics).
 pub struct IconButton {
     icon: &'static Icon,
     variant: IconButtonVariant,
@@ -443,16 +433,7 @@ impl IconButton {
         self.size = Size::Legacy(s);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger of a menu or popover, open or not (see [`Button::expanded`]).
     pub fn expanded(mut self, on: bool) -> Self {
         self.expanded = Some(on);
@@ -495,14 +476,8 @@ impl IconButton {
             Size::Legacy(ButtonSize::Large) => ControlSize::Large,
             Size::Control(c) => c,
         };
-        // The older sizes' radii, so Small, Regular and Large draw as they did.
-        let (side, radius, glyph) = match size {
-            ControlSize::Mini => (16.0, k.radius.sm, 12.0),
-            ControlSize::Small => (20.0, k.radius.sm, 16.0),
-            ControlSize::Regular => (24.0, k.radius.md, 16.0),
-            ControlSize::Large => (28.0, k.radius.md, 16.0),
-            ControlSize::ExtraLarge => (36.0, k.radius.lg, 18.0),
-        };
+        let m = k.icon_button_metrics(size);
+        let (side, radius, glyph) = (m.size, m.radius, m.icon);
         let mut s = match self.variant {
             IconButtonVariant::Neutral => skin(k, ButtonVariant::Neutral),
             IconButtonVariant::Contrast | IconButtonVariant::Submit => {

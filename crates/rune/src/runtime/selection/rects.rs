@@ -158,7 +158,17 @@ impl RuntimeCore {
     /// Pushes the line boxes of bytes `a..b` of node `j`'s text onto `out`.
     fn text_boxes(&self, nodes: &[Node], j: usize, a: usize, b: usize, out: &mut Vec<[f32; 4]>) {
         let n = &nodes[j];
-        let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
+        let Some(spec) = n.text.as_ref() else { return };
+        if let Some(pt) = spec.positioned() {
+            let len = pt.len();
+            let (a, b) = (a.min(len), b.min(len));
+            if a >= b { return; }
+            let [x, y, w, h] = self.laid_out(nodes, j);
+            let tf = super::selection::positioned::PositionedTransform::from_window_box(n, pt, [x, y, x + w, y + h], 1.0);
+            pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
+            return;
+        }
+        let Some(laid) = &n.text_layout else { return };
         let flow = laid.view();
         let len = spec.content.len();
         let (a, b) = (a.min(len), b.min(len));
@@ -193,21 +203,29 @@ impl RuntimeCore {
             return Vec::new();
         };
         if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         let (a, b) = inp.edit.range();
-        if a == b { return Vec::new(); }
-        let (da, db) = inp.edit.display_selection_range(a, b);
-        if da >= db { return Vec::new(); }
+        if a != b { ranges.push((a, b)); }
+        for (sa, sf, _) in inp.edit.secondary_carets() {
+            if sa != sf { ranges.push((sa.min(sf), sa.max(sf))); }
+        }
+        if ranges.is_empty() { return Vec::new(); }
+        ranges.sort_unstable();
         let [ox, oy] = self.field_text_origin(nodes, i, inp, spec, laid);
         let flow = laid.view();
         let s = self.env.scale;
         let mut out = Vec::new();
-        for (bb, _) in flow.range_boxes(da, db, true) {
-            out.push([
-                ox + bb.x0 as f32 / s,
-                oy + bb.y0 as f32 / s,
-                (bb.x1 - bb.x0) as f32 / s,
-                (bb.y1 - bb.y0) as f32 / s,
-            ]);
+        for (ra, rb) in ranges {
+            let (da, db) = inp.edit.display_selection_range(ra, rb);
+            if da >= db { continue; }
+            for (bb, _) in flow.range_boxes(da, db, true) {
+                out.push([
+                    ox + bb.x0 as f32 / s,
+                    oy + bb.y0 as f32 / s,
+                    (bb.x1 - bb.x0) as f32 / s,
+                    (bb.y1 - bb.y0) as f32 / s,
+                ]);
+            }
         }
         out
     }

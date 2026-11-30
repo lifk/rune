@@ -57,6 +57,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, La
         old_cursor: 0,
         committing: true,
         committed: &committed,
+        committed_lists: &committed,
         pending: Vec::new(),
         reused: Vec::new(),
         taken_paths: Vec::new(),
@@ -65,7 +66,8 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, La
         foreground,
         missed_virtual_memo: false,
     };
-    let _ = flatten_node(el, None, &mut path_buf, 0, crate::tok::motion::DEFAULT, RowLayout::Free, true, None, &mut taffy, &mut nodes, 2.0, &mut memo_ctx);
+    let at = Place { parent: None, index: 0, motion: crate::tok::motion::DEFAULT, in_row: RowLayout::Free, parent_row: true, parent_sx: None };
+    let _ = flatten_node(el, at, &mut FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale: 2.0, memo_ctx: &mut memo_ctx });
     taffy.finish_flatten();
     (nodes, taffy)
 }
@@ -98,6 +100,7 @@ fn assert_nodes_match(owned: &[Node], borrowed: &[Node], taffy_owned: Option<&La
         assert_eq!(a.directed, b.directed, "node {i} directed");
         assert_eq!(a.pin, b.pin, "node {i} pin");
         assert_eq!(a.ime_option_as_alt, b.ime_option_as_alt, "node {i} ime_option_as_alt");
+        assert_eq!(a.ime_purpose, b.ime_purpose, "node {i} ime_purpose");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
         assert_eq!(a.trace_namespace, b.trace_namespace, "node {i} trace_namespace");
         assert_eq!(a.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), b.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), "node {i} above");
@@ -228,6 +231,36 @@ fn option_as_alt_modes_flatten_consistently_and_keep_bool_signature_compatible()
     assert_eq!(crate::OptionAsAlt::from(false), crate::OptionAsAlt::None);
     assert_eq!(crate::OptionAsAlt::from(true), crate::OptionAsAlt::Both);
     assert_eq!(crate::OptionAsAlt::default(), crate::OptionAsAlt::None);
+}
+
+#[test]
+fn ime_purpose_modes_flatten_consistently_and_keep_cold_empty_on_default() {
+    let plain = el().key("plain").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Normal);
+    assert!(plain.cold.is_empty(), "setting default Normal allocates no ElCold");
+
+    let tree = col().key("root").size(200.0, 120.0)
+        .child(el().key("default").size(10.0, 10.0))
+        .child(plain)
+        .child(el().key("password").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Password))
+        .child(el().key("terminal").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Terminal))
+        .child(
+            el().key("cleared")
+                .size(10.0, 10.0)
+                .ime_purpose(crate::ImePurpose::Terminal)
+                .ime_purpose(crate::ImePurpose::Normal),
+        );
+
+    let (borrowed, taffy_borrowed) = run_flatten(&tree, None);
+    let (owned, taffy_owned) = run_flatten(tree, None);
+    assert_nodes_match(&owned, &borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
+
+    let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    assert_eq!(by_key("default").ime_purpose, crate::ImePurpose::Normal);
+    assert_eq!(by_key("plain").ime_purpose, crate::ImePurpose::Normal);
+    assert_eq!(by_key("password").ime_purpose, crate::ImePurpose::Password);
+    assert_eq!(by_key("terminal").ime_purpose, crate::ImePurpose::Terminal);
+    assert_eq!(by_key("cleared").ime_purpose, crate::ImePurpose::Normal);
+    assert_eq!(crate::ImePurpose::default(), crate::ImePurpose::Normal);
 }
 
 #[test]

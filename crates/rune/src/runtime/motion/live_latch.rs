@@ -214,34 +214,46 @@ fn take_source_key_comparisons() -> usize {
 }
 
 impl timer_wake::FrameState {
-    pub(in crate::runtime) fn subscribe_live(&mut self, nodes: &mut [Node], scene: &Scene, clock: f64) {
-        for node in nodes.iter_mut() {
-            if let Some(cold) = node.cold.get_mut_if_some() {
+    pub(in crate::runtime) fn subscribe_live(
+        &mut self,
+        nodes: &mut [Node],
+        live: &[usize],
+        has_live_pixels: bool,
+        scene: &Scene,
+        clock: f64,
+    ) {
+        for &i in live {
+            if let Some(node) = nodes.get_mut(i)
+                && let Some(cold) = node.cold.get_mut_if_some()
+            {
                 for bound in &mut cold.live { bound.attach(&self.live_clock, clock); }
             }
+        }
+        if live.is_empty() && !has_live_pixels && self.live_subscriptions.is_empty() {
+            self.live.subscribed(false);
+            return;
         }
         for sub in self.live_subscriptions.values() { sub.active.store(false, Ordering::Release); }
         // Pixels only wake: each frame's build uploads their current image, so unlike bound
         // values they leave nothing to sample on a later visible frame.
         let mut sampled = false;
-        for node in nodes.iter() {
-            let text = node.text.as_ref().and_then(|t| t.cold.live.as_ref()).map(|t| &t.source);
+        let mut visit = |node: &Node| {
+            let tc = node.text.as_ref().and_then(|t| t.cold.get());
+            let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
             let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
-            let has_pill_pixels = node.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image));
+            let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
             if !has_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
-                continue;
+                return;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
             // prune. Exiting elements and their children are still drawn, so their text and
             // pixels keep waking until the exit ends (commit already dropped their bindings).
-            if !scene.contains(node.id) { continue; }
+            if !scene.contains(node.id) { return; }
             sampled |= text.is_some() || has_live;
-            let pill_pixels = node
-                .text
-                .as_ref()
+            let pill_pixels = tc
                 .into_iter()
-                .flat_map(|t| t.cold.pills.iter())
+                .flat_map(|c| c.pills.iter())
                 .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
             for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels) {
                 self.live_subscriptions
@@ -249,15 +261,24 @@ impl timer_wake::FrameState {
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
                     .or_insert_with(|| source.subscribe(self.live.waker()));
             }
+        };
+        if has_live_pixels {
+            for node in nodes.iter() { visit(node); }
+        } else {
+            for &i in live {
+                if let Some(node) = nodes.get(i) { visit(node); }
+            }
         }
         self.live_subscriptions.retain(|_, s| s.active.load(Ordering::Acquire));
         self.live.subscribed(sampled);
     }
 
+    /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
+        live: &[usize],
         scene: &mut Scene,
         text: &mut TextSystem,
         taffy: &mut LayoutEngine,
@@ -268,7 +289,7 @@ impl timer_wake::FrameState {
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
         let mut text_changed = false;
-        for i in 0..nodes.len() {
+        for &i in live {
             let mut layout_text_in_place = false;
             let mut node_text_changed = false;
             let mut has_inline_boxes = false;
@@ -280,6 +301,24 @@ impl timer_wake::FrameState {
                     let cold = &mut *node.cold;
                     let seen = &mut cold.live_text_seen;
                     if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
+                        if cold.live_placeholder.is_none() {
+                            let single_line_size = (!spec.wrap && node.elided.is_none())
+                                .then(|| {
+                                    let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
+                                    Some((
+                                        scale.to_bits(),
+                                        super::super::commit::text_layout::text_width(l.full_width()) / scale,
+                                        super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
+                                    ))
+                                })
+                                .flatten();
+                            cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
+                                content: spec.content.clone(),
+                                shape: spec.shape,
+                                inline_boxes: spec.cold.inline_boxes.clone(),
+                                single_line_size,
+                            }));
+                        }
                         spec.replace_content(live_text.to_string());
                         spec.remap_inline_boxes_for_live();
                         spec.apply_case();
@@ -460,6 +499,9 @@ impl RuntimeCore {
         for sub in self.frame.live_subscriptions.values() { sub.active.store(false, Ordering::Release); }
         self.frame.live_subscriptions.clear();
         self.frame.live.replace_waker(waker);
+        if self.text.async_fallbacks_enabled() {
+            self.enable_async_system_fallbacks();
+        }
         self.subscribe_live();
     }
 
@@ -492,7 +534,8 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn subscribe_live(&mut self) {
-        self.frame.subscribe_live(&mut self.tree.nodes, &self.scene, self.clock);
+        let lists = self.tree.node_lists(self.commit.commit_gen());
+        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, self.tree.has_live_pixels, &self.scene, self.clock);
     }
 
     /// Clear before this frame reads anything a source publishes (a picture's size for layout,
@@ -503,7 +546,8 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        let lists = self.node_lists();
+        self.frame.latch_live(&mut self.tree.nodes, &lists.live, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

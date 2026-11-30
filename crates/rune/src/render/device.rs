@@ -2,8 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(all(test, target_os = "macos"))]
-use super::{Renderer, gpu_events};
 use super::prewarm;
 
 pub struct Gpu {
@@ -11,6 +9,9 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Cached adapter backend so per-frame checks avoid `adapter.get_info()` heap allocations.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) backend: wgpu::Backend,
     /// Shared device-lost and uncaptured-error callback state (`gpu_loss`).
     pub(super) callbacks: super::gpu_loss::GpuCallbacks,
     /// D3D12 removes a device before wgpu hears of it (`Gpu::is_lost`).
@@ -44,13 +45,7 @@ impl Gpu {
     /// Like `try_new`, also enabling whichever of `wanted` the adapter supports.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_with_features(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features) -> Result<Gpu, String> {
-        Self::try_for(instance, surface, wanted, false)
-    }
-
-    /// Like `try_with_features`, preferring for a `translucent` surface `translucency::prefer`'s adapter.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn try_for(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool) -> Result<Gpu, String> {
-        Self::try_picked(instance, surface, wanted, translucent, false)
+        Self::try_picked(instance, surface, wanted, false, false)
     }
 
     /// A device for a surface not made yet (`prewarm_gpu`, `warm_gpu`, `embed::LayerHost`):
@@ -61,7 +56,32 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_picked(mut instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+    fn try_picked(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+        let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
+        Self::try_picked_with_fallback(instance, surface, wanted, translucent, presented, fallback, Self::fallback_from_native_metal)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn try_picked_with_fallback(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        presented: bool,
+        can_switch_backend: bool,
+        switch_backend: impl FnOnce(&str) -> wgpu::Instance,
+    ) -> Result<Gpu, String> {
+        match Self::try_picked_once(instance, surface, wanted, translucent, presented) {
+            Ok(gpu) => Ok(gpu),
+            Err(error) if can_switch_backend => {
+                Self::try_picked_once(switch_backend(&error), None, wanted, translucent, presented)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_picked_once(mut instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
@@ -91,72 +111,47 @@ impl Gpu {
         let mut adapters: Vec<wgpu::Adapter> = Vec::new();
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut widened = false;
+        let enumerate = |inst: &wgpu::Instance, tried: &[Candidate]| {
+            let list = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all()));
+            let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
+            let ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
+            (list, cands, ordered)
+        };
         loop {
             let mut next_event = None;
             for effect in fallback::step(&mut state, event) {
                 match effect {
                     Effect::EnumerateFallbacks => {
-                        adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-                        candidates = adapters
-                            .iter()
-                            .enumerate()
-                            .map(|(i, other)| Self::candidate_info(i, other, surface))
-                            .collect();
-                        let ordered = fallback::order_fallbacks(
-                            &tried,
-                            &candidates,
-                            &crate::gpu::pick::display_devices(),
-                            compositor.as_deref(),
-                            translucent,
-                        );
+                        let ordered;
+                        (adapters, candidates, ordered) = enumerate(&instance, &tried);
                         next_event = Some(Event::Candidates(ordered));
                     }
-                    Effect::TryCandidate(index) => {
-                        let other = &adapters[index];
-                        match Self::device_on(other, wanted) {
-                            Ok((device, queue)) => {
-                                let info = other.get_info();
-                                let first_error = state.first_error().unwrap_or("");
-                                eprintln!(
-                                    "rune: {} ({:?}) made no device ({first_error}); falling back to {} ({:?}, {:?})",
-                                    first_info.name, first_info.backend, info.name, info.backend, info.device_type
-                                );
-                                crate::native_surface::note_device(&device, draws_surfaces);
-                                return Ok(Gpu::made(instance, other.clone(), device, queue, draws_surfaces));
-                            }
-                            Err(error) => {
-                                tried.push(candidates[index].clone());
-                                next_event = Some(Event::Failed { kind: Failure::DeviceCreate, error });
-                            }
+                    Effect::TryCandidate(index) => match Self::device_on(&adapters[index], wanted) {
+                        Ok((device, queue)) => {
+                            let info = adapters[index].get_info();
+                            let first_error = state.first_error().unwrap_or("");
+                            eprintln!(
+                                "rune: {} ({:?}) made no device ({first_error}); falling back to {} ({:?}, {:?})",
+                                first_info.name, first_info.backend, info.name, info.backend, info.device_type
+                            );
+                            crate::native_surface::note_device(&device, draws_surfaces);
+                            return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
-                    }
+                        Err(error) => {
+                            tried.push(candidates[index].clone());
+                            next_event = Some(Event::Failed { kind: Failure::DeviceCreate, error });
+                        }
+                    },
                     Effect::FinishOk { .. } => unreachable!("unexpected fallback effect in try_picked"),
                     Effect::FinishErr(error) => {
-                        if surface.is_none()
-                            && !widened
-                            && policy == Policy::Automatic
-                            && Self::is_direct_driver_instance(&instance)
-                        {
+                        if surface.is_none() && !widened && policy == Policy::Automatic && Self::is_direct_driver_instance(&instance) {
                             widened = true;
                             Self::mark_direct_vulkan_bypassed();
-                            eprintln!(
-                                "rune: direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers"
-                            );
+                            eprintln!("rune: direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers");
                             // Already holding `GPU_INIT`; build/fetch the unlimited instance directly.
                             instance = Self::wgpu_instance_on(wgpu::Backends::all(), true);
-                            adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-                            candidates = adapters
-                                .iter()
-                                .enumerate()
-                                .map(|(i, other)| Self::candidate_info(i, other, surface))
-                                .collect();
-                            let ordered = fallback::order_fallbacks(
-                                &tried,
-                                &candidates,
-                                &crate::gpu::pick::display_devices(),
-                                compositor.as_deref(),
-                                translucent,
-                            );
+                            let ordered;
+                            (adapters, candidates, ordered) = enumerate(&instance, &tried);
                             state = State::need_fallbacks(error);
                             next_event = Some(Event::Candidates(ordered));
                             continue;
@@ -188,6 +183,9 @@ impl Gpu {
         wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
     }
 
+    /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable, else FXC.
+    pub(crate) fn dx12_compiler() -> wgpu::Dx12Compiler { crate::gpu::dx12_compiler::pick() }
+
     /// Whether this process has fallen back from direct Linux Vulkan driver loading to an
     /// unlimited instance with all installed drivers.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -217,6 +215,64 @@ impl Gpu {
         }
     }
 
+    /// Chooses the `wgpu::Limits` to request for `adapter_limits`: full `Limits::default()` on
+    /// desktop GPUs, falling back to `Limits::downlevel_defaults()` when the adapter falls short
+    /// on inter-stage variables, color attachments, compute workgroup storage, or uniform buffer
+    /// binding size (16 KiB on Android GLES drivers), while taking the adapter's texture
+    /// resolution, buffer alignment, and buffer size limits.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
+        let defaults = wgpu::Limits::default();
+        // Views and buffers bound at once (D3D12's shader-visible descriptor heap, which wgpu sizes from
+        // this limit when it makes the device). wgpu's default, a million, is a 32-64 MB heap on
+        // Windows; 65,536 is far more than Rune binds and keeps it to a few MB (a bare wgpu window:
+        // 82.0 MB private bytes with a million, 24.8 MB with 65,536; a bare D3D12 window, 14.1 MB).
+        let views = MAX_VIEWS.min(adapter_limits.max_non_sampler_bindings);
+        let base = if adapter_limits.max_inter_stage_shader_variables < defaults.max_inter_stage_shader_variables
+            || adapter_limits.max_color_attachments < defaults.max_color_attachments
+            || adapter_limits.max_compute_workgroup_storage_size < defaults.max_compute_workgroup_storage_size
+            || adapter_limits.max_uniform_buffer_binding_size < defaults.max_uniform_buffer_binding_size
+        {
+            wgpu::Limits::downlevel_defaults()
+        } else {
+            defaults
+        };
+        wgpu::Limits {
+            max_immediate_size,
+            max_non_sampler_bindings: views,
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            ..base
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
+        }
+    }
+
+    /// Chooses the `wgpu::Limits` to request for a browser WebGPU adapter: `Limits::default()`
+    /// with the adapter's texture resolution and buffer size limits.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn webgpu_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+        wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            ..wgpu::Limits::default().using_resolution(adapter_limits.clone())
+        }
+    }
+
+    /// Chooses the `wgpu::Limits` to request for a browser WebGL2 adapter:
+    /// `Limits::downlevel_webgl2_defaults()` with the adapter's texture resolution, buffer
+    /// alignment, and buffer size limits.
+    #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
+    pub(crate) fn webgl2_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+        wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn device_on(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
@@ -225,34 +281,10 @@ impl Gpu {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional_features;
-        // A compositor that asks for immediates (`Compositor::features`) gets all the adapter has.
-        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter.limits().max_immediate_size } else { 0 };
         let adapter_limits = adapter.limits();
-        // Views and buffers bound at once (D3D12's shader-visible descriptor heap, which wgpu sizes from
-        // this limit when it makes the device). wgpu's default, a million, is a 32-64 MB heap on
-        // Windows; 65,536 is far more than Rune binds and keeps it to a few MB (a bare wgpu window:
-        // 82.0 MB private bytes with a million, 24.8 MB with 65,536; a bare D3D12 window, 14.1 MB).
-        let views = MAX_VIEWS.min(adapter_limits.max_non_sampler_bindings);
-        let required_limits = if adapter_limits.max_inter_stage_shader_variables < wgpu::Limits::default().max_inter_stage_shader_variables
-            || adapter_limits.max_color_attachments < wgpu::Limits::default().max_color_attachments
-            || adapter_limits.max_compute_workgroup_storage_size < wgpu::Limits::default().max_compute_workgroup_storage_size
-        {
-            wgpu::Limits {
-                max_immediate_size,
-                max_non_sampler_bindings: views,
-                ..wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter_limits.clone())
-                    .using_alignment(adapter_limits)
-            }
-        } else {
-            wgpu::Limits {
-                max_immediate_size,
-                max_non_sampler_bindings: views,
-                ..wgpu::Limits::default()
-                    .using_resolution(adapter_limits.clone())
-                    .using_alignment(adapter_limits)
-            }
-        };
+        // A compositor that asks for immediates (`Compositor::features`) gets all the adapter has.
+        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter_limits.max_immediate_size } else { 0 };
+        let required_limits = Self::required_device_limits(&adapter_limits, max_immediate_size);
         let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
@@ -282,13 +314,6 @@ impl Gpu {
         Self::new(Self::instance(), None)
     }
 
-    /// A headless GPU on wgpu's backends, for tests of what needs wgpu-hal.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn headless_wgpu() -> Gpu {
-        Self::new(Self::wgpu_instance(), None)
-    }
-
     /// A headless GPU for tests. Returns `Some(gpu)` whenever a real adapter is available; when
     /// no adapter exists and `RUNE_ALLOW_NO_GPU=1` is set, prints one skip line and returns
     /// `None`. Without `RUNE_ALLOW_NO_GPU=1`, or on any other GPU error, panics like `headless`.
@@ -312,7 +337,7 @@ impl Gpu {
     }
 
     /// Checks whether a real GPU adapter is available for tests that don't construct a `Gpu`
-    /// directly (headless runs, `try_setup_on` fallback tests). Returns `true` when an adapter
+    /// directly (headless runs, `try_setup_on_with_fallback` tests). Returns `true` when an adapter
     /// exists; prints one skip line and returns `false` when none exists and `RUNE_ALLOW_NO_GPU=1`
     /// is set; panics otherwise.
     #[doc(hidden)]
@@ -401,13 +426,18 @@ impl Gpu {
         if crate::gpu::backend::wgpu_for(wanted) { Self::wgpu_instance() } else { Self::instance() }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn current_instance_or(instance: wgpu::Instance, wanted: wgpu::Features) -> wgpu::Instance {
+        if crate::gpu::health::instance_is_current(&instance) { instance } else { Self::instance_for(wanted) }
+    }
+
     /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says: DX12 alone on Windows. It's the
     /// backend that composites transparent surfaces, and a Vulkan instance loads every GPU's Vulkan
     /// driver, where a broken one (Intel's, on a hybrid laptop) crashed the process before its first
     /// window (Hex #662). A machine without a hardware D3D12 adapter gets WARP, D3D12's software
     /// adapter, from the same instance.
     #[cfg(target_os = "windows")]
-    pub(super) fn wgpu_instance() -> wgpu::Instance {
+    pub(crate) fn wgpu_instance() -> wgpu::Instance {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         let instance = Self::wgpu_instance_on(wgpu::Backends::DX12, false);
         crate::marks::mark("gpu.instance");
@@ -416,7 +446,7 @@ impl Gpu {
 
     /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says.
     #[cfg(not(target_os = "windows"))]
-    pub(super) fn wgpu_instance() -> wgpu::Instance {
+    pub(crate) fn wgpu_instance() -> wgpu::Instance {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         let unlimited = Self::direct_vulkan_bypassed();
         Self::wgpu_instance_on(wgpu::Backends::all(), unlimited)
@@ -447,14 +477,7 @@ impl Gpu {
         {
             static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> = std::sync::Mutex::new(Vec::new());
             let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, _, instance)) = made.iter().find(|(b, is_direct, _)| {
-                *b == backends && (!unlimited_vulkan || !*is_direct)
-            }) {
-                return instance.clone();
-            }
-            let (instance, is_direct) = Self::new_wgpu_instance(backends, unlimited_vulkan);
-            made.push((backends, is_direct, instance.clone()));
-            instance
+            crate::gpu::health::cached_instance(&mut made, backends, unlimited_vulkan, crate::gpu::health::instance_is_current, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -519,10 +542,8 @@ impl Gpu {
         // A window waits for room in its swap chain itself, in the loop rather than in
         // `acquire` (`window::slot`).
         descriptor.backend_options.dx12.latency_waitable_object = wgpu::Dx12UseFrameLatencyWaitableObject::DontWait;
-        // FXC ships with Windows (d3dcompiler_47.dll in System32). wgpu's default looks for
-        // dxcompiler.dll on PATH, where another app's incompatible copy crashes the first
-        // shader compile (Hex #587).
-        descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        // Shipped `dxcompiler.dll` beside the executable by full path, else FXC (`d3dcompiler_47.dll`).
+        descriptor.backend_options.dx12.shader_compiler = Self::dx12_compiler();
         descriptor
     }
 
@@ -544,49 +565,6 @@ impl Gpu {
             return noncompliant;
         }
         compliant
-    }
-
-    /// The GPU for a window's first surface, which `surface` makes from the instance:
-    /// `prewarm_gpu`'s device, with the renderer it made, when its adapter presents to that
-    /// surface and has `wanted`'s features; otherwise a new device on the same instance, so the
-    /// window never gets a second surface.
-    /// A `translucent` surface gets an adapter that composites translucent pixels when any can.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn for_surface<'w>(wanted: wgpu::Features, translucent: bool,
-        surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>) -> Result<(Gpu, wgpu::Surface<'w>, Option<Renderer>), String> {
-        Self::for_surface_from(prewarm::take(), wanted, translucent, surface)
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn for_surface_from<'w>(early: Option<(Gpu, Renderer)>, wanted: wgpu::Features, translucent: bool,
-        surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>) -> Result<(Gpu, wgpu::Surface<'w>, Option<Renderer>), String> {
-        let made = Self::surface_gpu_from(early, wanted, translucent, surface)?;
-        if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
-            eprintln!("rune: a surface draws with {}", crate::gpu::backend::describe(&made.0.device));
-        }
-        Ok(made)
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    fn surface_gpu_from<'w>(early: Option<(Gpu, Renderer)>, wanted: wgpu::Features, translucent: bool,
-        surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>) -> Result<(Gpu, wgpu::Surface<'w>, Option<Renderer>), String> {
-        // A prewarmed native Metal GPU lacking a wanted feature, or one that died since it was
-        // made, is dropped before it makes a surface.
-        let Some((early, renderer)) = early.filter(|(gpu, _)| !gpu.is_lost() && crate::gpu::backend::serves(&gpu.device, wanted)) else {
-            let instance = Self::instance_for(wanted);
-            let surface = surface(&instance)?;
-            gpu_events::starting();
-            return Ok((Self::try_for(instance, Some(&surface), wanted, translucent)?, surface, None));
-        };
-        let surface = surface(&early.instance)?;
-        if crate::render::translucency::serves(&early, &surface, wanted, translucent) {
-            early.install_surface_error_policy();
-            return Ok((early, surface, Some(renderer)));
-        }
-        let instance = early.instance.clone();
-        drop((renderer, early));
-        gpu_events::starting();
-        Ok((Self::try_for(instance, Some(&surface), wanted, translucent)?, surface, None))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -621,7 +599,7 @@ impl Gpu {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         crate::native_surface::release_removed_device();
         let pick = crate::gpu::pick::pick_software(instance, surface)
-            .map_err(|message| super::SurfaceSetupError::unsupported(message))?;
+            .map_err(super::SurfaceSetupError::unsupported)?;
         Ok(pick.adapter)
     }
 

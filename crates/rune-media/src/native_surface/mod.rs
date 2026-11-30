@@ -5,11 +5,19 @@
 
 #[cfg(test)]
 mod completion_tests;
+#[cfg(any(target_os = "linux", test))]
+mod dmabuf_barrier;
+#[cfg(test)]
+mod dmabuf_barrier_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod gpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod importer_tests;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(test)]
+mod observer_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(target_os = "macos")]
@@ -21,11 +29,14 @@ mod pipeline;
 mod transfer_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
+pub use pipeline::ImportedSurface;
+pub use pipeline::SurfaceImporter;
 pub use pipeline::SurfaceRenderer;
 #[doc(hidden)]
 pub use pipeline::Building;
 #[doc(hidden)]
 pub use rune_image::place;
+pub use rune_image::place::ImageFilter;
 pub use rune_image::place::SurfaceFit;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +72,7 @@ pub enum Format {
     Nv12Video,
     Nv12Full,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorInfo {
     pub matrix: Matrix,
     pub transfer: Transfer,
@@ -107,7 +118,6 @@ pub struct Frame {
 /// How a frame's buffer turns into its upright picture: a quarter-turn rotation and/or flip,
 /// applied while sampling. The matrix maps centred upright coordinates to centred buffer
 /// coordinates: `buffer = [m0 m1; m2 m3] * upright`.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Orient(pub [i8; 4]);
 
@@ -189,7 +199,7 @@ impl Default for State {
 }
 /// Clones share a single bounded slot; pushing never queues frames behind the decoder.
 #[derive(Clone, Default)]
-pub struct NativeSurface(Arc<Mutex<State>>, place::SurfacePlace);
+pub struct NativeSurface(Arc<Mutex<State>>, place::SurfacePlace, ImageFilter);
 impl std::fmt::Debug for NativeSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("NativeSurface").field(&self.key()).finish()
@@ -202,20 +212,29 @@ impl NativeSurface {
     /// A handle to the same frames that draws with `place`; the element sets it per draw.
     #[doc(hidden)]
     pub fn placed(&self, place: place::SurfacePlace) -> Self {
-        NativeSurface(self.0.clone(), place)
+        NativeSurface(self.0.clone(), place, self.2)
     }
     #[doc(hidden)]
     pub fn place(&self) -> place::SurfacePlace {
         self.1
     }
+    /// A handle to the same frames that samples with `filter`; the element sets it per draw.
+    #[doc(hidden)]
+    pub fn filtered(&self, filter: ImageFilter) -> Self {
+        NativeSurface(self.0.clone(), self.1, filter)
+    }
+    #[doc(hidden)]
+    pub fn filter(&self) -> ImageFilter {
+        self.2
+    }
     pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
         let surface = Self::default();
-        surface.0.lock().unwrap().video = Some(video);
+        surface.0.lock().unwrap_or_else(|e| e.into_inner()).video = Some(video);
         surface
     }
     #[doc(hidden)]
     pub fn video(&self) -> Option<Arc<crate::video::Shared>> {
-        self.0.lock().unwrap().video.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).video.clone()
     }
     /// Pull this frame's picture from the surface's video, if it has one.
     #[doc(hidden)]
@@ -226,32 +245,32 @@ impl NativeSurface {
     pub fn set_waker(&self, waker: rune_core::Waker) {
         // The replaced waker's captures drop after the lock: one may read this surface's counts
         // and would deadlock here.
-        let old = self.0.lock().unwrap().waker.replace(waker);
+        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).waker.replace(waker);
         drop(old);
     }
     pub fn set_observer(&self, observer: FrameObserver) {
-        let old = self.0.lock().unwrap().observer.replace(observer);
+        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).observer.replace(observer);
         drop(old);
     }
     /// Whether an observer listens: only then does a draw read GPU times.
     #[doc(hidden)]
     pub fn observed(&self) -> bool {
-        self.0.lock().unwrap().observer.is_some()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).observer.is_some()
     }
     pub fn timing(&self) -> Option<FrameTiming> {
-        self.0.lock().unwrap().timing.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).timing.clone()
     }
     /// Counts draws submitted/completed (the same source frame may be drawn more than once).
     pub fn counts(&self) -> (u64, u64) {
-        let s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (s.submitted, s.completed)
     }
     pub fn last_error(&self) -> Option<String> {
-        self.0.lock().unwrap().error.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).error.clone()
     }
     pub fn clear(&self) {
         let (old, wake) = {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let old = s.latest.take();
             if old.is_some() {
                 s.revision = next_revision();
@@ -275,7 +294,7 @@ impl NativeSurface {
     /// ```
     pub fn set_mirrored(&self, mirrored: bool) {
         let wake = {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if s.mirrored == mirrored {
                 return;
             }
@@ -288,7 +307,7 @@ impl NativeSurface {
         }
     }
     pub fn is_mirrored(&self) -> bool {
-        self.0.lock().unwrap().mirrored
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).mirrored
     }
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
         self.push_bytes_oriented(frame, frame_id, Orient::UP)
@@ -376,7 +395,7 @@ impl NativeSurface {
     }
     fn replace(&self, frame: Frame) {
         let (old, wake) = {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.revision = next_revision();
             (s.latest.replace(Arc::new(frame)), s.waker.clone())
         };
@@ -387,11 +406,19 @@ impl NativeSurface {
     }
     #[doc(hidden)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
-        self.0.lock().unwrap().latest.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).latest.clone()
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
-        let s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.latest.clone().map(|f| (f, s.mirrored))
+    }
+    pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.latest.clone().map(|f| (f, s.mirrored, s.revision))
+    }
+    pub(crate) fn set_error(&self, error: Option<String>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).error = error;
     }
     #[doc(hidden)]
     pub fn key(&self) -> usize {
@@ -401,7 +428,7 @@ impl NativeSurface {
     /// unique across surfaces and bumped whenever what draws changes.
     #[doc(hidden)]
     pub fn revision(&self) -> u64 {
-        self.0.lock().unwrap().revision
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).revision
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn report(&self, timing: FrameTiming) {
@@ -419,7 +446,7 @@ impl NativeSurface {
             s.observer.clone()
         };
         if let Some(f) = observer {
-            f(timing);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(timing))).ok();
         }
     }
 }
@@ -474,6 +501,7 @@ pub struct SurfaceDraw {
 pub struct SurfaceStamp {
     revision: u64,
     place: place::SurfacePlace,
+    filter: ImageFilter,
     fit: SurfaceFit,
     before_instance: u32,
     rect: [u32; 4],
@@ -484,11 +512,23 @@ pub struct SurfaceStamp {
 }
 
 impl SurfaceDraw {
+    /// Sets how this draw samples the surface when scaled (`ImageFilter::Linear` by default).
+    pub fn with_image_filter(mut self, filter: ImageFilter) -> Self {
+        self.surface = self.surface.filtered(filter);
+        self
+    }
+
+    /// How this draw samples the surface when scaled (`ImageFilter::Linear` by default).
+    pub fn image_filter(&self) -> ImageFilter {
+        self.surface.filter()
+    }
+
     #[doc(hidden)]
     pub fn stamp(&self) -> SurfaceStamp {
         SurfaceStamp {
             revision: self.surface.revision(),
             place: self.surface.place(),
+            filter: self.surface.filter(),
             fit: self.fit,
             before_instance: self.before_instance,
             rect: self.rect.map(f32::to_bits),
@@ -557,7 +597,7 @@ pub fn linear(x: f32, transfer: Transfer) -> f32 {
 
 /// Synthetic bars, gradient and one-pixel text-like strokes. No decoded content is copied by import.
 pub fn synthetic(width: u32, height: u32, phase: u64) -> ByteFrame {
-    assert!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2));
+    let (w, h) = ((width.clamp(2, 16384) & !1) as usize, (height.clamp(2, 16384) & !1) as usize);
     let bars = [
         [235, 128, 128],
         [210, 16, 146],
@@ -568,32 +608,32 @@ pub fn synthetic(width: u32, height: u32, phase: u64) -> ByteFrame {
         [41, 240, 110],
         [16, 128, 128],
     ];
-    let mut y = vec![0; (width * height) as usize];
-    let mut uv = vec![128; (width * height / 2) as usize];
-    for row in 0..height {
-        for x in 0..width {
-            y[(row * width + x) as usize] = if row < height / 3 {
-                bars[(x * 8 / width) as usize][0]
-            } else if row < 2 * height / 3 {
-                (16 + x * 219 / width) as u8
-            } else if (x + phase as u32).is_multiple_of(8) || row.is_multiple_of(9) {
+    let mut y = vec![0; w * h];
+    let mut uv = vec![128; w * h / 2];
+    for row in 0..h {
+        for x in 0..w {
+            y[row * w + x] = if row < h / 3 {
+                bars[x * 8 / w][0]
+            } else if row < 2 * h / 3 {
+                (16 + x * 219 / w) as u8
+            } else if (x as u64).wrapping_add(phase).is_multiple_of(8) || row.is_multiple_of(9) {
                 235
             } else {
                 16
             };
         }
     }
-    for row in 0..height / 6 {
-        for x in 0..width / 2 {
-            let bar = bars[(x * 16 / width) as usize];
-            let i = (row * width + x * 2) as usize;
+    for row in 0..h / 6 {
+        for x in 0..w / 2 {
+            let bar = bars[x * 16 / w];
+            let i = row * w + x * 2;
             uv[i] = bar[1];
             uv[i + 1] = bar[2];
         }
     }
     ByteFrame {
-        width,
-        height,
+        width: w as u32,
+        height: h as u32,
         format: Format::Nv12Video,
         color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709 },
         planes: [y, uv],
@@ -702,6 +742,11 @@ mod tests {
         let mut placed = base.clone();
         placed.surface = a.placed(place::SurfacePlace { anchor: [place::Align::Start; 2], unscaled: true });
         assert_ne!(s0, placed.stamp(), "place change changes stamp");
+
+        assert_eq!(base.image_filter(), ImageFilter::Linear);
+        let nearest = base.clone().with_image_filter(ImageFilter::Nearest);
+        assert_eq!(nearest.image_filter(), ImageFilter::Nearest);
+        assert_ne!(s0, nearest.stamp(), "filter change changes stamp");
 
         a.push_bytes(synthetic(16, 16, 1), 2).unwrap();
         assert_ne!(s0, base.stamp(), "push_bytes changes stamp");

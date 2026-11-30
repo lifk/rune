@@ -94,6 +94,32 @@ fn script_events_close_request_reaches_headless_host() {
 }
 
 #[test]
+fn script_events_quit_request_reaches_headless_host() {
+    let script = parse_script(json!([
+        {"t": 0.25, "quit_request": true},
+        {"t": 0.50, "quit_request": "user"},
+        {"t": 0.75, "quit_request": "session_end"},
+        {"t": 1.00, "quit_request": "session-end"},
+        {"t": 1.25, "quit_request": "unknown"},
+        {"t": 1.50, "quit_request": true, "reason": "session_end"},
+    ]));
+    assert_eq!(script.len(), 6);
+    assert_eq!(script[0].t, 0.25);
+    assert!(matches!(script[0].public().event, ScriptEvent::QuitRequest));
+    assert!(matches!(script[0].kind, Kind::QuitRequest(None)));
+    assert!(matches!(script[1].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::User)));
+    assert!(matches!(script[2].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::SessionEnd)));
+    assert!(matches!(script[3].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::SessionEnd)));
+    assert!(matches!(script[4].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::Unknown)));
+    assert!(matches!(script[5].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::SessionEnd)));
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)), "quit_request is handled at the headless host, not script_input");
+    assert!(!script_input(core, &mut app, &script[2].kind, (0.0, 0.0)), "quit_request with reason is handled at the headless host");
+}
+
+#[test]
 fn script_events_answer_a_pop_up_menu() {
     let kinds: Vec<_> = parse_script(json!([{"t": 0.2, "type": "menu-cancel"}, {"t": 0.1, "type": "menu-pick", "id": "dark"}]))
         .into_iter().map(|e| {
@@ -248,4 +274,56 @@ fn scripts_drive_wheels_pinches_other_buttons_and_key_releases() {
     assert!(matches!(&last.kind, Kind::KeyUp(k) if k.key == Key::Text(" ".into())));
     assert!(matches!(last.public().event, ScriptEvent::KeyUp(_)));
     assert!(matches!(script[1].public().event, ScriptEvent::Pointer { action: PointerAction::Wheel(_), .. }));
+}
+
+#[test]
+fn keyed_events_with_wait_s_emit_await_key_before_the_event() {
+    let script = parse_script(json!([
+        {"t": 0.2, "type": "tap", "key": "submit", "wait_s": 3.5},
+        {"t": 0.5, "type": "wheel", "key": "list", "dy": -40, "wait_s": 1},
+        {"t": 0.8, "wait_s": 2, "drop_files": {"paths": ["a.png"], "key": "zone"}},
+        {"t": 1.0, "type": "tap", "key": "no-wait"},
+        {"t": 1.2, "type": "tap", "key": "zero-wait", "wait_s": 0},
+        {"t": 1.4, "type": "tap", "x": 10, "y": 20, "wait_s": 5},
+    ]));
+
+    // t = 0.2: AwaitKey precedes Move, Down (and Up at 0.28).
+    assert_eq!(script[0].t, 0.2);
+    assert!(matches!(&script[0].kind, Kind::AwaitKey { key, wait_s } if key == "submit" && *wait_s == 3.5));
+    assert!(matches!(script[0].pos, Pos::Rel(0.0, 0.0)));
+    assert!(matches!(&script[0].public().event, ScriptEvent::AwaitKey { key, wait_s } if key == "submit" && *wait_s == 3.5));
+    assert!(matches!(script[1].kind, Kind::Move) && matches!(&script[1].pos, Pos::Key(k) if k == "submit"));
+    assert!(matches!(script[2].kind, Kind::Down) && matches!(&script[2].pos, Pos::Key(k) if k == "submit"));
+
+    // t = 0.5: AwaitKey precedes wheel's Move and WheelEvent.
+    let wheel_wait = script.iter().position(|e| matches!(&e.kind, Kind::AwaitKey { key, wait_s } if key == "list" && *wait_s == 1.0)).expect("wheel await");
+    assert_eq!(script[wheel_wait].t, 0.5);
+    assert!(matches!(script[wheel_wait + 1].kind, Kind::Move));
+    assert!(matches!(script[wheel_wait + 2].kind, Kind::WheelEvent(_)));
+
+    // t = 0.8: AwaitKey precedes drop_files Hover + Drop.
+    let drop_wait = script.iter().position(|e| matches!(&e.kind, Kind::AwaitKey { key, wait_s } if key == "zone" && *wait_s == 2.0)).expect("drop_files await");
+    assert_eq!(script[drop_wait].t, 0.8);
+    assert!(matches!(script[drop_wait + 1].kind, Kind::Files(FileStep::Hover(_))));
+
+    // Events without wait_s, with wait_s: 0, or without key emit no AwaitKey.
+    let awaits: Vec<&str> = script.iter().filter_map(|e| match &e.kind {
+        Kind::AwaitKey { key, .. } => Some(key.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(awaits, ["submit", "list", "zone"]);
+
+    // script_input does not handle AwaitKey directly.
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
+}
+
+#[test]
+fn a_script_wait_is_held_to_a_deadline_the_clock_can_reach() {
+    let now = crate::time::now();
+    assert_eq!(script::wait_until(now, 3.5), Ok(now + std::time::Duration::from_secs_f64(3.5)));
+    assert!(script::wait_until(now, 1e300).is_err(), "a wait too long for a Duration reports");
+    assert!(script::wait_until(now, f64::INFINITY).is_err(), "an infinite wait reports");
+    assert!(script::wait_until(now, -5.0).is_ok(), "a negative wait becomes no wait");
 }

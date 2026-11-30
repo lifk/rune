@@ -1,9 +1,11 @@
-use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row, text_input};
+use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
 use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics};
 
-use super::{EditActs, kit_rich_style, name_field, shell};
+use super::{EditActs, editor_input, field_shell, name_field};
 
+// `Copy` per-view builder value; boxing would heap-allocate on every view build.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 enum AreaScrollBar {
     None,
@@ -38,13 +40,12 @@ impl TextArea {
     /// Typing/paste append, or replace the whole value if selected; Backspace deletes at the
     /// end. Reveal to edit an interior position. Enter inserts a newline; Cmd/Ctrl+Enter submits.
     pub fn secure(mut self) -> Self {
-        self.edit.set_secure(true);
+        self.edits.visual(El::secure);
         self
     }
     /// Show the text without enabling undo, copy, cut, IME or accessibility text.
     /// Toggling preserves the model selection until a hidden edit or navigation occurs.
     pub fn revealed(mut self, revealed: bool) -> Self {
-        self.edit.set_revealed(revealed);
         self.edits.visual(move |e| e.revealed(revealed));
         self
     }
@@ -69,7 +70,6 @@ impl TextArea {
     /// # ;
     /// ```
     pub fn line_home_end(mut self, on: bool) -> Self {
-        self.edit.set_line_home_end(on);
         self.edits.visual(move |e| e.line_home_end(on));
         self
     }
@@ -280,16 +280,7 @@ impl TextArea {
         self.read_only = read_only;
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         self.edits.edit(f);
         self
@@ -313,16 +304,11 @@ impl TextArea {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
         let TextAreaMetrics { style, padding } = k.text_area_metrics();
+        let min_height = k.text_area_min_height();
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
-        let field = text_input(&self.edit, style)
-            .key("input")
-            .w_full()
-            .color(ink)
-            .rich_style(kit_rich_style(k))
-            .placeholder(self.placeholder.clone(), hint)
-            .caret(ink, k.selection());
+        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
         let field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(self.invalid)
             .read_only(self.read_only);
@@ -346,7 +332,7 @@ impl TextArea {
             (attach_bar(viewport), None)
         } else if let Some(h) = self.max_height {
             let max_inner = (h - 2.0 * padding).max(line);
-            let min_inner = (self.rows as f32 * line).max(80.0 - 2.0 * padding).min(max_inner);
+            let min_inner = (self.rows as f32 * line).max(min_height - 2.0 * padding).min(max_inner);
             let viewport = col()
                 .key("scroll")
                 .w_full()
@@ -357,8 +343,8 @@ impl TextArea {
                 .child(field.animate_edit_layout());
             (attach_bar(viewport), Some(min_inner + 2.0 * padding))
         } else {
-            // A <textarea rows=3>: rows of its line height plus padding, at least 80.
-            (field, Some((self.rows as f32 * line + 2.0 * padding).max(80.0)))
+            // A <textarea rows=3>: rows of its line height plus padding, at least min_height.
+            (field, Some((self.rows as f32 * line + 2.0 * padding).max(min_height)))
         };
         let mut e = if let Some(t) = self.trailing {
             row()
@@ -377,15 +363,6 @@ impl TextArea {
             Some(w) => e.w(w),
             None => e.w_full(),
         };
-        if self.plain {
-            let e = match k.forced {
-                Some(highlight) if (self.edit.focused || self.state == State::Focus) && !disabled => {
-                    e.outline(2.0, 2.0, highlight)
-                }
-                _ => e,
-            };
-            return k.disabled_dim(e, disabled);
-        }
-        shell(k, e, self.state, self.invalid && !disabled, self.edit.focused && !disabled)
+        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
     }
 }

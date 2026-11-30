@@ -68,7 +68,7 @@ impl ClipboardContent {
     /// [`MAX_WEB_FILES`](super::MAX_WEB_FILES), with no paths and no bytes read: call
     /// `WebFile::read` (wasm32) for the ones the app takes. Like the image, only hooks hear them (a
     /// field's `on_input_paste` or a root `on_paste_content`; never a password field). Some
-    /// files come twice: a pasted or dropped PNG is also the [`image`](Self::image), and the
+    /// files come twice: a pasted or dropped raster image is also the [`image`](Self::image), and the
     /// contents of a dropped text file of at most 1 MiB are also the [`text`](Self::text).
     /// Always empty on native platforms.
     pub fn web_files(&self) -> &[WebFile] { &self.web_files }
@@ -171,9 +171,21 @@ impl ClipboardImage {
         if !valid_image_size(size.0, size.1) { return None; }
         Some(Self { png, size })
     }
-    /// Encodes 8-bit RGBA pixels, row by row, as PNG.
-    #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+    /// Straight-alpha sRGB RGBA8 pixels (`width * height * 4` bytes, rows top first), encoded
+    /// synchronously as PNG on the calling thread (required because [`Self::png`] is
+    /// synchronous; large images can take seconds—e.g. ~3.3 s for a 4000×3000 photo). Returns
+    /// `None` when the length doesn't match, a side is zero, the image passes 64 megapixels, or
+    /// its PNG passes [`MAX_IMAGE_BYTES`]. To copy an image an [`ImageCache`](crate::ImageCache)
+    /// decoded without blocking the event thread, use [`Tx::copy_image`](crate::Tx::copy_image)
+    /// or [`Tx::copy_image_then`](crate::Tx::copy_image_then) instead.
+    ///
+    /// ```
+    /// # use rune::clipboard::ClipboardImage;
+    /// let image = ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]).unwrap();
+    /// assert_eq!(image.size(), (2, 1));
+    /// assert!(ClipboardImage::from_rgba(2, 2, &[0; 4]).is_none());
+    /// ```
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
         if !valid_image_size(width, height) { return None; }
         Self::from_png(crate::drag_out::encode_png(width, height, rgba)?)
     }
@@ -190,5 +202,76 @@ impl ClipboardImage {
 impl std::fmt::Debug for ClipboardImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipboardImage").field("size", &self.size).field("bytes", &self.png.len()).finish()
+    }
+}
+
+/// Why [`Tx::copy_then`](crate::Tx::copy_then) or
+/// [`Tx::copy_rich_then`](crate::Tx::copy_rich_then) did not put its content on the clipboard.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyError {
+    /// A newer clipboard write (from this app or another) superseded this copy before it
+    /// wrote to the clipboard.
+    Superseded,
+    /// The OS or browser clipboard rejected or could not perform the write.
+    Failed(String),
+}
+
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Superseded => f.write_str("copy superseded by a newer clipboard write"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CopyError {}
+
+impl From<CopyError> for CopyImageError {
+    fn from(err: CopyError) -> Self {
+        match err {
+            CopyError::Superseded => Self::Superseded,
+            CopyError::Failed(msg) => Self::Failed(msg),
+        }
+    }
+}
+
+/// Why [`Tx::copy_image`](crate::Tx::copy_image) or
+/// [`Tx::copy_image_then`](crate::Tx::copy_image_then) did not put the image on the clipboard.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyImageError {
+    /// The image has not finished decoding yet.
+    NotReady,
+    /// Decoding the image failed.
+    DecodeFailed(crate::ImageError),
+    /// The image exceeded 64 megapixels or its encoded PNG exceeded [`MAX_IMAGE_BYTES`].
+    TooLarge,
+    /// A newer clipboard write (from this app or another) superseded this copy before it
+    /// wrote to the clipboard.
+    Superseded,
+    /// The OS or browser clipboard rejected or could not perform the write.
+    Failed(String),
+}
+
+impl std::fmt::Display for CopyImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotReady => f.write_str("image is still decoding"),
+            Self::DecodeFailed(err) => write!(f, "image failed to decode: {err}"),
+            Self::TooLarge => f.write_str("image exceeds clipboard size limits"),
+            Self::Superseded => f.write_str("copy superseded by a newer clipboard write"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CopyImageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::DecodeFailed(err) => Some(err),
+            _ => None,
+        }
     }
 }

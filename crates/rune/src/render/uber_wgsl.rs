@@ -1,6 +1,10 @@
-//! The uber shader's WGSL, Classic and Windfoil, joined when Rune builds (`build.rs`) with every
-//! `\r\n` read as `\n`, and the BLAKE3 of each: the precompiled shaders are used when the hash
-//! recorded beside them is this one, which the build knows, so a launch hashes nothing.
+//! Embedded WGSL shader sources and build-time BLAKE3 hashes (`build.rs`).
+//!
+//! Each shader file is embedded once (normalized LF on native; comment- and whitespace-stripped
+//! on `wasm32`). Classic and Windfoil uber sources are assembled on demand and cached in a
+//! `OnceLock` so `clip.wgsl` and `shader.wgsl` are never duplicated in `.rodata`.
+
+use std::sync::OnceLock;
 
 include!(concat!(env!("OUT_DIR"), "/uber_wgsl.rs"));
 
@@ -24,6 +28,20 @@ pub(crate) fn hdr(base: &str) -> Option<String> {
     Some(base.replacen(FINAL_RETURN, SCALED, 1).replacen(LAYER_RETURN, LAYER_SCALED, 1))
 }
 
+/// `clip.wgsl` followed by `shader.wgsl`, assembled once on first shader compile.
+pub(crate) fn classic() -> &'static str {
+    static CLASSIC: OnceLock<String> = OnceLock::new();
+    CLASSIC.get_or_init(|| format!("{CLIP}\n{SHADER}")).as_str()
+}
+
+/// Classic with `outline.wgsl`'s glyph branch spliced in, followed by `outline.wgsl`.
+pub(crate) fn windfoil() -> &'static str {
+    static WINDFOIL: OnceLock<String> = OnceLock::new();
+    WINDFOIL
+        .get_or_init(|| format!("{CLIP}\n{}\n{OUTLINE}", SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1)))
+        .as_str()
+}
+
 /// Whether two strings are equal, for constants.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) const fn same(a: &str, b: &str) -> bool {
@@ -36,7 +54,6 @@ pub(super) const fn same(a: &str, b: &str) -> bool {
     }
     true
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -53,7 +70,6 @@ mod tests {
             1
         );
         assert_eq!(out.matches("let layer_scale = select(1.0, projection.w, projection.z == 0.0);").count(), 1);
-        assert_eq!(out.matches("return select(color, clamp(color, vec4(0.0), vec4(1.0)), i.params.x == 1.0)").count(), 0);
     }
 
     #[test]

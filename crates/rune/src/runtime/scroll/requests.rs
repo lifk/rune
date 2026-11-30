@@ -34,6 +34,8 @@ pub(crate) struct ScrollTables {
     pub(super) wheel_lock: scroll_x::WheelLock,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
+    /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
+    wheel_line: Option<f32>,
 }
 
 impl ScrollTables {
@@ -49,6 +51,7 @@ impl ScrollTables {
             requests: Default::default(),
             wheel_lock: Default::default(),
             wheel_glide: true,
+            wheel_line: None,
         }
     }
 
@@ -59,8 +62,23 @@ impl ScrollTables {
     }
 
     #[inline]
+    pub(in crate::runtime) fn wheel_glide(&self) -> bool {
+        self.wheel_glide
+    }
+
+    #[inline]
     pub(in crate::runtime) fn set_wheel_glide(&mut self, on: bool) {
         self.wheel_glide = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_line(&self) -> Option<f32> {
+        self.wheel_line
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_line(&mut self, points: Option<f32>) {
+        self.wheel_line = points.and_then(crate::app::normalize_wheel_line);
     }
 
     #[inline]
@@ -114,6 +132,7 @@ impl ScrollTables {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn ran_wheel_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, moved: bool, held: bool) {
         self.wheel_lock.ran_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
@@ -324,23 +343,31 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 impl RuntimeCore {
     /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     pub(in crate::runtime) fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
-        let destination = !tx.scroll_bottom.is_empty() || !tx.scroll_pages.is_empty() || !tx.scroll_offsets.is_empty();
-        let stops = !tx.scroll_stops.is_empty();
-        if tx.scroll_to.is_empty() && !destination && !stops && !follow { return; }
-        if stops { self.stop_scrolls(std::mem::take(&mut tx.scroll_stops)); }
-        if tx.scroll_to.is_empty() && !destination && !follow { return; }
+        let snaps = tx.commit.snaps();
+        let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
+            // No request: only the caret to follow, if that.
+            if follow {
+                self.drop_scroll_holds();
+                self.step_scroll(0.0);
+                self.follow_caret(app);
+            }
+            return;
+        };
+        let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty();
+        if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
+        if cold.scroll_to.is_empty() && !destination && !follow { return; }
         self.drop_scroll_holds();
-        for r in tx.scroll_to.drain(..) { self.reveal_row(app, &r, tx.commit.snaps()); }
+        for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps); }
         if !destination && !follow { return; }
         self.step_scroll(0.0);
         if follow { self.follow_caret(app); }
-        if tx.commit.snaps() {
-            for (_, animated) in &mut tx.scroll_bottom { *animated = false; }
-            for r in &mut tx.scroll_offsets { r.glide = None; }
+        if snaps {
+            for (_, animated) in &mut cold.scroll_bottom { *animated = false; }
+            for r in &mut cold.scroll_offsets { r.glide = None; }
         }
-        if !tx.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut tx.scroll_bottom)); }
-        if !tx.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut tx.scroll_pages)); }
-        if !tx.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut tx.scroll_offsets)); }
+        if !cold.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut cold.scroll_bottom)); }
+        if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages)); }
+        if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
         if destination { self.scroll.requests.step(Event::Destination); }
     }
 }

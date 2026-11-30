@@ -38,7 +38,7 @@ const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
 const _: () = {
     let mut i = 0;
     while i < ALL_ACCESSKIT_ACTIONS.len() {
-        let _ = match ALL_ACCESSKIT_ACTIONS[i] {
+        match ALL_ACCESSKIT_ACTIONS[i] {
             Action::Click
             | Action::Focus
             | Action::Blur
@@ -77,6 +77,7 @@ fn scene(s: &AllActions, _: &mut Cx<AllActions>) -> El {
             row().key("btn").role("button").focusable(true)
                 .on_press(|_: &mut AllActions| {})
                 .on_secondary_press(|_: &mut AllActions, _, _| {})
+                .a11y_action("pin", "Pin", |_: &mut AllActions, _| {})
                 .child(text("Action")),
         )
         .child(

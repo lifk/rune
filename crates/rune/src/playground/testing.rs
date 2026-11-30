@@ -14,13 +14,13 @@ impl<S: 'static> App<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
         crate::credentials::note_headless_runtime();
-        let (spec, state, _, runtime) = self.into_parts(None);
-        let mut rt = crate::tooling::runtime_for(&spec, state, size, env, std::sync::Arc::new(|| {}));
+        let (spec, state, _, mut runtime) = self.into_parts(None);
+        runtime.respect_user_font_smoothing = false;
+        let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, std::sync::Arc::new(|| {}), Some(runtime));
         if let Some(playground) = playground.filter(Playground::is_enabled) {
             rt.attach_playground(Live::new(playground, &spec, false));
         }
         rt.headless_chrome(chrome, titlebar, borderless);
-        rt.configure(runtime);
         rt
     }
 }
@@ -57,7 +57,7 @@ impl<S: 'static> Runtime<S> {
     /// Queues `request` as a handler does, then takes two frames that advance no time: the
     /// first applies it, the second runs the steps it made due now.
     fn settle_playground(&mut self, request: Request) {
-        self.update(move |_, tx| tx.playground.push(request));
+        self.update(move |_, tx| tx.cold_mut().playground.push(request));
         self.frame(0.0);
         self.frame(0.0);
     }

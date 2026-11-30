@@ -13,7 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+mod aspect_ratio;
 pub(crate) mod backdrop;
+mod clicks;
 mod cloak;
 pub(crate) mod dark_mode;
 pub(crate) mod dcomp_handover;
@@ -23,6 +25,7 @@ pub(crate) mod drop_target;
 mod frame;
 mod hide_now;
 pub(crate) mod jump_list;
+pub(crate) mod layered;
 pub(crate) mod occlusion;
 mod placement;
 pub(crate) mod press_point;
@@ -31,13 +34,21 @@ mod pointer;
 pub(crate) use rune_text::segmenter;
 pub(crate) mod session_lock;
 pub(crate) mod taskbar;
+pub(crate) mod touch_input;
 mod window_options;
 
+pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::Cloak;
+#[cfg(test)]
+pub(crate) use dpi_drag::{
+    MODAL_TICK_INTERVAL_MS, ModalTickEffect, ModalTickEvent, ModalTickState, step_modal_tick,
+};
+pub(crate) use dpi_drag::ModalDemand;
 pub(crate) use dpi_drag::follow_suggested_rect;
 pub(crate) use dpi_drag::in_size_move;
 pub(crate) use dpi_drag::register_resize_sync;
 pub(crate) use dpi_drag::run_in_paint;
+pub(crate) use dpi_drag::set_modal_tick_demand;
 pub(crate) use dpi_drag::set_resize_sync_active;
 pub(crate) use dpi_drag::take_resize_sync_signal;
 pub(crate) use frame::CustomFrame;
@@ -47,7 +58,7 @@ pub(crate) use frame::has_window_menu;
 pub(crate) use frame::request_inner_size;
 pub(crate) use frame::window_menu;
 pub(crate) use hide_now::hide_now;
-pub(crate) use placement::restore_frame;
+pub(crate) use placement::{apply_window_frame, restore_frame};
 pub(crate) use window_options::{
     apply_hwnd_styles, apply_window_styles, configure_window, set_exclude_from_capture,
     set_hwnd_exclude_from_capture,
@@ -70,23 +81,40 @@ pub(crate) fn running_under_wine() -> bool {
     }
 }
 
-/// Loads a Windows system DLL from System32 only, never from the application directory or CWD.
-/// Rejects names containing path separators or drive prefixes.
-#[allow(unsafe_code)]
+/// Loads a Windows system DLL from System32 only, never from the application directory or CWD,
+/// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
+/// Rejects names containing path separators, drive prefixes, or embedded NULs.
+/// Callers must not pass the returned handle to `FreeLibrary`.
 pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    if name.is_empty() || name.contains(['\\', '/', ':']) {
-        return std::ptr::null_mut();
-    }
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search
-    // path to System32.
-    unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    rune_gpu::d3d11_interop::load_system_dll(name).map_or(std::ptr::null_mut(), |h| h.0)
 }
 
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
     Some(h.hwnd.get() as HWND)
+}
+
+/// Atomically updates an overlay window's physical desktop origin and size in one `SetWindowPos`.
+#[allow(unsafe_code)]
+pub(crate) fn set_window_rect(window: &winit::window::Window, origin: (i32, i32), size: (u32, u32)) {
+    let Some(hwnd) = hwnd(window) else { return };
+    // SAFETY: live window owned by this thread; `SWP_NOZORDER | SWP_NOACTIVATE` moves and resizes atomically.
+    unsafe {
+        SetWindowPos(hwnd, std::ptr::null_mut(), origin.0, origin.1, size.0.max(1) as i32, size.1.max(1) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// DWM's monotonically increasing desktop composition count (`DWM_TIMING_INFO::cFrame`), or
+/// `None` when DWM timing is unavailable.
+#[allow(unsafe_code)]
+pub(crate) fn dwm_composed_frame() -> Option<u64> {
+    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    // SAFETY: plain out-parameter with `cbSize` set; `hwnd` must be NULL on Windows 8.1+.
+    unsafe {
+        let mut t: DWM_TIMING_INFO = std::mem::zeroed();
+        t.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
+        (DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut t) >= 0).then_some(t.cFrame)
+    }
 }
 
 /// When the display shows its next refresh after `now`, from DWM's timing (`now` plus a 60 Hz
@@ -285,7 +313,7 @@ struct Input {
     hwnd: HWND,
     regions: RefCell<Vec<[f32; 4]>>,
     scale: Cell<f32>,
-    clicks: RefCell<VecDeque<(bool, (f32, f32))>>,
+    clicks: RefCell<VecDeque<clicks::Click>>,
     captured: Cell<bool>,
     visible: Cell<bool>,
     input: Cell<OverlayInput>,
@@ -359,13 +387,19 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             input.clicks.borrow_mut().push_back((down, point));
         }
         WM_CAPTURECHANGED => input.captured.set(false),
-        WM_SETTINGCHANGE if dark_mode::should_refresh_color_policy(lparam) => {
-            dark_mode::refresh_color_policy();
-        }
         _ => {}
     }
+    let refresh_theme = message == WM_SETTINGCHANGE && dark_mode::should_refresh_color_policy(lparam);
+    #[cfg(feature = "windows-system-material")]
+    if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+        crate::system_material::windows::notify_wm_setting_change();
+    }
     // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    if refresh_theme {
+        dark_mode::with_system_theme_query_and_flush(|| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
+    } else {
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
 }
 
 /// Per-window input owner; the shared low-level hook observes but never consumes events.
@@ -376,13 +410,23 @@ pub(crate) struct OverlayWindow {
     observing: bool,
     exclusion: OverlaySupport,
     keys: crate::KeyPolicy,
+    /// When true, the window presents via `UpdateLayeredWindowIndirect` (`ULW_ALPHA`) and
+    /// must never call `SetLayeredWindowAttributes`.
+    layered_cpu: bool,
 }
 impl OverlayWindow {
-    #[allow(unsafe_code)]
     pub fn new(window: &winit::window::Window, interactive: bool, options: &OverlayOptions, wake: Option<crate::Waker>) -> Result<Self, String> {
+        Self::new_with_mode(window, interactive, options, wake, false)
+    }
+    pub fn new_layered_cpu(window: &winit::window::Window, interactive: bool, options: &OverlayOptions, wake: Option<crate::Waker>) -> Result<Self, String> {
+        Self::new_with_mode(window, interactive, options, wake, true)
+    }
+    #[allow(unsafe_code)]
+    fn new_with_mode(window: &winit::window::Window, interactive: bool, options: &OverlayOptions, wake: Option<crate::Waker>, layered_cpu: bool) -> Result<Self, String> {
         let hwnd = hwnd(window).ok_or("the overlay window has no Win32 handle")?;
         let mode = options.input.resolved(interactive);
-        overlay_styles(hwnd, mode, options.keys)?;
+        if layered_cpu { overlay_styles_layered_cpu(hwnd, mode, options.keys); }
+        else { overlay_styles(hwnd, mode, options.keys)?; }
         let exclusion = if options.exclude_from_capture {
             if set_hwnd_exclude_from_capture(hwnd, true) { OverlaySupport::Requested } else { OverlaySupport::Failed }
         } else { OverlaySupport::Unknown };
@@ -395,7 +439,8 @@ impl OverlayWindow {
             unsafe { drop(Rc::from_raw(data)); }
             return Err(format!("SetWindowSubclass failed: {}", last_error()));
         }
-        Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys })
+        touch_input::install_hwnd(hwnd);
+        Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu })
     }
     pub fn capture_exclusion(&self) -> OverlaySupport { self.exclusion }
     pub fn set_capture_exclusion(&mut self, exclude: bool) -> OverlaySupport {
@@ -435,7 +480,7 @@ impl OverlayWindow {
         } else { self.watch.take(); }
     }
     pub fn take_click(&self, down: bool) -> Option<(f32, f32)> {
-        self.input.clicks.borrow_mut().pop_front().filter(|(pressed, _)| *pressed == down).map(|(_, point)| point)
+        clicks::take_click(&mut self.input.clicks.borrow_mut(), down)
     }
     /// Clears native pointer capture when an OS drag takes over mouse-up.
     pub fn pointer_released(&self) {
@@ -464,7 +509,8 @@ impl OverlayWindow {
         let hwnd = self.input.hwnd;
         // Opaque again, after any fade-out.
         self.input.fading.set(false);
-        overlay_styles(hwnd, self.input.input.get(), self.keys)?;
+        if self.layered_cpu { overlay_styles_layered_cpu(hwnd, self.input.input.get(), self.keys); }
+        else { overlay_styles(hwnd, self.input.input.get(), self.keys)?; }
         // SAFETY: Win32 calls on a live window owned by this thread.
         let visible = unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -499,6 +545,7 @@ impl OverlayWindow {
     #[allow(unsafe_code)]
     pub fn fade(&self, alpha: u8) {
         if !self.input.fading.replace(true) { self.observe_current(); }
+        if self.layered_cpu { return; }
         #[cfg(feature = "windows-system-material")]
         if crate::system_material::windows::overlay_no_layered() { return; }
         // SAFETY: a Win32 call on a live layered window owned by this thread.
@@ -556,6 +603,19 @@ fn overlay_styles(hwnd: HWND, mode: OverlayInput, keys: crate::KeyPolicy) -> Res
         }
     }
     Ok(())
+}
+
+/// Style setup for a CPU layered overlay (`UpdateLayeredWindowIndirect` + `ULW_ALPHA`): sets
+/// `WS_EX_LAYERED` without `WS_EX_NOREDIRECTIONBITMAP` and never calls
+/// `SetLayeredWindowAttributes`.
+#[allow(unsafe_code)]
+fn overlay_styles_layered_cpu(hwnd: HWND, mode: OverlayInput, keys: crate::KeyPolicy) {
+    // SAFETY: style changes on a live window owned by this thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = layered::overlay_layered_ex_style(style, mode, keys);
+        if next != style { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize); }
+    }
 }
 
 #[allow(unsafe_code)]

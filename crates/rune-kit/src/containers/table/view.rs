@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
+use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
 use super::render::{build_row_el, header_row};
 use super::window::{self, BandParams, ColumnPlan};
@@ -15,6 +15,9 @@ type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
 type LenFn<S> = Rc<dyn Fn(&S) -> usize>;
 type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
 type ReorderFn<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
+type SortFn<S> = Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>;
+type RowActFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
+type HeaderMenuFn<S> = Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>;
 
 pub(super) struct RowSpec {
     pub(super) cols: Rc<Vec<TableColumn>>,
@@ -25,6 +28,7 @@ pub(super) struct RowSpec {
     pub(super) zebra: bool,
     pub(super) cursor_outline: bool,
     pub(super) focus: Color,
+    pub(super) hover_motion: Option<(Anim, Anim)>,
 }
 
 pub(super) trait TableBind {
@@ -46,11 +50,11 @@ struct TableHandlers<S> {
     row_id: RowIdFn<S>,
     cell: Option<CellFn<S>>,
     row: Option<RowFn<S>>,
-    on_sort: Option<Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>>,
-    on_select: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-    on_open: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-    on_header_secondary_press: Option<Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>>,
-    on_column_fit: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
+    on_sort: Option<SortFn<S>>,
+    on_select: Option<RowActFn<S>>,
+    on_open: Option<RowActFn<S>>,
+    on_header_secondary_press: Option<HeaderMenuFn<S>>,
+    on_column_fit: Option<RowActFn<S>>,
     on_reorder: Option<ReorderFn<S>>,
 }
 
@@ -308,6 +312,7 @@ impl TableCore {
                 zebra,
                 cursor_outline,
                 focus: k.c.border_focus,
+                hover_motion: k.motion.hover,
             },
         );
         if let Some((overscan, edge)) = virtual_overscan {
@@ -606,8 +611,8 @@ impl<S: 'static> Table<S> {
     ///
     /// Smaller values mount fewer offscreen rows and reduce per-frame scroll work at the cost of
     /// more frequent window-move commits while scrolling; larger values commit less often while
-    /// keeping more offscreen nodes mounted. Clamping and non-finite handling follow
-    /// [`El::virtual_overscan`].
+    /// keeping more offscreen nodes mounted. Clamping, non-finite handling, and disabling the
+    /// default 32-row `stick_bottom` pinned floor follow [`El::virtual_overscan`].
     ///
     /// ```
     /// use std::borrow::Cow;

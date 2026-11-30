@@ -1,11 +1,54 @@
-//! Painter-stream instances for vector shapes (`El::shape`).
+//! Painter-stream instances for vector shapes (`El::shape`, `El::shape_with`).
 use super::*;
 
+/// How `Op::Rect` primitives inside a [`Shape`] map onto device pixels.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) enum RectSnap {
+    /// Snap all four edges independently in window space with `pixel_snap::snap` against `rigid`
+    /// (device px), matching a child box element's fill.
+    ///
+    /// When `origin_pt` is `Some([ox, oy])` (no `view_box`, unscaled), each edge is quantized on
+    /// the 1/64 px grid via `rune_motion::snap::grid(ox + local, s) * s` before snapping so it
+    /// matches a child box at `absolute(x, y).size(w, h)` bit-for-bit. Otherwise (`view_box` or
+    /// grid-row overlay), edges scale from `origin` by `k` before snapping.
+    Window {
+        origin_pt: Option<[f32; 2]>,
+        s: f32,
+        rigid: [f32; 2],
+    },
+    /// Exact (unsnapped) placement from `origin` (device px) scaled by `k`: used when pixel
+    /// snapping is disabled, rotated, scaled, gliding, or in a matched flight.
+    Exact {
+        origin: [f32; 2],
+    },
+}
+
 /// Instances for a vector shape whose origin sits at `origin` (device px), with `k` device px per
-/// coordinate unit on each axis and `k_px` device px per point for stroke widths.
+/// coordinate unit on each axis and `k_px` device px per point for stroke widths and corner radii.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn push_shape(out: &mut Vec<Instance>, shape: &Shape, origin: [f32; 2], k: [f32; 2], k_px: f32, opacity: f32, srgb: bool, clip: [f32; 4], fade: [f32; 4]) {
-    let at = |p: [f32; 2]| [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]];
+pub(in crate::runtime) fn push_shape(
+    out: &mut Vec<Instance>,
+    shape: &Shape,
+    origin: [f32; 2],
+    k: [f32; 2],
+    k_px: f32,
+    rect_snap: RectSnap,
+    opacity: f32,
+    srgb: bool,
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    let quantize = !matches!(rect_snap, RectSnap::Exact { .. });
+    let at = |p: [f32; 2]| {
+        if quantize {
+            [
+                origin[0] + pixel_snap::quantize_px(p[0] * k[0]),
+                origin[1] + pixel_snap::quantize_px(p[1] * k[1]),
+            ]
+        } else {
+            [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]]
+        }
+    };
     for op in &shape.ops {
         match op {
             Op::Stroke { points, closed, width, cap, color } => {
@@ -14,7 +57,8 @@ pub(in crate::runtime) fn push_shape(out: &mut Vec<Instance>, shape: &Shape, ori
                     continue;
                 }
                 let hw = width * k_px * 0.5;
-                let pad = hw.max(0.5) + 1.0;
+                let raw_pad = hw.max(0.5) + 1.0;
+                let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
                 let n = points.len();
                 let count = if *closed { n } else { n - 1 };
                 for i in 0..count {
@@ -38,7 +82,7 @@ pub(in crate::runtime) fn push_shape(out: &mut Vec<Instance>, shape: &Shape, ori
                     continue;
                 }
                 let tris = crate::shape::triangulate(points);
-                push_triangles(out, points, &tris, at, fill, clip, fade);
+                push_triangles(out, points, &tris, at, |_| fill, clip, fade);
             }
             Op::FillCompound { contours, rule, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -46,7 +90,7 @@ pub(in crate::runtime) fn push_shape(out: &mut Vec<Instance>, shape: &Shape, ori
                     continue;
                 }
                 let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                push_triangles(out, &verts, &tris, at, fill, clip, fade);
+                push_triangles(out, &verts, &tris, at, |_| fill, clip, fade);
             }
             Op::FillArea { area, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -54,10 +98,116 @@ pub(in crate::runtime) fn push_shape(out: &mut Vec<Instance>, shape: &Shape, ori
                     continue;
                 }
                 let (verts, tris) = area.triangles();
-                push_triangles(out, verts, tris, at, fill, clip, fade);
+                push_triangles(out, verts, tris, at, |_| fill, clip, fade);
+            }
+            Op::Tris { points, colors } => {
+                if colors.is_empty() || points.len() < 3 {
+                    continue;
+                }
+                let palette: Vec<[f32; 4]> = colors.iter().map(|&c| premul(c, opacity, srgb)).collect();
+                if palette.iter().all(|f| f[3] <= 0.0005) {
+                    continue;
+                }
+                let (tris, fills) = ready_triangles(points, &palette);
+                push_triangles(out, points, &tris, at, |i| fills[i], clip, fade);
+            }
+            Op::Rect { rect, radii, color } => {
+                let fill = premul(*color, opacity, srgb);
+                if fill[3] <= 0.0005 {
+                    continue;
+                }
+                let [rx, ry, rw, rh] = *rect;
+                if rw <= 0.0 || rh <= 0.0 {
+                    continue;
+                }
+                let [x0, y0, x1, y1] = match rect_snap {
+                    RectSnap::Window { origin_pt, s, rigid } => {
+                        let edge_px = match origin_pt {
+                            Some([ox, oy]) => {
+                                let px = |v: f32| rune_motion::snap::grid(v, s) * s;
+                                [px(ox + rx), px(oy + ry), px(ox + rx + rw), px(oy + ry + rh)]
+                            }
+                            None => [
+                                origin[0] + rx * k[0],
+                                origin[1] + ry * k[1],
+                                origin[0] + (rx + rw) * k[0],
+                                origin[1] + (ry + rh) * k[1],
+                            ],
+                        };
+                        pixel_snap::snap(edge_px, [0.0; 4], rigid, None, |_, c| c).0
+                    }
+                    RectSnap::Exact { origin: ro } => [
+                        ro[0] + rx * k[0],
+                        ro[1] + ry * k[1],
+                        ro[0] + (rx + rw) * k[0],
+                        ro[1] + (ry + rh) * k[1],
+                    ],
+                };
+                let (bw, bh) = (x1 - x0, y1 - y0);
+                if bw <= 0.0 || bh <= 0.0 {
+                    continue;
+                }
+                out.push(Instance {
+                    rect: [x0, y0, bw, bh],
+                    radii: radii.map(|r| r * k_px),
+                    fill,
+                    border: [0.0; 4],
+                    params: [0.0, KIND_RECT, 0.0, 1.0],
+                    uv: [0.0; 4],
+                    clip,
+                    fade: crate::render::pack_fade(fade, clip, clip),
+                });
             }
         }
     }
+}
+
+/// Builds `(indices, aa_mask)` and aligned premultiplied fills for ready-made triangles
+/// (`3 * k` vertices). Undirected edges are counted by endpoints quantized to 1/64 pt across all
+/// visible finite triangles; edges seen once get AA fringe, while shared interior edges stay hard.
+#[allow(clippy::type_complexity)]
+fn ready_triangles(
+    points: &[[f32; 2]],
+    palette: &[[f32; 4]],
+) -> (Vec<([usize; 3], u32)>, Vec<[f32; 4]>) {
+    let count = points.len() / 3;
+    let finite = |p: [f32; 2]| p[0].is_finite() && p[1].is_finite();
+    let quant = |p: [f32; 2]| [(p[0] * 64.0).round() as i64, (p[1] * 64.0).round() as i64];
+    let edge = |u: [i64; 2], v: [i64; 2]| if u <= v { (u, v) } else { (v, u) };
+
+    let mut edges: rustc_hash::FxHashMap<([i64; 2], [i64; 2]), u32> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(count * 3, Default::default());
+    let mut kept = Vec::with_capacity(count);
+    let mut fills = Vec::with_capacity(count);
+
+    for ti in 0..count {
+        let fill = palette[ti.min(palette.len() - 1)];
+        if fill[3] <= 0.0005 {
+            continue;
+        }
+        let base = ti * 3;
+        let (a, b, c) = (points[base], points[base + 1], points[base + 2]);
+        if !finite(a) || !finite(b) || !finite(c) {
+            continue;
+        }
+        let (qa, qb, qc) = (quant(a), quant(b), quant(c));
+        *edges.entry(edge(qa, qb)).or_insert(0) += 1;
+        *edges.entry(edge(qb, qc)).or_insert(0) += 1;
+        *edges.entry(edge(qc, qa)).or_insert(0) += 1;
+        kept.push(([base, base + 1, base + 2], (qa, qb, qc)));
+        fills.push(fill);
+    }
+
+    let tris = kept
+        .into_iter()
+        .map(|(idx, (qa, qb, qc))| {
+            let aa = ((edges[&edge(qa, qb)] == 1) as u32)
+                | (((edges[&edge(qb, qc)] == 1) as u32) << 1)
+                | (((edges[&edge(qc, qa)] == 1) as u32) << 2);
+            (idx, aa)
+        })
+        .collect();
+    (tris, fills)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,18 +216,18 @@ fn push_triangles(
     verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
     at: impl Fn([f32; 2]) -> [f32; 2],
-    fill: [f32; 4],
+    fill: impl Fn(usize) -> [f32; 4],
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    for &([ia, ib, ic], aa) in tris {
+    for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
         let (a, b, c) = (at(verts[ia]), at(verts[ib]), at(verts[ic]));
         let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
         let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
         out.push(Instance {
             rect: [x0, y0, x1 - x0, y1 - y0],
             radii: [a[0], a[1], b[0], b[1]],
-            fill,
+            fill: fill(ti),
             border: [0.0; 4],
             params: [aa as f32, KIND_TRIANGLE, 0.0, 1.0],
             uv: [c[0], c[1], 0.0, 0.0],
@@ -86,3 +236,7 @@ fn push_triangles(
         });
     }
 }
+
+#[cfg(test)]
+#[path = "shape_tests.rs"]
+mod tests;

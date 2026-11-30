@@ -69,23 +69,6 @@ pub(crate) fn set_hdr_status(status: HdrStatus) {
 /// KWin maps SDR content against it; a UI drawn at 1.0 would be a dim 80 cd/m² otherwise.
 pub const HDR_WHITE_SCALE: f32 = 203.0 / 80.0;
 
-/// What a surface presents, and the target format the renderer draws into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SurfaceOutput {
-    /// The surface carries extended-range linear colour (`ExtendedSrgbLinear`).
-    pub hdr: bool,
-    pub format: wgpu::TextureFormat,
-    pub color_space: wgpu::SurfaceColorSpace,
-}
-
-impl SurfaceOutput {
-    /// The renderer's target: an sRGB format is drawn into its non-sRGB twin when blending is in
-    /// sRGB encoding, and a float HDR target keeps its own format.
-    pub(crate) fn target(self, srgb_blend: bool) -> wgpu::TextureFormat {
-        if srgb_blend { self.format.remove_srgb_suffix() } else { self.format }
-    }
-}
-
 pub(crate) fn format_name(format: wgpu::TextureFormat) -> &'static str {
     match format {
         wgpu::TextureFormat::Rgba16Float => "Rgba16Float",
@@ -111,29 +94,30 @@ pub(crate) fn color_space_name(color_space: wgpu::SurfaceColorSpace) -> &'static
     }
 }
 
-/// Picks the surface's format and colour space. HDR is `Rgba16Float` in scRGB; otherwise the
-/// first sRGB format, or its non-sRGB twin when blending happens in sRGB encoding.
-pub(crate) fn choose_output(caps: &wgpu::SurfaceCapabilities, srgb_blend: bool, hdr: Hdr) -> SurfaceOutput {
-    if hdr != Hdr::Off
-        && caps.color_spaces(wgpu::TextureFormat::Rgba16Float).contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
-    {
-        return SurfaceOutput {
-            hdr: true,
-            format: wgpu::TextureFormat::Rgba16Float,
-            color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
-        };
-    }
-    let fallback = caps.formats.first().copied().unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
-    let srgb = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(fallback);
-    let (format, color_space) = if srgb_blend {
-        let non_srgb = srgb.remove_srgb_suffix();
-        if caps.formats.contains(&non_srgb) {
-            (non_srgb, wgpu::SurfaceColorSpace::Auto)
-        } else {
-            (srgb, wgpu::SurfaceColorSpace::Auto)
+/// Puts the runtime into the mode a configured surface needs and records what it got, for the
+/// app's settings and diagnostics. A window that asked for HDR and got SDR keeps the blend mode
+/// the app chose; one that asked for nothing leaves an existing macOS wide-color surface alone.
+pub(crate) fn apply_hdr_output(rt: &mut crate::runtime::RuntimeCore, config: &wgpu::SurfaceConfiguration) {
+    let requested = rt.hdr();
+    if requested == Hdr::Off {
+        // A surface that stopped asking for HDR returns to the app's blend mode.
+        if rt.output_scale() != 1.0 {
+            rt.force_srgb_blend(rt.blend_preference());
         }
+        rt.set_output_scale(1.0);
+        set_hdr_status(HdrStatus::Off);
+        return;
+    }
+    if crate::window::is_wide_color_config(config) {
+        rt.force_srgb_blend(false);
+        rt.set_output_scale(HDR_WHITE_SCALE);
+        set_hdr_status(HdrStatus::Active {
+            format: format_name(config.format),
+            color_space: color_space_name(config.color_space),
+        });
     } else {
-        (srgb, wgpu::SurfaceColorSpace::Auto)
-    };
-    SurfaceOutput { hdr: false, format, color_space }
+        rt.force_srgb_blend(rt.blend_preference());
+        rt.set_output_scale(1.0);
+        set_hdr_status(HdrStatus::Unsupported);
+    }
 }

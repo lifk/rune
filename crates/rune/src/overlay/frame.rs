@@ -3,6 +3,7 @@
 
 use super::app::OverlayApp;
 use super::{Backing, Live};
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::machine::Effects;
 use crate::render::{Gpu, Renderer};
@@ -11,18 +12,8 @@ use crate::time::Instant;
 use crate::window::Presented;
 
 /// Non-generic arguments passed to [`OverlayApp::render_compositor`], which constructs
-/// [`crate::compose::Frame<'_, T>`] in place.
-pub(super) struct OverlayRenderArgs<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+/// [`crate::compose::Frame<'_, T>`] in place through [`crate::frame::compositor::render`].
+pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 /// Whether nothing asks for the frame after one just presented. `next_tick` is the running
 /// display link's next tick, if one paces the overlay: a timer due by then counts as asking,
@@ -77,6 +68,8 @@ pub(super) enum QuietEffect {
     TimerFrame,
 }
 
+// Not derived: that would put a `P: Default` bound on the impl, which `Quiet<Presented>` doesn't need.
+#[allow(clippy::derivable_impls)]
 impl<P> Default for Quiet<P> {
     fn default() -> Self { Quiet::Unknown }
 }
@@ -185,6 +178,7 @@ pub(super) struct Gate {
     pub(super) idle: bool,
     pub(super) retry: Option<Instant>,
     pub(super) missed_this_turn: bool,
+    pub(super) held: bool,
 }
 
 /// Until it's uncovered, only the retry (or a due timer, in `wake_due`) steps an occluded
@@ -199,6 +193,7 @@ pub(super) fn turn(gate: Gate, now: impl Fn() -> Instant) -> Turn {
     if !gate.prewarm && gate.occluded {
         return Turn::Occluded { recheck: gate.retry.is_none_or(|retry| retry <= now()) };
     }
+    if !gate.prewarm && gate.held { return Turn::Rest; }
     if !gate.dirty && gate.idle { return Turn::Rest; }
     if !gate.prewarm && gate.awaiting_frame { return Turn::AwaitingFrame; }
     if !gate.prewarm && gate.retry.is_some_and(|retry| retry > now()) { return Turn::BackedOff; }
@@ -307,11 +302,59 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
 /// submission) is finished, submitted and presented on the overlay's present thread, so the
 /// event loop's thread spends none of wgpu's encode, submit and present on it. Prewarm frames
 /// present here, before the window is revealed.
+/// On macOS, hands a plain non-terminal frame off to the overlay's present worker thread.
+/// Returns `Ok(())` when the worker took ownership of `encoder` and `frame`, or `Err((encoder, frame))`
+/// when the caller should submit synchronously on this thread (all non-macOS platforms, prewarm,
+/// native materials, or `GpuLossPolicy::Terminal`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn submit_and_present(live: &mut Live, renderer: &Renderer, gpu: &Gpu, rt: &RuntimeCore,
-    encoder: wgpu::CommandEncoder, frame: wgpu::SurfaceTexture, prewarm: bool,
-    on_materials: &mut Option<Box<dyn FnMut(crate::MaterialFrame<'_>)>>) -> bool {
-    // `ConfiguredOverlay::on_materials` hears the frame's material rects before it presents.
+#[allow(clippy::result_large_err, reason = "the encoder and surface texture must come back to be dropped, not boxed on a failure")]
+pub(super) fn try_submit_on_macos_worker(
+    live: &mut Live,
+    renderer: &Renderer,
+    gpu: &Gpu,
+    rt: &RuntimeCore,
+    encoder: wgpu::CommandEncoder,
+    frame: wgpu::SurfaceTexture,
+    prewarm: bool,
+    terminal: bool,
+    on_materials: &mut Option<crate::system_material::OnMaterials>,
+) -> Result<(), (wgpu::CommandEncoder, wgpu::SurfaceTexture)> {
+    #[cfg(target_os = "macos")]
+    if !terminal && !prewarm && live.materials.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
+        crate::system_material::announce(on_materials, rt);
+        #[allow(irrefutable_let_patterns)]
+        if let Backing::Window(w) = &live.backing {
+            w.pre_present_notify();
+        }
+        if live.present.is_none() { live.present = crate::frame::present_worker::PresentWorker::spawn(); }
+        if let Some(worker) = &mut live.present {
+            let mut encoder = encoder;
+            renderer.before_submit(&mut encoder);
+            renderer.note_plain_submit();
+            let queue = gpu.queue.clone();
+            worker.run(move || {
+                queue.submit([encoder.finish()]);
+                queue.present(frame);
+            });
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (live, renderer, gpu, rt, prewarm, terminal, on_materials);
+    Err((encoder, frame))
+}
+
+/// Presents a frame whose command buffer has already been submitted on a healthy device.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn present_submitted(
+    live: &mut Live,
+    gpu: &Gpu,
+    rt: &RuntimeCore,
+    window_backdrop: crate::WindowBackdrop,
+    frame: wgpu::SurfaceTexture,
+    prewarm: bool,
+    on_materials: &mut Option<crate::system_material::OnMaterials>,
+) -> bool {
     crate::system_material::announce(on_materials, rt);
     #[allow(irrefutable_let_patterns)]
     if let Backing::Window(w) = &live.backing {
@@ -319,39 +362,43 @@ pub(super) fn submit_and_present(live: &mut Live, renderer: &Renderer, gpu: &Gpu
     }
     #[cfg(target_os = "macos")]
     {
-        if !prewarm && live.materials.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
-            if live.present.is_none() { live.present = crate::frame::present_worker::PresentWorker::spawn(); }
-            if let Some(worker) = &mut live.present {
-                let mut encoder = encoder;
-                renderer.before_submit(&mut encoder);
-                let queue = gpu.queue.clone();
-                worker.run(move || {
-                    queue.submit([encoder.finish()]);
-                    queue.present(frame);
-                });
-                return true;
-            }
-        }
-        renderer.submit(&gpu.queue, encoder);
+        let _ = (prewarm, window_backdrop);
         let (draws, scale) = crate::system_material::present_draws(rt);
         live.materials.present(draws, scale, || gpu.queue.present(frame));
         true
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = prewarm;
-        #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
+        let _ = (prewarm, window_backdrop);
+        #[cfg(not(any(all(target_os = "windows", feature = "windows-system-material"), all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let _ = rt;
-        renderer.submit(&gpu.queue, encoder);
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
-        if !gpu.is_lost() && let Backing::Layer(layer) = &mut live.backing {
-            layer.request_frame();
+        if !gpu.is_lost() {
+            if let Some(blur) = live.wayland_backdrop.as_mut() {
+                blur.sync_frame_materials(
+                    window_backdrop,
+                    true,
+                    Some(live.config.alpha_mode),
+                    false,
+                    (live.config.width, live.config.height),
+                    if live.scale > 0.0 { live.scale } else { rt.window_scale() },
+                    rt.paint.wayland_material_blurs(),
+                    rt.paint.has_materials(),
+                    true,
+                );
+            }
+            if let Backing::Layer(layer) = &mut live.backing {
+                layer.request_frame();
+            }
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let materials_ok = {
-            let (draws, _) = crate::system_material::present_draws(rt);
-            live.materials.sync_before_present(draws, rt.env.system_dark, live.handover.as_mut())
+            let draws = crate::system_material::windows_present_draws(rt);
+            live.materials.present(draws, rt.env.system_dark, live.handover.as_mut(), || {
+                gpu.queue.present(frame);
+            })
         };
+        #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         { materials_ok }

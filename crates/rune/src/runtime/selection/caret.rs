@@ -7,30 +7,23 @@ use super::*;
 pub(in crate::runtime) struct CaretFollowCheck {
     path: String,
     text: crate::edit::Wiped,
-    anchor: usize,
-    focus: usize,
+    carets: Vec<crate::Caret>,
     affinity: parley::Affinity,
 }
 
 impl CaretFollowCheck {
     pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
-        let (a, b) = edit.range();
-        let (anchor, focus) = if edit.anchor <= edit.focus { (a, b) } else { (b, a) };
         Self {
             path,
             text: crate::edit::Wiped(edit.text.clone()),
-            anchor,
-            focus,
+            carets: edit.carets(),
             affinity: edit.affinity,
         }
     }
 
     pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
         if self.path != path { return false; }
-        let (a, b) = edit.range();
-        let (anchor, focus) = if edit.anchor <= edit.focus { (a, b) } else { (b, a) };
-        self.anchor != anchor
-            || self.focus != focus
+        self.carets != edit.carets()
             || self.affinity != edit.affinity
             || self.text.as_str() != edit.text.as_str()
     }
@@ -48,6 +41,11 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// Native touch selection handle drag state (`touch_ui`).
+    pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
+    /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
+    /// touch selection host knows when to show the 4-second caret handle.
+    pub(in crate::runtime) touch_selection_rev: u64,
     /// Sideways scroll of focused single-line fields, in points, keyed by node path.
     pub(crate) input_scroll: HashMap<String, f32>,
     /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
@@ -64,8 +62,13 @@ pub(crate) struct TextInputState {
     app_ime_comp: app_ime::AppComposition,
     /// The `El::ime_cursor` that has the input method asks for Option as Alt (`El::ime_option_as_alt` / `El::ime_option_as_alt_mode`).
     pub(crate) ime_option_as_alt: crate::OptionAsAlt,
+    /// Content purpose hint advertised by the active `El::ime_cursor` (`El::ime_purpose`).
+    pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// A finger tap landed on an editable text field since the host last polled it, so mobile
+    /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
+    pub(crate) field_tap: bool,
     /// The focused spellchecked field's word at the caret (`spell::pause`).
     pub(in crate::runtime) spell_watch: Option<crate::spell::pause::Watch>,
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
@@ -77,8 +80,11 @@ pub(crate) struct TextInputState {
     pub(crate) read_requests: Vec<u64>,
     /// Their callbacks, until the clipboard answers.
     pub(in crate::runtime) clipboard_reads: Vec<(u64, crate::el::ReadFn)>,
+    /// Pending `Tx::copy_image_then` callbacks, until the clipboard worker or browser settles.
+    pub(in crate::runtime) copy_image_callbacks: Vec<(u64, crate::el::CopyImageFn)>,
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
     /// clipboard pastes where the OS worker does not own the pasteboard.
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
@@ -97,6 +103,8 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            handle_drag: Default::default(),
+            touch_selection_rev: 0,
             input_scroll: HashMap::default(),
             caret: None,
             caret_watch: false,
@@ -104,13 +112,16 @@ impl TextInputState {
             caret_follow_check: None,
             app_ime_comp: Default::default(),
             ime_option_as_alt: crate::OptionAsAlt::None,
+            ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            field_tap: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
             paste_request: None,
             read_requests: Vec::new(),
             clipboard_reads: Vec::new(),
+            copy_image_callbacks: Vec::new(),
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
@@ -172,6 +183,12 @@ impl TextInputState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn take_copy_image_callback(&mut self, id: u64) -> Option<crate::el::CopyImageFn> {
+        let i = self.copy_image_callbacks.iter().position(|(k, _)| *k == id)?;
+        Some(self.copy_image_callbacks.remove(i).1)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn has_pill_copy_matching(&self, text: &str, html: &str) -> bool {
         self.pill_copy.as_ref().is_some_and(|(t, pills)| {
             t.as_str() == text && {
@@ -185,6 +202,11 @@ impl TextInputState {
     #[inline]
     pub(in crate::runtime) fn set_shift(&mut self, shift: bool) {
         self.selectable.shift = shift;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn bump_touch_selection_rev(&mut self) {
+        self.touch_selection_rev = self.touch_selection_rev.wrapping_add(1);
     }
 }
 
@@ -271,8 +293,19 @@ impl RuntimeCore {
             self.reveal_row(app, &ScrollReveal::into_view(None, path), true);
             self.step_scroll(0.0);
         }
-        let Some(i) = self.caret_browse_focus_in(&self.tree.nodes).map(|(fi, _, _)| fi).or_else(|| self.focused_index()) else { return };
-        if self.caret_rect(&self.tree.nodes, i).is_none() { return; }
+        let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
+            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
+                return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));
+            }
+            if let Some(i) = rt.focused_index()
+                && let Some(r) = rt.caret_rect(&rt.tree.nodes, i)
+            {
+                return Some((i, r));
+            }
+            let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
+            rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
+        };
+        let Some((i, _)) = follow_target(self) else { return };
         let mut scrolled = false;
         for horizontal in [false, true] {
             let mut cur = Some(i);
@@ -281,10 +314,24 @@ impl RuntimeCore {
                 if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
                     continue;
                 }
-                let Some(r) = self.caret_rect(&self.tree.nodes, i) else { return };
+                let Some((_, r)) = follow_target(self) else { return };
                 let a = usize::from(!horizontal);
-                let start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
-                let view = f64::from(self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
+                let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
+                let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
+                let visible_y = self.host.visual_viewport_y.or_else(|| {
+                    let kb = self.host.keyboard_inset();
+                    (kb > 0.0).then(|| (0.0, (self.viewport.1 - kb).max(0.0)))
+                });
+                if !horizontal && let Some((vis_top, vis_bottom)) = visible_y {
+                    let zoom = self.host.zoom().max(1e-3);
+                    let clipped_start = start.max(vis_top / zoom);
+                    let clipped_end = end.min(vis_bottom / zoom);
+                    if clipped_end > clipped_start {
+                        start = clipped_start;
+                        end = clipped_end;
+                    }
+                }
+                let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
                 let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
                 let delta = scroll_edge::reveal(0.0, at, len, view, margin);
@@ -312,6 +359,21 @@ impl RuntimeCore {
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
         }
+    }
+
+    /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
+    /// when the full layout viewport is visible) so `follow_caret` reveals focused fields above an
+    /// on-screen keyboard without resizing the layout viewport.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
+        self.host.visual_viewport_y = band;
+    }
+
+    /// Requests `follow_caret` on the next frame so an already-focused field scrolls into the
+    /// visible band after an on-screen keyboard shrinks the visual viewport.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn request_caret_follow(&mut self) {
+        self.edit.caret_follow = true;
     }
 
     /// Promotes a pending `El::on_input_key` snapshot into `caret_follow` when the committed tree's

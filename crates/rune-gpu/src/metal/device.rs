@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
-use objc2_metal::{MTLCommandQueue, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
@@ -42,6 +43,9 @@ pub(crate) struct Shared {
     pub(super) recording: AtomicUsize,
     /// What new textures are zeroed from, made with the first.
     pub(super) zeros: OnceLock<Zeros>,
+    /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
+    /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
+    default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded with the first pipeline that looks one up.
     pub(super) builtin: OnceLock<Option<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
@@ -125,6 +129,17 @@ impl Shared {
         self.dispatch();
     }
 
+    /// A cached default `MTLDepthStencilState` (compare `Always`, depth writes off, no stencil)
+    /// for resetting a render encoder without passing `nil` to `setDepthStencilState:`.
+    pub(super) fn default_depth_stencil(&self) -> &ProtocolObject<dyn MTLDepthStencilState> {
+        self.default_depth_stencil.get_or_init(|| {
+            let desc = MTLDepthStencilDescriptor::new();
+            self.device
+                .newDepthStencilStateWithDescriptor(&desc)
+                .expect("a default Metal depth stencil state")
+        })
+    }
+
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
     /// under the state lock: `submit::Shared::pop_completed`).
     #[cfg(test)]
@@ -140,9 +155,16 @@ pub(crate) struct MetalDevice {
     limits: wgpu::Limits,
 }
 
-pub(super) fn new(device: Obj<dyn MTLDevice>, desc: &wgpu::DeviceDescriptor<'_>) -> (MetalDevice, MetalQueue) {
-    let queue = device.newCommandQueue().expect("a Metal command queue");
-    let event = device.newSharedEvent().expect("a Metal shared event");
+pub(super) fn new(
+    device: Obj<dyn MTLDevice>,
+    desc: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
+    let queue = device.newCommandQueue().ok_or_else(|| {
+        wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
+    })?;
+    let event = device.newSharedEvent().ok_or_else(|| {
+        wgpu::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent".into())
+    })?;
     #[cfg(debug_assertions)]
     {
         queue.setLabel(Some(&NSString::from_str("rune metal queue")));
@@ -159,6 +181,7 @@ pub(super) fn new(device: Obj<dyn MTLDevice>, desc: &wgpu::DeviceDescriptor<'_>)
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         zeros: OnceLock::new(),
+        default_depth_stencil: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),
@@ -166,7 +189,7 @@ pub(super) fn new(device: Obj<dyn MTLDevice>, desc: &wgpu::DeviceDescriptor<'_>)
         device,
     });
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits: desc.required_limits.clone() };
-    (device, MetalQueue(shared))
+    Ok((device, MetalQueue(shared)))
 }
 
 /// wgpu-hal's choice of MSL version for this macOS or iOS. Their numbers meet at 26; before, iOS
@@ -216,14 +239,23 @@ impl DeviceInterface for MetalDevice {
     }
     unsafe fn create_pipeline_cache(&self, _: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache { DispatchPipelineCache::custom(Inert) }
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
-        DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.label))
+        DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
     }
     fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
         let texture = MetalTexture::new(&self.shared, desc, Live::new(&self.shared.textures));
         let raw = texture.raw.clone();
         if raw.is_shared() {
             zero_shared_texture(&raw);
-        } else if !raw.is_lazy() {
+        } else if raw.is_lazy() {
+            // Single-aspect 2D Private RENDER_ATTACHMENT textures clear lazily via render passes.
+        } else if raw.format.is_combined_depth_stencil_format()
+            && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            let subs = (0..raw.layers).flat_map(|layer| {
+                (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+            });
+            self.shared.clear_subresources(&raw, subs);
+        } else if raw.sample_count == 1 {
             let zeros = self.shared.zeros.get_or_init(|| Zeros::new(&self.shared));
             self.shared.upload(|blit| zero_texture(blit, zeros, &raw), [raw.clone() as _], None);
         }

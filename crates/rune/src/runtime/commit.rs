@@ -22,6 +22,19 @@ pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
 
+/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
+/// `stick_bottom` viewports.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) enum PendingSettle {
+    #[default]
+    None,
+    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
+    KeepScroll,
+    /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
+    PinBottom,
+}
+
 /// View commit, Taffy layout, memoization, virtual list windows and layout/visibility callback
 /// tracking owned by [`RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so per-frame flags
 /// (`dirty`, `relayout`, `settle`) sit directly adjacent to [`FrameState`]'s `queue`/`live`.
@@ -32,7 +45,7 @@ pub(crate) struct CommitState {
     /// Every viewport change since the last commit came from the window's own resize
     /// animation (`step_viewport`), not the user or the system.
     viewport_stepped: bool,
-    settle: bool,
+    settle: PendingSettle,
     /// True when the commit in flight is for scroll/layout only (`self.state` wasn't mutated).
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
@@ -76,6 +89,11 @@ pub(crate) struct CommitState {
     drawn_fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
     visible_fired: HashMap<NodeId, bool>,
+    /// The maps the reports filled the frame before last, emptied for the next frame's: a frame
+    /// otherwise allocates three maps and drops three.
+    layout_spare: HashMap<NodeId, ([f32; 4], u32)>,
+    drawn_spare: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
+    visible_spare: HashMap<NodeId, bool>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
     /// Commit generation at which `mounted_seen` was last completely synchronized.
@@ -100,7 +118,7 @@ impl CommitState {
             dirty: true,
             relayout: false,
             viewport_stepped: false,
-            settle: false,
+            settle: PendingSettle::None,
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
@@ -118,6 +136,9 @@ impl CommitState {
             screen_fired: HashMap::default(),
             drawn_fired: HashMap::default(),
             visible_fired: HashMap::default(),
+            layout_spare: HashMap::default(),
+            drawn_spare: HashMap::default(),
+            visible_spare: HashMap::default(),
             mounted_seen: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
@@ -138,12 +159,29 @@ impl CommitState {
 
     #[inline]
     pub(in crate::runtime) fn is_settling(&self) -> bool {
+        self.settle != PendingSettle::None
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn pending_settle(&self) -> PendingSettle {
         self.settle
     }
 
     #[inline]
     pub(in crate::runtime) fn request_settle(&mut self) {
-        self.settle = true;
+        self.settle = PendingSettle::PinBottom;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn request_reveal_settle(&mut self) {
+        if self.settle == PendingSettle::None {
+            self.settle = PendingSettle::KeepScroll;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_settle(&mut self) {
+        self.settle = PendingSettle::None;
     }
 
     #[inline]
@@ -178,6 +216,40 @@ impl CommitState {
         self.commit_gen = generation;
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
+            let cap = (m.len().saturating_mul(2)).max(floor);
+            if m.capacity() > cap { m.shrink_to(cap); }
+        }
+        fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
+            let cap = (s.len().saturating_mul(2)).max(floor);
+            if s.capacity() > cap { s.shrink_to(cap); }
+        }
+        self.memo.rest();
+        self.apply_scratch.rest();
+        // Asked through `Deref` first: rects shared with the last view's memo are copied only to
+        // shrink them, never to find out whether they need it.
+        if self.layout_seen.rects.capacity() > (self.layout_seen.rects.len().saturating_mul(2)).max(32) { shrink_map(&mut self.layout_seen.rects, 32); }
+        let reads_cap = (self.layout_seen.reads.len().saturating_mul(2)).max(32);
+        if self.layout_seen.reads.capacity() > reads_cap { self.layout_seen.reads.shrink_to(reads_cap); }
+        shrink_map(&mut self.layout_fired, 32);
+        shrink_map(&mut self.screen_fired, 32);
+        shrink_map(&mut self.drawn_fired, 32);
+        shrink_map(&mut self.visible_fired, 32);
+        shrink_map(&mut self.layout_spare, 32);
+        shrink_map(&mut self.drawn_spare, 32);
+        shrink_map(&mut self.visible_spare, 32);
+        shrink_set(&mut self.mounted_seen, 64);
+        shrink_map(&mut self.virtuals, 16);
+        self.virtual_items.rest();
+        shrink_set(&mut self.virtual_culled, 16);
+        shrink_map(&mut self.virtual_inputs, 16);
+        let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
+        if self.reuse.above_fit_styles.capacity() > fit_cap {
+            self.reuse.above_fit_styles.shrink_to(fit_cap);
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[inline]
     pub(in crate::runtime) fn last_commit_clock(&self) -> f64 {
@@ -198,6 +270,11 @@ impl CommitState {
     #[inline]
     pub(crate) fn clear_memo(&mut self) {
         self.memo.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn memo_has_pixels(&self) -> bool {
+        self.memo.has_pixels()
     }
 
     #[inline]
@@ -247,13 +324,27 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> HashMap<NodeId, ([f32; 4], u32)> {
-        std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired })
+    pub(in crate::runtime) fn layout_fired_empty(&self, screen: bool) -> bool {
+        if screen { self.screen_fired.is_empty() } else { self.layout_fired.is_empty() }
     }
 
+    /// What `on_layout` (or `on_screen_layout`) was last sent, and an empty map to fill with
+    /// what it's sent now.
     #[inline]
-    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>) {
+    #[allow(clippy::type_complexity)]
+    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> (HashMap<NodeId, ([f32; 4], u32)>, HashMap<NodeId, ([f32; 4], u32)>) {
+        let last = std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired });
+        let mut next = std::mem::take(&mut self.layout_spare);
+        next.reserve(last.len());
+        (last, next)
+    }
+
+    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
+    #[inline]
+    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>, mut last: HashMap<NodeId, ([f32; 4], u32)>) {
         *(if screen { &mut self.screen_fired } else { &mut self.layout_fired }) = fired;
+        last.clear();
+        self.layout_spare = last;
     }
 
     #[inline]
@@ -261,14 +352,22 @@ impl CommitState {
         self.drawn_fired.is_empty()
     }
 
+    /// What `on_drawn_layout` was last sent, and an empty map to fill with what it's sent now.
     #[inline]
-    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> HashMap<NodeId, ([f32; 4], [f32; 4], u32)> {
-        std::mem::take(&mut self.drawn_fired)
+    #[allow(clippy::type_complexity)]
+    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> (HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
+        let last = std::mem::take(&mut self.drawn_fired);
+        let mut next = std::mem::take(&mut self.drawn_spare);
+        next.reserve(last.len());
+        (last, next)
     }
 
+    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
+    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, mut last: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
         self.drawn_fired = fired;
+        last.clear();
+        self.drawn_spare = last;
     }
 
     #[inline]
@@ -276,14 +375,21 @@ impl CommitState {
         self.visible_fired.is_empty()
     }
 
+    /// Whether each `on_visible` element was last on screen, and an empty map to fill now.
     #[inline]
-    pub(in crate::runtime) fn take_visible_fired(&mut self) -> HashMap<NodeId, bool> {
-        std::mem::take(&mut self.visible_fired)
+    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, bool>, HashMap<NodeId, bool>) {
+        let last = std::mem::take(&mut self.visible_fired);
+        let mut next = std::mem::take(&mut self.visible_spare);
+        next.reserve(last.len());
+        (last, next)
     }
 
+    /// Keeps `seen` as what was last on screen, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>) {
+    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>, mut last: HashMap<NodeId, bool>) {
         self.visible_fired = seen;
+        last.clear();
+        self.visible_spare = last;
     }
 
     #[inline]
@@ -398,21 +504,27 @@ pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
     pub(super) env: Env,
     pub(super) viewport: (f32, f32),
-    pub(super) fit_height: bool,
+    pub(super) content_sizing: crate::ContentSizing,
+    pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
+    pub(super) pointer_mode: crate::PointerMode,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) safe_area: [f32; 4],
+    pub(super) keyboard_inset: f32,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
+    pub(super) renderer_kind: crate::RendererKind,
     /// Caption buttons drawn over the view's root.
     pub(super) caption: Option<crate::titlebar::Caption>,
     pub(super) system_accent: crate::SystemAccent,
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
+    pub(super) system_text_scale: f32,
+    pub(super) system_reduced_transparency: bool,
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) languages_gen: u64,
@@ -459,6 +571,8 @@ pub(super) struct Measurement<'a> {
     pub(super) caret_read: bool,
     pub(super) wm_state: crate::WindowManagerState,
     pub(super) wm_state_read: bool,
+    pub(super) primary_pointer: cx::PrimaryPointer,
+    pub(super) primary_pointer_read: bool,
     pub(super) layout_seen: layout_read::LayoutRects,
     pub(super) layout_reads: layout_read::LayoutReads,
 }
@@ -475,6 +589,7 @@ pub(super) struct Measured {
     pub(super) titlebar: crate::titlebar::TitlebarSet,
     pub(super) caret_read: bool,
     pub(super) wm_state_read: Option<bool>,
+    pub(super) primary_pointer_read: Option<bool>,
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
@@ -482,6 +597,9 @@ pub(super) struct Measured {
     /// The selection as the measure began, before reused `memo` subtrees left the last
     /// commit's nodes.
     pub(super) selection: Vec<layout_read::SelectedRange>,
+    /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
+    /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
+    pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
 }
 
 impl RuntimeCore {
@@ -567,6 +685,7 @@ impl RuntimeCore {
     /// commit pass re-measures.
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
+        self.tree.nodes_changed();
         self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured);
     }
 }

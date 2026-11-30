@@ -4,33 +4,26 @@
 use std::sync::Arc;
 
 use crate::app::Shared;
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::el::Tx;
-use crate::render::Renderer;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::tooling::{Kind, script_input};
 
-pub(super) struct HeadlessRenderArgs<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+pub(super) type HeadlessRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 pub(super) trait HeadlessApp {
     fn rt(&self) -> &RuntimeCore;
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn run_reopen(&mut self);
+    fn run_power(&mut self, event: crate::PowerEvent);
     fn run_close_request(&mut self) -> crate::CloseResponse;
+    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
+    fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
+    fn is_settle_ready(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
@@ -69,10 +62,15 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) shared: Arc<Shared<S>>,
     pub(super) comp: Option<Box<dyn Compositor<S>>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
+    pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
+    pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
 }
 
 impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
@@ -85,6 +83,9 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn run_reopen(&mut self) {
         if let Some(f) = self.on_reopen { self.rt.update(|s, tx| { f(s, true, tx); }); }
     }
+    fn run_power(&mut self, event: crate::PowerEvent) {
+        if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
+    }
     fn run_close_request(&mut self) -> crate::CloseResponse {
         let decision = match self.on_close_request {
             Some(f) => {
@@ -96,6 +97,24 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         };
         if decision == crate::CloseResponse::Close && let Some(f) = self.on_close {
             self.rt.update(f);
+        }
+        decision
+    }
+    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
+        let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            match self.on_quit_request {
+                Some(hook) => {
+                    let mut resp = crate::QuitResponse::Quit;
+                    self.rt.update(|s, tx| { resp = hook.call(s, reason, tx); });
+                    resp
+                }
+                None => crate::QuitResponse::Quit,
+            }
+        });
+        if decision == crate::QuitResponse::Quit && let Some(f) = self.on_quit {
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
+                self.rt.update(f);
+            });
         }
         decision
     }
@@ -112,26 +131,21 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
             menus.drain();
         }
     }
+    fn settle_ready_timeout(&self) -> Option<std::time::Duration> {
+        self.settle_ready.as_ref().map(|(timeout, _)| *timeout)
+    }
+    fn is_settle_ready(&mut self) -> bool {
+        match self.settle_ready.as_mut() {
+            Some((_, pred)) => pred(&self.rt.state),
+            None => true,
+        }
+    }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
     fn compositor_features(&self) -> wgpu::Features {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
-        let Some(c) = self.comp.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))

@@ -221,7 +221,7 @@ fn kernel_driver_table_maps_known_drivers_and_rejects_unknown() {
     assert_eq!(icd_prefixes("panthor"), Some(&["panfrost_icd"][..]));
     assert_eq!(icd_prefixes("v3d"), Some(&["broadcom_icd"][..]));
     assert_eq!(icd_prefixes("asahi"), Some(&["asahi_icd"][..]));
-    assert_eq!(icd_prefixes("powervr"), Some(&["powervr_icd"][..]));
+    assert_eq!(icd_prefixes("powervr"), Some(&["powervr_mesa_icd", "powervr_icd"][..]));
     assert_eq!(icd_prefixes("virtio_gpu"), Some(&["virtio_icd"][..]));
     assert_eq!(icd_prefixes("simpledrm"), None);
     assert_eq!(icd_prefixes("radeon"), None);
@@ -391,6 +391,36 @@ fn scan_discovers_priority_ordered_libraries_and_ignores_other_vendors() {
 }
 
 #[test]
+fn scan_discovers_powervr_mesa_and_generic_icd_manifests() {
+    let root = TempDirGuard(temp_dir("powervr"));
+    let icd_dir = root.0.join("icd.d");
+    std::fs::create_dir_all(&icd_dir).unwrap();
+
+    std::fs::write(
+        icd_dir.join("powervr_mesa_icd.x86_64.json"),
+        r#"{"ICD":{"library_path":"/usr/lib64/libvulkan_powervr_mesa.so","library_arch":"64"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        icd_dir.join("powervr_icd.aarch64.json"),
+        r#"{"ICD":{"library_path":"/usr/lib/libvulkan_powervr.so","library_arch":"64"}}"#,
+    )
+    .unwrap();
+    std::fs::write(icd_dir.join("nvidia_icd.json"), b"UNRELATED VENDOR").unwrap();
+
+    let (libs, stats) = scan_candidate_libraries("powervr", &[icd_dir], "64")
+        .expect("powervr scan succeeds");
+    assert_eq!(
+        libs,
+        vec![
+            PathBuf::from("/usr/lib/libvulkan_powervr.so"),
+            PathBuf::from("/usr/lib64/libvulkan_powervr_mesa.so"),
+        ]
+    );
+    assert_eq!(stats.manifests_read, 2, "only matching powervr manifests are opened");
+}
+
+#[test]
 fn scan_bails_out_on_oversized_malformed_or_too_many_matching_manifests() {
     let root = TempDirGuard(temp_dir("bounds"));
 
@@ -432,13 +462,13 @@ fn direct_adapters_match_checks_pci_and_non_pci_socs() {
     let asahi = mk("Apple M2 (Honeykrisp)", wgpu::DeviceType::IntegratedGpu, "");
     let llvmpipe = mk("llvmpipe", wgpu::DeviceType::Cpu, "");
 
-    assert!(direct_adapters_match(Some("0000:00:02.0"), &[intel.clone()]));
+    assert!(direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&intel)));
     assert!(direct_adapters_match(
         Some("0000:0A:00.0"),
         &[mk("AMD", wgpu::DeviceType::IntegratedGpu, "0000:0a:00.0")]
     ));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), &[nvidia]));
-    assert!(!direct_adapters_match(Some("0000:00:02.0"), &[llvmpipe.clone()]));
+    assert!(!direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&llvmpipe)));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), &[]));
 
     // Non-PCI SoC: accepts any non-CPU adapter, rejects CPU-only or empty.

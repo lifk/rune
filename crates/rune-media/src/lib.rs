@@ -1,10 +1,25 @@
 //! Media playback, zero-copy native video surfaces and audio recording for Rune. Apps normally
 //! reach these types through `rune`, which re-exports them.
 
+pub mod audio;
+mod lock;
 pub mod native_surface;
 pub mod recorder;
 pub mod video;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "video/windows/state.rs"]
+#[allow(dead_code)]
+mod windows_state;
 
+pub use audio::AudioBackend;
+pub use audio::AudioEvent;
+pub use audio::AudioOutput;
+pub use audio::AudioOutputError;
+pub use audio::AudioOutputSpec;
+pub use audio::AudioOutputState;
+pub use audio::AudioPosition;
+pub use audio::AudioPushError;
+pub use audio::SampleFormat;
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
 pub use recorder::FakeMicrophone;

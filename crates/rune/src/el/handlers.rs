@@ -19,6 +19,34 @@ impl El {
         }
         self
     }
+    /// [`El::on_press_tx`] for a component that doesn't read the app's state, so it works in any
+    /// app.
+    ///
+    /// Preserves [`El::on_press_tx`] activation semantics: promotes a default `"group"` role to
+    /// `"button"`, supports pointer, touch, keyboard (Space / Return), and assistive-technology
+    /// activation, and exposes [`Tx::press_point`] and [`Tx::button`].
+    ///
+    /// ```
+    /// use rune::{El, Live, Tx, el};
+    ///
+    /// let dismissed = Live::new(0.0_f32);
+    /// let d = dismissed.clone();
+    /// let _close: El = el()
+    ///     .key("dismiss")
+    ///     .size(24.0, 24.0)
+    ///     .on_press_tx_any(move |tx: &mut Tx| {
+    ///         d.set(1.0);
+    ///         tx.live_only();
+    ///     });
+    /// ```
+    #[inline]
+    pub fn on_press_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
+        self.handlers.on_press = Some(Rc::new(move |_, tx| f(tx)));
+        if self.role == RoleTag::GROUP {
+            self.role = RoleTag::BUTTON;
+        }
+        self
+    }
     /// A press on a surface that isn't a control: a pane that clears a selection or takes
     /// keyboard routing when clicked, a scrim that closes what it covers. It runs as
     /// [`El::on_press`] does under the pointer, but the element stays what its role says (it
@@ -103,6 +131,14 @@ impl El {
     /// pan of the page under it. A mouse is unchanged.
     pub fn touch_drags_at_once(mut self) -> Self {
         self.handlers.touch_at_once = true;
+        self
+    }
+    /// A finger on this [`El::on_drag`] element drags it only along one axis (`true` for
+    /// horizontal, `false` for vertical). When the finger leaves the 8-point touch slop mostly
+    /// along the other axis, the scroll viewport under it pans instead and this element's drag
+    /// hears a cancelled `Phase::Up`. Mouse input is unchanged.
+    pub fn touch_drag_axis(mut self, horizontal: bool) -> Self {
+        self.handlers.touch_drag_axis = Some(horizontal);
         self
     }
     /// A finger that lands within `width` points of the window's `edge` (measured across
@@ -338,15 +374,20 @@ pub struct PointerPress {
 
 /// Where the pointer is, for [`El::on_pointer_move_local`],
 /// [`El::on_secondary_press_local`], [`El::on_any_press`], [`El::on_drop_move`],
-/// [`Tx::press_point`] and [`Tx::drop_point`]: `x` and `y` in the element's own layout points, as
-/// [`Drag`] and [`crate::WheelEvent`] give them (from its top-left as drawn, divided by any
-/// scale it draws at, so they hold on a zoomed canvas), the same point in window points
-/// for a context menu's anchor, and whether any mouse button is currently held down.
+/// [`Tx::press_point`] and [`Tx::drop_point`]: `x`, `y`, `w` and `h` in the element's own
+/// layout points, as [`Drag`] gives them (`x` and `y` from its top-left as drawn, divided by
+/// any scale it draws at, so they hold on a zoomed canvas, and `w` and `h` as its laid-out
+/// size in the same units), the same point in window points for a context menu's anchor, and
+/// whether any mouse button is currently held down.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointerEvent {
     pub x: f32,
     pub y: f32,
+    /// The element's width in its own layout points (same units as `x`, matching [`Drag::w`]).
+    pub w: f32,
+    /// The element's height in its own layout points (same units as `y`, matching [`Drag::h`]).
+    pub h: f32,
     pub window_x: f32,
     pub window_y: f32,
     /// Whether any mouse button is currently held down anywhere in the window (cleared on
@@ -431,11 +472,11 @@ impl El {
     /// the press, taking hits, or changing focus or hover (like DOM capture-phase `pointerdown`
     /// or AppKit's `addLocalMonitorForEventsMatchingMask:`).
     ///
-    /// Receives the [`crate::PointerButton`] and a [`PointerEvent`] with the press point in
-    /// both this element's own layout points (`x`, `y`) and window points (`window_x`,
-    /// `window_y`), with `pressing == true` and [`Tx::button`] set to the pressed button.
-    /// Inside or outside is the observer's choice: compare `(p.x, p.y)` against the element's
-    /// size or `(p.window_x, p.window_y)` against its layout rect.
+    /// Receives the [`crate::PointerButton`] and a [`PointerEvent`] with the press point and
+    /// element size in this element's own layout points (`x`, `y`, `w`, `h`) and window points
+    /// (`window_x`, `window_y`), with `pressing == true` and [`Tx::button`] set to the pressed
+    /// button. Inside or outside is the observer's choice: compare `(p.x, p.y)` against
+    /// `(p.w, p.h)` or `(p.window_x, p.window_y)` against its layout rect.
     ///
     /// Only a button-down that starts a new gesture fires observers: a chorded button-down while
     /// another button or pointer capture is held is ignored. Observers run before that press's
@@ -453,7 +494,7 @@ impl El {
     /// #         .children(s.open.then(|| {
     /// #             el().key("popup").absolute(100.0, 10.0).size(80.0, 60.0)
     /// #                 .on_any_press(|s: &mut App, _btn: PointerButton, p: PointerEvent, _| {
-    /// #                     if p.x < 0.0 || p.y < 0.0 || p.x > 80.0 || p.y > 60.0 {
+    /// #                     if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
     /// #                         s.open = false;
     /// #                     }
     /// #                 })

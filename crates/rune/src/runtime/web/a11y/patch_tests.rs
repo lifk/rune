@@ -267,6 +267,7 @@ fn make_item(kind: &'static str, path: &str, rect: [f32; 4]) -> A11yItem {
         scroll: None,
         aria: Default::default(),
         dir: None,
+        custom_action: None,
     }
 }
 
@@ -280,14 +281,14 @@ fn differential_random_patch_sequences_match_full_rebuild() {
         let mut items: Vec<A11yItem> = Vec::new();
         let zoom = [1.0f32, 1.25, 1.5][(next_u64(&mut seed) % 3) as usize];
         let pane_scroll_y = round1(((next_u64(&mut seed) % 50) as f32) * 12.5 * zoom);
-        let pane_scroll_x = if next_u64(&mut seed) % 3 == 0 { round1(((next_u64(&mut seed) % 20) as f32) * 4.0 * zoom) } else { 0.0 };
-        let pane_is_scroll = next_u64(&mut seed) % 5 != 0;
+        let pane_scroll_x = if next_u64(&mut seed).is_multiple_of(3) { round1(((next_u64(&mut seed) % 20) as f32) * 4.0 * zoom) } else { 0.0 };
+        let pane_is_scroll = !next_u64(&mut seed).is_multiple_of(5);
 
         // Optional transient wrapper container (tests reparenting out of a deleted parent).
-        let has_box_a = next_u64(&mut seed) % 2 == 0;
+        let has_box_a = next_u64(&mut seed).is_multiple_of(2);
         let box_a_idx = if has_box_a {
             let mut g = make_item("group", "#0/box-a", [round1(10.0 * zoom), round1(10.0 * zoom), 300.0, 80.0]);
-            g.tag = Some(if next_u64(&mut seed) % 2 == 0 { "section" } else { "div" });
+            g.tag = Some(if next_u64(&mut seed).is_multiple_of(2) { "section" } else { "div" });
             g.role = (g.tag == Some("div")).then_some("group");
             g.text = "Box A".into();
             items.push(g);
@@ -306,7 +307,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
         let pane_idx = items.len() - 1;
 
         // Sticky header counter-shifted inside the pane.
-        if next_u64(&mut seed) % 4 != 0 {
+        if !next_u64(&mut seed).is_multiple_of(4) {
             let mut hdr = make_item(
                 "heading",
                 "#0/pane/sticky",
@@ -322,7 +323,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
         let start = (next_u64(&mut seed) % 12) as usize;
         let len = (next_u64(&mut seed) % 8) as usize;
         let mut row_ids: Vec<usize> = (start..start + len).collect();
-        if row_ids.len() >= 2 && next_u64(&mut seed) % 3 == 0 {
+        if row_ids.len() >= 2 && next_u64(&mut seed).is_multiple_of(3) {
             let a = (next_u64(&mut seed) as usize) % row_ids.len();
             let b = (next_u64(&mut seed) as usize) % row_ids.len();
             row_ids.swap(a, b);
@@ -342,6 +343,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
                 tracking: 0.0,
                 italic: false,
                 align: "start",
+                text_transform: None,
             });
             if r % 3 == 0 {
                 row.runs = vec![
@@ -351,11 +353,11 @@ fn differential_random_patch_sequences_match_full_rebuild() {
                         href: Some("https://example.com".into()),
                         path: Some(row.path.clone()),
                         link: Some(0),
-                        description: (next_u64(&mut seed) % 2 == 0).then(|| "Open link".into()),
+                        description: next_u64(&mut seed).is_multiple_of(2).then(|| "Open link".into()),
                     },
                 ];
             } else {
-                row.text = format!("Row {r} v{}", if next_u64(&mut seed) % 4 == 0 { step } else { 0 });
+                row.text = format!("Row {r} v{}", if next_u64(&mut seed).is_multiple_of(4) { step } else { 0 });
             }
             items.push(row);
         }
@@ -372,13 +374,13 @@ fn differential_random_patch_sequences_match_full_rebuild() {
                 let mut it = make_item("button", "#0/morph", morph_rect);
                 it.text = "Preset".into();
                 it.role = Some("combobox");
-                it.expanded = Some(next_u64(&mut seed) % 2 == 0);
+                it.expanded = Some(next_u64(&mut seed).is_multiple_of(2));
                 it.value = format!("Opt {}", next_u64(&mut seed) % 3);
                 it
             }
             1 => {
                 let mut it = make_item("heading", "#0/morph", morph_rect);
-                it.level = Some(if next_u64(&mut seed) % 2 == 0 { 2 } else { 4 });
+                it.level = Some(if next_u64(&mut seed).is_multiple_of(2) { 2 } else { 4 });
                 it.text = "Title".into();
                 it
             }
@@ -418,4 +420,74 @@ fn differential_random_patch_sequences_match_full_rebuild() {
             "step {step}: transformed screen bounds diverged from full rebuild",
         );
     }
+}
+
+#[test]
+fn web_mirror_focus_and_export_expose_feed_role_and_virtual_article_set_positions() {
+    struct State {
+        role: &'static str,
+        count: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::col().w_full().h_full().child(
+            crate::col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+                crate::col().key("rows").role(s.role).label("Activity").w_full()
+                    .growth(crate::el::GrowthSpec::default())
+                    .virtual_rows(
+                        s.count,
+                        40.0,
+                        |_: &State, i| std::borrow::Cow::Owned(format!("row-{i}")),
+                        |_: &State, i| {
+                            crate::el().role("article").label(format!("Row {i}")).focusable(true).w_full().h(40.0)
+                        },
+                    ),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(State { role: "log", count: 400 }, view, (400.0, 240.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    let first: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("initial patch")).unwrap();
+    model.apply_patch(&first);
+    let items = rt.web_a11y_items();
+    assert_eq!(model, MirrorModel::from_full(&items));
+
+    let log_item = items.iter().find(|it| it.id.as_deref() == Some("rows")).expect("log container");
+    assert_eq!((log_item.tag, log_item.role, log_item.live, log_item.set), (Some("div"), Some("log"), Some("polite"), None));
+    let row0 = items.iter().find(|it| it.id.as_deref() == Some("row-0")).expect("first article");
+    assert_eq!((row0.tag, row0.role, row0.set), (Some("article"), None, Some((1, 400))));
+
+    // Focusing an article gives the focus proxy role="article" and [pos, size].
+    rt.update(|_, tx| tx.focus("row-0", true));
+    rt.frame(1.0 / 60.0);
+    let focus: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("article focus")).unwrap();
+    assert_eq!((&focus["o"], &focus["t"], &focus["n"]), (&serde_json::json!("article"), &serde_json::json!("Row 0"), &serde_json::json!([1, 400])));
+
+    // Switching to role("feed") and growing the list updates container role and article set sizes.
+    rt.update(|s, _| {
+        s.role = "feed";
+        s.count = 405;
+    });
+    rt.frame(1.0 / 60.0);
+    let update: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("feed patch")).unwrap();
+    model.apply_patch(&update);
+    let after = rt.web_a11y_items();
+    assert_eq!(model, MirrorModel::from_full(&after));
+    let feed_item = after.iter().find(|it| it.id.as_deref() == Some("rows")).expect("feed container");
+    assert_eq!((feed_item.tag, feed_item.role, feed_item.live, feed_item.set), (Some("div"), Some("feed"), None, None));
+    let row0_after = after.iter().find(|it| it.id.as_deref() == Some("row-0")).expect("first article after");
+    assert_eq!(row0_after.set, Some((1, 405)));
+
+    let focus_after: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("updated article focus")).unwrap();
+    assert_eq!((&focus_after["o"], &focus_after["n"]), (&serde_json::json!("article"), &serde_json::json!([1, 405])));
+
+    // Static HTML export emits <div id="rows" role="feed" aria-label="Activity">.
+    let exported = rt.core().export_nodes();
+    let feed_export = exported.iter().find(|n| n.attrs.contains(r#"id="rows""#)).expect("exported feed");
+    assert_eq!(feed_export.tag, "div");
+    assert!(feed_export.attrs.contains(r#"role="feed""#), "exported feed attrs: {}", feed_export.attrs);
 }

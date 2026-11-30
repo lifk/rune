@@ -4,22 +4,10 @@ use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
 use serde_json::Value;
 
 use crate::{Cx, El, Env, GrowthSpec, LiveRegion, Runtime, ScrollSpec, TextEdit, col, row, text, text_input};
-
-fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-    if v["key"] == key { return Some(v); }
-    v["children"].as_array()?.iter().find_map(|c| find(c, key))
-}
+use super::tests_support::{actions, find, states};
 
 fn count(v: &Value) -> usize {
     1 + v["children"].as_array().map_or(0, |c| c.iter().map(count).sum())
-}
-
-fn states(v: &Value) -> Vec<&str> {
-    v["states"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn actions(v: &Value) -> Vec<&str> {
-    v["actions"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
 }
 
 fn request<S>(rt: &Runtime<S>, key: &str, action: Ak, data: Option<ActionData>) -> ActionRequest {
@@ -642,7 +630,7 @@ fn text_input_preserves_combobox_and_spinbutton_roles_with_text_and_range() {
             .child(text_input(&s.size, crate::tok::type_::BODY).key("size").single_line().w(120.0)
                 .on_edit(|s: &mut State| &mut s.size).role("spinbutton").label("Size")
                 .range_value(f64::from(s.value), 1.0, 16.0).range_step(1.0)
-                .on_step(|s: &mut State, d, _| { s.value = (s.value + d).clamp(1, 16); s.size = TextEdit::new(&s.value.to_string()); }))
+                .on_step(|s: &mut State, d, _| { s.value = (s.value + d).clamp(1, 16); s.size = TextEdit::new(s.value.to_string()); }))
             .child(text_input(&s.place, crate::tok::type_::BODY).key("place").single_line().w(200.0)
                 .on_edit(|s: &mut State| &mut s.place).role("combobox").label("Location").expanded(true))
     }
@@ -963,4 +951,22 @@ fn a11y_show_context_menu_on_link_lays_out_only_that_link() {
     let (queued, queries) = crate::runtime::count_span_box_queries(|| rt.a11y_action(&missing));
     assert!(!queued, "out-of-range link should not queue");
     assert_eq!(queries, 0, "out-of-range link should query 0 spans");
+}
+
+#[test]
+fn settings_notification_updates_reduced_transparency_and_queues_rebuild() {
+    let mut rt = Runtime::new(false, |_: &bool, cx| {
+        text(cx.system_reduced_transparency().to_string())
+    }, (200.0, 80.0), Env::default());
+    rt.frame(0.0);
+    assert!(!rt.system_reduced_transparency());
+    let mut link = super::AccessibilityLink::new();
+    let _on = crate::platform::preferences::test_overrides::set_reduced_transparency(true);
+    link.shared.push(|i| i.settings = true);
+    assert!(link.receive_core(rt.core_mut(), "Test"), "changed reduced transparency must queue rebuild");
+    assert!(rt.system_reduced_transparency());
+    rt.frame(0.0);
+    // Repeated settings notification with unchanged preference does not queue another rebuild.
+    link.shared.push(|i| i.settings = true);
+    assert!(!link.receive_core(rt.core_mut(), "Test"), "unchanged preference must not queue rebuild");
 }

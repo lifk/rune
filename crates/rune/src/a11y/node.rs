@@ -52,11 +52,42 @@ impl RuntimeCore {
             default_button: n.focus.default,
             labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
             keyed: n.key.is_some(),
-            has_text: text.is_some_and(|t| !t.source_text().trim().is_empty() || t.redacted),
+            has_text: text.is_some_and(|t| !super::text::spoken_text(t).trim().is_empty() || t.redacted),
             image: n.vis.pixels.is_some() || n.vis.surface.is_some(),
         };
-        // A control the keyboard reaches is always in the tree, whatever its role says.
-        roles::map(n.role, &cx).or_else(|| (input.is_some() || self.can_focus(i)).then_some(Role::Group))
+        // A control the keyboard reaches (or that declares custom accessibility actions) is always
+        // in the tree, whatever its role says; an explicit `role("group")` with a role description
+        // also enters the tree as a group.
+        let has_custom_actions = handlers.is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
+        roles::map(n.role, &cx).or_else(|| {
+            let explicit_group_rd = n.role == "group"
+                && n.a11y.explicit_group
+                && n.a11y.more.as_deref()
+                    .and_then(|m| m.role_description.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+            (input.is_some() || self.can_focus(i) || explicit_group_rd || has_custom_actions).then_some(Role::Group)
+        })
+    }
+
+    /// Node `i`'s effective role description (`El::role_description` / `El::role_description_static`),
+    /// or `None` when unset, empty/whitespace-only, or the element has no valid accessible role
+    /// (WAI-ARIA 1.2 `aria-roledescription`).
+    pub(crate) fn a11y_role_description(&self, i: usize) -> Option<&str> {
+        let n = &self.tree.nodes[i];
+        let desc = n.a11y.more.as_deref()?.role_description.as_deref()?;
+        if desc.trim().is_empty() {
+            return None;
+        }
+        let role = self.a11y_role(i)?;
+        if matches!(role, Role::GenericContainer) {
+            return None;
+        }
+        let has_role = if n.role == "group" {
+            n.a11y.explicit_group || !matches!(role, Role::Group | Role::ScrollView)
+        } else {
+            n.input.is_some() || roles::spec(n.role).is_some()
+        };
+        has_role.then_some(desc)
     }
 
     /// A hash of everything [`Self::a11y_node`] and its text's lines and links read of node
@@ -69,15 +100,18 @@ impl RuntimeCore {
         n.key.hash(&mut h);
         n.label.hash(&mut h);
         n.help.hash(&mut h);
+        n.help_cut.hash(&mut h);
         n.a11y.level.hash(&mut h);
         n.a11y.expanded.hash(&mut h);
         n.a11y.checked.hash(&mut h);
         self.node_disabled(i).hash(&mut h);
+        self.has_image_menu(i).hash(&mut h);
         n.a11y.live.hash(&mut h);
+        n.a11y.explicit_group.hash(&mut h);
         if let Some(m) = n.a11y.more.as_deref() {
             (&m.description, &m.value, &m.set, &m.shortcut, m.invalid, m.read_only, m.sorted, m.busy,
                 m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
-            (m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete).hash(&mut h);
+            (&m.role_description, m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
             [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j))).hash(&mut h);
             if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
             self.a11y_active_descendant(i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
@@ -102,10 +136,18 @@ impl RuntimeCore {
                     }
                 }
             }
-            (t.redacted, t.selectable, t.cold.on_link.is_some(), t.cold.on_link_secondary.is_some(), t.cold.links.len()).hash(&mut h);
-            for l in &t.cold.links { (l.start, l.end, &l.id, l.role, &l.label).hash(&mut h); }
+            (
+                t.redacted,
+                t.selectable,
+                t.flags.has(crate::el::TextFlags::NO_LINK_MENU),
+                t.cold.on_link.is_some(),
+                t.cold.on_link_secondary.is_some(),
+                !t.cold.links.is_empty() && self.ancestor_has_secondary_press(i),
+                t.cold.links.len(),
+            ).hash(&mut h);
+            for l in &t.cold.links { (l.start, l.end, &l.id, &l.href, l.role, &l.label).hash(&mut h); }
             for p in &t.cold.pills {
-                if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, &b.label, &b.help).hash(&mut h); }
+                if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
             }
         }
         // A text's lines come from its layout and where it scrolled; a long field's drawn lines
@@ -138,6 +180,14 @@ impl RuntimeCore {
         let handlers = n.handlers.get();
         (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
             handlers.is_some_and(|h| h.modal.is_some()), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+        if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
+            actions.len().hash(&mut h);
+            for action in actions {
+                (&action.id, &action.label).hash(&mut h);
+            }
+        } else {
+            0usize.hash(&mut h);
+        }
         (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, self.focus_group(i).is_some()).hash(&mut h);
         if n.input.is_none() && self.is_caret_browsing_node(n) {
             self.a11y_caret_selection(i)
@@ -184,7 +234,7 @@ impl RuntimeCore {
             if let Some(input) = n.input.as_deref() {
                 input.edit.text.hash(&mut h);
             } else if let Some(t) = n.text.as_deref() {
-                t.source_text().hash(&mut h);
+                super::text::spoken_text(t).hash(&mut h);
             }
         }
         content_print.hash(&mut h);
@@ -198,9 +248,9 @@ impl RuntimeCore {
         let mut sub = vec![0u64; self.tree.nodes.len()];
         for j in (0..self.tree.nodes.len()).rev() {
             let n = &self.tree.nodes[j];
-            let own = if n.a11y.hidden || n.vis.opacity <= 0.01 || n.is_secure() { 0 }
+            let own = if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() { 0 }
                 else if let Some(l) = n.label.as_deref() { hash_str(l) }
-                else { n.text.as_deref().filter(|_| n.input.is_none()).map_or(0, |t| hash_str(t.source_text())) };
+                else { n.text.as_deref().filter(|_| n.input.is_none()).map_or(0, |t| hash_str(&super::text::spoken_text(t))) };
             sub[j] = mix(sub[j], own);
             if let Some(p) = n.parent { sub[p] = mix(sub[p], sub[j]); }
         }
@@ -230,28 +280,45 @@ impl RuntimeCore {
         let labelled = related(more.and_then(|m| m.labelled_by.as_deref()));
         let label = n.label.as_deref().filter(|l| !l.trim().is_empty()).or(labelled.as_deref());
         if let Some(label) = label { node.set_label(label); }
+        let spoken = text.filter(|_| !secure).map(super::text::spoken_text);
+        let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
         // A secret's text never reaches the tree; its label must describe it instead.
-        match (text, role) {
-            (Some(_), _) if secure => {}
-            (Some(t), Role::Label) => node.set_value(t.source_text()),
-            (Some(t), _) if label.is_none() => node.set_label(t.source_text()),
+        match (spoken.as_deref(), role) {
+            (Some(s), Role::Label) => node.set_value(s),
+            (Some(s), _) if label.is_none() => node.set_label(s),
             _ => {}
         }
-        if label.is_none() && text.is_none() && roles::named_from_content(role) {
-            let named = self.a11y_content_name(i);
-            if !named.is_empty() { node.set_label(named); }
+        let content_name = (label.is_none()
+            && text.is_none()
+            && (roles::named_from_content(role) || roles::named_by_accesskit(role)))
+            .then(|| self.a11y_content_name(i))
+            .filter(|s| !s.is_empty());
+        if let Some(named) = content_name.as_deref().filter(|_| roles::named_from_content(role)) {
+            node.set_label(named);
         }
+        let name = label.or(spoken_non_blank).or(content_name.as_deref());
+        // Following HTML's `title` / AccName 1.2: an element with no accessible name yet takes
+        // its non-blank tooltip (unless truncation-only) as its name instead of its description.
+        let help_as_name = if name.is_none() {
+            if let Some(words) = self.a11y_help_name(i) {
+                node.set_label(words.as_ref());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let described = related(more.and_then(|m| m.described_by.as_deref()));
-        // A tooltip describes the element unless it only repeats its name, or shows only while
-        // the text is cut short and it isn't.
-        let name = label.or(text.filter(|_| !secure).map(|t| t.source_text()));
-        let help = n.help.as_deref()
-            .filter(|_| !n.help_cut || n.text_cut(self.env.scale))
-            .filter(|h| name.is_none_or(|name| !h.trim().starts_with(name.trim())))
-            .map(crate::el::help_words);
+        // A tooltip describes the element unless it already supplied its name, only repeats its
+        // name, or shows only while the text is cut short and it isn't.
+        let help = (!help_as_name).then(|| self.a11y_help_description(i, name)).flatten();
         match more.and_then(|m| m.description.as_deref()).or(described.as_deref()).or(help.as_deref()) {
             Some(d) if !d.is_empty() => node.set_description(d),
             _ => {}
+        }
+        if let Some(rd) = self.a11y_role_description(i) {
+            node.set_role_description(rd);
         }
         if let Some(m) = more {
             if m.invalid { node.set_invalid(accesskit::Invalid::True); }
@@ -285,6 +352,16 @@ impl RuntimeCore {
                     crate::AutoComplete::Inline => accesskit::AutoComplete::Inline,
                     crate::AutoComplete::List => accesskit::AutoComplete::List,
                     crate::AutoComplete::Both => accesskit::AutoComplete::Both,
+                });
+            }
+            if let Some(cur) = m.current {
+                node.set_aria_current(match cur {
+                    crate::Current::Page => accesskit::AriaCurrent::Page,
+                    crate::Current::Step => accesskit::AriaCurrent::Step,
+                    crate::Current::Location => accesskit::AriaCurrent::Location,
+                    crate::Current::Date => accesskit::AriaCurrent::Date,
+                    crate::Current::Time => accesskit::AriaCurrent::Time,
+                    crate::Current::True => accesskit::AriaCurrent::True,
                 });
             }
             if let Some(j) = m.controls.as_deref().and_then(|k| self.a11y_related_target(i, k)) {
@@ -357,7 +434,18 @@ impl RuntimeCore {
         // What a pointer or keyboard user can do to it, routed to the same handlers.
         if actionable {
             if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.delegated_a11y && roles::composite_item(role)) { node.add_action(Ak::Click); }
-            if handlers.is_some_and(|h| h.on_secondary_press.is_some()) { node.add_action(Ak::ShowContextMenu); }
+            if handlers.is_some_and(|h| h.on_secondary_press.is_some()) || self.has_image_menu(i) { node.add_action(Ak::ShowContextMenu); }
+            if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()).filter(|a| !a.is_empty()) {
+                let ids = super::actions::resolve_custom_action_ids(actions);
+                node.add_action(Ak::CustomAction);
+                node.set_custom_actions(
+                    actions
+                        .iter()
+                        .zip(ids)
+                        .map(|(a, id)| accesskit::CustomAction { id, description: a.label.clone() })
+                        .collect::<Vec<_>>(),
+                );
+            }
             if n.a11y.expanded.is_some() && handlers.is_some_and(|h| h.on_press.is_some()) {
                 node.add_action(if n.a11y.expanded == Some(true) { Ak::Collapse } else { Ak::Expand });
             }
@@ -534,7 +622,8 @@ impl RuntimeCore {
             if n.label.as_deref().is_some_and(|l| !l.trim().is_empty()) { continue; }
             let more = n.a11y.more.as_deref();
             if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
-            if !field && (n.text.as_deref().is_some_and(|t| !t.source_text().trim().is_empty()) || !self.a11y_content_name(i).is_empty()) { continue; }
+            if !field && (n.text.as_deref().is_some_and(|t| !super::text::spoken_text(t).trim().is_empty()) || !self.a11y_content_name(i).is_empty()) { continue; }
+            if self.a11y_help_name(i).is_some() { continue; }
             let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
             if !WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(site) { continue; }
             let what = if field { "text field" } else { n.role };
@@ -564,12 +653,34 @@ impl RuntimeCore {
         let n = &self.tree.nodes[j];
         if n.is_secure() { return String::new(); }
         n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
-            .or_else(|| n.text.as_deref().filter(|_| n.input.is_none()).map(|t| t.source_text().trim().to_owned()))
+            .or_else(|| n.text.as_deref().filter(|_| n.input.is_none()).map(|t| super::text::spoken_text(t).trim().to_owned()))
             .unwrap_or_else(|| self.a11y_content_name(j))
     }
 
+    /// Tooltip words that can serve as node `i`'s fallback accessible name (HTML `title` /
+    /// AccName 1.2): non-blank `help_words(help)` when `help_cut` is not set.
+    pub(crate) fn a11y_help_name(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
+        let n = &self.tree.nodes[i];
+        if n.help_cut { return None; }
+        let words = crate::el::help_words(n.help.as_deref()?);
+        (!words.trim().is_empty()).then_some(words)
+    }
+
+    /// Tooltip words that describe node `i`, omitted when blank, truncation-only while not
+    /// cut, or starting with the element's accessible `name`.
+    pub(crate) fn a11y_help_description(&self, i: usize, name: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+        let n = &self.tree.nodes[i];
+        if n.help_cut && !n.text_cut(self.env.scale) { return None; }
+        let words = crate::el::help_words(n.help.as_deref()?);
+        let trimmed = words.trim();
+        if trimmed.is_empty() || name.is_some_and(|name| trimmed.starts_with(name.trim())) {
+            return None;
+        }
+        Some(words)
+    }
+
     /// The text inside node `i`, labels first, for a role a reader names from its content.
-    fn a11y_content_name(&self, i: usize) -> String {
+    pub(super) fn a11y_content_name(&self, i: usize) -> String {
         let mut out = String::new();
         let mut j = i + 1;
         let mut skip: Option<usize> = None;
@@ -583,13 +694,13 @@ impl RuntimeCore {
             let n = &self.tree.nodes[j];
             if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
             skip = None;
-            if n.a11y.hidden || n.vis.opacity <= 0.01 || n.is_secure() {
+            if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
                 skip = Some(j);
             } else if let Some(l) = n.label.as_deref().filter(|l| !l.trim().is_empty()) {
                 push_words(&mut out, l);
                 skip = Some(j);
             } else if let Some(t) = n.text.as_deref().filter(|_| n.input.is_none()) {
-                push_words(&mut out, t.source_text());
+                push_words(&mut out, &super::text::spoken_text(t));
             }
             if out.len() >= NAME_MAX { break; }
             j += 1;

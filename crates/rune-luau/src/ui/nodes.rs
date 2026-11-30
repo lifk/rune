@@ -111,11 +111,7 @@ unsafe extern "C-unwind" fn ui_text(state: *mut ffi::lua_State) -> c_int {
             (ffi::LUA_TNIL, _) => (Layers::NONE, 3),
             _ => (Layers::NONE, 2),
         };
-        let content = match words(state, values) {
-            Ok(content) => content,
-            Err(message) => return guard(state, || Err(message)),
-        };
-        guard(state, move || build(state, Base::Text(content), layers, 0))
+        guard(state, || build(state, Base::Text(words(state, values)?), layers, 0))
     }
 }
 
@@ -143,16 +139,16 @@ unsafe fn words(state: *mut ffi::lua_State, values: c_int) -> Result<String, Str
             rest = after;
             continue;
         }
-        let n: c_int = after[..digits].parse().unwrap_or(0);
-        let at = values + n - 1;
-        if n < 1 || at > last {
-            return Err(format!("ui.text: {{{n}}} has no value"));
-        }
+        let written = &after[..digits];
+        let at = written.parse::<c_int>().ok().and_then(|n| n.checked_sub(1)).filter(|k| *k >= 0).and_then(|k| values.checked_add(k));
+        let Some(at) = at.filter(|at| *at <= last) else {
+            return Err(format!("ui.text: {{{written}}} has no value"));
+        };
         // SAFETY: `at` is one of this C function's arguments.
         match unsafe { props::read(state, at) } {
             Value::Str(s) => out.push_str(s),
             Value::Num(n) => props::push_num(&mut out, n),
-            other => return Err(format!("ui.text: {{{n}}} must be a string or a number, got {}", props::name(other))),
+            other => return Err(format!("ui.text: {{{written}}} must be a string or a number, got {}", props::name(other))),
         }
         rest = &after[digits + 1..];
     }
@@ -231,7 +227,7 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
                         under.set_content(String::new());
                     }
                     let mut el = under.clone();
-                    p.clone().finish(&mut el, env, is_text, None, *attach);
+                    p.clone().finish(&mut el, env, is_text, None, attach);
                     // SAFETY: `layers.style` is the frozen table's slot.
                     unsafe { env.templates.borrow_mut().put(state, layers.style, key, env, el, under, p.clone(), colors) };
                 }
@@ -252,7 +248,7 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
             }
         }
         if let Some((p, press)) = pending {
-            p.finish(arena.get_mut(slot), env, is_text, press, *attach);
+            p.finish(arena.get_mut(slot), env, is_text, press, attach);
         }
         // SAFETY: pushes the handle as this C function's result.
         unsafe { ffi::lua_pushlightuserdata(state, arena.handle(slot)) };
@@ -394,8 +390,8 @@ impl Iterator for Children<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        // Holes (`nil`, `false`) are rare; counting every slot reserves the list once.
-        let left = self.len + 1 - self.next;
-        (left, Some(left))
+        // Holes (`nil`, `false`) are rare; cap initial pre-allocation so huge sparse tables stay small.
+        let left = (self.len + 1).saturating_sub(self.next);
+        (left.min(64), Some(left))
     }
 }

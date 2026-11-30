@@ -1,6 +1,7 @@
 //! `El::pill` and `El::pills`: rounded chips around byte ranges of static text, drawn and
 //! wrapped like a [`text_input`](crate::text_input)'s [`Mark::Pill`](crate::Mark::Pill) chips.
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::Color;
 use crate::el::{El, PillStyle};
@@ -49,6 +50,8 @@ impl El {
                 fg: st.fg,
                 ring: st.ring,
                 radius: st.radius,
+                pad_x: st.pad_x,
+                margin_x: st.margin_x,
                 bare: None,
             });
         }
@@ -97,6 +100,8 @@ impl El {
             fg: style.fg,
             ring: style.ring,
             radius: style.radius,
+            pad_x: style.pad_x,
+            margin_x: style.margin_x,
             bare: None,
         });
         t.spans = with_pill_colors(&t.spans, &t.cold.pills);
@@ -137,7 +142,7 @@ impl El {
         let at = t.cold.pills.partition_point(|p| p.start < start);
         let InlineIcon { icon, image, size, gap, radius, color, label, help } = icon;
         let bare = Some(Box::new(BareIcon { size, gap, radius, image, replace: None, label, help }));
-        t.cold.pills.insert(at, PillChip { start, end, icon, image: None, bg: None, fg: color, ring: None, radius: None, bare });
+        t.cold.pills.insert(at, PillChip { start, end, icon, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         self
     }
 
@@ -147,7 +152,7 @@ impl El {
     /// still see them. A line grows to fit a taller or deeper image, and one too wide for the
     /// rest of a line moves whole to the next. Ranges are UTF-8 bytes on char boundaries with
     /// no newline; empty, out-of-range or overlapping ones are skipped. On a field this does
-    /// nothing.
+    /// nothing: attach [`El::pill_inline_image`] instead.
     ///
     /// ```
     /// # use rune::{InlineImage, Pixels, text};
@@ -172,10 +177,42 @@ impl El {
             return self;
         }
         let at = t.cold.pills.partition_point(|p| p.start < start);
-        let InlineImage { pixels, width, ascent, descent, bleed } = image;
-        let replace = Some(Replace { width, ascent, descent, bleed });
-        let bare = Some(Box::new(BareIcon { size: 0.0, gap: 0.0, radius: 0.0, image: Some(pixels), replace, label: None, help: None }));
-        t.cold.pills.insert(at, PillChip { start, end, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, bare });
+        let bare = Some(Box::new(image.into_bare()));
+        t.cold.pills.insert(at, PillChip { start, end, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        t.shape = None;
+        self
+    }
+
+    /// Draws an [`InlineImage`](crate::InlineImage) in place of a [`Mark::Pill`](crate::Mark::Pill)'s
+    /// label inside a [`text_input`](crate::text_input), by the pill's id (`None`: draw the pill
+    /// as a regular chip).
+    ///
+    /// Like [`El::inline_image`] on static text, the image stands on the baseline at its own
+    /// width, ascent and descent, growing the line when taller and moving whole to the next line
+    /// when too wide. The pill stays atomic (the caret steps over it and delete removes it whole),
+    /// and its label stays in the field's text for copy, paste and accessibility. When `Some`,
+    /// this replaces the pill's chip, label, [`El::pill_style`], [`El::pill_image`] and
+    /// [`El::pill_icon`].
+    ///
+    /// ```
+    /// # use std::collections::HashMap;
+    /// # use rune::{InlineImage, Pixels, TextEdit, TextStyle, text_input};
+    /// # struct App { draft: TextEdit, emoji: HashMap<String, Pixels> }
+    /// # let s = App { draft: TextEdit::default(), emoji: HashMap::new() };
+    /// # let body = TextStyle::new(14.0, 400.0);
+    /// # let _ =
+    /// text_input(&s.draft, body).pill_inline_image({
+    ///     let emoji = s.emoji.clone();
+    ///     move |id| emoji.get(id).cloned().map(|px| InlineImage::new(px, 18.0, 14.0, 4.0))
+    /// })
+    /// # ;
+    /// ```
+    pub fn pill_inline_image(mut self, image: impl Fn(&str) -> Option<InlineImage> + 'static) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.pill_inline_image = Some(Rc::new(image));
+            self.sync_input_pills();
+            self.sync_input_rich();
+        }
         self
     }
 
@@ -243,15 +280,19 @@ impl El {
     }
 }
 
-/// An image set in text by [`El::inline_image`]: `width` points wide, `ascent` points above
-/// the baseline and `descent` below it, the image scaled to fit that box.
+/// An image set in text by [`El::inline_image`] or in a field pill by [`El::pill_inline_image`]:
+/// `width` points wide, `ascent` points above the baseline and `descent` below it, the image
+/// scaled to fit that box. Fractional point metrics are kept without rounding to whole device
+/// pixels so formulas and inline pictures sit accurately on the text baseline.
 #[derive(Clone, Debug)]
 pub struct InlineImage {
     pixels: crate::Pixels,
     width: f32,
     ascent: f32,
     descent: f32,
+    rise: f32,
     bleed: f32,
+    label: Option<String>,
 }
 
 fn points(v: f32) -> f32 {
@@ -260,13 +301,42 @@ fn points(v: f32) -> f32 {
 
 impl InlineImage {
     pub fn new(pixels: crate::Pixels, width: f32, ascent: f32, descent: f32) -> Self {
-        Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), bleed: 0.0 }
+        Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None }
+    }
+    /// Shifts the image vertically relative to the text baseline in points: positive values raise
+    /// the box upward above the baseline and negative values lower it below. Non-finite values
+    /// become `0.0`.
+    pub fn rise(mut self, points: f32) -> Self {
+        self.rise = if points.is_finite() { points } else { 0.0 };
+        self
     }
     /// Draws the image `points` past each edge of its box, for an image with clear margins
     /// (rendered math's padding) that the line shouldn't make room for.
     pub fn bleed(mut self, points: f32) -> Self {
         self.bleed = self::points(points);
         self
+    }
+    /// Accessible text spoken by assistive technology in place of the replaced bytes (such as a
+    /// formula's TeX source or an inline image's alt text). Substituted directly into the text's
+    /// accessible value, name-from-content and `TextRun`s without emitting a duplicate sibling
+    /// `Role::Image` node. Selection, copy and find still see the replaced bytes. An empty label
+    /// is treated as none.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        self.label = (!label.is_empty()).then_some(label);
+        self
+    }
+    pub(crate) fn into_bare(self) -> BareIcon {
+        let Self { pixels, width, ascent, descent, rise, bleed, label } = self;
+        BareIcon {
+            size: 0.0,
+            gap: 0.0,
+            radius: 0.0,
+            image: Some(pixels),
+            replace: Some(Replace { width, ascent, descent, rise, bleed }),
+            label,
+            help: None,
+        }
     }
 }
 
@@ -342,5 +412,7 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
     crate::text::flatten_spans(&all)
 }
 
+#[cfg(test)]
+mod inline_image_tests;
 #[cfg(test)]
 mod tests;

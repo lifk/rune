@@ -70,6 +70,24 @@ impl FrameMove {
     }
 }
 
+/// Applies any pending `Tx::set_window_size_limits` to `options` and clamps the pending
+/// `window_frame` size against the resulting limits. Used by `Host::take_frame_request` so
+/// same-turn limit updates always precede the resize clamp.
+pub(in crate::window) fn take_clamped_frame_request(
+    rt: &mut crate::runtime::RuntimeCore,
+    options: &mut crate::windows::WindowOptions,
+    app_min: Option<(f32, f32)>,
+) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
+    if let Some(limits) = rt.host.window_size_limits.take() {
+        limits.apply_to_options(options);
+    }
+    rt.host.fit.take_held();
+    let mut request = rt.host.window_frame.take()?;
+    let (min, max) = options.size_limits(app_min);
+    request.size = request.size.map(|size| crate::window::frame::clamp_size(size, min, max));
+    Some((request, min))
+}
+
 /// Applies a size that `Window::request_inner_size` committed immediately (as on Wayland,
 /// where no `WindowEvent::Resized` follows): spends any pending [`FrameMove::Jumped`] coupon,
 /// resizes the surface via `resize_surface`, and updates the runtime viewport with
@@ -126,7 +144,14 @@ impl Host {
         }
         let reveal = w.first_frame.complete();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.float_on_open && !w.first_frame.notified() { float_on_open::release(&w.window, &self.options, self.geometry.min_size); }
+        if !w.first_frame.notified() {
+            for effect in float_on_open::step(&mut w.native.float_on_open, float_on_open::Event::FirstFrameDrawn) {
+                match effect {
+                    float_on_open::Effect::RequestRedraw => w.request_redraw(),
+                    float_on_open::Effect::Release => {}
+                }
+            }
+        }
         self.native_handle.native.ready.store(true, Ordering::Release);
         self.shared.set_window_error(None);
         crate::tooling::perf_warn::launch::first_frame();
@@ -149,13 +174,13 @@ impl Host {
     }
 
     pub(in crate::window) fn run_on_ready(&mut self) {
-        if let Some(ready) = self.on_ready.as_mut() {
-            crate::tooling::perf_warn::timed("on_ready", || ready(&self.native_handle));
-        }
+        self.hooks.run_ready(&self.native_handle);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wayland_drop_ready();
             self.wayland_backdrop_ready();
+            self.wayland_primary_selection_ready();
+            self.wayland_serial_ready();
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::platform::ready_signal::ready();
@@ -189,6 +214,44 @@ impl Host {
         }
     }
 
+    /// Wayland: if `El::system_material` elements mounted on a transparent window with
+    /// `WindowBackdrop::None` before the shared blur controller bound (Frame 1), bind now so
+    /// `Cx::window_backdrop_supported(WindowBackdrop::Blur)` and `wayland_blur_materials` take
+    /// effect on Frame 1 before encoding/presenting. Returns `true` when the runtime became
+    /// stale and must rebuild before encoding.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn prepare_wayland_material_blur(&mut self) -> bool {
+        if !self.wayland
+            || !self.options.transparent
+            || self.window_backdrop != crate::WindowBackdrop::None
+            || !self.app.rt().paint.has_materials()
+        {
+            return false;
+        }
+        let needs_attach = self.win.as_ref().is_some_and(|w| {
+            #[cfg(target_os = "linux")]
+            let cpu = matches!(w.native.mode, crate::window::linux::handover::SurfaceMode::Cpu { .. });
+            #[cfg(not(target_os = "linux"))]
+            let cpu = false;
+            w.native.wayland_backdrop.is_none()
+                && !cpu
+                && w.surface.is_some()
+                && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+        });
+        if !needs_attach {
+            return false;
+        }
+        if let Some(w) = self.win.as_mut() {
+            w.native.wayland_backdrop =
+                crate::platform::wayland::backdrop::SurfaceBlur::for_window(&w.window);
+        }
+        if self.win.as_ref().is_some_and(|w| w.native.wayland_backdrop.is_some()) {
+            self.sync_window_backdrop(false);
+            return self.app.rt().stale();
+        }
+        false
+    }
+
     /// Wayland: dispatches queued runtime capability events on the shared display controller and
     /// re-syncs this window if `Capability::Blur` was revoked or re-granted.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -206,6 +269,32 @@ impl Host {
         }
     }
 
+    /// Wayland: lazily binds `zwp_primary_selection_device_manager_v1` on winit's `wl_display`
+    /// once after frame 1 (zero work before frame 1).
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_primary_selection_ready(&mut self) {
+        if !self.wayland { return; }
+        if let Some(w) = &self.win {
+            crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+        }
+    }
+
+    /// Wayland: attaches the shared unwatched per-seat input serial listener after frame 1 so
+    /// in-app `open()` / `focus()` can request an `xdg_activation_v1` token with the triggering
+    /// input serial and requesting `wl_surface`, even when primary selection or drag-out is absent.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_serial_ready(&mut self) {
+        if !self.wayland { return; }
+        if let Some(w) = self.win.as_mut() {
+            if w.native.wayland_serial.is_none() {
+                w.native.wayland_serial = crate::platform::wayland::serial::wire::attach_window(&w.window);
+            }
+            if w.native.wayland_serial.is_some() && w.window.has_focus() {
+                crate::platform::wayland::serial::wire::note_window_focus(&w.window, true);
+            }
+        }
+    }
+
     /// Wayland: marks the window ready for lazy `wl_data_device` binding and syncs drop targets.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn wayland_drop_ready(&mut self) {
@@ -214,27 +303,46 @@ impl Host {
         self.sync_wayland_drop();
     }
 
-    /// Wayland: lazily binds or schedules teardown of `wl_data_device` when `(commit_generation,
-    /// active_modal)` changes. Zero work before frame 1 or on steady/animation frames.
+    /// Wayland: lazily binds or schedules teardown of `wl_data_device` (and the unwatched
+    /// press/touch serial listener for `drag_out`) when `(commit_generation, active_modal)` or
+    /// active-drag state changes. Zero work before frame 1 or on steady/animation frames.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn sync_wayland_drop(&mut self) {
         if !self.wayland { return; }
         let key = {
             let rt = self.app.rt();
+            let active_drag = rt.has_active_drag_out()
+                || self.win.as_ref().is_some_and(|w| crate::platform::wayland::drop::has_active_drag(&w.window));
             crate::platform::wayland::drop::binding::SyncKey {
                 commit: rt.commit_generation(),
                 modal: rt.active_modal(),
+                active_drag,
             }
         };
         if !self.win.as_ref().is_some_and(|w| w.native.drop_binding.needs_sync(key)) {
             return;
         }
-        let has_targets = self.app.rt().has_drop_targets();
+        let (has_drop, has_drag_out) = {
+            let rt = self.app.rt();
+            (rt.has_drop_targets(), rt.has_drag_out())
+        };
+        let active_drag = key.active_drag;
+        let has_targets = has_drop || has_drag_out || active_drag;
         self.step_wayland_drop_binding(crate::platform::wayland::drop::binding::Event::TreeSynced {
             key,
             has_targets,
             now: crate::time::now(),
         });
+        // Keep the unwatched press/touch serial listener bound only while `drag_out` is mounted
+        // (or an outgoing drag is in flight) and the window's `wl_data_device` is bound.
+        if let Some(w) = &mut self.win {
+            let wants_serial = w.native.drop_target.is_some() && (has_drag_out || active_drag);
+            if wants_serial && w.native.drag_serial.is_none() {
+                w.native.drag_serial = crate::platform::wayland::serial::wire::attach_window(&w.window);
+            } else if !wants_serial && w.native.drag_serial.is_some() {
+                w.native.drag_serial = None;
+            }
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -269,6 +377,11 @@ impl Host {
                         );
                         if target.is_some() {
                             w.native.drop_target = target;
+                            if w.native.drag_serial.is_none()
+                                && (self.app.rt().has_drag_out() || self.app.rt().has_active_drag_out())
+                            {
+                                w.native.drag_serial = crate::platform::wayland::serial::wire::attach_window(&w.window);
+                            }
                         } else {
                             let _ = binding::step(
                                 &mut w.native.drop_seq,
@@ -287,6 +400,7 @@ impl Host {
                 Effect::WakeAt(_) => {}
                 Effect::Unbind => {
                     if let Some(w) = &mut self.win {
+                        w.native.drag_serial = None;
                         w.native.drop_target = None;
                     }
                 }
@@ -309,6 +423,7 @@ impl Host {
 
     pub(in crate::window) fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {
         self.options.position = None;
+        self.logical_position = None;
         self.placement = Some(request);
         self.reopen.clear_position();
         self.apply_placement(event_loop);
@@ -335,6 +450,7 @@ impl Host {
             if let Some(size) = applied { self.apply_immediate_resize(size, true); }
         }
         self.sync_origin();
+        self.placement_watch.mark_dirty();
     }
 
     /// Applies a size that `Window::request_inner_size` committed immediately (Wayland):
@@ -369,11 +485,15 @@ impl Host {
     /// inside the window's minimum and maximum. A size outlives the window: one created later
     /// opens at it. Returns whether macOS resized the surface immediately.
     pub(in crate::window) fn take_frame_request(&mut self, start: f64, painting: bool) -> bool {
-        let rt = self.app.rt_mut();
-        rt.host.fit.take_held();
-        let Some(mut request) = rt.host.window_frame.take() else { return false };
-        let (min, max) = self.options.size_limits(self.geometry.min_size);
-        request.size = request.size.map(|size| crate::window::frame::clamp_size(size, min, max));
+        self.apply_tx_resize_anchor();
+        self.apply_tx_size_limits();
+        let Some((request, min)) = take_clamped_frame_request(
+            self.app.rt_mut(),
+            &mut self.options,
+            self.geometry.min_size,
+        ) else {
+            return false;
+        };
         if let Some(size) = request.size {
             self.geometry.size = size;
             self.args.size = None;
@@ -391,7 +511,7 @@ impl Host {
         let Some(w) = &self.win else { return false };
         #[cfg(target_os = "macos")]
         {
-            use crate::window::frame::{FrameAnim, snap, target};
+            use crate::window::frame::{FrameAnim, snap_anchored, target};
             let Some((frame, visible, scale)) = crate::platform::macos::window_geometry(&w.window) else { return false };
             // Resizing again mid-flight keeps the edge the first resize keeps.
             let base = match &self.frame_move {
@@ -399,7 +519,11 @@ impl Host {
                 _ => frame,
             };
             let outer = request.size.and_then(|size| crate::platform::macos::outer_size(&w.window, size));
-            let to = snap(target(base, outer, request.center, visible), scale);
+            let min_outer = crate::platform::macos::outer_size(&w.window, min).unwrap_or(min);
+            let to = snap_anchored(target(base, outer, min_outer, request.center, visible, self.resize_anchor), scale, self.resize_anchor);
+            if let (Some((cw, ch)), Some((ow, oh))) = (request.size, outer) {
+                self.geometry.size = ((to[2] - (ow - cw)).max(min.0), (to[3] - (oh - ch)).max(min.1));
+            }
             // Centring alone carries on with a resize already moving.
             let spring = request.spring
                 .or(match &self.frame_move {
@@ -418,39 +542,105 @@ impl Host {
                 self.frame_move = None;
                 crate::platform::macos::set_window_frame(&w.window, to);
                 self.sync_origin();
+                self.placement_watch.mark_dirty();
                 self.sync_surface_size()
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (start, painting);
+            let window = &w.window;
+            let requested = request.size;
+            if let Some(size) = requested {
+                self.frame_move = Some(FrameMove::jumped(size));
+            }
+            if let Some(plan) = crate::platform::win32::apply_window_frame(
+                window,
+                requested,
+                min,
+                request.center,
+                self.resize_anchor,
+            ) {
+                if let Some(clamped) = plan.content_size {
+                    self.geometry.size = clamped;
+                    if plan.resized {
+                        self.frame_move = Some(FrameMove::jumped(clamped));
+                    }
+                }
+                if !plan.resized && requested.is_some() {
+                    self.frame_move = None;
+                }
+                if plan.moved {
+                    self.sync_origin();
+                    self.placement_watch.mark_dirty();
+                }
+            }
+            false
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let _ = start;
             let window = &w.window;
             // Read before the resize request, which may apply at once.
-            let geometry = (window.current_monitor(), window.outer_position(), window.outer_size(), window.inner_size());
-            let applied = if let Some((width, height)) = request.size {
-                self.frame_move = Some(FrameMove::jumped((width, height)));
-                chrome::request_inner_size(window, (width, height))
+            let (monitor, position, outer, inner) = (
+                window.current_monitor(),
+                window.outer_position(),
+                window.outer_size(),
+                window.inner_size(),
+            );
+            let scale = window.scale_factor() as f32;
+            let border_w = outer.width.saturating_sub(inner.width) as f32;
+            let border_h = outer.height.saturating_sub(inner.height) as f32;
+            let visible = monitor.as_ref().map(|m| {
+                let fallback = ((m.position().x, m.position().y), (m.size().width, m.size().height));
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                let ((vx, vy), (vw, vh)) = if self.wayland {
+                    fallback
+                } else {
+                    crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
+                };
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let ((vx, vy), (vw, vh)) = fallback;
+                [vx as f32, vy as f32, vw as f32, vh as f32]
+            });
+            let min_outer = (min.0 * scale + border_w, min.1 * scale + border_h);
+            let outer_req = request.size.map(|(w, h)| (w * scale + border_w, h * scale + border_h));
+            let current = position.ok().map(|p| [p.x as f32, p.y as f32, outer.width as f32, outer.height as f32]);
+            let planned = match (self.wayland, current, visible) {
+                (false, Some(cur), Some(vis)) => Some((
+                    cur,
+                    crate::window::frame::target(cur, outer_req, min_outer, request.center, vis, self.resize_anchor),
+                )),
+                _ => None,
+            };
+            let clamped_size = request.size.map(|(w, h)| {
+                let Some((ow, oh)) = outer_req else { return (w, h) };
+                let (target_ow, target_oh) = if let Some((_, rect)) = planned {
+                    (rect[2], rect[3])
+                } else if let Some([_, _, vw, vh]) = visible {
+                    crate::window::frame::clamp_outer_to_visible((ow, oh), min_outer, (vw, vh))
+                } else {
+                    (ow, oh)
+                };
+                (((target_ow - border_w) / scale).max(min.0), ((target_oh - border_h) / scale).max(min.1))
+            });
+            if let Some(clamped) = clamped_size {
+                self.geometry.size = clamped;
+            }
+            let applied = if let Some(clamped) = clamped_size {
+                self.frame_move = Some(FrameMove::jumped(clamped));
+                chrome::request_inner_size(window, clamped)
             } else {
                 None
             };
             if let Some(size) = applied { self.apply_immediate_resize(size, !painting); }
             // Wayland windows can't see or set their position.
-            if self.wayland { return false; }
+            let Some((cur, [x, y, ..])) = planned else { return false };
             let Some(w) = &self.win else { return false };
-            let window = &w.window;
-            let (Some(monitor), Ok(position), outer, inner) = geometry else { return false };
-            let scale = window.scale_factor() as f32;
-            let size = request.size.map(|(width, height)| (
-                width * scale + outer.width.saturating_sub(inner.width) as f32,
-                height * scale + outer.height.saturating_sub(inner.height) as f32,
-            ));
-            let current = [position.x as f32, position.y as f32, outer.width as f32, outer.height as f32];
-            let (origin, area) = (monitor.position(), monitor.size());
-            let visible = [origin.x as f32, origin.y as f32, area.width as f32, area.height as f32];
-            let [x, y, ..] = crate::window::frame::target(current, size, request.center, visible);
-            if [x, y] != [current[0], current[1]] {
-                window.set_outer_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+            if [x, y] != [cur[0], cur[1]] {
+                w.window.set_outer_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
                 self.sync_origin();
+                self.placement_watch.mark_dirty();
             }
             false
         }
@@ -477,7 +667,7 @@ impl Host {
         self.take_frame_request(now, true);
         #[cfg(target_os = "macos")]
         {
-            use crate::window::frame::snap;
+            use crate::window::frame::snap_anchored;
             // The window server shows a move on the first frame after an idle spell before the
             // frame drawn for it, leaving a stale strip. A request taken then starts here and
             // moves from the next frame.
@@ -494,7 +684,7 @@ impl Host {
             if (frame[0] - x).abs() > 0.5 || (frame[1] - y).abs() > 0.5 {
                 anim.shift(frame[0] - x, frame[1] - y);
             }
-            let rect = snap(anim.sample(now).0, scale);
+            let rect = snap_anchored(anim.sample(now).0, scale, self.resize_anchor);
             crate::platform::macos::set_window_frame(&w.window, rect);
             *origin = [rect[0], rect[1]];
             if anim.done(now) { self.frame_move = None; }

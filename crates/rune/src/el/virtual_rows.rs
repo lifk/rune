@@ -51,13 +51,13 @@ impl El {
     /// jump or a prepended page doesn't lay out three viewports of text at once.
     /// Both closures get the window's state, so they capture nothing borrowed.
     ///
-    /// Everything `virtualize` does holds except [`El::reveal_selected`]: rows keep their measured
-    /// heights by key while the key stays, unvisited rows use the estimate, inserting or
-    /// prepending rows keeps the reader's row in place, and
-    /// [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) reaches any row by key.
-    /// [`El::reveal_selected`] only inspects eager child rows of [`El::virtualize`] and does
-    /// nothing here (debug builds warn once per list); reveal rows from selection-moving handlers
-    /// via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
+    /// Everything `virtualize` does holds: rows keep their measured heights by key while the key
+    /// stays, unvisited rows use the estimate, inserting or prepending rows keeps the reader's row
+    /// in place, and [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) reaches any row by key.
+    /// [`El::reveal_selected`] needs the selected row's key from
+    /// [`El::virtual_selected_row`], since rows outside the window aren't built to say they are
+    /// selected (without it, debug builds warn once per list); or reveal rows from
+    /// selection-moving handlers via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
     /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) (or
     /// [`Tx::scroll_center`](crate::Tx::scroll_center) /
     /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to)). A row's key is `key(s, i)`, whatever
@@ -157,6 +157,10 @@ impl El {
     /// (viewport rows only); otherwise `edge` is clamped to `0.0..=(overscan - 0.05).min(overscan * 0.95).max(0.0)`
     /// so consecutive frames never oscillate. Non-finite inputs (`NaN`, `±∞`) are ignored.
     ///
+    /// Setting `virtual_overscan` also disables the default 32-row minimum mounted floor when the
+    /// list is pinned to its end inside a `stick_bottom` viewport, so small viewports mount only
+    /// what the viewport and `overscan` ask for.
+    ///
     /// ```
     /// # use rune::{GrowthSpec, ScrollSpec, col, text};
     /// # struct App { rows: Vec<String> }
@@ -204,8 +208,11 @@ impl El {
 pub(crate) type KeyFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>;
 pub(crate) type BuildFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> El;
 
+static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The rows of an index-built list, built at layout time from the window's state.
 pub(crate) struct RowSource {
+    pub(crate) id: std::num::NonZeroU64,
     pub(crate) count: usize,
     pub(crate) key: Box<KeyFn>,
     pub(crate) build: Box<BuildFn>,
@@ -225,11 +232,31 @@ impl RowSource {
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
+        let id = std::num::NonZeroU64::new(
+            NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+        .expect("row source id counter");
         RowSource {
+            id,
             count,
             key: Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
             build: Box::new(move |s, i| build(state::<S>(s), i)),
         }
+    }
+}
+
+/// Queues a reveal when a `virtual_rows` list with `reveal_selected` names a new selected row
+/// ([`El::virtual_selected_row`]) on a pass that reveals. Without a name, debug builds warn.
+pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el: &El, path: &str, reveals: bool) {
+    let Some(selected) = &el.cold.focus.selected_row else {
+        #[cfg(debug_assertions)]
+        crate::tooling::perf_warn::reveal_selected_on_virtual_rows(path, el.cold.virtual_source);
+        let _ = path;
+        return;
+    };
+    if reveals && selected.as_deref() != v.selected_row.as_deref() {
+        v.selected_row = selected.as_deref().map(str::to_owned);
+        v.reveal_selected = v.selected_row.clone();
     }
 }
 
@@ -244,3 +271,7 @@ mod append_tests;
 #[cfg(test)]
 #[path = "virtual_rows_overscan_tests.rs"]
 mod overscan_tests;
+
+#[cfg(test)]
+#[path = "virtual_rows_reveal_tests.rs"]
+mod reveal_tests;

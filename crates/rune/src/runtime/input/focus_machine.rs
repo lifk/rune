@@ -249,6 +249,57 @@ impl TypeSelect {
     pub(crate) fn reset(&mut self) { *self = Self::Idle; }
 }
 
+/// Requested flags last pushed into a bound input's app-owned `TextEdit` by `sync_input_focus`.
+/// Tracking this per path ensures a field whose `TextEdit` clone was pre-mutated before
+/// `text_input` still syncs on first mount and on flag changes, while staying quiet on unrelated
+/// commits once settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SyncedInputFlags {
+    pub(super) focused: bool,
+    pub(super) secure: bool,
+    pub(super) single_line: bool,
+    pub(super) revealed: Option<bool>,
+    pub(super) line_home_end: Option<bool>,
+}
+
+impl SyncedInputFlags {
+    #[inline]
+    pub(super) fn of(input: &crate::el::InputSpec, focused: bool) -> Self {
+        Self {
+            focused,
+            secure: input.edit.is_secure(),
+            single_line: input.single_line,
+            revealed: input.revealed_override,
+            line_home_end: input.line_home_end_override,
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_syncable(self) -> bool {
+        self.secure || self.revealed.is_some() || self.line_home_end.is_some()
+    }
+}
+
+/// Which inputs a focus change syncs: only the ones it moves between (an input event's or an
+/// app's `set_focus`), or every input after a commit, keeping where Tab entered when focus
+/// stayed put (`keep_entry`).
+#[derive(Clone, Copy)]
+pub(super) enum FocusPass {
+    Settle,
+    SyncAll { keep_entry: bool },
+}
+
+impl FocusPass {
+    /// `(keep_entry, sync_all)`.
+    #[inline]
+    pub(super) fn flags(self) -> (bool, bool) {
+        match self {
+            FocusPass::Settle => (false, false),
+            FocusPass::SyncAll { keep_entry } => (keep_entry, true),
+        }
+    }
+}
+
 /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking owned by
 /// [`crate::runtime::RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so `modal_scope`
 /// (checked per interactive node in `register_node_hits`) sits at offset 0.
@@ -260,7 +311,7 @@ pub(crate) struct KeyboardState {
     /// What has focus, how it shows and where Tab starts (`runtime/input/focus_machine.rs`).
     pub(crate) focus: FocusState,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
-    type_select: TypeSelect,
+    pub(super) type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
     /// on. Its repeats are dropped once focus has moved, so a held key that closed something
     /// can't act again on whatever took focus next.
@@ -269,7 +320,7 @@ pub(crate) struct KeyboardState {
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
-    key_releases: crate::runtime::key_releases::KeyReleases,
+    pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     pub(super) modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -282,12 +333,22 @@ pub(crate) struct KeyboardState {
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
+    /// Requested flags last synced per bound input path, paired with a commit generation for O(1)
+    /// pruning when inputs unmount.
+    pub(super) synced_inputs: rustc_hash::FxHashMap<String, (SyncedInputFlags, u64)>,
+    /// Monotonic generation bumped on every full focus sync pass to prune unmounted inputs.
+    pub(super) synced_inputs_gen: u64,
     /// The modifiers `App::on_modifiers` last heard.
     mods_heard: crate::Mods,
     /// Modifier keys held now, as the window last reported them (`Tx::mods`).
     pub(in crate::runtime) held_mods: crate::Mods,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     pub(in crate::runtime) keys_lost: bool,
+    /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
+    /// `FocusLost` until window focus returns.
+    pub(in crate::runtime) focus_lost_sent: bool,
+    /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
+    pub(in crate::runtime) focus_lost_dirty: bool,
     /// Tab visits every control; off, only text fields and lists (macOS Full Keyboard
     /// Access off). Native hosts sample the system setting; headless runtimes default on.
     pub(in crate::runtime) full_keyboard_access: bool,
@@ -298,6 +359,8 @@ pub(crate) struct KeyboardState {
     /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
     /// doesn't take as where focus was.
     focus_returned: bool,
+    /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
+    last_key_consumed: bool,
 }
 
 impl KeyboardState {
@@ -314,6 +377,8 @@ impl KeyboardState {
             held_mods: Default::default(),
             key_releases: Default::default(),
             keys_lost: false,
+            focus_lost_sent: false,
+            focus_lost_dirty: false,
             full_keyboard_access: true,
             tab_visits_controls: false,
             media_keys: false,
@@ -322,9 +387,23 @@ impl KeyboardState {
             focus_request: None,
             focus_owed: None,
             focus_returned: false,
+            last_key_consumed: false,
             unmounted_focused: Vec::new(),
+            synced_inputs: rustc_hash::FxHashMap::default(),
+            synced_inputs_gen: 0,
             modal_scope: None,
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_key_consumed(&mut self, consumed: bool) {
+        self.last_key_consumed = consumed;
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", test)), allow(dead_code))]
+    pub(in crate::runtime) fn take_key_consumed(&mut self) -> bool {
+        std::mem::take(&mut self.last_key_consumed)
     }
 
     #[inline]
@@ -334,9 +413,8 @@ impl KeyboardState {
 
     /// The focused element's index. Unlike `RuntimeCore::node`, this finds it while it exits.
     #[inline]
-    pub(in crate::runtime) fn focused_index(&self, nodes: &[crate::runtime::Node]) -> Option<usize> {
-        let path = self.focus.path()?;
-        nodes.iter().position(|n| n.path == path)
+    pub(in crate::runtime) fn focused_index(&self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
+        tree.find_path(self.focus.path()?, |_| true)
     }
 
     #[inline]
@@ -367,22 +445,6 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn note_key_down(&mut self, composing: bool, repeat: bool) {
-        let focus = &self.focus;
-        self.key_releases.down(composing, repeat, || focus.owned());
-    }
-
-    #[inline]
-    pub(super) fn eat_ime_key_up(&mut self, composing: bool) -> bool {
-        self.key_releases.eat(composing)
-    }
-
-    #[inline]
-    pub(super) fn route_key_release(&mut self) -> Option<String> {
-        self.key_releases.route()
-    }
-
-    #[inline]
     pub(super) fn composing_release(&mut self) {
         self.key_releases.composing_release();
     }
@@ -390,16 +452,6 @@ impl KeyboardState {
     #[inline]
     pub(super) fn key_releases_lost(&mut self) {
         self.key_releases.lost();
-    }
-
-    #[inline]
-    pub(super) fn type_select_typed(&mut self, typed: &str, now: f64) -> &str {
-        self.type_select.typed(typed, now)
-    }
-
-    #[inline]
-    pub(super) fn reset_type_select(&mut self) {
-        self.type_select.reset();
     }
 
     #[cfg(test)]

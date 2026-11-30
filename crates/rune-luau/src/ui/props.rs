@@ -8,7 +8,6 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::rc::Rc;
 
@@ -135,6 +134,7 @@ atoms! {
     Enter = "enter",
     Exit = "exit",
     Layout = "layout",
+    DragAxis = "dragAxis",
 }
 
 /// Every prop name the built-in nodes read.
@@ -162,17 +162,17 @@ pub(crate) unsafe extern "C-unwind" fn useratom(_: *mut ffi::lua_State, s: *cons
 
 /// The key at stack slot `idx` as an atom, or its text when it isn't a prop name.
 pub(crate) unsafe fn key_atom<'a>(state: *mut ffi::lua_State, idx: c_int) -> Result<Atom, &'a str> {
-    // SAFETY: the caller passes a valid slot.
+    // SAFETY: the caller passes a valid slot; strings stay alive while their table is on the stack.
     unsafe {
-        if ffi::lua_type(state, idx) != ffi::LUA_TSTRING {
+        let (mut len, mut atom) = (0usize, -1);
+        let p = ffi::lua_tolstringatom(state, idx, &mut len, &mut atom);
+        if p.is_null() {
             return Err("(non-string key)");
         }
-        let mut atom: c_int = -1;
-        let p = ffi::lua_tostringatom(state, idx, &mut atom);
         if let Some(a) = by_id(atom) {
             return Ok(a);
         }
-        let bytes = CStr::from_ptr(p).to_bytes();
+        let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len);
         by_name(bytes).ok_or(std::str::from_utf8(bytes).unwrap_or("?"))
     }
 }
@@ -634,16 +634,24 @@ impl Props {
                     "grabbing" => rune::Cursor::Grabbing,
                     "not-allowed" => rune::Cursor::NotAllowed,
                     "move" => rune::Cursor::Move,
+                    "all-scroll" => rune::Cursor::AllScroll,
                     "col-resize" => rune::Cursor::ResizeColumn,
                     "row-resize" => rune::Cursor::ResizeRow,
                     "ew-resize" => rune::Cursor::ResizeEw,
                     "ns-resize" => rune::Cursor::ResizeNs,
                     "nwse-resize" => rune::Cursor::ResizeNwse,
                     "nesw-resize" => rune::Cursor::ResizeNesw,
+                    "n-resize" => rune::Cursor::ResizeN,
+                    "e-resize" => rune::Cursor::ResizeE,
+                    "s-resize" => rune::Cursor::ResizeS,
+                    "w-resize" => rune::Cursor::ResizeW,
+                    "alias" => rune::Cursor::Alias,
+                    "copy" => rune::Cursor::Copy,
                     "crosshair" => rune::Cursor::Crosshair,
                     "cell" => rune::Cursor::Cell,
                     "zoom-in" => rune::Cursor::ZoomIn,
                     "zoom-out" => rune::Cursor::ZoomOut,
+                    "wait" => rune::Cursor::Wait,
                     s => return Err(format!("unknown cursor {s}")),
                 };
                 with(e, |e| e.cursor(cursor));
@@ -689,6 +697,13 @@ impl Props {
                 }
             }
             Atom::Layout => self.layout = flag(v)?,
+            Atom::DragAxis => match v {
+                Value::Str("x") => with(e, |e| e.touch_drag_axis(true)),
+                Value::Str("y") => with(e, |e| e.touch_drag_axis(false)),
+                Value::Nil => {}
+                Value::Str(s) => return Err(format!("dragAxis must be \"x\" or \"y\", got {s:?}")),
+                other => return Err(format!("dragAxis must be \"x\" or \"y\", got {}", self::name(other))),
+            },
             // Tables, read off the stack by `decode_at`.
             Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset => return Err(format!("{name} must be a table, got {}", self::name(v))),
             Atom::LineHeight => self.text = self.text.lh(num(v)?),

@@ -7,6 +7,7 @@ pub(super) mod api;
 pub(super) mod app_ime;
 pub(super) mod autoscroll;
 pub(super) mod capture;
+pub(super) mod directional_focus;
 pub(super) mod drop;
 pub(super) mod edge_drag;
 pub(crate) mod field_menu;
@@ -27,6 +28,7 @@ pub(super) mod physical;
 pub(super) mod pointer;
 pub(super) mod pointer_lock;
 pub(super) mod popup;
+pub(super) mod popup_fallback;
 pub(super) mod press_repeat;
 pub(super) mod press_run;
 #[cfg(any(target_os = "linux", test))]

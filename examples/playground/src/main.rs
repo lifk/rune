@@ -20,6 +20,7 @@ mod inline_box_story;
 mod mount;
 mod pick;
 mod pointer_lock;
+mod positioned_text_story;
 mod reveal_fps_story;
 mod scroll_anchor_story;
 mod text_indent_story;
@@ -56,6 +57,7 @@ fn init() -> Prefs {
     Prefs { section: Section::General, launch_at_login: true, sounds: false, sync: true, wifi_only: true, devices: vec!["Studio desk", "Travel laptop"] }
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Prefs))] = &[
     ("Sections/General", |s| s.section = Section::General),
     ("Sections/Sync paused", |s| { s.section = Section::Sync; s.sync = false; }),
@@ -747,6 +749,7 @@ fn main() {
                 )
                 .story(haptics_story::story())
                 .story(text_indent_story::story())
+                .story(positioned_text_story::story())
                 .story(inline_box_story::story())
                 .story(emoji_family_story::story())
                 .story(reveal_fps_story::story())

@@ -28,9 +28,13 @@ pub(crate) fn item_tag(item: &A11yItem) -> String {
     }
 }
 
-/// Stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`).
+/// Stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
+/// `\x1f${item.ca}` for custom accessibility action buttons).
 pub(crate) fn item_key(item: &A11yItem) -> String {
-    format!("{}:{}", item_tag(item), item.path)
+    match item.custom_action.as_deref() {
+        Some(ca) => format!("{}:{}\x1f{ca}", item_tag(item), item.path),
+        None => format!("{}:{}", item_tag(item), item.path),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +69,7 @@ pub(crate) struct SentItem {
     pub scroll: Option<[f32; 2]>,
     pub aria: MirrorAria,
     pub dir: Option<&'static str>,
+    pub custom_action: Option<String>,
 }
 
 impl SentItem {
@@ -103,6 +108,7 @@ impl SentItem {
             scroll: item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]),
             aria: item.aria.clone(),
             dir: item.dir,
+            custom_action: item.custom_action.clone(),
         }
     }
 
@@ -137,6 +143,7 @@ impl SentItem {
             self.scroll,
             &self.aria,
             self.dir,
+            self.custom_action.as_deref(),
         ))
     }
 }
@@ -172,6 +179,7 @@ pub(super) fn item_json_fields(
     scroll: Option<[f32; 2]>,
     aria: &MirrorAria,
     dir: Option<&'static str>,
+    custom_action: Option<&str>,
 ) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("k".into(), json!(kind));
@@ -198,7 +206,11 @@ pub(super) fn item_json_fields(
     if let Some(id) = id { obj.insert("i".into(), json!(id)); }
     if let Some(h) = href { obj.insert("h".into(), json!(h)); }
     if let Some(f) = font {
-        obj.insert("f".into(), json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]));
+        let arr = match f.text_transform {
+            Some(tt) => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
+            None => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
+        };
+        obj.insert("f".into(), arr);
     }
     if selectable { obj.insert("e".into(), json!(true)); }
     if let Some([sx, sy]) = scroll {
@@ -209,18 +221,24 @@ pub(super) fn item_json_fields(
     if aria.multiline { obj.insert("ml".into(), json!(true)); }
     if aria.read_only { obj.insert("ro".into(), json!(true)); }
     if aria.invalid { obj.insert("inv".into(), json!(true)); }
+    if let Some(rd) = aria.role_description.as_deref() { obj.insert("rd".into(), json!(rd)); }
     if let Some(ph) = aria.placeholder.as_deref() { obj.insert("ph".into(), json!(ph)); }
     if let Some(hp) = aria.has_popup { obj.insert("hp".into(), json!(hp)); }
     if let Some(or) = aria.orientation { obj.insert("or".into(), json!(or)); }
     if let Some(ac) = aria.auto_complete { obj.insert("ac".into(), json!(ac)); }
+    if let Some(cu) = aria.current { obj.insert("cu".into(), json!(cu)); }
     if let Some(ct) = aria.controls.as_deref() { obj.insert("ct".into(), json!(ct)); }
     if let Some(ow) = aria.owns.as_deref() { obj.insert("ow".into(), json!(ow)); }
     if let Some(rc) = aria.row_count { obj.insert("rc".into(), json!(rc)); }
     if let Some(cc) = aria.column_count { obj.insert("cc".into(), json!(cc)); }
     if let Some(ri) = aria.row_index { obj.insert("ri".into(), json!(ri)); }
     if let Some(ci) = aria.column_index { obj.insert("ci".into(), json!(ci)); }
+    if let Some(st) = aria.list_start { obj.insert("st".into(), json!(st)); }
     if let Some(dir) = dir {
         obj.insert("dir".into(), json!(dir));
+    }
+    if let Some(ca) = custom_action {
+        obj.insert("ca".into(), json!(ca));
     }
     if !runs.is_empty() {
         let out: Vec<Value> = runs.iter().map(|r| {

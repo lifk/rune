@@ -39,7 +39,7 @@ pub fn encode(scene: &Scene<'_>) -> Vec<u8> {
     for image in &scene.images {
         let height = image.data.len() as u32 / (image.width * 4).max(1);
         for v in [image.width, height] { out.extend_from_slice(&v.to_le_bytes()); }
-        out.extend_from_slice(image.data);
+        out.extend_from_slice(&image.data);
     }
     out
 }
@@ -71,7 +71,7 @@ impl Recording {
             instances: &self.instances,
             glyph_pages: self.glyph_pages.iter().map(Vec::as_slice).collect(),
             outlines: None,
-            images: self.images.iter().map(|(width, data)| Image { width: *width, data, dirty: None }).collect(),
+            images: self.images.iter().map(|(width, data)| Image { width: *width, data: std::borrow::Cow::Borrowed(data), dirty: None }).collect(),
             size: self.size,
             clear: self.clear,
             lcd: self.lcd,
@@ -80,7 +80,6 @@ impl Recording {
             compositor: false,
             smoothing: None,
             atlas_resets: 0,
-            half: super::HalfRounding::default(),
             fade_stops: [0.0; 2],
             degraded: false,
         }

@@ -1,4 +1,5 @@
 use super::*;
+use super::super::test_fixtures::{inline_bad, inline_good, link_rows};
 
 fn site(_: &(), cx: &mut Cx<()>) -> El {
     let wide = cx.layout_size("root").is_some_and(|s| s[0] >= 700.0);
@@ -60,7 +61,7 @@ fn folds_widths_into_media_rules_and_hides_what_a_width_lacks() {
     assert!(media.contains("flex-direction:row"), "{media}");
     assert!(!body.contains("Wide only"), "the body is the narrowest tree: {body}");
     assert!(wide.iter().any(|n| n.inner == "Wide only"));
-    assert!(css.contains(".t>*{display:inline"), "a text element's runs stay inline: {css}");
+    assert!(css.contains(".t *{display:inline;position:static}"), "a text element's inline runs and nested spans stay inline: {css}");
     assert!(body.contains("<p class=\"t"), "{body}");
     let opened = body.matches('<').count() - body.matches("</").count();
     assert_eq!(opened, body.matches("</").count(), "every element closes: {body}");
@@ -123,51 +124,13 @@ fn an_image_source_set_gets_sizes_from_every_width() {
 #[test]
 fn html_export_blocks_unsafe_hrefs_and_sanitizes_named_fonts() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        let bad_urls = [
-            ("bad-js", "javascript:alert(1)"),
-            ("bad-js-case", "JaVaScRiPt:alert(1)"),
-            ("bad-js-ws", "  \tjavascript:alert(1)"),
-            ("bad-js-ctrl", "\x01javascript:alert(1)"),
-            ("bad-data", "data:text/html,<script>alert(1)</script>"),
-            ("bad-data-b64", "DaTa:text/plain;base64,SGk="),
-            ("bad-vbs", "VbScript:msgbox(1)"),
-            ("bad-proto", "//evil.example/x"),
-            ("bad-ctrl-rel", "\x00/docs"),
-        ];
-        let good_urls = [
-            ("good-http", "http://example.com/a"),
-            ("good-https", "  HTTPS://example.com/b  "),
-            ("good-mail", "MAILTO:a@example.com"),
-            ("good-abs", "/docs"),
-            ("good-frag", "#install"),
-            ("good-rel", "notes/42"),
-        ];
-        let mut root = crate::col().key("root").w_full().role("main");
-        for (k, u) in bad_urls {
-            root = root.child(crate::row().key(k).href(u).child(crate::text(k).font(crate::tok::type_::BODY)));
-        }
-        for (k, u) in good_urls {
-            root = root.child(crate::row().key(k).href(u).child(crate::text(k).font(crate::tok::type_::BODY)));
-        }
-        let inline_bad = crate::rich("a b c d e f", vec![]).key("inline-bad").font(crate::tok::type_::BODY)
-            .link(crate::Link::new(0..1, "javascript:alert(1)"))
-            .link(crate::Link::new(2..3, "data:text/html,hi"))
-            .link(crate::Link::new(4..5, "VbScript:1"))
-            .link(crate::Link::new(6..7, " \tJaVaScRiPt:1"))
-            .link(crate::Link::new(8..9, "\x01javascript:1"))
-            .link(crate::Link::new(10..11, "//evil.example/x"));
-        let inline_good = crate::rich("one two three four five", vec![]).key("inline-good").font(crate::tok::type_::BODY)
-            .link(crate::Link::new(0..3, "http://example.com/1"))
-            .link(crate::Link::new(4..7, "HTTPS://example.com/2"))
-            .link(crate::Link::new(8..13, "mailto:a@example.com"))
-            .link(crate::Link::new(14..18, "/guide"))
-            .link(crate::Link::new(19..23, "#top"));
         let mut bad_font = crate::tok::type_::BODY;
         bad_font.family = crate::tok::Family::Named("Bad\";\\}\nbody{color:red}</style>");
         let mut good_font = crate::tok::type_::BODY;
         good_font.family = crate::tok::Family::Named("Inter");
-        root.child(inline_bad)
-            .child(inline_good)
+        link_rows(crate::col().key("root").w_full().role("main"))
+            .child(inline_bad())
+            .child(inline_good())
             .child(crate::text("bad font").key("bad-font").font(bad_font))
             .child(crate::text("good font").key("good-font").font(good_font))
     }
@@ -356,4 +319,260 @@ fn html_export_emits_background_for_pixels_tile_and_wrap() {
     assert!(mirrored.decls.contains(&("background", "url(\"photo.png\") 20px 10px / 64px 60px no-repeat".into())), "{:?}", mirrored.decls);
     assert!(!mirrored.decls.iter().any(|d| d.0 == "image-rendering"), "{:?}", mirrored.decls);
     assert_eq!(plain.tag, "img");
+}
+
+#[test]
+fn exports_grid_template_columns_for_auto_fit_auto_fill_and_equal_columns() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col().key("root").w_full().role("main")
+                .child(crate::el().key("fit").w_full().auto_fit_columns(240.0).gap(12.0).child(crate::el().h(40.0)))
+                .child(crate::el().key("fill").w_full().auto_fill_columns(180.5).gap(8.0).child(crate::el().h(40.0)))
+                .child(crate::el().key("eq").w_full().equal_columns(3).child(crate::el().h(40.0)))
+        },
+        (800.0, 400.0),
+        Env::default(),
+    );
+    rt.page_mode();
+    let nodes = taken(&mut rt, 800.0);
+    let fit = nodes.iter().find(|n| n.path.ends_with("fit")).expect("fit");
+    let fill = nodes.iter().find(|n| n.path.ends_with("fill")).expect("fill");
+    let eq = nodes.iter().find(|n| n.path.ends_with("eq")).expect("eq");
+    assert!(fit.decls.contains(&("display", "grid".into())), "{:?}", fit.decls);
+    assert!(fit.decls.contains(&("grid-template-columns", "repeat(auto-fit,minmax(240px,1fr))".into())), "{:?}", fit.decls);
+    assert!(fill.decls.contains(&("grid-template-columns", "repeat(auto-fill,minmax(180.5px,1fr))".into())), "{:?}", fill.decls);
+    assert!(eq.decls.contains(&("grid-template-columns", "1fr 1fr 1fr".into())), "{:?}", eq.decls);
+}
+
+#[test]
+fn html_export_keeps_numeric_leading_and_punctuation_anchor_ids_and_styles_them_via_classes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::col().key("100-overview").role("region").label("Overview")
+                    .child(
+                        crate::text("3D Device View")
+                            .key("3d-device-view")
+                            .role("heading")
+                            .level(2)
+                            .font(crate::tok::type_::TITLE)
+                            .color(crate::Color::WHITE),
+                    )
+                    .child(
+                        crate::row()
+                            .key("42-jump")
+                            .href("#3d-device-view")
+                            .child(crate::text("Jump to 3D")),
+                    )
+                    .child(crate::text("Zero").key("0").role("heading").level(3))
+                    .child(crate::text("Dash").key("--html").role("heading").level(3))
+                    .child(crate::text("Under").key("_intro").role("heading").level(3))
+                    .child(crate::text("Bad space").key("3d view").role("heading").level(3))
+                    .child(crate::text("Bad quote").key("3d\"view").role("heading").level(3))
+                    .child(crate::text("Bad dup").key("3d#dup1").role("heading").level(3))
+                    .child(crate::text("Empty key").key("").role("heading").level(3)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (480.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 480.0);
+    let (body, css) = page(&[(480.0, nodes.clone())]);
+
+    for expected in [
+        "id=\"100-overview\"",
+        "id=\"3d-device-view\"",
+        "id=\"42-jump\" href=\"#3d-device-view\"",
+        "id=\"0\"",
+        "id=\"--html\"",
+        "id=\"_intro\"",
+    ] {
+        assert!(body.contains(expected), "missing {expected} in exported HTML: {body}");
+    }
+    // The <h2> with numeric-leading id is styled via generated class selector (not unescaped `#3d-device-view`).
+    let h2_open = body
+        .split("<h2 ")
+        .nth(1)
+        .and_then(|s| s.split('>').next())
+        .expect("exported <h2>");
+    assert!(h2_open.contains("id=\"3d-device-view\""), "<h2> attrs: {h2_open}");
+    let h2_classes = h2_open
+        .split("class=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("<h2> class attribute");
+    let style_class = h2_classes
+        .split_whitespace()
+        .find(|c| *c != "t")
+        .expect("generated style class for <h2>");
+    assert!(
+        css.contains(&format!(".{style_class}{{")),
+        "stylesheet must target <h2> via class .{style_class}: {css}",
+    );
+    assert!(!css.contains("#3d-device-view"), "stylesheet must not emit unescaped numeric #id selectors: {css}");
+
+    // Unsafe, whitespace, duplicate-suffix, and empty keys still emit no `id` attribute.
+    for (label, key) in [
+        ("Bad space", "3d view"),
+        ("Bad quote", "3d\"view"),
+        ("Bad dup", "3d#dup1"),
+        ("Empty key", ""),
+    ] {
+        let node = nodes
+            .iter()
+            .find(|n| n.inner == label)
+            .unwrap_or_else(|| panic!("missing exported node for {label} ({key:?})"));
+        assert!(!node.attrs.contains(" id="), "invalid key {key:?} must not emit id: {}", node.attrs);
+    }
+}
+
+#[test]
+fn styled_links_inside_paragraphs_and_headings_stay_inline_while_link_containers_keep_flex() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            let accent = crate::color::hex("#009fff").unwrap();
+            crate::col().key("root").w_full().role("main")
+                .child(
+                    crate::rich(
+                        "See the setup guide and rune_export docs for details.",
+                        vec![
+                            crate::Span::new(8, 19).color(accent).underline(accent),
+                            crate::Span::new(24, 35).mono(),
+                            crate::Span::new(36, 40).weight(700.0),
+                        ],
+                    )
+                    .key("prose")
+                    .font(crate::tok::type_::BODY)
+                    .link(crate::Link::new(8..19, "https://example.com/setup"))
+                    .link(crate::Link::new(24..40, "https://example.com/export")),
+                )
+                .child(
+                    crate::rich("Read the API", vec![crate::Span::new(9, 12).color(accent)])
+                        .key("heading")
+                        .role("heading")
+                        .level(2)
+                        .font(crate::tok::type_::TITLE)
+                        .link(crate::Link::new(9..12, "/api")),
+                )
+                .child(
+                    crate::col()
+                        .key("card")
+                        .href("/guide")
+                        .gap(8.0)
+                        .child(crate::text("Guide").font(crate::tok::type_::BODY))
+                        .child(
+                            crate::rich("With bold copy", vec![crate::Span::new(5, 9).weight(700.0)])
+                                .font(crate::tok::type_::BODY),
+                        ),
+                )
+        },
+        (600.0, 400.0),
+        Env::default(),
+    );
+    rt.page_mode();
+    let nodes = taken(&mut rt, 600.0);
+    let (body, css) = page(&[(600.0, nodes.clone())]);
+
+    // Paragraph wraps styled spans inside <a>, all under .t.
+    let prose = nodes.iter().find(|n| n.path.ends_with("prose")).expect("prose");
+    assert!(prose.text, "paragraph exports with class t");
+    assert_eq!(
+        prose.inner,
+        "See the <a href=\"https://example.com/setup\"><span style=\"color:#009fff;text-decoration:underline #009fff\">setup guide</span></a> and <a href=\"https://example.com/export\"><span style=\"font-family:var(--rune-mono)\">rune_export</span> <span style=\"font-weight:700\">docs</span></a> for details.",
+    );
+
+    // Heading also exports with class t and nested <a><span>.
+    let heading = nodes.iter().find(|n| n.path.ends_with("heading")).expect("heading");
+    assert_eq!(heading.tag, "h2");
+    assert!(heading.text, "heading exports with class t");
+    assert_eq!(heading.inner, "Read the <a href=\"/api\"><span style=\"color:#009fff\">API</span></a>");
+
+    // BASE_CSS uses a descendant selector under .t after the global flex rule so grandchildren
+    // like `.t a span` get `display:inline;position:static` instead of `display:flex`.
+    let base_flex = css.find("[data-rune-static] *{box-sizing:border-box;display:flex;position:relative").expect("base flex rule");
+    let inline_rule = css.find("[data-rune-static] .t *{display:inline;position:static}").expect("descendant inline rule");
+    assert!(inline_rule > base_flex, "inline rule must follow base flex rule: {css}");
+    assert!(!css.contains(".t>*"), "direct-child selector would leave `.t a span` as display:flex: {css}");
+
+    // Standalone link container stays outside `.t` and keeps its flex column layout; its inner
+    // text children remain `.t` elements so their own styled spans stay inline.
+    let card = nodes.iter().find(|n| n.path.ends_with("card")).expect("card link container");
+    assert_eq!(card.tag, "a");
+    assert!(!card.text, "standalone link container must not carry class t");
+    assert!(card.decls.contains(&("flex-direction", "column".into())), "{:?}", card.decls);
+    assert!(card.decls.contains(&("row-gap", "8px".into())), "{:?}", card.decls);
+    let card_open = body.split("<a ").find(|s| s.contains("id=\"card\"")).expect("card tag");
+    let card_tag = card_open.split('>').next().unwrap();
+    assert!(!card_tag.contains("class=\"t ") && !card_tag.contains("class=\"t\""), "card <a> must not have class t: <a {card_tag}>");
+    assert!(
+        body.contains("<span class=\"t ") && body.contains("With <span style=\"font-weight:700\">bold</span> copy"),
+        "rich text inside standalone link container keeps its own .t scope: {body}",
+    );
+}
+
+#[test]
+fn exported_text_skips_uncopied_bytes_and_says_image_labels_once() {
+    let s = "run \u{202f}\u{2066}ls\u{2069}\u{202f} now";
+    let (open, close, pad) = ("run ".len(), s.len() - " now".len(), "\u{202f}\u{2066}".len());
+    let code = crate::text(s).uncopied(open..open + pad).uncopied(close - pad..close)
+        .spans(vec![crate::Span::new(open + pad, close - pad).mono()]);
+    let html = super::css::text_html(code.text.as_deref().unwrap());
+    assert!(!html.contains('\u{2066}') && !html.contains('\u{202f}'), "{html}");
+    assert!(html.starts_with("run ") && html.ends_with(" now") && html.contains(">ls</span>"), "{html}");
+    let image = crate::InlineImage::new(crate::Pixels::new(), 14.0, 9.0, 0.5).label("e to the x");
+    // A bold span starting inside the image doesn't say its label twice.
+    let formula = crate::text("so $e^x$ grows").inline_image(3..8, image).spans(vec![crate::Span::new(5, 14).bold()]);
+    let html = super::css::text_html(formula.text.as_deref().unwrap());
+    assert_eq!(html.matches("e to the x").count(), 1, "{html}");
+    assert!(!html.contains("$e^x$"), "{html}");
+    // Plain text with a link exports as it did.
+    let plain = crate::rich("Read the docs.", vec![]).link(crate::Link::new(9..13, "https://example.com/docs"));
+    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap()), "Read the <a href=\"https://example.com/docs\">docs</a>.");
+}
+
+#[test]
+fn exported_cased_text_keeps_authored_html_and_emits_css_text_transform() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let code = "see \u{202f}straße\u{202f} docs";
+        let open = "see ".len();
+        let pad = "\u{202f}".len();
+        let word_end = open + pad + "straße".len();
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::rich(code, vec![crate::Span::new(open + pad, word_end).bold()])
+                    .key("upper")
+                    .font(crate::tok::type_::BODY)
+                    .text_case(crate::TextCase::Uppercase)
+                    .uncopied(open..open + pad)
+                    .uncopied(word_end..word_end + pad)
+                    .link(crate::Link::new(word_end + pad + 1..code.len(), "https://example.com/docs")),
+            )
+            .child(
+                crate::text("ΟΔΟΣ Ω")
+                    .key("lower")
+                    .font(crate::tok::type_::BODY)
+                    .text_case(crate::TextCase::Lowercase),
+            )
+            .child(crate::text("Plain").key("plain").font(crate::tok::type_::BODY))
+    }
+
+    let mut rt = Runtime::new((), view, (420.0, 240.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 420.0);
+
+    let upper = nodes.iter().find(|n| n.path.ends_with("upper")).expect("upper node");
+    assert_eq!(
+        upper.inner,
+        "see <span style=\"font-weight:600\">straße</span> <a href=\"https://example.com/docs\">docs</a>"
+    );
+    assert!(upper.decls.contains(&("text-transform", "uppercase".into())), "{:?}", upper.decls);
+
+    let lower = nodes.iter().find(|n| n.path.ends_with("lower")).expect("lower node");
+    assert_eq!(lower.inner, "ΟΔΟΣ Ω");
+    assert!(lower.decls.contains(&("text-transform", "lowercase".into())), "{:?}", lower.decls);
+
+    let plain = nodes.iter().find(|n| n.path.ends_with("plain")).expect("plain node");
+    assert_eq!(plain.inner, "Plain");
+    assert!(!plain.decls.iter().any(|d| d.0 == "text-transform"), "{:?}", plain.decls);
 }

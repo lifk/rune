@@ -305,7 +305,7 @@ impl crate::Tx {
     /// })
     /// # }
     /// ```
-    pub fn haptic(&mut self, haptic: Haptic) { self.haptics.push(haptic); }
+    pub fn haptic(&mut self, haptic: Haptic) { self.cold_mut().haptics.push(haptic); }
 }
 
 impl<S: 'static> crate::Runtime<S> {
@@ -314,7 +314,9 @@ impl<S: 'static> crate::Runtime<S> {
     ///
     /// At most 32 requests are kept (oldest dropped first), with a 30 ms same-kind cooldown on
     /// the runtime clock. Shown macOS windows and overlays drain and play them automatically via
-    /// `NSHapticFeedbackManager`; Windows, Linux and Web windows drain and discard them.
+    /// `NSHapticFeedbackManager`; Android's `RuneView` drains and plays them after each drawn
+    /// frame via `View.performHapticFeedback`; Windows, Linux and Web windows drain and discard
+    /// them.
     ///
     /// ```
     /// # use rune::{Env, Haptic, Runtime, el};

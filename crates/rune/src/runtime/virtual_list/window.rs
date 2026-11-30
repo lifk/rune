@@ -74,8 +74,9 @@ impl RuntimeCore {
     fn take_visible_row_reports(&mut self, quiet: bool) -> Vec<(String, std::ops::Range<usize>)> {
         if self.commit.virtuals.is_empty() { return Vec::new(); }
         let mut reports = Vec::new();
-        for i in 0..self.tree.nodes.len() {
-            if self.tree.nodes[i].handlers.get().is_none_or(|h| h.on_visible_rows.is_none()) || self.subtree_exiting(i) { continue; }
+        let lists = self.node_lists();
+        for &i in &lists.on_visible_rows {
+            if self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
             let Some(v) = self.commit.virtuals.get_mut(path) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
@@ -110,7 +111,7 @@ impl RuntimeCore {
                 // intercept the reveal, including when this row is still virtual.
                 let scope = element_path::keyed_scope(path);
                 let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.scroll_to.push(ScrollReveal::into_view(None, key));
+                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
             }
         }
     }
@@ -137,7 +138,7 @@ impl RuntimeCore {
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);
             let commit = if self.settled {
-                Commit::Settle
+                Commit::SettleKeepScroll
             } else if commits0 == 0 || tx.commit.snaps() || tx.unprompted {
                 Commit::Instant
             } else {

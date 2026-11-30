@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
-use crate::tooling::{AppSpec, Args, runtime_for, tree_json_core};
+use crate::tooling::{AppSpec, Args, runtime_for_configured, tree_json_core};
 
 thread_local! {
     static ORIGINAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -141,8 +141,14 @@ pub(crate) fn enable() {
     if let Some(path) = std::env::var_os("RUNE_HOT_PARK") {
         // Desk mode: another Mac runs this binary. The build Mac's copy only reports where dx
         // built it, and exits before it can connect and take the patches meant for the desk.
-        let exe = std::env::current_exe().expect("rune-hot: current exe");
-        atomic_write(Path::new(&path), exe.as_os_str().as_encoded_bytes());
+        let Ok(exe) = std::env::current_exe() else {
+            eprintln!("rune-hot: cannot name this binary; the desk Mac has nothing to run");
+            std::process::exit(1);
+        };
+        if let Err(error) = atomic_write(Path::new(&path), exe.as_os_str().as_encoded_bytes()) {
+            eprintln!("rune-hot: could not park {} at {}: {error}", exe.display(), path.to_string_lossy());
+            std::process::exit(1);
+        }
         eprintln!("rune-hot: parked {}; the desk Mac runs it", exe.display());
         std::process::exit(0);
     }
@@ -261,11 +267,29 @@ impl Drop for Session {
     fn drop(&mut self) { self.hub.wakers.lock().unwrap().retain(|(id, _)| *id != self.id); }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) {
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
+/// Writes `bytes` to `path` through a temporary file, so a reader sees all of it or none.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes).unwrap();
-    std::fs::rename(temp, path).unwrap();
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(temp, path)
+}
+
+/// Publishes one snapshot's PNG and the JSON tree beside it, through a temporary PNG so a
+/// reader never sees half a frame. A dev tool's write failing (a disk filling, a folder
+/// removed) is reported, not a panic: the app keeps running and the next request retries.
+fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
+    let temp = png.with_extension("tmp.png");
+    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?; }
+    let file = std::fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    encoder.write_header().map_err(|e| format!("{}: {e}", temp.display()))?.write_image_data(pixels).map_err(|e| format!("{}: {e}", temp.display()))?;
+    std::fs::rename(&temp, png).map_err(|e| format!("{}: {e}", png.display()))?;
+    let json = serde_json::to_vec_pretty(tree).map_err(|e| format!("{}: {e}", png.display()))?;
+    atomic_write(&png.with_extension("json"), &json).map_err(|e| format!("{}: {e}", png.with_extension("json").display()))
 }
 
 #[cfg(test)]
@@ -298,13 +322,14 @@ fn control_input_core(core: &mut RuntimeCore, app: &mut dyn AppDriver, command: 
 /// `{"id":3,"pause":true}`, `{"id":4,"step":0.05}`, or `{"id":5,"quit":true}`.
 /// Every request and patch publishes a PNG + JSON tree, then a flushed completion marker.
 #[inline]
-fn headless<S: 'static>(spec: &AppSpec<S>, state: S, args: Args, runtime: crate::app::RuntimeConfig<S>) {
+fn headless<S: 'static>(spec: &AppSpec<S>, state: S, args: Args, mut runtime: crate::app::RuntimeConfig<S>) {
     assert!(enabled(), "--snap-on-patch requires --hot or RUNE_HOT=1 (use scripts/rune-dev)");
+    runtime.respect_user_font_smoothing = false;
+    if let Some(mode) = args.font_smoothing { runtime.font_smoothing = mode; }
     let size = args.size.unwrap_or(spec.size);
     let scale = args.scale.unwrap_or(2.0);
     let (wake, sleep) = std::sync::mpsc::channel();
-    let mut rt = runtime_for(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.send(()).ok(); }));
-    rt.configure(runtime);
+    let mut rt = runtime_for_configured(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.send(()).ok(); }), Some(runtime));
     let state_addr = format!("{:p}", crate::runtime::handler_state_ref(&rt.state) as *const dyn Any as *const ());
     let (core, mut app) = rt.split_mut();
     headless_core(core, &mut app, state_addr, size, scale, args, sleep);
@@ -383,21 +408,18 @@ fn headless_core(
             target.copy(&mut enc);
             gpu.queue.submit([enc.finish()]);
             let pixels = target.read(&gpu.device);
-            let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let temp = png.with_extension("tmp.png");
-            if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).unwrap(); }
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&temp).unwrap()), w, h);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fastest);
-            encoder.write_header().unwrap().write_image_data(&pixels).expect("hot snapshot");
-            std::fs::rename(temp, png).expect("publish hot snapshot");
+            let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);
             tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.tree.hot_motion(&core.scene)});
-            atomic_write(&png.with_extension("json"), &serde_json::to_vec_pretty(&tree).unwrap());
-            println!("rune-hot-pixels {}", tree["hot"]);
-            use std::io::Write;
-            std::io::stdout().flush().unwrap();
+            crate::tooling::apply_tree_hook(&mut tree);
+            match publish_snapshot(png, &pixels, &tree, (w, h)) {
+                Ok(()) => {
+                    use std::io::Write as _;
+                    println!("rune-hot-pixels {}", tree["hot"]);
+                    std::io::stdout().flush().ok();
+                }
+                Err(error) => eprintln!("rune-hot: could not publish {}: {error}", png.display()),
+            }
             first = false;
         }
         // The patch callback wakes immediately; control files are checked at a bounded cadence.

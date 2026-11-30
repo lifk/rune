@@ -18,18 +18,33 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 use std::{cell::Cell, rc::Rc};
 
-/// The host view: flipped, so frames come straight from Rune's top-left points, and never hit,
-/// so clicks fall through to winit's view behind it in the hit-test order.
-fn host_class() -> Option<&'static AnyClass> {
+/// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
+/// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
+/// in VoiceOver nor capture accessibility hit tests.
+pub(super) fn host_class() -> Option<&'static AnyClass> {
     const NAME: &std::ffi::CStr = c"RuneMaterialHost";
     if let Some(class) = AnyClass::get(NAME) { return Some(class); }
     let mut builder = ClassBuilder::new(NAME, AnyClass::get(c"NSView")?)?;
     unsafe extern "C-unwind" fn flipped(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
     unsafe extern "C-unwind" fn hit_test(_: &AnyObject, _: Sel, _: CGPoint) -> *mut AnyObject { std::ptr::null_mut() }
-    // SAFETY: the signatures match -[NSView isFlipped] and -[NSView hitTest:].
+    unsafe extern "C-unwind" fn is_a11y_element(_: &AnyObject, _: Sel) -> Bool { Bool::NO }
+    unsafe extern "C-unwind" fn is_a11y_ignored(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
+    unsafe extern "C-unwind" fn a11y_children(_: &AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(array) = AnyClass::get(c"NSArray") else { return std::ptr::null_mut() };
+        // SAFETY: `+[NSArray array]` returns an autoreleased empty NSArray.
+        unsafe { msg_send![array, array] }
+    }
+    // SAFETY: the signatures match NSView's `isFlipped`, `hitTest:`, and NSAccessibility's
+    // `isAccessibilityElement`, `accessibilityIsIgnored`, `accessibilityChildren`,
+    // `accessibilityChildrenInNavigationOrder`, and `accessibilityHitTest:`.
     unsafe {
         builder.add_method(sel!(isFlipped), flipped as unsafe extern "C-unwind" fn(_, _) -> _);
         builder.add_method(sel!(hitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
+        builder.add_method(sel!(isAccessibilityElement), is_a11y_element as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityIsIgnored), is_a11y_ignored as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityChildren), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityChildrenInNavigationOrder), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityHitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
     }
     Some(builder.register())
 }
@@ -141,20 +156,12 @@ impl Materials {
         let draws = if self.active { draws } else { &[] };
         let transaction = AnyClass::get(c"CATransaction");
         let synced = self.mode != Mode::Unsynced && transaction.is_some();
-        if let Some(t) = transaction {
-            // SAFETY: CATransaction class methods on the main thread, balanced below.
-            unsafe { let _: () = msg_send![t, begin]; let _: () = msg_send![t, setDisableActions: true]; }
-        }
+        let mut open = Transaction::begin(transaction);
         self.sync(draws, scale);
-        if !synced && let Some(t) = transaction {
-            // SAFETY: closes the transaction opened above.
-            unsafe { let _: () = msg_send![t, commit]; }
-        }
+        if !synced { open.commit(); }
         present();
-        if synced && let Some(t) = transaction {
-            // SAFETY: closes the transaction opened above, with the drawable inside it.
-            unsafe { let _: () = msg_send![t, commit]; }
-        }
+        // With the drawable inside it when synced.
+        open.commit();
     }
 
     fn sync(&mut self, draws: &[MaterialDraw], scale: f32) {
@@ -265,6 +272,31 @@ impl Materials {
     }
 }
 
+/// An open `CATransaction`, committed once: by `commit`, or on drop when `sync` or the present
+/// panics, so `begin` is always balanced.
+struct Transaction(Option<&'static AnyClass>);
+
+impl Transaction {
+    fn begin(class: Option<&'static AnyClass>) -> Self {
+        if let Some(t) = class {
+            // SAFETY: CATransaction class methods on the main thread, balanced by `commit`.
+            unsafe { let _: () = msg_send![t, begin]; let _: () = msg_send![t, setDisableActions: true]; }
+        }
+        Self(class)
+    }
+
+    fn commit(&mut self) {
+        if let Some(t) = self.0.take() {
+            // SAFETY: closes the transaction `begin` opened.
+            unsafe { let _: () = msg_send![t, commit]; }
+        }
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) { self.commit(); }
+}
+
 impl Drop for Materials {
     fn drop(&mut self) {
         if let Some(token) = &self.live_end {
@@ -349,5 +381,5 @@ pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Sl
 
 /// The surface's CAMetalLayer, when it is one on Metal.
 fn metal_layer(surface: &wgpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, |layer| objc2::Message::retain(layer))
+    crate::gpu::with_layer(surface, objc2::Message::retain)
 }

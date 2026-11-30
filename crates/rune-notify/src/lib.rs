@@ -1,31 +1,37 @@
 //! System notifications for Rune apps: post one with an id, title, body and string user info,
 //! take it back out of the system's list, and hear about clicks.
 //!
-//! - **macOS:** `UNUserNotificationCenter`. Only a bundled app can post (`available`); the first
-//!   post asks the person for permission, and posts are dropped until they allow it.
+//! - **macOS:** `UNUserNotificationCenter`. Only a bundled app can post (`available`);
+//!   `permission` reads the current authorization and `request_permission` asks without posting
+//!   (otherwise the first post asks, and posts are dropped until allowed).
 //! - **Windows:** toast notifications (`Windows.UI.Notifications`) under the app's
 //!   `AppUserModelID`. `register` gives the process that identity, with a name and icon for its
 //!   toasts, or `adopt` takes one an installer registered without writing anything; nothing
 //!   posts before either. With an activation scheme (`Identity::activation`) a click
 //!   opens a link on that scheme, which reaches the app whether it runs or not, as long as the
 //!   toast is in the notification center; `click_from_url` turns the link back into the click.
-//! - **Linux:** the desktop's notification server (`org.freedesktop.Notifications` on the session
-//!   bus), on its own connection and thread. `available` is whether one answered; the first call
-//!   connects, waiting up to about 2.5 s for a server to answer, so make it after the first
-//!   frame (`on_ready`). The XDG portal is not used: a sandboxed app needs permission to talk to
-//!   `org.freedesktop.Notifications`. Buttons post where the server shows actions; text boxes
+//! - **Linux:** on its own D-Bus connection and thread. Inside a Flatpak sandbox
+//!   (`FLATPAK_ID` or `/.flatpak-info`), uses the XDG Notification portal
+//!   (`org.freedesktop.portal.Notification`, gating v2-only keys such as `sound` on
+//!   `version >= 2`) and falls back to `org.freedesktop.Notifications` if the portal is
+//!   unavailable; outside a sandbox, talks to `org.freedesktop.Notifications`. `available` is
+//!   whether a backend answered; the first call connects, waiting up to about 2.5 s, so make it
+//!   after the first frame (`on_ready`). Buttons post where supported; text boxes
 //!   (`Notification::reply`) are left out. A click comes back while the process that posted
-//!   runs, with the server's activation token (`Click::activation_token`) when it sends one.
-//!   `register` names the app and its desktop entry.
+//!   runs, with the activation token (`Click::activation_token`) when provided. `register` names
+//!   the app and its desktop entry for `org.freedesktop.Notifications`.
 //! - **Elsewhere:** `available` is false and every call does nothing.
 //!
-//! Notifications are silent: they never play a sound.
+//! Notifications are silent by default; call `Notification::sound(true)` to opt into the
+//! system's default notification sound.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod linux_format;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "windows")]
@@ -40,6 +46,8 @@ pub struct Notification {
     info: Vec<(String, String)>,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
     actions: Vec<Action>,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+    sound: bool,
 }
 
 /// A button on a notification, or a text box with its send button.
@@ -88,6 +96,21 @@ impl Notification {
     /// and the words in `Click::input(id)`. Windows and macOS.
     pub fn reply(mut self, id: impl Into<String>, placeholder: impl Into<String>, label: impl Into<String>) -> Self {
         self.actions.push(Action::Reply { id: id.into(), placeholder: placeholder.into(), label: label.into() });
+        self
+    }
+
+    /// Whether the notification plays the system's default notification sound. Silent by default
+    /// (`false`).
+    ///
+    /// - **Linux:** outside Flatpak (`org.freedesktop.Notifications`), `false` sends
+    ///   `suppress-sound: true` and `true` sends `sound-name: "message-new-instant"`. Inside
+    ///   Flatpak (`org.freedesktop.portal.Notification`), portal v2+ sends `sound: "silent"` or
+    ///   `sound: "default"`; portal v1 ignores it.
+    /// - **Windows:** `false` emits `<audio silent="true"/>`; `true` uses the system toast sound.
+    /// - **macOS:** `false` stays silent; `true` requests sound authorization and plays the
+    ///   default notification sound.
+    pub fn sound(mut self, enabled: bool) -> Self {
+        self.sound = enabled;
         self
     }
 }
@@ -203,17 +226,78 @@ pub fn adopt(identity: &Identity) -> Result<(), String> {
     }
 }
 
-type Handler = Box<dyn Fn(Click) + Send + Sync>;
+/// Shared rather than owned, so a click takes its handler out from under the lock instead of
+/// running it there: the handler is free to call `on_click` itself.
+type Handler = Arc<dyn Fn(Click) + Send + Sync>;
 
 fn handler() -> &'static Mutex<Option<Handler>> {
     static HANDLER: OnceLock<Mutex<Option<Handler>>> = OnceLock::new();
     HANDLER.get_or_init(|| Mutex::new(None))
 }
 
+/// Runs `f`, which a platform callback calls, catching a panic so it never unwinds through the
+/// foreign frame that delivered the click; `on_panic` stands in for its answer. `what` names the
+/// callback in the one line written to stderr.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn caught<T>(what: &str, on_panic: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("rune-notify: {what} panicked");
+            on_panic
+        }
+    }
+}
+
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn deliver(click: Click) {
-    if let Some(f) = handler().lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        f(click);
+    // Cloned out and the guard dropped before the handler runs: a handler that calls `on_click`
+    // (or anything else that takes this lock) would otherwise wait on the lock this thread holds.
+    let handler = handler().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(f) = handler else { return };
+    // A click arrives inside a platform callback (`extern "C"` on macOS, `extern "system"` on
+    // Windows): a panic must not unwind across it, so it is logged and the click is dropped.
+    caught("a click handler", (), || f(click));
+}
+
+/// Whether the system allows this app to deliver notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Permission {
+    /// Notifications are allowed (macOS `Authorized` / `Ephemeral`, Windows `Enabled`, Linux
+    /// with an active notification backend).
+    Allowed,
+    /// Notifications are allowed quietly, delivered to Notification Center without banners or
+    /// sound (macOS `Provisional`).
+    Provisional,
+    /// The user has not been asked yet (macOS `NotDetermined`); call [`request_permission`] to
+    /// ask without posting a notification.
+    NotDetermined,
+    /// Notifications are turned off (macOS `Denied`; Windows `DisabledForApplication`,
+    /// `DisabledForUser`, `DisabledByGroupPolicy`, or `DisabledByManifest`).
+    Denied,
+    /// This process cannot check or post notifications (not a `.app` bundle on macOS, not
+    /// registered or adopted on Windows, no notification server on Linux, or an unsupported
+    /// platform).
+    Unavailable,
+}
+
+impl Permission {
+    /// Whether notifications can be delivered (`Allowed` or `Provisional`).
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allowed | Self::Provisional)
+    }
+}
+
+/// Maps Apple's `UNAuthorizationStatus` (`NSInteger`) to [`Permission`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permission {
+    match status {
+        0 => Permission::NotDetermined,
+        1 => Permission::Denied,
+        2 | 4 => Permission::Allowed,
+        3 => Permission::Provisional,
+        _ => Permission::Unavailable,
     }
 }
 
@@ -236,6 +320,74 @@ pub fn available() -> bool {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         false
+    }
+}
+
+/// Reads the system's notification permission for this app and passes it to `cb`, without
+/// prompting the user or posting a notification.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS:** queries `UNUserNotificationCenter::getNotificationSettingsWithCompletionHandler:`
+///   when `available()`, reporting `NotDetermined`, `Denied`, `Allowed`, or `Provisional`;
+///   reports `Unavailable` outside a `.app` bundle.
+/// - **Windows:** reads `ToastNotifier::Setting()` for the registered `AppUserModelID`,
+///   reporting `Allowed` when enabled, `Denied` when disabled (for the app, for the user, by
+///   group policy, or by manifest), or `Unavailable` before `register`/`adopt` or if the query
+///   fails.
+/// - **Linux:** reports `Allowed` when a notification backend answers on the session bus and
+///   `Unavailable` otherwise. When the backend has not been probed yet, the probe runs on a
+///   background thread so the calling thread does not block.
+/// - **Elsewhere:** reports `Unavailable`.
+pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "linux")]
+    {
+        linux::permission(cb);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if available() {
+            mac::permission(cb);
+        } else {
+            cb(Permission::Unavailable);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cb(windows::permission());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        cb(Permission::Unavailable);
+    }
+}
+
+/// Asks the user for notification permission without posting a notification, and passes the
+/// resulting [`Permission`] to `cb`.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS:** calls `UNUserNotificationCenter::requestAuthorizationWithOptions:` (alert and
+///   badge, matching [`post`]'s silent default) when `available()`, prompting the user when the
+///   status is `NotDetermined` and reporting `Allowed` or `Denied`. Reports `Unavailable`
+///   outside a `.app` bundle.
+/// - **Windows & Linux:** there is no system permission prompt; reports the same status as
+///   [`permission`] without posting anything.
+/// - **Elsewhere:** reports `Unavailable`.
+pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        if available() {
+            mac::request_permission(cb);
+        } else {
+            cb(Permission::Unavailable);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        permission(cb);
     }
 }
 
@@ -301,7 +453,7 @@ pub fn click_from_url(url: &str) -> Option<Click> {
 /// scheme: then every click comes as a link (`click_from_url`). On Linux a click arrives while
 /// the process that posted runs.
 pub fn on_click(f: impl Fn(Click) + Send + Sync + 'static) {
-    *handler().lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    *handler().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     #[cfg(target_os = "macos")]
     if available() {
         mac::install_delegate();

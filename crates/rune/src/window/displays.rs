@@ -13,6 +13,12 @@ use winit::window::Window;
 
 use crate::windows::Display;
 
+#[path = "displays/watch.rs"]
+mod watch;
+pub use watch::DisplayEvent;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use watch::DisplayWatch;
+
 thread_local! {
     /// The native windows made on this thread, to read monitors from.
     static WINDOWS: RefCell<Vec<Weak<Window>>> = const { RefCell::new(Vec::new()) };
@@ -57,6 +63,84 @@ pub fn displays() -> Vec<Display> {
     }
 }
 
+/// Scale factor (device pixels per point) of the primary display, if the platform can report it.
+///
+/// Callable before `run()` and inside `AppSpec::init`, so an app that prepares resolution-dependent
+/// content ahead of its first window does not have to guess `2.0`. Once Rune has read displays (in
+/// an open window or a headless run, including `--scale` and scripted desktops), this returns the
+/// primary display's scale from [`displays`]. Before a window exists, it queries the OS directly on
+/// macOS (`NSScreen`), Windows (`GetDpiForMonitor` / `GetDpiForSystem`), and the web
+/// (`window.devicePixelRatio`), and returns `None` where no pre-window query is available (such as
+/// Linux before a display connection is open, or off the main thread on macOS).
+///
+/// A window can still open on another monitor or move between screens after launch, so keep the
+/// normal re-plan path when `Env::scale` or `Tx::scale` differs.
+pub fn primary_display_scale() -> Option<f32> {
+    let known = displays();
+    if let Some(scale) = primary_scale_from(&known) {
+        return Some(scale);
+    }
+    platform_primary_display_scale().filter(|s| s.is_finite() && *s > 0.0)
+}
+
+fn primary_scale_from(list: &[Display]) -> Option<f32> {
+    list.iter()
+        .find(|d| d.primary)
+        .or_else(|| list.first())
+        .map(|d| d.scale as f32)
+        .filter(|s| s.is_finite() && *s > 0.0)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_primary_display_scale() -> Option<f32> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    let mtm = MainThreadMarker::new()?;
+    let screen = NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).iter().next())?;
+    Some(screen.backingScaleFactor() as f32)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn platform_primary_display_scale() -> Option<f32> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
+        MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
+    };
+    // Query under Per-Monitor-V2 so calls before winit sets process DPI awareness still read the
+    // true primary monitor DPI without mutating process-wide awareness.
+    // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a predefined handle; `prev` is
+    // restored immediately after the query if non-null.
+    let prev = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let dpi = unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut x = 0u32;
+        let mut y = 0u32;
+        if !monitor.is_null() && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 && x > 0 {
+            x
+        } else {
+            GetDpiForSystem()
+        }
+    };
+    if !prev.is_null() {
+        // SAFETY: `prev` was returned by `SetThreadDpiAwarenessContext` on this thread.
+        unsafe { SetThreadDpiAwarenessContext(prev); }
+    }
+    (dpi > 0).then(|| dpi as f32 / 96.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn platform_primary_display_scale() -> Option<f32> {
+    web_sys::window().map(|w| w.device_pixel_ratio() as f32)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32")))]
+fn platform_primary_display_scale() -> Option<f32> {
+    None
+}
+
 /// What monitors are read from: the event loop at launch, a window afterwards.
 pub(crate) trait Monitors: HasDisplayHandle {
     fn monitors(&self) -> Vec<MonitorHandle>;
@@ -85,7 +169,111 @@ pub(crate) fn collect(source: &impl Monitors) -> Vec<Display> {
     displays
 }
 
-fn read(source: &impl Monitors) -> Vec<Display> {
+/// Resolves a monitor's `(position, size, scale)` using Wayland `wl_output` / `zxdg_output_v1`
+/// metadata when `native_id` is [`NativeDisplayId::Wayland`](crate::NativeDisplayId::Wayland),
+/// and returns `fallback` unchanged on other backends.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(super) fn resolve_monitor_geometry(
+    native_id: Option<crate::NativeDisplayId>,
+    fallback: ((i32, i32), (u32, u32), f64),
+    wayland_raw: Option<&crate::platform::wayland::output::RawOutput>,
+) -> ((i32, i32), (u32, u32), f64) {
+    match native_id {
+        Some(crate::NativeDisplayId::Wayland(_)) => {
+            let resolved = crate::platform::wayland::output::resolve(
+                wayland_raw,
+                crate::platform::wayland::output::ResolvedOutput {
+                    position: fallback.0,
+                    size: fallback.1,
+                    scale: fallback.2,
+                },
+            );
+            (resolved.position, resolved.size, resolved.scale)
+        }
+        _ => fallback,
+    }
+}
+
+fn display_from_monitor_id(
+    monitor: MonitorHandle,
+    id: crate::DisplayId,
+    primary: Option<&MonitorHandle>,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    wayland_raw: Option<&crate::platform::wayland::output::RawOutput>,
+) -> Display {
+    let fallback = (
+        (monitor.position().x, monitor.position().y),
+        (monitor.size().width, monitor.size().height),
+        monitor.scale_factor(),
+    );
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let (position, size, scale) = resolve_monitor_geometry(id.native_id(), fallback, wayland_raw);
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let (position, size, scale) = fallback;
+    Display {
+        id: Some(id),
+        name: monitor.name(),
+        position,
+        size,
+        scale,
+        primary: primary == Some(&monitor),
+    }
+}
+
+/// Resolves the [`Display`] that `window` currently occupies (via `window.current_monitor()`),
+/// applying the same Wayland `wl_output` / `zxdg_output_v1` resolution as [`displays`].
+///
+/// Returns `None` when the window is not on any monitor yet (for example on Wayland before the
+/// compositor maps the surface onto an output, or on web).
+pub(super) fn for_window(window: &Window) -> Option<Display> {
+    let monitor = window.current_monitor()?;
+    let wayland = window.wayland();
+    let id = crate::DisplayId::from_monitor(monitor.clone(), wayland);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let wayland_outputs = wayland
+        .then(|| window.display_handle().ok())
+        .flatten()
+        .map(|display| crate::platform::wayland::output::query(display.as_raw()))
+        .unwrap_or_default();
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let wayland_raw = match id.native_id() {
+        Some(crate::NativeDisplayId::Wayland(output_id)) => wayland_outputs.get(&output_id),
+        _ => None,
+    };
+    let primary = window.primary_monitor();
+    Some(display_from_monitor_id(
+        monitor,
+        id,
+        primary.as_ref(),
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        wayland_raw,
+    ))
+}
+
+/// Reads the displays from `source` using `watch`'s live committed Wayland output metadata,
+/// skipping any output that winit knows about before the watch has received its atomic `done`
+/// boundary (or after the watch saw `global_remove`).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(super) fn read_from_wayland_watch(
+    source: &impl Monitors,
+    watch: &crate::platform::wayland::output::OutputWatch,
+) -> Vec<Display> {
+    let primary = source.primary();
+    source
+        .monitors()
+        .into_iter()
+        .filter_map(|m| {
+            let id = crate::DisplayId::from_monitor(m.clone(), true);
+            let raw = match id.native_id() {
+                Some(crate::NativeDisplayId::Wayland(output_id)) => Some(watch.committed(output_id)?),
+                _ => None,
+            };
+            Some(display_from_monitor_id(m, id, primary.as_ref(), raw))
+        })
+        .collect()
+}
+
+pub(super) fn read(source: &impl Monitors) -> Vec<Display> {
     let wayland = source.wayland();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_outputs = wayland
@@ -94,30 +282,25 @@ fn read(source: &impl Monitors) -> Vec<Display> {
         .map(|display| crate::platform::wayland::output::query(display.as_raw()))
         .unwrap_or_default();
     let primary = source.primary();
-    source.monitors().into_iter().map(|m| {
-        let id = crate::DisplayId::from_monitor(m.clone(), wayland);
-        let fallback = ((m.position().x, m.position().y), (m.size().width, m.size().height), m.scale_factor());
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let (position, size, scale) = match id.native_id() {
-            Some(crate::NativeDisplayId::Wayland(output_id)) => {
-                let resolved = crate::platform::wayland::output::resolve(
-                    wayland_outputs.get(&output_id),
-                    crate::platform::wayland::output::ResolvedOutput {
-                        position: fallback.0,
-                        size: fallback.1,
-                        scale: fallback.2,
-                    },
-                );
-                (resolved.position, resolved.size, resolved.scale)
-            }
-            _ => fallback,
-        };
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        let (position, size, scale) = fallback;
-        Display {
-            id: Some(id), name: m.name(), position, size, scale, primary: primary.as_ref() == Some(&m),
-        }
-    }).collect()
+    source
+        .monitors()
+        .into_iter()
+        .map(|m| {
+            let id = crate::DisplayId::from_monitor(m.clone(), wayland);
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            let wayland_raw = match id.native_id() {
+                Some(crate::NativeDisplayId::Wayland(output_id)) => wayland_outputs.get(&output_id),
+                _ => None,
+            };
+            display_from_monitor_id(
+                m,
+                id,
+                primary.as_ref(),
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                wayland_raw,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

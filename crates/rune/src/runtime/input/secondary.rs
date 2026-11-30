@@ -37,21 +37,27 @@ pub(super) enum OutsideSecondary {
     DismissRepost,
 }
 
-/// Google Chrome's per-OS policy for a secondary press outside an active modal: non-dismissible
-/// modals swallow everywhere, non-menu modals (dialogs, selects) dismiss and swallow everywhere,
-/// and menu modals dismiss and repost on Windows while dismissing and swallowing on macOS, Linux
-/// and web.
+/// Policy for a secondary press outside an active modal: non-dismissible modals swallow
+/// everywhere; otherwise `secondary_repost` (`El::modal_secondary_repost`) overrides the
+/// default when set (`Some(true)` -> `DismissRepost`, `Some(false)` -> `DismissSwallow`),
+/// and `None` keeps Google Chrome's per-OS split (menu modals dismiss and repost on Windows,
+/// while dismissing and swallowing on macOS, Linux, web, and non-menu modals everywhere).
 pub(super) const fn outside_secondary_policy(
     platform: SecondaryPlatform,
     is_menu: bool,
     can_dismiss_outside: bool,
+    secondary_repost: Option<bool>,
 ) -> OutsideSecondary {
     if !can_dismiss_outside {
         return OutsideSecondary::Swallow;
     }
-    match (platform, is_menu) {
-        (SecondaryPlatform::Windows, true) => OutsideSecondary::DismissRepost,
-        _ => OutsideSecondary::DismissSwallow,
+    match secondary_repost {
+        Some(true) => OutsideSecondary::DismissRepost,
+        Some(false) => OutsideSecondary::DismissSwallow,
+        None => match (platform, is_menu) {
+            (SecondaryPlatform::Windows, true) => OutsideSecondary::DismissRepost,
+            _ => OutsideSecondary::DismissSwallow,
+        },
     }
 }
 
@@ -111,14 +117,18 @@ impl RuntimeCore {
             if !disabled_input && (n.handlers.on_secondary_press.is_some() || self.secondary_link_at(index, x, y).is_some()) {
                 return Some(&n.path);
             }
-            // A text field's own menu (`field_menu`) wins over its ancestors'.
+            // A text field's own menu (`field_menu`) or an explicitly opted-in `El::image_menu`
+            // wins over its ancestors' `on_secondary_press`.
             if self.editable_field_menu(index) { return Some(&n.path); }
+            if !self.node_disabled(index) && self.has_image_menu(index) { return Some(&n.path); }
             // A `role("textbox")` wrapper's padding routes secondary presses to its single editor.
             if first && let Some(input_i) = self.textbox_secondary_input(index) {
                 return Some(&self.tree.nodes[input_i].path);
             }
             first = false;
-            if text.is_none() && self.is_selectable(index) { text = Some(n.path.as_str()); }
+            if text.is_none() && (self.default_link_at(index, x, y).is_some() || self.is_selectable(index)) {
+                text = Some(n.path.as_str());
+            }
             let Some(p) = n.parent else { break };
             index = p;
         }
@@ -164,6 +174,12 @@ impl RuntimeCore {
     }
 
     pub(super) fn secondary_down_for(&mut self, x: f32, y: f32, platform: SecondaryPlatform) {
+        if !self.pointer.is_touch_input() {
+            self.sync_primary_pointer(cx::PrimaryPointer::Hover);
+        }
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, true) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
@@ -177,9 +193,10 @@ impl RuntimeCore {
             && !self.point_in_modal(i, x, y)
         {
             self.pointer.clear_tint();
-            let can_dismiss_outside = self.tree.nodes[i].handlers.modal.as_ref()
-                .is_some_and(|m| m.outside && m.dismiss.is_some());
-            match outside_secondary_policy(platform, self.is_menu_modal(i), can_dismiss_outside) {
+            let modal = self.tree.nodes[i].handlers.modal.as_ref();
+            let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());
+            let secondary_repost = modal.and_then(|m| m.secondary_repost);
+            match outside_secondary_policy(platform, self.is_menu_modal(i), can_dismiss_outside, secondary_repost) {
                 OutsideSecondary::Swallow => {
                     self.pointer.set_secondary(capture::Secondary::Dismissed);
                 }
@@ -199,9 +216,9 @@ impl RuntimeCore {
         self.tint_down(x, y, crate::PointerButton::Secondary);
         let secondary_drag = self.secondary_drag_down(x, y);
         let path = self.secondary_target(x, y).map(str::to_owned);
-        let i = path.as_ref().and_then(|p| self.tree.nodes.iter().position(|n| n.path == *p));
+        let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
         self.pointer.set_secondary(match path {
-            Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_at(i, x, y)), left: false },
+            Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false },
             None => capture::Secondary::Up,
         });
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
@@ -251,7 +268,7 @@ impl RuntimeCore {
         }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(
+        self.pointer.hold_press(
             capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
                 .drag_handler(drag_handler),
         );
@@ -275,21 +292,29 @@ impl RuntimeCore {
             return "app";
         }
         let (path, link) = match self.pointer.secondary() {
-            capture::Secondary::Dismissed => return "app",
+            capture::Secondary::Dismissed | capture::Secondary::DismissRepost { .. } => return "app",
             capture::Secondary::Held { path, link, .. } => (path, link),
-            capture::Secondary::Up | capture::Secondary::DismissRepost { .. } => return "",
+            capture::Secondary::Up => return "",
         };
         let Some(i) = self.live(path) else { return "" };
         let n = &self.tree.nodes[i];
         if n.input.is_some() && self.node_disabled(i) { return ""; }
-        if link.is_some() || n.handlers.on_secondary_press.is_some() { return "app"; }
+        if matches!(link, Some(capture::SecondaryLink::Explicit(_)))
+            || n.handlers.on_secondary_press.is_some()
+            || (!self.node_disabled(i) && self.has_image_menu(i))
+        {
+            return "app";
+        }
+        if matches!(link, Some(capture::SecondaryLink::Default(_))) {
+            return if self.is_selectable(i) { "text" } else { "" };
+        }
         // On a misspelled word or a pill with a secondary handler, Rune's own menu wins over the browser's.
         if let Some(input) = n.input.as_deref()
             && input.access.is_some()
         {
             let on_pill = input.on_pill_secondary.is_some()
                 && self.pointer.pos.and_then(|(x, y)| self.input_pill_at(i, x, y)).is_some();
-            return if on_pill || self.on_misspelled_word(path) { "app" } else { "field" };
+            return if on_pill || input.field_menu.is_some() || self.on_misspelled_word(path) { "app" } else { "field" };
         }
         "text"
     }
@@ -314,6 +339,9 @@ impl RuntimeCore {
     }
 
     pub(crate) fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, false) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;
@@ -345,17 +373,28 @@ impl RuntimeCore {
             && let Some(path) = path
             && self.secondary_target(x, y) == Some(path.as_str())
         {
-            let i = self.tree.nodes.iter().position(|n| n.path == path);
+            let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
-                PointerEvent { x, y, window_x: x, window_y: y, pressing: self.pointer.any_button_down() },
+                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down() },
                 |i| self.pointer_event(i, x, y),
             );
-            let link = i.and_then(|i| self.secondary_link_at(i, x, y));
+            let link = i.and_then(|i| self.secondary_link_kind_at(i, x, y));
             // Like a primary link press, it must end on the link it began on; one that moved
             // onto, off or between links opens nothing.
             match (link, down_link) {
-                (Some(k), Some(d)) if k == d => self.frame.queue.push(Action::LinkSecondary(path, k, point)),
-                (None, None) if !self.selection_menu(app, &path, x, y) && !self.queue_field_menu(&path, x, y) => self.frame.queue.push(Action::SecondaryPress(path, point)),
+                (Some(capture::SecondaryLink::Explicit(k)), Some(capture::SecondaryLink::Explicit(d))) if k == d => {
+                    self.frame.queue.push(Action::LinkSecondary(path, k, point));
+                }
+                (Some(capture::SecondaryLink::Default(k)), Some(capture::SecondaryLink::Default(d))) if k == d => {
+                    self.open_link_menu(app, &path, k, x, y, Some((x, y)));
+                }
+                (None, None)
+                    if !self.open_image_menu_at(app, &path, x, y)
+                        && !self.selection_menu(app, &path, x, y)
+                        && !self.queue_field_menu(&path, x, y) =>
+                {
+                    self.frame.queue.push(Action::SecondaryPress(path, point));
+                }
                 _ => {}
             }
         }
@@ -363,12 +402,12 @@ impl RuntimeCore {
     }
 
     /// Resolves a reposted secondary click (`down` -> `up`) on the live, post-dismiss tree.
-    fn resolve_repost_target(&self, (dx, dy): (f32, f32), (ux, uy): (f32, f32)) -> Option<(usize, String, Option<usize>, PointerEvent)> {
+    fn resolve_repost_target(&self, (dx, dy): (f32, f32), (ux, uy): (f32, f32)) -> Option<(usize, String, Option<capture::SecondaryLink>, PointerEvent)> {
         let path = self.secondary_target(dx, dy)?.to_owned();
         if self.secondary_target(ux, uy) != Some(path.as_str()) { return None; }
         let i = self.live(&path)?;
-        let down_link = self.secondary_link_at(i, dx, dy);
-        let up_link = self.secondary_link_at(i, ux, uy);
+        let down_link = self.secondary_link_kind_at(i, dx, dy);
+        let up_link = self.secondary_link_kind_at(i, ux, uy);
         let link = match (up_link, down_link) {
             (Some(k), Some(d)) if k == d => Some(k),
             (None, None) => None,
@@ -385,8 +424,12 @@ impl RuntimeCore {
             self.frame.queue.push(Action::FocusControl(control));
         }
         match link {
-            Some(k) => self.frame.queue.push(Action::LinkSecondary(path, k, point)),
-            None if !self.selection_menu(app, &path, up.0, up.1) && !self.queue_field_menu(&path, up.0, up.1) => {
+            Some(capture::SecondaryLink::Explicit(k)) => self.frame.queue.push(Action::LinkSecondary(path, k, point)),
+            Some(capture::SecondaryLink::Default(k)) => { self.open_link_menu(app, &path, k, up.0, up.1, Some(up)); }
+            None if !self.open_image_menu_at(app, &path, up.0, up.1)
+                && !self.selection_menu(app, &path, up.0, up.1)
+                && !self.queue_field_menu(&path, up.0, up.1) =>
+            {
                 self.frame.queue.push(Action::SecondaryPress(path, point));
             }
             None => {}
@@ -416,8 +459,10 @@ impl RuntimeCore {
             self.set_focus(app, Some(control), false);
         }
         match link {
-            Some(k) => self.secondary_press_link(app, &path, k, point, one),
+            Some(capture::SecondaryLink::Explicit(k)) => self.secondary_press_link(app, &path, k, point, one),
+            Some(capture::SecondaryLink::Default(k)) => self.open_link_menu(app, &path, k, up.0, up.1, Some(up)),
             None => {
+                if self.open_image_menu_at(app, &path, up.0, up.1) { return true; }
                 if self.selection_menu(app, &path, up.0, up.1) { return true; }
                 if self.tree.nodes[i].handlers.on_secondary_press.is_none() && self.editable_field_menu(i) {
                     return self.field_menu(app, path, up, Some(up), one);
@@ -453,7 +498,7 @@ impl RuntimeCore {
             _ => false,
         };
         let Some(focused) = self.focused_index().filter(|&i| menu_key && self.can_focus(i)) else { return false };
-        if self.focused_link_menu(app, focused, tx) { return true; }
+        if self.focused_link_menu(app, focused, tx) || self.focused_link_default_menu(app, focused) { return true; }
         let [fx0, fy0, fx1, fy1] = self.drawn_box(focused);
         if let Some(active) = self.a11y_active_descendant(focused) {
             let inside = std::iter::successors(self.tree.nodes[active].parent, |&p| self.tree.nodes[p].parent).any(|p| p == focused);
@@ -461,7 +506,6 @@ impl RuntimeCore {
             if !disabled_input
                 && (inside || self.tree.nodes[focused].input.is_some())
                 && self.allowed(active)
-                && let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone()
             {
                 let drawn = self.paint.drawn.get(active).is_some_and(|d| d[2] > 0.0 || d[3] > 0.0);
                 let [mut x, _, _, mut y] = self.drawn_box(if drawn { active } else { focused });
@@ -469,11 +513,17 @@ impl RuntimeCore {
                     x = x.clamp(fx0, fx1);
                     y = y.clamp(fy0, fy1);
                 }
-                let path = self.tree.nodes[active].path.clone();
-                let point = self.pointer_event(active, x, y);
-                log_event!(self, "secondary press {path}");
-                f(app.states(), point, tx);
-                return true;
+                if let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
+                    let path = self.tree.nodes[active].path.clone();
+                    let point = self.pointer_event(active, x, y);
+                    log_event!(self, "secondary press {path}");
+                    f(app.states(), point, tx);
+                    return true;
+                }
+                if !self.node_disabled(active) && self.has_image_menu(active) {
+                    let path = self.tree.nodes[active].path.clone();
+                    return self.open_image_menu_at(app, &path, x, y);
+                }
             }
         }
         let (x, y) = (fx0, fy1);
@@ -493,8 +543,16 @@ impl RuntimeCore {
                 f(app.states(), point, tx);
                 return true;
             }
+            if !self.node_disabled(index) && self.has_image_menu(index) {
+                let path = n.path.clone();
+                return self.open_image_menu_at(app, &path, x, y);
+            }
             let Some(p) = n.parent else { return false };
             index = p;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "modal_secondary_repost_tests.rs"]
+mod modal_secondary_repost_tests;

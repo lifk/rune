@@ -271,6 +271,10 @@ pub(super) struct EffectWarm {
     /// (for a frame that meets the worker mid-build).
     #[cfg(test)]
     pub(super) on_build: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test-only hook invoked on the frame's thread as it begins to wait for an effect the
+    /// worker is in the middle of.
+    #[cfg(test)]
+    pub(super) on_wait: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -288,6 +292,8 @@ impl Default for EffectWarm {
             on_step: None,
             #[cfg(test)]
             on_build: None,
+            #[cfg(test)]
+            on_wait: None,
         }
     }
 }
@@ -401,6 +407,8 @@ impl EffectWarm {
             && !self.partial.reported.contains(effect)
         {
             if !self.link.as_ref().is_some_and(|link| link.begun_or_claim(effect)) { return None; }
+            #[cfg(test)]
+            if let Some(hook) = &self.on_wait { hook(); }
             let ended = {
                 let _lift = pace::lift(thread);
                 loop {
@@ -664,8 +672,16 @@ impl Renderer {
     ///
     /// Called only after the first frame finishes so startup latency is untouched; subsequent
     /// calls are an O(1) no-op until a `Classic -> Windfoil` shader swap resets the state machine.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_active_effect_warm_worker(&self) -> bool {
+        matches!(self.effect_warm.state, State::Warming { .. })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn warm_effects(&mut self, device: &wgpu::Device) {
+        if self.gpu_host.as_ref().is_some_and(super::gpu_loss::GpuHost::is_lost_or_terminal_failed) {
+            return;
+        }
         let wanted = self.effect_warm.wanted;
         if wanted.is_empty() {
             return;

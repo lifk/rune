@@ -15,12 +15,16 @@ pub struct Args {
     pub scale: Option<f32>,
     pub theme: Option<String>,
     pub scroll_bars: Option<crate::ScrollBars>,
+    pub font_smoothing: Option<crate::FontSmoothing>,
     pub script: Option<PathBuf>,
     pub frames: Option<usize>,
     pub start: f64,
     pub fps: f64,
     pub out: Option<PathBuf>,
     pub tree: Option<PathBuf>,
+    /// `--tree-at T1,T2,...`: additional virtual times (seconds or `mark:NAME±S`) to write
+    /// `<tree>.<i>.json` at in one run.
+    pub(crate) tree_at: Vec<TreeTime>,
     pub trace: Option<PathBuf>,
     /// Trace the native window's submission clock instead of a virtual headless clock.
     pub native: bool,
@@ -95,6 +99,12 @@ pub(crate) enum Length {
     Auto,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TreeTime {
+    Seconds(f64),
+    Mark(String),
+}
+
 /// Retain the whole expression until the script is loaded: a mark's name can end in `-1`.
 pub(crate) fn mark_time(v: &str) -> Option<String> {
     v.strip_prefix("mark:").map(str::to_owned)
@@ -105,7 +115,12 @@ pub(crate) fn mark_time(v: &str) -> Option<String> {
 /// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(any(feature = "tooling", feature = "hot", debug_assertions))
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn set_extra_args(argv: Vec<String>) {
+    EXTRA.set(argv).ok();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -139,12 +154,17 @@ impl Args {
 
     pub fn parse() -> Args {
         #[cfg(target_arch = "wasm32")]
-        let argv = Vec::new();
+        {
+            EXTRA.set(Vec::new()).ok();
+            Args::defaults()
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        let argv = process_argv();
-        let (args, extra) = Args::parse_process_argv(argv, dev_tooling_enabled());
-        EXTRA.set(extra).ok();
-        args
+        {
+            let argv = process_argv();
+            let (args, extra) = Args::parse_process_argv(argv, dev_tooling_enabled());
+            EXTRA.set(extra).ok();
+            args
+        }
     }
 
     /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
@@ -158,15 +178,15 @@ impl Args {
     /// set it.
     fn parse_process() -> Args {
         #[cfg(target_arch = "wasm32")]
-        let argv = Vec::new();
+        { Args::defaults() }
         #[cfg(not(target_arch = "wasm32"))]
-        let argv = process_argv();
-        Args::parse_process_argv(argv, dev_tooling_enabled()).0
+        { Args::parse_process_argv(process_argv(), dev_tooling_enabled()).0 }
     }
 
     /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
     /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
     /// flags and leaves every argument untouched for the app (`extra_args`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
         if dev_tooling {
             Args::parse_split(argv)
@@ -209,6 +229,7 @@ impl Args {
                 Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)).unwrap_or_else(|e| die(&e))),
                 Some(FlagId::Theme) => a.theme = Some(val(&mut i)),
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)).unwrap_or_else(|e| die(&e))),
+                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)).unwrap_or_else(|e| die(&e))),
                 Some(FlagId::Script) => a.script = Some(val(&mut i).into()),
                 Some(FlagId::Frames) => a.frames = Some(num(&val(&mut i)) as usize),
                 Some(FlagId::Start) => {
@@ -235,6 +256,7 @@ impl Args {
                 Some(FlagId::Pointer) => a.pointer = true,
                 Some(FlagId::Desktop) => a.desktop = Some(val(&mut i).into()),
                 Some(FlagId::Tree) => a.tree = Some(val(&mut i).into()),
+                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)).unwrap_or_else(|e| die(&e)),
                 Some(FlagId::Html) => a.html = Some(val(&mut i).into()),
                 Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i).into()),
                 Some(FlagId::HtmlWidths) => {
@@ -289,6 +311,7 @@ impl Args {
         if self.crop_key.is_some() && self.snap.is_none() { return Err("--crop KEY needs --snap"); }
         if self.whole_window && (self.playground.is_none() || self.snap.is_none()) { return Err("--whole-window needs --playground and --snap"); }
         if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
+        if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
@@ -356,10 +379,12 @@ pub(super) const HELP: &str = "usage: <app> [window]
                         one on the stage, or anywhere in the window with --whole-window)
   --at SECONDS          virtual time of the snapshot/tree (default: end of frames or script);
                         mark:NAME or mark:NAME+0.5 for a script mark's time (also --start)
-  --settle              run up to 3 zero-dt layout-callback passes before --snap/--tree capture
+  --settle              settle layout callbacks (and App::settle_ready) before --snap/--tree capture
   --size WxH            viewport in points      --scale N   device scale (default 2)
   --theme dark|light    system appearance
   --scroll-bars MODE    scroll bars: when-scrolling (headless default), always, automatic
+  --font-smoothing MODE font smoothing: on, off, windfoil, windfoil-chromium, windfoil-rgb,
+                        slug, hinted-gpu, hinted, direct-write, clear-type
   --script FILE.json    timestamped input, replayed headless (move/down/up/tap/drag, keys,
                         {\"focus\":false}); a key with \"repeat\":true is a held key's auto-repeat;
                         {\"type\":\"mark\",\"name\":N} marks a time;
@@ -384,6 +409,8 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --strip out.png --crop x,y,w,h --every K    tile dumped frames into one image
                         (repeat --crop to stack several regions per frame; --cols N per row)
   --tree out.json       element tree with animated values
+  --tree-at T1,T2,...   also write the element tree at each time (seconds or mark:NAME[+-S])
+                        to <tree>.<i>.json in one run (needs --tree)
   --html out.html       the page as static HTML and CSS, at rest, for a web app's first paint
                         (no GPU); --html-widths 360,640,1000 lays it out at each width and
                         folds them into @media rules; --html-template FILE fills
@@ -428,6 +455,31 @@ fn positive(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
+/// `--tree-at T1,T2,...`, non-negative seconds or `mark:NAME[+-S]`.
+pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
+    let mut out = Vec::new();
+    for raw in v.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err(format!("--tree-at needs comma-separated times or mark:NAME[+-S]: {v}"));
+        }
+        if let Some(mark) = mark_time(part) {
+            if mark.is_empty() {
+                return Err(format!("--tree-at mark needs a name: {v}"));
+            }
+            out.push(TreeTime::Mark(mark));
+        } else {
+            let t = part
+                .parse::<f64>()
+                .ok()
+                .filter(|t| t.is_finite() && *t >= 0.0)
+                .ok_or_else(|| format!("--tree-at times must be non-negative seconds or mark:NAME[+-S]: {v}"))?;
+            out.push(TreeTime::Seconds(t));
+        }
+    }
+    Ok(out)
+}
+
 /// `--size WxH`, in points.
 pub(crate) fn parse_size(v: &str) -> Result<(f32, f32), String> {
     v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
@@ -444,5 +496,24 @@ pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
         "when-scrolling" => Ok(crate::ScrollBars::WhenScrolling),
         "automatic" | "auto" => Ok(crate::ScrollBars::Automatic),
         _ => Err(format!("--scroll-bars is when-scrolling, always or automatic: {v}")),
+    }
+}
+
+pub(crate) fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, String> {
+    use crate::FontSmoothing;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(FontSmoothing::On),
+        "off" => Ok(FontSmoothing::Off),
+        "windfoil" => Ok(FontSmoothing::Windfoil),
+        "windfoil-chromium" | "windfoilchromium" => Ok(FontSmoothing::WindfoilChromium),
+        "windfoil-rgb" | "windfoilrgb" => Ok(FontSmoothing::WindfoilRgb),
+        "slug" => Ok(FontSmoothing::Slug),
+        "hinted-gpu" | "hintedgpu" => Ok(FontSmoothing::HintedGpu),
+        "hinted" => Ok(FontSmoothing::Hinted),
+        "direct-write" | "directwrite" => Ok(FontSmoothing::DirectWrite),
+        "clear-type" | "cleartype" => Ok(FontSmoothing::ClearType),
+        _ => Err(format!(
+            "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
+        )),
     }
 }

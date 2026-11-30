@@ -1,4 +1,5 @@
 pub(crate) mod clock;
+pub(crate) mod compositor;
 pub(crate) mod encoded;
 pub(crate) mod host_clock;
 pub(crate) mod host_step;
@@ -9,4 +10,5 @@ pub(crate) mod presented;
 #[cfg(target_os = "macos")]
 pub(crate) mod present_worker;
 pub(crate) mod profile;
+pub(crate) mod stage;
 pub(crate) mod surface_stats;

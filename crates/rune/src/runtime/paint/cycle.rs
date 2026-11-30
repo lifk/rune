@@ -55,6 +55,7 @@ pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) draw_side: f32,
     pub(in crate::runtime) turn: f32,
     pub(in crate::runtime) facing: crate::text::Facing,
+    pub(in crate::runtime) stroke_scale: f32,
     pub(in crate::runtime) rect: [f32; 4],
 }
 
@@ -159,8 +160,7 @@ impl RuntimeCore {
             else if dt < 0.0 || (!has_icons && dt > 1.0 / 30.0) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
-            else if let Some(work) = self.waiting_work() { work }
-            else { "" };
+            else { self.waiting_work().unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
         // Running, only loops move; resting, a stepped cycle's or animated icon's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| wall >= due);
@@ -235,7 +235,7 @@ impl RuntimeCore {
                 else if !n.a11y.hidden { "a cycle screen readers see" }
                 else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a cycle with children" }
                 else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
-                else if parent.in_cache || parent.skip_paint || parent.turn != 0 { "a cycle in a layer" }
+                else if parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a cycle in a layer" }
                 else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a cycle that takes input" }
                 else { "a cycle paint didn't record" };
         }
@@ -278,7 +278,7 @@ impl RuntimeCore {
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     fn icon_slots_ready(&self) -> bool {
-        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready(s.ic, s.sized, s.facing, s.node_id.0))
+        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready_scaled(s.ic, s.sized, s.facing, s.stroke_scale, s.node_id.0))
     }
 
     /// Evaluates animated SVG icon slots in place without rebuilding or walking the paint tree,
@@ -298,7 +298,7 @@ impl RuntimeCore {
             } else {
                 0.0
             };
-            let Some(anim) = self.text.animated_icon_quad_in_place(s.ic, s.sized, s.origin, s.facing, self.t, mount_t, s.node_id.0) else {
+            let Some(anim) = self.text.animated_icon_quad_in_place_scaled(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, self.t, mount_t, s.node_id.0) else {
                 continue;
             };
             match anim.state {

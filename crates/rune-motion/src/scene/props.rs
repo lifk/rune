@@ -23,10 +23,11 @@ impl Scene {
         let old = self.nodes[i].frame;
         if old == frame && self.nodes[i].path.is_none() && !self.store.is_animating(id, prop::FRAME) { return; }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
+        if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
         self.end_path(i);
         self.nodes[i].frame = frame;
         self.track_set(i, prop::FRAME, frame);
-        self.nodes[i].dirty = true;
+        self.mark_dirty(i);
     }
 
     /// Sets a property immediately (direct manipulation).
@@ -112,7 +113,9 @@ impl Scene {
         if let Some(slot) = self.nodes[i].tracks.get_mut(p.0 as usize) {
             *slot = Some(id);
         }
-        self.nodes[i].dirty |= changed;
+        if changed {
+            self.mark_changed(i, p);
+        }
     }
 
     pub(super) fn intent(&mut self, id: NodeId, bits: u32, seconds: f32) {

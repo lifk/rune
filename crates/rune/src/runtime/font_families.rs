@@ -52,9 +52,11 @@ impl RuntimeCore {
     /// Whether `tx` switches the families, changes the preferred emoji family, or registers new
     /// runtime font faces.
     pub(super) fn changes_families(&self, tx: &Tx) -> bool {
-        tx.fonts_added
-            || tx.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
-            || tx.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+        tx.cold().is_some_and(|cold| {
+            cold.fonts_added
+                || cold.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
+                || cold.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+        })
     }
 
     /// Takes up runtime-added faces (including a web app's fetched faces) and families chosen
@@ -64,10 +66,20 @@ impl RuntimeCore {
     /// not reused, while the presented tree keeps its `text_layout`s intact until the commit
     /// replaces them so pre-commit reads (`Tx::read_elements`, input, a11y, flights) stay
     /// consistent. True when the next frame must build.
+    /// Enables non-blocking background system fallback font loading for this live runtime,
+    /// waking it through its live wake lane when uncached fallback faces arrive. Headless
+    /// runtimes, snapshot captures, and tests never call this so layout stays synchronous and
+    /// deterministic.
+    pub(crate) fn enable_async_system_fallbacks(&mut self) {
+        let wake = self.frame.live.waker().clone();
+        self.text.set_async_fallback_waker(Some(std::sync::Arc::new(move || wake.notify())));
+    }
+
     pub(crate) fn follow_font_families(&mut self) -> bool {
         let faces = self.text.follow_full_faces();
         let chosen = self.text.follow_chosen();
-        if !(faces || chosen) {
+        let fallbacks = self.text.follow_async_fallbacks();
+        if !(faces || chosen || fallbacks) {
             return false;
         }
         self.commit.clear_memo();
@@ -77,3 +89,7 @@ impl RuntimeCore {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "font_families_tests.rs"]
+mod tests;

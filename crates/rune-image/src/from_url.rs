@@ -8,7 +8,7 @@ use super::{mip_chain_with_intrinsic, svg_rgba_with_size};
 #[cfg(any(test, target_arch = "wasm32"))]
 use super::MAX_SIDE;
 #[cfg(target_arch = "wasm32")]
-use super::header;
+use super::{ImageLimits, header};
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/from_url.js")]
@@ -111,27 +111,46 @@ pub(super) async fn land_in_slices(
     fetched: Fetched,
     px: u32,
     max_raster_px: Option<u32>,
-) -> Result<Decoded, ImageError> {
+    keep_going: impl Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
     /// About a few milliseconds of mip work on a phone.
     const SLICE: usize = 1 << 15;
+    if !keep_going() {
+        return None;
+    }
     let named = |e: ImageError| ImageError(format!("{url}: {e}"));
     let (w, h, intrinsic, bytes) = match fetched {
         Fetched::Rgba(w, h, bytes) => {
-            let (w, h, bytes) = maybe_downsample_rgba(w, h, bytes, max_raster_px).map_err(named)?;
+            let (w, h, bytes) = match maybe_downsample_rgba(w, h, bytes, max_raster_px) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(named(e))),
+            };
             (w, h, None, bytes)
         }
         Fetched::Svg(bytes) => {
-            let (w, h, intrinsic, bytes) = svg_rgba_with_size(&bytes, px).map_err(named)?;
+            let (w, h, intrinsic, bytes) = match svg_rgba_with_size(&bytes, px) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(named(e))),
+            };
             (w, h, Some(intrinsic), bytes)
         }
     };
-    let mut steps = super::mips::MipSteps::new(w, h, &bytes).map_err(named)?;
+    if !keep_going() {
+        return None;
+    }
+    let mut steps = match super::mips::MipSteps::new(w, h, &bytes) {
+        Ok(steps) => steps,
+        Err(e) => return Some(Err(named(e))),
+    };
     while !steps.step(SLICE) {
         wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        if !keep_going() {
+            return None;
+        }
     }
     let mut decoded = steps.finish();
     decoded.intrinsic = intrinsic;
-    Ok(decoded)
+    Some(Ok(decoded))
 }
 
 /// Builds linear-light mips for straight-alpha `bytes` in main-thread slices, stopping early and
@@ -179,11 +198,16 @@ pub(super) async fn fetch(url: &str) -> Result<Fetched, ImageError> {
 }
 
 /// Encoded image bytes decoded by the browser's own codecs, off the main thread, so a web build
-/// carries no JPEG decoder of its own. Declared dimensions are checked before `createImageBitmap`.
+/// carries no JPEG decoder of its own. Declared and returned dimensions are checked against
+/// `limits` before and after `createImageBitmap`.
 #[cfg(target_arch = "wasm32")]
-pub(super) async fn decode_in_browser(bytes: &[u8]) -> Result<Fetched, ImageError> {
-    header::check(bytes).map_err(|e| ImageError(format!("image: {e}")))?;
-    browser_reply("image", decode_image(bytes, "", MAX_SIDE)).await
+pub(super) async fn decode_in_browser_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<Fetched, ImageError> {
+    header::check_with_limits(bytes, limits).map_err(|e| ImageError(format!("image: {e}")))?;
+    let fetched = browser_reply("image", decode_image(bytes, "", limits.max_side())).await?;
+    if let Fetched::Rgba(w, h, _) = &fetched && !limits.fits(*w, *h, 4) {
+        return Err(ImageError("image: exceeds pixel budget".into()));
+    }
+    Ok(fetched)
 }
 
 #[cfg(target_arch = "wasm32")]

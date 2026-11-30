@@ -237,7 +237,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
 
     assert_ne!(hash_of(&default_style), hash_of(&styled), "inline_code_text must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(bool, usize)>]>, code_link: Option<CodeLink>| Renderer {
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, code_link: Option<CodeLink>| Renderer {
         s: style,
         highlights: Vec::new(),
         reveal: 0.0,
@@ -245,6 +245,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
         on_link: None,
         on_link_secondary: None,
         on_link_hover: None,
+        link_menu: true,
         link_look: None,
         link_help: None,
         link_ring: None,
@@ -254,6 +255,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
         selectable: false,
         scroll_wide: false,
         wrap_anywhere: false,
+        hard_breaks: false,
         tentative: None,
         highlighter: Highlighter::builtin(),
         sources,
@@ -359,12 +361,12 @@ fn paragraph_heading_and_image_margins_preserve_defaults_and_apply_overrides() {
     assert_eq!(san.image_margin, [0.0, 0.0]);
 
     // Every margin builder changes the style hash.
-    assert_ne!(hash_of(&base), hash_of(&base.clone().paragraph_margin(0.0, 20.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(1, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(2, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(3, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(4, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().image_margin(10.0, 10.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().paragraph_margin(0.0, 20.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(1, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(2, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(3, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(4, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().image_margin(10.0, 10.0)));
 
     // Headless layout: check exact block tops for default vs custom margins.
     const DOC: &str = concat!(
@@ -546,7 +548,7 @@ fn code_block_radius_defaults_to_6_and_overrides_code_diff_and_deep_tail_cards()
 
     // Changing code_block_radius changes the style hash and invalidates Markdown's outer cache.
     let base = MarkdownStyle::neutral(false);
-    assert_ne!(hash_of(&base), hash_of(&base.clone().code_block_radius(0.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().code_block_radius(0.0)));
     let mut rt_cache = Runtime::new(
         6.0f32,
         |rad: &f32, _: &mut Cx<f32>| {
@@ -622,4 +624,319 @@ fn diagram_max_items_defaults_to_400_clamps_hashes_and_renders_large_mermaid() {
         let fig = elems.iter().find(|e| e.role == "figure").expect("diagram has figure role");
         assert_eq!(fig.label.as_deref(), Some("Flowchart"));
     }
+}
+
+#[test]
+fn list_quote_and_rule_margins_preserve_defaults_and_apply_overrides() {
+    let base = MarkdownStyle::neutral(false);
+    assert_eq!(base.block_margin, [[8.0, 12.0], [16.0, 16.0], [32.0, 32.0]]);
+    let san = base.clone().list_margin(-1.0, f32::NAN).quote_margin(f32::INFINITY, -2.0).rule_margin(-3.0, 4.0);
+    assert_eq!(san.block_margin, [[0.0, 0.0], [0.0, 0.0], [0.0, 4.0]]);
+    assert_ne!(hash_of(&base), hash_of(base.clone().list_margin(0.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().quote_margin(6.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().rule_margin(6.0, 6.0)));
+
+    // Para, Para, List, Para, Quote, Para, Rule, Para: every gap is 6 once all margins say so.
+    const DOC: &str = "One.\n\nTwo.\n\n- item\n\nThree.\n\n> quote\n\nFour.\n\n---\n\nFive.";
+    let gaps = |style: MarkdownStyle| -> Vec<f32> {
+        let mut rt = Runtime::new(
+            style,
+            |st: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| col().w(600.0).child(Markdown::new(DOC).render(st).key("md")),
+            (600.0, 1200.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let r: Vec<[f32; 4]> = (0..8).map(|i| rect_of(&rt, &format!("b{i}"))).collect();
+        r.windows(2).map(|w| w[1][1] - (w[0][1] + w[0][3])).collect()
+    };
+    let def = gaps(base.clone().paragraph_margin(0.0, 6.0));
+    for (got, want) in def.iter().zip([6.0, 8.0, 12.0, 16.0, 16.0, 32.0, 32.0]) {
+        assert!((got - want).abs() < 0.5, "default gaps {def:?}");
+    }
+    let even = gaps(base.paragraph_margin(0.0, 6.0).list_margin(0.0, 6.0).quote_margin(0.0, 6.0).rule_margin(0.0, 6.0));
+    assert!(even.iter().all(|g| (g - 6.0).abs() < 0.5), "even gaps {even:?}");
+}
+
+#[test]
+fn list_quote_rule_margins_first_last_nesting_collapsing_and_cache_isolation() {
+    use super::cache::PARSES;
+    let k = crate::Kit::neutral(false);
+    let base = MarkdownStyle::from_kit(&k);
+
+    // 1. Reporter's exact example: paragraphs 6 apart, list_margin(0, 6) makes all gaps even.
+    const REPORTER_DOC: &str = "One.\n\nTwo.\n\n- item\n\nThree.";
+    let measure_gaps = |doc: &str, n: usize, style: MarkdownStyle| -> (Vec<f32>, [f32; 4], [f32; 4], [f32; 4]) {
+        let mut rt = Runtime::new(
+            (doc.to_owned(), style),
+            |(doc, st): &(String, MarkdownStyle), _: &mut Cx<(String, MarkdownStyle)>| col().w(600.0).child(Markdown::new(doc.as_str()).render(st).key("md")),
+            (600.0, 1200.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let rects: Vec<[f32; 4]> = (0..n).map(|i| rect_of(&rt, &format!("b{i}"))).collect();
+        let gaps = rects.windows(2).map(|w| w[1][1] - (w[0][1] + w[0][3])).collect();
+        let md = rect_of(&rt, "md");
+        (gaps, md, rects[0], *rects.last().unwrap())
+    };
+    let (def_gaps, _, _, _) = measure_gaps(REPORTER_DOC, 4, base.clone().paragraph_margin(0.0, 6.0));
+    for (got, want) in def_gaps.iter().zip([6.0, 8.0, 12.0]) {
+        assert!((got - want).abs() < 0.5, "default list gaps {def_gaps:?}");
+    }
+    let (even_gaps, _, _, _) = measure_gaps(REPORTER_DOC, 4, base.clone().paragraph_margin(0.0, 6.0).list_margin(0.0, 6.0));
+    assert!(even_gaps.iter().all(|g| (g - 6.0).abs() < 0.5), "even list gaps {even_gaps:?}");
+
+    // 2. First block top margin and last block bottom margin are suppressed for list, quote, rule.
+    let big = base.clone().list_margin(40.0, 40.0).quote_margin(40.0, 40.0).rule_margin(40.0, 40.0);
+    for doc in ["- only list", "> only quote", "---"] {
+        let (_, md, first, last) = measure_gaps(doc, 1, big.clone());
+        assert!(first[1].abs() < 0.01, "first block top suppressed for {doc:?}: {first:?}");
+        assert!(((last[1] + last[3]) - (md[1] + md[3])).abs() < 0.5, "last block bottom suppressed for {doc:?}: last={last:?} md={md:?}");
+    }
+
+    // 3. Rule next to a heading collapses via max(rule_bottom, heading_top) (same CSS rule as #1403).
+    let (rh_big, _, _, _) = measure_gaps("---\n\n## Next", 2, base.clone().rule_margin(10.0, 44.0).heading_margin(2, 24.0, 10.0));
+    assert!((rh_big[0] - 44.0).abs() < 0.5, "rule(44) + h2(24) collapses to 44: {rh_big:?}");
+    let (rh_small, _, _, _) = measure_gaps("---\n\n## Next", 2, base.clone().rule_margin(10.0, 6.0).heading_margin(2, 24.0, 10.0));
+    assert!((rh_small[0] - 24.0).abs() < 0.5, "rule(6) + h2(24) collapses to 24: {rh_small:?}");
+
+    // 4. Nested list inside a list item keeps its own 4 pt spacing regardless of list_margin.
+    let mut rt_nested = Runtime::new(
+        base.clone().list_margin(30.0, 30.0),
+        |st: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+            col().w(600.0).child(Markdown::new("- parent\n  - nested").render(st).key("md"))
+        },
+        (600.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    rt_nested.frame(0.0);
+    let parent_p = by_path_suffix(&rt_nested, "/b0/i0/#1/b0").rect;
+    let nested_list = by_path_suffix(&rt_nested, "/b0/i0/#1/b1").rect;
+    let nested_gap = nested_list[1] - (parent_p[1] + parent_p[3]);
+    assert!((nested_gap - 4.0).abs() < 0.5, "nested list keeps 4 pt top margin, got {nested_gap}");
+
+    // 5. List inside a quote collapses through the quote (max(quote_bottom, list_bottom)).
+    let (ql_gaps, _, _, _) = measure_gaps(
+        "> - quoted item\n\nAfter.",
+        2,
+        base.clone().quote_margin(4.0, 4.0).list_margin(4.0, 26.0).paragraph_margin(0.0, 4.0),
+    );
+    assert!((ql_gaps[0] - 26.0).abs() < 0.5, "list inside quote collapses out to 26: {ql_gaps:?}");
+
+    // 6. Changing list/quote/rule margins re-lays out (RENDERS increases) and does NOT re-parse (PARSES == (0, 0)).
+    const CACHE_DOC: &str = "Unique-2365-cache-proof.\n\n- item\n\n> quote\n\n---\n\nEnd.";
+    let mut rt_cache = Runtime::new(
+        6.0f32,
+        |m: &f32, _: &mut Cx<f32>| {
+            let st = MarkdownStyle::neutral(false)
+                .paragraph_margin(0.0, 6.0)
+                .list_margin(*m, *m)
+                .quote_margin(*m, *m)
+                .rule_margin(*m, *m);
+            col().w(500.0).child(Markdown::new(CACHE_DOC).render(&st).key("md"))
+        },
+        (500.0, 800.0),
+        Env::new(false, 1.0),
+    );
+    rt_cache.frame(0.0);
+    let y_end_before = rect_of(&rt_cache, "b4")[1];
+    RENDERS.with(|n| n.set(0));
+    PARSES.with(|p| p.set((0, 0)));
+    rt_cache.update(|m, tx| { tx.instant(); *m = 28.0; });
+    rt_cache.frame(1.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > 0, "margin change must re-render/re-layout");
+    assert_eq!(PARSES.with(Cell::get), (0, 0), "margin change must not re-parse cached source");
+    let y_end_after = rect_of(&rt_cache, "b4")[1];
+    assert!(y_end_after > y_end_before + 60.0, "blocks moved further apart: before={y_end_before} after={y_end_after}");
+
+    // 7. Same source rendered with two styles in one frame keeps independent layouts in the memo.
+    const SHARED_DOC: &str = "Shared-2365.\n\n- item\n\nAfter.";
+    let mut rt_two = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let tight = MarkdownStyle::neutral(false).paragraph_margin(0.0, 6.0).list_margin(6.0, 6.0);
+            let loose = MarkdownStyle::neutral(false).paragraph_margin(0.0, 6.0).list_margin(30.0, 30.0);
+            col().w(500.0)
+                .child(Markdown::new(SHARED_DOC).render(&tight).key("tight"))
+                .child(Markdown::new(SHARED_DOC).render(&loose).key("loose"))
+        },
+        (500.0, 800.0),
+        Env::new(false, 1.0),
+    );
+    rt_two.frame(0.0);
+    let tight_h = rect_of(&rt_two, "tight")[3];
+    let loose_h = rect_of(&rt_two, "loose")[3];
+    assert!(((loose_h - tight_h) - 48.0).abs() < 1.0, "two styles on same source must not collide in memo: tight={tight_h} loose={loose_h}");
+}
+
+#[test]
+fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedence() {
+    let strong_ink = Color { r: 0.95, g: 0.55, b: 0.1, a: 1.0 };
+    let head_ink = Color { r: 0.2, g: 0.5, b: 0.95, a: 1.0 };
+    let code_ink = Color { r: 0.1, g: 0.8, b: 0.4, a: 1.0 };
+    let link_ink = Color { r: 0.3, g: 0.6, b: 1.0, a: 1.0 };
+    let code_link_ink = Color { r: 0.85, g: 0.2, b: 0.7, a: 1.0 };
+    let base = MarkdownStyle::neutral(true).link(link_ink);
+    assert_eq!(base.strong_color, None);
+    assert_eq!(base.heading_color, None);
+
+    let with_strong = base.clone().strong_weight(400.0).strong_color(strong_ink);
+    let with_heading = base.clone().heading_color(head_ink);
+    assert_ne!(hash_of(&base), hash_of(&with_strong), "strong_color must affect MarkdownStyle hash");
+    assert_ne!(hash_of(&base), hash_of(&with_heading), "heading_color must affect MarkdownStyle hash");
+
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
+        s: style,
+        highlights: Vec::new(),
+        reveal: 0.0,
+        streaming: false,
+        on_link: None,
+        on_link_secondary: None,
+        on_link_hover: None,
+        link_menu: true,
+        link_look,
+        link_help: None,
+        link_ring: None,
+        code_link,
+        on_task: None,
+        tasks_read_only: false,
+        selectable: false,
+        scroll_wide: false,
+        wrap_anywhere: false,
+        hard_breaks: false,
+        tentative: None,
+        highlighter: Highlighter::builtin(),
+        sources,
+        next_source: Cell::new(0),
+        next_diff: Cell::new(0),
+        tasks,
+        next_task: Cell::new(0),
+        current_block_key: RefCell::new("b0".into()),
+        #[cfg(feature = "mermaid")]
+        diagram_frame: None,
+        code_frame: None,
+        diff_frame: None,
+        quote_frame: None,
+        link_favicon: None,
+        emoji: None,
+        images: None,
+        on_image: None,
+        flow: Cell::default(),
+    };
+
+    // Default strong span keeps color = None; custom strong_color sets Some(strong_ink) and preserves weight.
+    let (blocks, sources, tasks, _, _) = doc_cached("Plain **bold** and [**inlink**](https://example.com) and **pre [nested](https://example.com) post** and **see https://example.com end**.");
+    let Block::Para(inl) = &blocks[0] else { panic!() };
+    let def_spans = make_renderer(base.clone(), sources.clone(), tasks.clone(), None, None).spans(inl, base.body);
+    let def_bold = def_spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "bold").unwrap();
+    assert_eq!(def_bold.color, None);
+    assert_eq!(def_bold.weight, Some(base.strong_weight));
+
+    let spans = make_renderer(with_strong.clone(), sources.clone(), tasks.clone(), None, None).spans(inl, with_strong.body);
+    let plain_bold = spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "bold").unwrap();
+    assert_eq!(plain_bold.color, Some(strong_ink));
+    assert_eq!(plain_bold.weight, Some(400.0));
+
+    // Strong inside a coloured link keeps weight and emits no strong_color override.
+    let inlink_spans: Vec<_> = spans.iter().filter(|sp| &inl.text[sp.start as usize..sp.end as usize] == "inlink").collect();
+    assert!(inlink_spans.iter().any(|sp| sp.color == Some(link_ink)), "{inlink_spans:?}");
+    assert!(inlink_spans.iter().all(|sp| sp.color != Some(strong_ink)), "{inlink_spans:?}");
+    assert!(inlink_spans.iter().any(|sp| sp.weight == Some(400.0)), "{inlink_spans:?}");
+
+    // Link inside strong (both explicit markdown link and bare GFM autolink): strong_color sits
+    // BEFORE the link span so the link's ink wins while strong weight covers the whole run.
+    let pos_of = |pred: &dyn Fn(&Span) -> bool| spans.iter().position(pred).unwrap();
+    let nested_color_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "pre nested post" && sp.color == Some(strong_ink));
+    let nested_link_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "nested" && sp.color == Some(link_ink));
+    assert!(nested_color_pos < nested_link_pos, "strong colour must precede nested link colour: {spans:?}");
+    let auto_color_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "see https://example.com end" && sp.color == Some(strong_ink));
+    let auto_link_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "https://example.com" && sp.color == Some(link_ink));
+    assert!(auto_color_pos < auto_link_pos, "strong colour must precede bare autolink colour: {spans:?}");
+
+    // Inline code and code_link inside strong: code follows strong so inline_code_text and code_link win.
+    let (cblocks, csources, ctasks, _, _) = doc_cached("**bold `inner` and `src/lib.rs`**");
+    let Block::Para(cinl) = &cblocks[0] else { panic!() };
+    let cl: CodeLink = (Rc::new(|code: &str| (code == "src/lib.rs").then(|| "file:src/lib.rs".into())), code_link_ink);
+    let cspans = make_renderer(with_strong.clone().inline_code_text(code_ink), csources, ctasks, None, Some(cl)).spans(cinl, with_strong.body);
+    let strong_c_pos = cspans.iter().position(|sp| sp.color == Some(strong_ink)).unwrap();
+    let inner_c_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "inner" && sp.color == Some(code_ink)).unwrap();
+    let cl_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "src/lib.rs" && sp.color == Some(code_link_ink)).unwrap();
+    assert!(strong_c_pos < inner_c_pos && strong_c_pos < cl_pos, "{cspans:?}");
+
+    // Colourless link_style inside strong still inherits strong_color.
+    let (lblocks, lsources, ltasks, _, _) = doc_cached("[**badge**](pill:1)");
+    let Block::Para(linl) = &lblocks[0] else { panic!() };
+    let bg = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+    let look: LinkLook = Rc::new(move |_| Some((Span::new(0, 0).bg(bg, 3.0), LinkPaint::new())));
+    let lspans = make_renderer(with_strong.clone(), lsources, ltasks, Some(look), None).spans(linl, with_strong.body);
+    assert!(lspans.iter().any(|sp| sp.color == Some(strong_ink)), "colourless link_style inherits strong_color: {lspans:?}");
+
+    // Changing strong_color or heading_color invalidates Markdown's outer cache.
+    struct State { strong: Option<Color>, heading: Option<Color> }
+    let mut rt = Runtime::new(
+        State { strong: None, heading: None },
+        |s: &State, _: &mut Cx<State>| {
+            let mut st = MarkdownStyle::neutral(true);
+            if let Some(c) = s.strong { st = st.strong_color(c); }
+            if let Some(c) = s.heading { st = st.heading_color(c); }
+            col().w(400.0).child(Markdown::new("# Title\n\nBody **strong**.").render(&st).key("md"))
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let r0 = RENDERS.with(Cell::get);
+    rt.update(|s, _| s.strong = Some(strong_ink));
+    rt.frame(1.0 / 60.0);
+    let r1 = RENDERS.with(Cell::get);
+    assert!(r1 > r0, "strong_color change must invalidate Markdown cache");
+    rt.update(|s, _| s.heading = Some(head_ink));
+    rt.frame(2.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > r1, "heading_color change must invalidate Markdown cache");
+}
+#[test]
+fn table_fade_and_prose_center_hash_and_invalidate_the_outer_cache() {
+    let base = MarkdownStyle::neutral(true).text_width(600.0);
+    assert_eq!(base.table_fade, 24.0, "a wide table fades 24 pt by default");
+    assert!(!base.prose_center, "prose starts at the column's start edge by default");
+
+    assert_ne!(hash_of(&base), hash_of(base.clone().table_fade(0.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().prose_center(true)));
+    assert_eq!(hash_of(base.clone().table_fade(-3.0)), hash_of(base.clone().table_fade(0.0)));
+
+    struct State {
+        fade: f32,
+        center: bool,
+    }
+    const DOC: &str = "Intro.\n\n| Who | Role |\n|---|---|\n| Ada | Writer |\n";
+
+    let mut rt = Runtime::new(
+        State { fade: 24.0, center: false },
+        |s: &State, _: &mut Cx<State>| {
+            let style = MarkdownStyle::neutral(true)
+                .text_width(600.0)
+                .prose_width(400.0)
+                .prose_center(s.center)
+                .table_fade(s.fade);
+            col().w(600.0).child(Markdown::new(DOC).scroll_wide(true).render(&style).key("md"))
+        },
+        (600.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let first = RENDERS.with(Cell::get);
+
+    rt.update(|s, tx| { tx.instant(); s.center = true; });
+    rt.frame(1.0 / 60.0);
+    let centered = RENDERS.with(Cell::get);
+    assert!(centered > first, "toggling prose_center must invalidate the outer Markdown cache");
+    assert!((rect_of(&rt, "b0")[0] - 100.0).abs() < 0.5, "prose is centred at x=100");
+
+    rt.update(|s, tx| { tx.instant(); s.fade = 0.0; });
+    rt.frame(2.0 / 60.0);
+    assert!(
+        RENDERS.with(Cell::get) > centered,
+        "changing table_fade must invalidate the outer Markdown cache"
+    );
 }

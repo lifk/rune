@@ -439,6 +439,14 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         inner.state
     }
 
+    /// Wakes every waiter on the slot, as a spurious wake-up would, so a test driving a fake
+    /// clock can make a waiting `shutdown` look at the time again.
+    #[cfg(test)]
+    pub(crate) fn wake_waiters(&self) {
+        let _inner = self.lock();
+        self.changed.notify_all();
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_until_zero_workers(&self, timeout: Duration) -> usize {
         let deadline = self.clock.now() + timeout;
@@ -498,11 +506,30 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
 
     /// Starts a warm-up build (`make`, then optional `prepare`), or extends the linger deadline
     /// if one is already running or parked. No-op once cancelled/shut down.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn start_warm<H: SlotHandle<T, C>>(
         handle: H,
         linger: Duration,
         make: impl FnOnce() -> Option<T> + Send + 'static,
         prepare: Option<Box<dyn FnOnce(&T) + Send>>,
+    ) {
+        let prepare = prepare.map(|f| -> Box<dyn FnOnce(&T) -> bool + Send> {
+            Box::new(move |warmed: &T| {
+                f(warmed);
+                true
+            })
+        });
+        Self::start_warm_checked(handle, linger, make, prepare);
+    }
+
+    /// Like [`Self::start_warm`], except `prepare` returns whether the built payload is still
+    /// healthy to park: returning `false` drops the payload immediately instead of parking it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn start_warm_checked<H: SlotHandle<T, C>>(
+        handle: H,
+        linger: Duration,
+        make: impl FnOnce() -> Option<T> + Send + 'static,
+        prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
     ) {
         let spawn = {
             let slot = handle.slot();
@@ -523,10 +550,14 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                 return;
             }
             let mut made = make();
-            if let (Some(warmed), Some(prepare)) = (&made, prepare) {
-                if !slot.is_stopped() {
-                    prepare(warmed);
-                }
+            let mut prepare_ok = true;
+            if let (Some(warmed), Some(prepare)) = (&made, prepare)
+                && !slot.is_stopped()
+            {
+                prepare_ok = prepare(warmed);
+            }
+            if !prepare_ok {
+                drop(made.take());
             }
             let now = slot.clock.now();
             let mut inner = slot.lock();

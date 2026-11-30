@@ -8,7 +8,8 @@
 //! and answers while the app's window is closed. On macOS [`Tray::new`] must run on the main
 //! thread (and works while every window is hidden, including in an accessory app), while
 //! [`Tray::set_menu`], [`Tray::set_tooltip`], [`Tray::set_icon`], [`Tray::set_icon_name`],
-//! [`Tray::set_title`], [`Tray::rect`] and dropping [`Tray`] may happen from any thread.
+//! [`Tray::set_title`], [`Tray::set_highlighted`], [`Tray::rect`] and dropping [`Tray`] may
+//! happen from any thread.
 //!
 //! Linux shows the icon only where a tray host runs (KDE, waybar, most bars; GNOME needs an
 //! extension). Without one, [`Tray::new`] still succeeds and the icon appears once a host
@@ -277,6 +278,33 @@ impl Tray {
         let _ = title;
     }
 
+    /// Holds the tray item's pressed highlight, for apps that open their own popover window
+    /// from [`TrayEvent::Activate`] and want the item to look active until it closes.
+    ///
+    /// - macOS: calls `NSStatusBarButton::highlight` on the main thread (dispatching to the main
+    ///   queue off it) and sets it again after [`Tray::set_icon`], [`Tray::set_title`] and clicks
+    ///   (primary clicks, context menus, and empty-menu right-clicks), which would otherwise clear
+    ///   it. Called on the main thread, it also applies
+    ///   the latest value once more on the next main-queue turn, so a call from the
+    ///   [`TrayEvent::Activate`] callback outlasts the button's own unhighlight when its click
+    ///   tracking ends.
+    /// - Windows, Linux and other platforms: no-op.
+    ///
+    /// ```no_run
+    /// use rune::{Tray, TrayIcon, TraySpec};
+    ///
+    /// let icon = TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true);
+    /// let tray = Tray::new(TraySpec::new("dev.rune.app", "App", icon), |_| {}).unwrap();
+    /// tray.set_highlighted(true); // popover opened
+    /// tray.set_highlighted(false); // popover closed
+    /// ```
+    pub fn set_highlighted(&self, highlighted: bool) {
+        #[cfg(target_os = "macos")]
+        self.native.set_highlighted(highlighted);
+        #[cfg(not(target_os = "macos"))]
+        let _ = highlighted;
+    }
+
     /// Returns the tray icon's screen bounding rectangle as `[x, y, width, height]` in physical
     /// desktop pixels (top-left origin, matching [`AppHandle::set_position`](crate::AppHandle::set_position)
     /// and [`Display::position`](crate::Display::position)), or `None` when unavailable.
@@ -489,6 +517,30 @@ pub(super) fn truncate_utf16(text: &str, max_units: usize) -> Vec<u16> {
     out
 }
 
+/// Builds the two bitmaps Win32 `CreateIcon` copies for a 32-bit icon: the 1-bit AND mask and the
+/// BGRA colour. The mask's rows run top-down, each padded to a WORD (`((width + 15) / 16) * 2`
+/// bytes), most significant bit first, with a bit set where the pixel is fully transparent.
+/// `None` unless `rgba` holds exactly `width × height` pixels of a non-empty icon.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn win32_icon_bits(width: u32, height: u32, rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != rgba.len() {
+        return None;
+    }
+    let stride = w.div_ceil(16) * 2;
+    let mut mask = vec![0u8; stride.checked_mul(h)?];
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
+        for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            if p[3] == 0 {
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    Some((mask, bgra))
+}
+
 /// Computes the logical point size `(width, height)` for a macOS status-bar icon of pixel
 /// dimensions `width × height` so its height matches `bar_thickness` while preserving aspect
 /// ratio. Returns `None` for zero dimensions or non-positive/non-finite bar thickness.
@@ -504,7 +556,7 @@ pub(super) fn macos_icon_point_size(width: u32, height: u32, bar_thickness: f64)
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
-    for (dst, src) in out.chunks_exact_mut(4).zip(straight_rgba.chunks_exact(4)) {
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(straight_rgba.as_chunks::<4>().0.iter()) {
         let a = u32::from(src[3]);
         dst[0] = ((u32::from(src[0]) * a + 127) / 255) as u8;
         dst[1] = ((u32::from(src[1]) * a + 127) / 255) as u8;
@@ -660,6 +712,47 @@ mod tests {
         assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 15])), Err(TrayError::Backend(_))));
         assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 20])), Err(TrayError::Backend(_))));
         assert!(matches!(validate_icon(&TrayIcon::rgba(u32::MAX, 2, Vec::new())), Err(TrayError::Backend(_))));
+    }
+
+    #[test]
+    fn win32_icon_bits_packs_a_word_aligned_one_bit_mask_and_bgra() {
+        // A transparent pixel sets its mask bit; an opaque or partly opaque one leaves it clear.
+        let (mask, bgra) = win32_icon_bits(1, 2, &[10, 20, 30, 0, 40, 50, 60, 255]).unwrap();
+        assert_eq!(mask, [0x80, 0x00, 0x00, 0x00]);
+        assert_eq!(bgra, [30, 20, 10, 0, 60, 50, 40, 255]);
+        assert_eq!(win32_icon_bits(1, 1, &[1, 2, 3, 128]).unwrap().0, [0x00, 0x00]);
+
+        for (w, stride) in [(1u32, 2usize), (15, 2), (16, 2), (17, 4), (32, 4), (33, 6)] {
+            let h = 3;
+            let n = (w * h) as usize;
+            let (mask, bgra) = win32_icon_bits(w, h, &[0, 0, 0, 0].repeat(n)).unwrap();
+            assert_eq!(mask.len(), stride * h as usize, "width {w}");
+            assert_eq!(bgra.len(), n * 4, "width {w}");
+            // Every pixel is transparent; padding bits past the last pixel of each row stay clear.
+            for row in mask.chunks_exact(stride) {
+                for x in 0..stride * 8 {
+                    let bit = row[x / 8] & (0x80 >> (x % 8)) != 0;
+                    assert_eq!(bit, x < w as usize, "width {w} bit {x}");
+                }
+            }
+            let (mask, _) = win32_icon_bits(w, h, &[0, 0, 0, 255].repeat(n)).unwrap();
+            assert_eq!(mask, vec![0; stride * h as usize], "width {w}");
+        }
+
+        // Rows run top-down: the transparent pixel at (16, 1) lands in row 1, byte 2, top bit.
+        let mut rgba = [9, 9, 9, 255].repeat(17 * 2);
+        rgba[(17 + 16) * 4 + 3] = 0;
+        assert_eq!(win32_icon_bits(17, 2, &rgba).unwrap().0, [0, 0, 0, 0, 0, 0, 0x80, 0]);
+    }
+
+    #[test]
+    fn win32_icon_bits_rejects_empty_and_mismatched_icons() {
+        assert!(win32_icon_bits(0, 0, &[]).is_none());
+        assert!(win32_icon_bits(0, 4, &[]).is_none());
+        assert!(win32_icon_bits(4, 0, &[]).is_none());
+        assert!(win32_icon_bits(2, 2, &[0; 15]).is_none());
+        assert!(win32_icon_bits(2, 2, &[0; 20]).is_none());
+        assert!(win32_icon_bits(u32::MAX, u32::MAX, &[]).is_none());
     }
 
     #[test]
