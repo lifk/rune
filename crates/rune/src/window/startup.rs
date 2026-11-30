@@ -220,9 +220,9 @@ impl Windows {
         for effect in effects {
             match effect {
                 wayland_wake::Effect::SetWakeOnRead(on) => {
-                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
                     winit::platform::wayland::ActiveEventLoopExtWayland::set_wake_on_wayland_read(event_loop, on);
-                    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners")))]
                     let _ = (event_loop, on);
                 }
                 wayland_wake::Effect::SendWake => {

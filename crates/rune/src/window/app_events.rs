@@ -235,6 +235,7 @@ pub(super) fn prepare_fast_exit_wayland_with(
 pub(super) fn finish_wayland_teardown(event_loop: &ActiveEventLoop, has_display_error: bool) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
         winit::platform::wayland::ActiveEventLoopExtWayland::reap_closed_wayland_windows(event_loop);
         crate::platform::wayland::teardown::shutdown_globals();
         if !has_display_error
@@ -259,10 +260,14 @@ pub(super) fn prepare_fast_exit_wayland(
     event_loop: &ActiveEventLoop,
 ) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(feature = "wayland-csd-corners")]
+    let reap = || winit::platform::wayland::ActiveEventLoopExtWayland::reap_closed_wayland_windows(event_loop);
+    #[cfg(not(feature = "wayland-csd-corners"))]
+    let reap = || {};
     prepare_fast_exit_wayland_with(
         hosts,
         is_wayland(event_loop),
-        || winit::platform::wayland::ActiveEventLoopExtWayland::reap_closed_wayland_windows(event_loop),
+        reap,
         crate::platform::wayland::teardown::shutdown_globals,
         || {
             if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop) {

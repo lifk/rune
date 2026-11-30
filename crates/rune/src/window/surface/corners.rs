@@ -22,7 +22,7 @@ impl Host {
     /// the rest of the window an opaque region).
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
     pub(in crate::window) fn client_frame(&self, window: &winit::window::Window) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
         if self.wayland {
             return winit::platform::wayland::WindowExtWayland::has_client_side_frame(window);
         }
@@ -46,7 +46,7 @@ impl Host {
         allow(unused_variables)
     )]
     pub(in crate::window) fn corner_radius(&self, window: &Win) -> f32 {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
         if self.rounds_corners() && window.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
             let radius = winit::platform::wayland::WindowExtWayland::content_corner_radius(&*window.window);
             return radius_in_device_pixels(radius, self.app.rt());

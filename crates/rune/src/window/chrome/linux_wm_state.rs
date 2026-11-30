@@ -107,11 +107,13 @@ pub(crate) fn gate_wayland_configure(
 /// Reads confirmed Wayland `xdg_toplevel` / `xdg-decoration` state from `window`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn read_wayland(window: &winit::window::Window) -> WindowManagerState {
+    #[cfg(feature = "wayland-csd-corners")]
     use winit::platform::wayland::WindowExtWayland as _;
     use winit::window::WindowButtons;
     let buttons = window.enabled_buttons();
     let resizable = window.is_resizable() && buttons.contains(WindowButtons::MAXIMIZE);
     let closeable = buttons.contains(WindowButtons::CLOSE);
+    #[cfg(feature = "wayland-csd-corners")]
     let raw = window.wayland_wm_state().map(|(server_decorations, tiled_edges, capabilities)| {
         WaylandConfigureState {
             server_decorations,
@@ -121,6 +123,9 @@ pub(crate) fn read_wayland(window: &winit::window::Window) -> WindowManagerState
             closeable,
         }
     });
+    #[cfg(not(feature = "wayland-csd-corners"))]
+    let raw = None;
+    let _ = (resizable, closeable);
     decode_wayland_wm_state(raw)
 }
 
