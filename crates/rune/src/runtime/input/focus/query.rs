@@ -91,7 +91,7 @@ impl RuntimeCore {
     pub(super) fn takes_return(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         self.edit.link_focused(n) || n.focus.highlight.is_some()
-            || ((n.focus.press_on_return || crate::return_activates() || self.commit.defaults.press_on_return || self.commit.defaults.web_focus)
+            || ((n.focus.press_on_return || self.commit.defaults.press_on_return || self.commit.defaults.web_focus)
                 && n.handlers.on_press.is_some()
                 && self.takes_focus(n))
             || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role))
