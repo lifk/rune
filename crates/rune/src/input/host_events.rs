@@ -304,24 +304,38 @@ pub(crate) fn modifiers_from_web_flags(
     hyper: bool,
 ) -> ModifiersState {
     let mut state = modifiers_from_flags(shift, ctrl, alt, meta);
-    if caps_lock { state |= ModifiersState::CAPS_LOCK; }
-    if num_lock { state |= ModifiersState::NUM_LOCK; }
-    if scroll_lock { state |= ModifiersState::SCROLL_LOCK; }
-    if alt_graph { state |= ModifiersState::ALT_GRAPH; }
-    if hyper { state |= ModifiersState::HYPER; }
+    // The lock and level-3 modifiers are Rune's vendored winit extras; stock winit has none.
+    #[cfg(feature = "wayland-csd-corners")]
+    {
+        if caps_lock { state |= ModifiersState::CAPS_LOCK; }
+        if num_lock { state |= ModifiersState::NUM_LOCK; }
+        if scroll_lock { state |= ModifiersState::SCROLL_LOCK; }
+        if alt_graph { state |= ModifiersState::ALT_GRAPH; }
+        if hyper { state |= ModifiersState::HYPER; }
+    }
+    #[cfg(not(feature = "wayland-csd-corners"))]
+    let _ = (caps_lock, num_lock, scroll_lock, alt_graph, hyper);
     state
 }
 
 /// Extracts extended lock and modifier flags (`CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`,
 /// `Hyper`, and XKB `Meta`) from a winit `ModifiersState`.
 pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierState {
-    crate::KeyModifierState::default()
-        .with_caps_lock(m.caps_lock())
-        .with_num_lock(m.num_lock())
-        .with_scroll_lock(m.scroll_lock())
-        .with_alt_graph(m.alt_graph())
-        .with_hyper(m.hyper_key())
-        .with_xkb_meta(m.xkb_meta_key())
+    #[cfg(feature = "wayland-csd-corners")]
+    {
+        crate::KeyModifierState::default()
+            .with_caps_lock(m.caps_lock())
+            .with_num_lock(m.num_lock())
+            .with_scroll_lock(m.scroll_lock())
+            .with_alt_graph(m.alt_graph())
+            .with_hyper(m.hyper_key())
+            .with_xkb_meta(m.xkb_meta_key())
+    }
+    #[cfg(not(feature = "wayland-csd-corners"))]
+    {
+        let _ = m;
+        crate::KeyModifierState::default()
+    }
 }
 
 /// Layout-level logical modifier override for a winit `KeyEvent`, checked ahead of the physical
