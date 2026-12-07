@@ -63,6 +63,7 @@ pub(super) enum WebGlWarm {
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
+#[cfg(feature = "wayland-csd-corners")]
 fn supports_parallel_compile(device: &wgpu::Device) -> bool {
     // SAFETY: `as_hal` borrows the underlying GLES HAL device without modifying ownership.
     unsafe {
@@ -74,6 +75,7 @@ fn supports_parallel_compile(device: &wgpu::Device) -> bool {
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
+#[cfg(feature = "wayland-csd-corners")]
 fn set_defer_links(device: &wgpu::Device, defer: bool) {
     // SAFETY: toggles the atomic deferred-link flag on the GLES HAL device.
     unsafe {
@@ -85,6 +87,7 @@ fn set_defer_links(device: &wgpu::Device, defer: bool) {
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
+#[cfg(feature = "wayland-csd-corners")]
 fn pending_links(device: &wgpu::Device) -> usize {
     // SAFETY: reads the count of pending deferred links without issuing GL queries.
     unsafe {
@@ -96,6 +99,7 @@ fn pending_links(device: &wgpu::Device) -> usize {
 
 #[cfg(feature = "webgl")]
 #[allow(unsafe_code)]
+#[cfg(feature = "wayland-csd-corners")]
 fn poll_links(device: &wgpu::Device) -> super::super::gl_links::LinkPollOutcome {
     // SAFETY: non-blocking `COMPLETION_STATUS_KHR` poll on the current thread's GLES device.
     let status = unsafe {
@@ -109,6 +113,26 @@ fn poll_links(device: &wgpu::Device) -> super::super::gl_links::LinkPollOutcome 
         error: status.error,
         context_lost: status.context_lost,
     }
+}
+
+// Without Rune's vendored wgpu-hal the GLES device has no parallel-compile or deferred-link
+// switch; every pipeline links synchronously.
+#[cfg(feature = "webgl")]
+#[cfg(not(feature = "wayland-csd-corners"))]
+fn supports_parallel_compile(_device: &wgpu::Device) -> bool { false }
+
+#[cfg(feature = "webgl")]
+#[cfg(not(feature = "wayland-csd-corners"))]
+fn set_defer_links(_device: &wgpu::Device, _defer: bool) {}
+
+#[cfg(feature = "webgl")]
+#[cfg(not(feature = "wayland-csd-corners"))]
+fn pending_links(_device: &wgpu::Device) -> usize { 0 }
+
+#[cfg(feature = "webgl")]
+#[cfg(not(feature = "wayland-csd-corners"))]
+fn poll_links(_device: &wgpu::Device) -> super::super::gl_links::LinkPollOutcome {
+    super::super::gl_links::LinkPollOutcome { pending: 0, error: None, context_lost: false }
 }
 
 #[cfg(feature = "webgl")]
