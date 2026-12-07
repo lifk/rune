@@ -11,12 +11,15 @@ extern "C" {
     fn word_bounds(text: &str, language: &str) -> Vec<u32>;
 }
 
-/// Gives Parley the browser's word boundaries, once per page.
+/// Gives Parley the browser's word boundaries, once per page. Without Rune's vendored parley
+/// there is no dictionary hook; the browser boundaries still serve the app's own segmentation.
 pub(crate) fn install() {
+    #[cfg(feature = "parley-patches")]
     parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// The boundaries strictly inside `text` (byte offsets, ascending) for one dictionary language.
+#[cfg_attr(not(feature = "parley-patches"), allow(dead_code))]
 fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
     out.extend(bytes(text, &word_bounds(text, language)));
 }

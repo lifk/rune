@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use parley::fontique::{Blob, Collection};
+#[cfg(feature = "parley-patches")]
 use parley_engine::platform::{PlatformGlyph, PlatformText};
 use wasm_bindgen::prelude::*;
 
@@ -35,15 +36,23 @@ extern "C" {
 
 static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
 
+#[cfg_attr(not(feature = "parley-patches"), allow(dead_code))]
 fn blob() -> Blob<u8> {
     BLOB.get_or_init(|| Blob::new(Arc::new(font()))).clone()
 }
 
 /// Adds the face to `collection` and gives Parley its shaper.
 pub(crate) fn register(collection: &mut Collection) {
-    let blob = blob();
-    parley_engine::platform::set_platform_face(blob.id(), shape);
-    collection.register_fonts(blob, None);
+    // Without Rune's vendored parley there is no platform shaper to install; the browser face
+    // stays unregistered and the embedded fonts draw the text.
+    #[cfg(feature = "parley-patches")]
+    {
+        let blob = blob();
+        parley_engine::platform::set_platform_face(blob.id(), shape);
+        collection.register_fonts(blob, None);
+    }
+    #[cfg(not(feature = "parley-patches"))]
+    let _ = collection;
 }
 
 /// Whether `font` is the platform's face.
@@ -87,6 +96,7 @@ fn css(size: f32, weight: u16, italic: bool) -> String {
 
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
 /// blank glyphs of their own, so a space a line hangs past its end never moves the image.
+#[cfg(feature = "parley-patches")]
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
     let lang = run.language.unwrap_or("");
