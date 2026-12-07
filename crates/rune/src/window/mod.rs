@@ -95,7 +95,9 @@ pub(crate) fn window_scale(window: &winit::window::Window) -> f32 {
 }
 
 pub use hdr::{HDR_WHITE_SCALE, Hdr, HdrStatus, hdr_status};
-pub(crate) use hdr::{apply_hdr_output, set_hdr_status};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use hdr::apply_hdr_output;
+pub(crate) use hdr::set_hdr_status;
 pub(crate) mod geometry;
 pub(crate) mod handle;
 mod handler;

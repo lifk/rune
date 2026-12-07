@@ -97,6 +97,7 @@ pub(crate) fn color_space_name(color_space: wgpu::SurfaceColorSpace) -> &'static
 /// Puts the runtime into the mode a configured surface needs and records what it got, for the
 /// app's settings and diagnostics. A window that asked for HDR and got SDR keeps the blend mode
 /// the app chose; one that asked for nothing leaves an existing macOS wide-color surface alone.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apply_hdr_output(rt: &mut crate::runtime::RuntimeCore, config: &wgpu::SurfaceConfiguration) {
     let requested = rt.hdr();
     if requested == Hdr::Off {
