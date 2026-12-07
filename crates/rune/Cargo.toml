@@ -16,7 +16,11 @@ autotests = false
 # bottom corners, reports default WM state, leaves the event-loop wake alone and syncs chrome from
 # the other paths, instead of failing to build.
 wayland-csd-corners = []
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+# Rune's vendored `parley_engine` extras (UAX #9 L1, no-wrap analysis). On by default so the
+# workspace tests exercise the shipped text path; a downstream app with `default-features =
+# false` keeps stock parley, which has neither function.
+parley-patches = ["rune-text/parley-patches"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "parley-patches", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).

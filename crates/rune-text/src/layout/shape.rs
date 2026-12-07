@@ -683,7 +683,13 @@ impl TextSystem {
                     vertical_align,
                 });
             }
+            #[cfg(feature = "parley-patches")]
             let mut layout: Layout<Ink> = parley_engine::with_byte_order_ltr(byte_order, || parley_engine::with_no_wrap_analysis(no_wrap_analysis, || b.build(text)));
+            #[cfg(not(feature = "parley-patches"))]
+            let mut layout: Layout<Ink> = {
+                let _ = (byte_order, no_wrap_analysis);
+                b.build(text)
+            };
             break_lines(&mut layout);
             layout
         };

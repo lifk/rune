@@ -17,6 +17,10 @@ embedded-fonts = []
 # On macOS this opts back into the full ~3.8 MB CJK + Southeast Asian word and line dictionaries.
 # Other native platforms always link `parley/complex-scripts`.
 segmenter-dictionaries = ["parley/complex-scripts"]
+# Rune's vendored `parley_engine` extras: UAX #9 rule L1 byte order for a paragraph's lines and
+# the no-wrap analysis switch. crates.io `parley_engine` has neither, so a downstream app that
+# depends on `rune` without this feature (enabled by `rune`'s own default) keeps the stock path.
+parley-patches = []
 # Web (`wasm32`): decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off on `wasm32`, PNG bitmap strikes are skipped and no Rust PNG codec is linked. Native targets
 # always decode PNG bitmap strikes.
