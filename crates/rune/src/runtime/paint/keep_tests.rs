@@ -562,410 +562,384 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
     }
 }
 
-fn assert_copy_matches_fresh<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
-    assert_eq!(
-        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
-        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
-        "{label}: instances differ"
-    );
-    assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
-    assert_eq!(copy.core().hit.wheel_hits, fresh.core().hit.wheel_hits, "{label}: wheel_hits differ");
-    assert_eq!(copy.core().hit.overlay_hits, fresh.core().hit.overlay_hits, "{label}: overlay_hits differ");
-    assert_eq!(copy.core().hit.help_hits, fresh.core().hit.help_hits, "{label}: help_hits differ");
-    assert_eq!(copy.core().hit.drop_hits, fresh.core().hit.drop_hits, "{label}: drop_hits differ");
-    assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn rects differ");
-    assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen flags differ");
-}
-
 #[test]
-fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits() {
-    use crate::{ScrollSpec, TextEdit, memo, region_with, text_input};
-
-    #[derive(Clone, Copy)]
-    enum GridKind {
-        Memo,
-        Region,
-    }
-
-    struct State {
-        kind: GridKind,
-        open: bool,
-        grid_ver: u32,
-        card_ver: [u32; 20],
-        edit: TextEdit,
-    }
-
-    fn build_card(i: usize, ver: u32) -> El {
-        row()
-            .key(format!("card-{i}"))
-            .w_full()
-            .h(28.0)
-            .fill(Color { r: 0.14, g: 0.15, b: 0.18, a: 1.0 })
-            .on_press(|_: &mut State| {})
-            .on_drop_files(|_: &mut State, _, _| {})
-            .help(format!("Card {i} help"))
-            .child(text(format!("Card {i} v{ver}")).key("title").font(TextStyle::new(12.0, 400.0)))
-            .child(el().key("badge").size(12.0, 12.0).fill(Color::WHITE))
-    }
-
-    fn view(s: &State, _: &mut Cx<State>) -> El {
-        let grid = match s.kind {
-            GridKind::Memo => col()
-                .key("bg-grid")
-                .w_full()
-                .h(240.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children((0..s.card_ver.len()).map(|i| {
-                    let v = s.card_ver[i];
-                    memo(format!("card-{i}"), v, || build_card(i, v))
+fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        col().size(240.0, 220.0).scroll(crate::ScrollSpec::default()).key("scroll")
+            .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(0.01))
+            .child(
+                col().key("tall-row").w(220.0).hover_group().children((0..10).map(|i| {
+                    col().key(format!("b{i}")).w(200.0).h(40.0).clip_soft(0.0)
+                        .fill(Color::WHITE.alpha(0.2))
+                        .child(text(format!("Row {i} clipped inside scroll fade and hover group"))
+                            .key(format!("t{i}")).font(TextStyle::new(12.0, 400.0)).truncate())
                 })),
-            GridKind::Region => region_with("bg-region", (s.grid_ver, s.card_ver), || {
-                col()
-                    .key("bg-grid")
-                    .w_full()
-                    .h(240.0)
-                    .scroll(ScrollSpec { stick_bottom: false })
-                    .children((0..s.card_ver.len()).map(|i| build_card(i, s.card_ver[i])))
-            }),
-        };
-
-        let mut root = col().key("root").w_full().h_full().child(grid);
-        if s.open {
-            root = root
-                .child(el().key("scrim").absolute(0.0, 0.0).size(360.0, 240.0).fill(Color::BLACK.alpha(0.4)))
-                .child(
-                    col()
-                        .key("dialog")
-                        .absolute(40.0, 30.0)
-                        .size(280.0, 160.0)
-                        .fill(Color { r: 0.2, g: 0.2, b: 0.24, a: 1.0 })
-                        .transition(crate::Transition::none())
-                        .modal(true, |s: &mut State| s.open = false)
-                        .child(memo("header", 0u32, || {
-                            row()
-                                .key("header")
-                                .w_full()
-                                .h(28.0)
-                                .help("Dialog header")
-                                .child(text("Edit item").key("heading").font(TextStyle::new(14.0, 600.0)))
-                                .child(el().key("close-btn").size(20.0, 20.0).on_press(|s: &mut State| s.open = false))
-                        }))
-                        .child(
-                            text_input(&s.edit, TextStyle::new(13.0, 400.0))
-                                .key("dialog-input")
-                                .label("Dialog input")
-                                .size(240.0, 28.0)
-                                .on_edit(|s: &mut State| &mut s.edit),
-                        ),
-                );
-        }
-        root
+            )
+    };
+    let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, 30.0); false });
+        r.frame(1.0 / 60.0);
     }
-
-    let make = |kind: GridKind| {
-        let mut edit = TextEdit::new("abc");
-        edit.focused = true;
-        Runtime::new(
-            State { kind, open: false, grid_ver: 0, card_ver: [0; 20], edit },
-            view,
-            (360.0, 240.0),
-            Env::new(true, 1.0),
-        )
-    };
-    let node_id = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
-    };
-    let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
-    };
-
-    for kind in [GridKind::Memo, GridKind::Region] {
-        let tag = match kind { GridKind::Memo => "memo", GridKind::Region => "region" };
-        let mut rt_dbg = make(kind);
-        let mut rt_copy = make(kind);
-        let mut rt_fresh = make(kind);
-        rt_dbg.set_paint_keep_strict(true);
-        rt_copy.core_mut().paint.keep.force_copy = true;
-
-        let step = |dbg: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, dt: f64, label: &str| {
-            dbg.frame(dt);
-            copy.frame(dt);
-            fresh.core_mut().paint.keep.off_once = true;
-            fresh.frame(dt);
-            assert_eq!(dbg.paint_keep_mismatches(), 0, "{tag} {label}: strict keep_check mismatch");
-            assert_copy_matches_fresh(copy, fresh, &format!("{tag} {label}"));
-        };
-
-        // Baseline closed frames: background registers hits, wheel, help and drop targets.
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 0.0, "closed-0");
-        let card0_id = node_id(&rt_copy, "card-0");
-        assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == card0_id), "{tag}: closed background takes hits");
-        assert!(rt_copy.core().hit.help_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: closed background takes help hits");
-        assert!(rt_copy.core().hit.drop_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: closed background takes drop hits");
-
-        // Open the modal: background must drop all hit registrations while modal registers its own.
-        for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-            rt.update(|s, tx| { s.open = true; tx.instant(); });
+    copy.paint.keep.force_copy = true;
+    for y in [42.0f32, 68.5, 96.0] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, y); false });
         }
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "modal-open");
-        let close_btn_id = node_id(&rt_copy, "close-btn");
-        assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == card0_id), "{tag}: background hit blocked behind modal");
-        assert!(!rt_copy.core().hit.help_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: background help blocked behind modal");
-        assert!(!rt_copy.core().hit.drop_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: background drop blocked behind modal");
-        assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == close_btn_id), "{tag}: modal button takes hits");
-
-        // Type and delete inside the modal input across frames: background cards AND unchanged modal header must be copied.
-        let card_nodes = 20 * 3; // each card has row + title + badge
-        for (k, ch) in [(0, Some('x')), (1, Some('y')), (2, None), (3, Some('z'))] {
-            for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-                rt.update(|s, _| {
-                    if let Some(c) = ch {
-                        s.edit.insert(&c.to_string());
-                    } else {
-                        s.edit.key(&crate::KeyEvent { key: crate::Key::Backspace, mods: Default::default() }, None);
-                    }
-                });
-            }
-            step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("edit-{k}"));
-            assert!(rt_copy.core().paint.keep.on, "{tag} edit-{k}: paint keep must stay on while modal is open");
-            assert!(
-                rt_copy.core().paint.keep.last_kept >= card_nodes + 3,
-                "{tag} edit-{k}: expected background cards ({card_nodes}) + modal header (3) copied, got {}",
-                rt_copy.core().paint.keep.last_kept,
-            );
-            assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "card-0")], "{tag} edit-{k}: background card-0 must be clean");
-            assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "header")], "{tag} edit-{k}: unchanged modal header must be clean");
-            assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == card0_id), "{tag} edit-{k}: copied background must emit no hits");
-            assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == close_btn_id), "{tag} edit-{k}: copied modal header keeps its hit");
-        }
-
-        // Forced unchanged frame while modal is open must also copy unchanged subtrees.
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "modal-unchanged");
-        assert!(rt_copy.core().paint.keep.on, "{tag}: paint keep must be on for unchanged frame under modal");
-        assert!(rt_copy.core().paint.keep.last_kept >= card_nodes + 3, "{tag}: unchanged modal frame must copy background + header");
-
-        // Mutating one background card while modal is open invalidates that card and repaints it
-        // while keeping unchanged background cards (in memo mode) and modal header copied.
-        let before_bg_bytes = bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances).to_vec();
-        for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-            rt.update(|s, tx| { s.card_ver[2] += 1; tx.instant(); });
-        }
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "bg-mutate-under-modal");
-        assert!(!rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "card-2")], "{tag}: mutated card-2 must repaint");
-        assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "header")], "{tag}: unchanged modal header stays clean");
-        if matches!(kind, GridKind::Memo) {
-            assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "card-0")], "memo: untouched card-0 stays clean");
-            assert!(rt_copy.core().paint.keep.last_kept >= 19 * 3 + 3, "memo: 19 untouched cards + header copied");
-        }
-        assert_ne!(
-            before_bg_bytes,
-            bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances),
-            "{tag}: mutated background card must update instances while modal is open",
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert!(copy.paint.keep.last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.last_kept);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.instances),
+            "scroll_fade+hover_group y={y}: instances differ",
         );
-
-        // Closing the modal restores background hits immediately and keeps copying afterwards.
-        for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-            rt.update(|s, tx| { s.open = false; tx.instant(); });
-        }
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "modal-close");
-        assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == card0_id), "{tag}: closing modal restores background hits");
-        assert!(rt_copy.core().hit.help_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: closing modal restores background help hits");
-        assert!(rt_copy.core().hit.drop_hits.iter().any(|(id, ..)| *id == card0_id), "{tag}: closing modal restores background drop hits");
-
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "post-close-steady");
-        assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= card_nodes, "{tag}: post-close steady frame copies background");
+        assert_eq!(copy.hit.hits, fresh.hit.hits, "scroll_fade+hover_group y={y}: hits differ");
     }
 }
 
 #[test]
-fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
-    use crate::{Transition, memo};
+fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly() {
+    use crate::el::{Align, Side};
+    use crate::{GrowthSpec, ScrollSpec, TextEdit, text_input};
 
     struct S {
-        outer: bool,
-        inner: bool,
-        fade_outer: bool,
-        dx: f32,
-        inner_tick: u32,
+        large: bool,
+        tick: usize,
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let count = if s.large { 200 } else { 4 };
+        col()
+            .key("root")
+            .size(300.0, 240.0)
+            .child(
+                text_input(&s.edit, TextStyle::new(13.0, 400.0))
+                    .single_line()
+                    .key("field")
+                    .size(80.0, 24.0)
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+            .child(
+                el().key("orphan-tip")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE)
+                    .anchored("missing-anchor", Side::Bottom, Align::Start, 4.0),
+            )
+            .child(
+                el().key("pop")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE)
+                    .anchored("raised-btn", Side::Bottom, Align::Start, 4.0),
+            )
+            .children((0..count).map(|i| {
+                el().key(format!("item-{i}"))
+                    .size(60.0, 14.0)
+                    .paint_order((i % 3) as i16 - 1)
+                    .child(text(format!("{i}-{}", s.tick)))
+            }))
+            .child(el().key("raised-btn").size(40.0, 16.0).raise())
+            .child(
+                col()
+                    .key("vscroll")
+                    .size(200.0, 80.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col().key("vlist").growth(GrowthSpec::default()).virtual_rows(
+                            30,
+                            18.0,
+                            |_: &S, i| format!("vr-{i}").into(),
+                            |s: &S, i| el().key(format!("vr-{i}")).h(18.0).child(text(format!("{i}-{}", s.tick))),
+                        ),
+                    ),
+            )
     }
 
-    fn view(s: &S, _: &mut Cx<S>) -> El {
-        let bg = memo("bg", 0u32, || {
-            col()
-                .key("bg")
-                .w_full()
-                .h_full()
-                .children((0..12).map(|i| {
-                    row()
-                        .key(format!("row-{i}"))
-                        .w_full()
-                        .h(20.0)
-                        .fill(Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 })
-                        .on_press(|_: &mut S| {})
-                        .help(format!("Row {i}"))
-                        .child(text(format!("Row {i}")).key("lbl").font(TextStyle::new(11.0, 400.0)))
-                }))
-        });
+    let mut edit = TextEdit::new("wide-single-line-content-beyond-80pt");
+    edit.focused = true;
+    edit.focus = edit.text.len();
+    edit.anchor = edit.focus;
+    let mut rt = Runtime::new(S { large: true, tick: 0, edit }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
 
-        let mut root = col().key("root").w_full().h_full().child(bg);
-        if s.outer {
-            // Non-focusable modal: opening/closing leaves focus as None so PaintKeep's shared key
-            // stays identical across instant transitions, directly exercising own_key's modal bit.
-            let tr = if s.fade_outer { Transition::opacity() } else { Transition::none() };
-            root = root.child(
-                col()
-                    .key("outer-modal")
-                    .absolute(30.0, 20.0)
-                    .size(220.0, 140.0)
-                    .offset(s.dx, 0.0)
-                    .fill(Color { r: 0.18, g: 0.2, b: 0.26, a: 0.88 })
-                    .backdrop_blur(10.0)
-                    .transition(tr)
-                    .focusable(false)
-                    .modal(true, |s: &mut S| s.outer = false)
-                    .child(memo("outer-btn", 0u32, || {
-                        row()
-                            .key("outer-btn")
-                            .size(100.0, 24.0)
-                            .on_press(|_: &mut S| {})
-                            .help("Outer action")
-                            .child(text("Outer").key("outer-lbl"))
-                    })),
-            );
+    // Settle initial virtual-list overscan pass before recording steady-state scratch pointers.
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
+    let first_ptr = rt.paint.order_first.as_ptr();
+    let ranks_ptr = rt.paint.order_ranks.as_ptr();
+    assert!(
+        rt.paint.order_first.capacity() > 200
+            && rt.paint.order_ranks.capacity() > 100
+            && rt.paint.order_ranks.len() < rt.paint.order_first.len(),
+        "order_ranks should retain only non-default-rank nodes (len={}, first_len={}, cap={})",
+        rt.paint.order_ranks.len(),
+        rt.paint.order_first.len(),
+        rt.paint.order_ranks.capacity(),
+    );
+    let vscroll_ptr = rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr();
+
+    rt.update(|s, tx| {
+        s.tick += 1;
+        s.edit.insert("!");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
+    assert_eq!(rt.paint.order_first.as_ptr(), first_ptr);
+    assert_eq!(rt.paint.order_ranks.as_ptr(), ranks_ptr);
+    assert_eq!(rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr(), vscroll_ptr);
+    assert_eq!(rt.edit.input_scroll.len(), 1);
+
+    rt.update(|s, tx| {
+        s.large = false;
+        s.edit.focused = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.edit.input_scroll.is_empty());
+    rt.rest();
+    assert!(rt.paint.order_first.capacity() <= 32);
+    assert!(rt.paint.order_next.capacity() <= 32);
+    assert!(rt.paint.order_ranks.capacity() <= 32);
+    assert!(rt.paint.order_lifted.capacity() <= 16);
+    assert!(rt.paint.order_lifted_pos.capacity() <= 32);
+    assert!(rt.paint.order_base_rank.capacity() <= 32);
+    assert!(rt.paint.order_above.capacity() <= 16);
+}
+
+#[test]
+fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
+    fn view(dissolving: &bool, _: &mut Cx<bool>) -> El {
+        let child = crate::memo("child", (), || {
+            el().key("child").size(32.0, 32.0).opacity(0.5).fill(Color::WHITE)
+        });
+        let root = el().key("root").size(64.0, 32.0).child(child);
+        if *dissolving { root.dissolve() } else { root }
+    }
+
+    let make = || Runtime::new(false, view, (64.0, 32.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+
+    for (step, &(dissolving, expect_clean)) in [
+        (true, false),
+        (true, true),
+        (false, false),
+        (false, true),
+        (true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.state = dissolving;
+            r.invalidate();
         }
-        if s.inner {
-            root = root.child(
-                col()
-                    .key("inner-modal")
-                    .absolute(70.0, 50.0)
-                    .size(150.0, 90.0)
-                    .fill(Color { r: 0.24, g: 0.22, b: 0.28, a: 1.0 })
-                    .transition(Transition::none())
-                    .focusable(false)
-                    .modal(true, |s: &mut S| s.inner = false)
-                    .child(
-                        row()
-                            .key("inner-btn")
-                            .size(90.0, 24.0)
-                            .on_press(|_: &mut S| {})
-                            .child(text(format!("Inner {}", s.inner_tick)).key("inner-lbl")),
-                    ),
-            );
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
+        assert_eq!(
+            strict.core().paint.keep.clean[child],
+            expect_clean,
+            "step {step} dissolving={dissolving}: clean mismatch"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} dissolving={dissolving}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step} dissolving={dissolving}: force_copy instances differ from fresh paint"
+        );
+    }
+}
+
+#[test]
+fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
+    fn view(sibling_alpha: &f32, _: &mut Cx<f32>) -> El {
+        let kept = crate::memo("kept", (), || {
+            el().key("kept")
+                .size(32.0, 32.0)
+                .child(el().key("g1").size(16.0, 16.0).fill(Color::WHITE))
+                .child(el().key("g2").size(16.0, 16.0).fill(Color::BLACK))
+        });
+        let sibling = el().key("sibling").size(32.0, 32.0).opacity(*sibling_alpha).fill(Color::WHITE);
+        el().key("root").size(64.0, 32.0).dissolve().child(kept).child(sibling)
+    }
+
+    let make = || Runtime::new(1.0f32, view, (64.0, 32.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+
+    for (step, &(alpha, expect_dissolve, expect_clean)) in [
+        (0.5f32, true, false),
+        (0.4, true, true),
+        (1.0, false, false),
+        (1.0, false, true),
+        (0.5, true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                *s = alpha;
+                tx.instant();
+            });
         }
-        root
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        let root = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("root")).unwrap();
+        assert_eq!(
+            strict.core().paint.dissolve_scratch()[root],
+            expect_dissolve,
+            "step {step} alpha={alpha}: root dissolve state mismatch"
+        );
+        let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
+        assert_eq!(
+            strict.core().paint.keep.clean[kept],
+            expect_clean,
+            "step {step} alpha={alpha}: clean mismatch"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} alpha={alpha}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step} alpha={alpha}: force_copy instances differ from fresh paint"
+        );
+    }
+}
+#[test]
+fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
+    struct State {
+        sidebar_live: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spinner = el()
+            .key("spinner")
+            .size(16.0, 16.0)
+            .fill(Color::WHITE)
+            .looping(LoopSpec::rotation(1.0));
+        let sidebar = col()
+            .key("sidebar")
+            .w(180.0)
+            .gap(4.0)
+            .child(text("\u{6F22}").key("live_cjk").live_text(&s.sidebar_live))
+            .child(text("\u{6F22}").key("static_cjk"));
+        col().w_full().h_full().padding(8.0).child(spinner).child(sidebar)
     }
 
     let make = || {
         Runtime::new(
-            S { outer: false, inner: false, fade_outer: false, dx: 0.0, inner_tick: 0 },
+            State { sidebar_live: LiveText::new("\u{6F22}") },
             view,
-            (320.0, 240.0),
+            (240.0, 160.0),
             Env::new(true, 1.0),
         )
     };
-    let mut rt_dbg = make();
-    let mut rt_copy = make();
-    let mut rt_fresh = make();
-    rt_dbg.set_paint_keep_strict(true);
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
 
-    let step = |dbg: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, dt: f64, label: &str| {
-        dbg.frame(dt);
-        copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
-        fresh.frame(dt);
-        assert_eq!(dbg.paint_keep_mismatches(), 0, "{label}: strict keep_check mismatch");
-        assert_copy_matches_fresh(copy, fresh, label);
+    let dt = 1.0 / 60.0;
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+        r.frame(dt);
+    }
+
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
     };
-    let node_id = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    let live_i = idx_of(&strict, "live_cjk");
+    let stat_i = idx_of(&strict, "static_cjk");
+    assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
+    assert!(strict.core().paint.keep.clean[live_i], "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.clean[stat_i], "steady static CJK label is kept");
+
+    let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
+    let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
+    let live_layout0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().clone();
+    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().clone();
+
+    let (orig_sans, orig_mono) = {
+        let (s, m) = strict.text.families();
+        (s.to_owned(), m.to_owned())
     };
+    let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
 
-    // Baseline closed frame.
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 0.0, "closed-0");
-    let row0_idx = rt_copy.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
-    let row0_id = rt_copy.core().tree.nodes[row0_idx].id;
-    let row0_own_closed = scan::own_key(rt_copy.core(), row0_idx);
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id));
-
-    // 1. Open modal with backdrop_blur, move it, nest a second modal, mutate inside it, and unwind.
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, tx| { s.outer = true; tx.instant(); });
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "outer-open-instant");
-    assert_ne!(scan::own_key(rt_copy.core(), row0_idx), row0_own_closed, "own_key must encode modal membership");
-    assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id), "bg hit dropped immediately behind modal");
-    let outer_btn_id = node_id(&rt_copy, "outer-btn");
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id));
-
-    // Move the outer modal with backdrop_blur: bg stays copied, modal repaints at new offset.
-    for (k, dx) in [12.0, 28.0, 40.0].into_iter().enumerate() {
-        for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-            rt.update(|s, tx| { s.dx = dx; tx.instant(); });
-        }
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("outer-move-{k}"));
-        assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25, "outer-move-{k}: bg copied while modal moves");
+    // Simulate font-family / async-fallback arrival (`drop_shaped()` + `follow_font_families()` relayout).
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        assert!(r.core_mut().text.set_families(next_sans, &orig_mono));
+        r.core_mut().commit.layout.mark_all_dirty();
+        r.core_mut().commit.relayout = true;
     }
 
-    // Open nested inner modal: outer modal drops hits and inner modal takes hits.
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, tx| { s.inner = true; tx.instant(); });
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "nested-open");
-    let inner_btn_id = node_id(&rt_copy, "inner-btn");
-    assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id), "nested-open: bg still blocked");
-    assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id), "nested-open: outer modal blocked behind inner modal");
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == inner_btn_id), "nested-open: inner modal takes hits");
+    let relayouts0 = strict.stats.relayouts;
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
 
-    // Mutate inner modal: BOTH background AND outer modal body stay copied!
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, tx| { s.inner_tick += 1; tx.instant(); });
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "nested-edit");
-    assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25 + 2, "nested-edit: bg + outer modal body copied");
-    assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id), "nested-edit: copied outer modal emits no hits behind inner modal");
+    assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
+    assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_layout0.address());
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "force_copy PaintKeep must repaint fresh CJK quads after text_epoch relayout",
+    );
 
-    // Close inner modal: outer modal regains hits immediately, bg stays blocked.
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, tx| { s.inner = false; tx.instant(); });
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "nested-close");
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id), "nested-close: outer modal regains hits");
-    assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id), "nested-close: bg still blocked");
+    // Next steady frame resumes copying the newly painted sidebar cleanly.
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(strict.core().paint.keep.on);
+    assert!(strict.core().paint.keep.clean[live_i]);
+    assert!(strict.core().paint.keep.clean[stat_i]);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "steady frame after relayout must match fresh paint byte-for-byte",
+    );
 
-    // Steady frame after closing inner modal copies both bg (with no hits) and outer modal (with restored hits).
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "nested-close-steady");
-    assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25 + 2, "nested-close-steady: bg + outer modal copied");
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id), "nested-close-steady: copied outer modal keeps restored hits");
-
-    // Close outer modal: bg regains hits immediately.
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, tx| { s.outer = false; tx.instant(); });
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "outer-close-instant");
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id), "outer-close-instant: bg regains hits immediately");
-
-    // 2. Animated opacity entrance + exit transition with backdrop_blur: bg stays copied across
-    //    every fade-in, fade-out, and post-prune frame without stale blur or ghost hits.
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, _| { s.fade_outer = true; s.outer = true; });
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "fade-open");
-    for f in 0..8 {
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("fade-in-{f}"));
-        assert!(rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25, "fade-in-{f}: bg copied during fade-in");
-    }
-    for rt in [&mut rt_dbg, &mut rt_copy, &mut rt_fresh] {
-        rt.update(|s, _| s.outer = false);
-    }
-    step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "fade-close-start");
-    assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id), "fade-close-start: bg regains hits immediately");
-    let mut exit_kept_frames = 0usize;
-    for f in 0..25 {
-        step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, &format!("fade-exit-{f}"));
-        if rt_copy.core().paint.keep.on && rt_copy.core().paint.keep.last_kept >= 25 {
-            exit_kept_frames += 1;
-        }
-    }
-    assert!(exit_kept_frames >= 20, "expected bg copied across exit fade and prune, got {exit_kept_frames}/25 frames");
+    let _ = strict.core_mut().text.set_families(&orig_sans, &orig_mono);
 }

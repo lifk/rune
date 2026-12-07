@@ -1,8 +1,8 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
-use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics};
+use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics, headless};
 
-use super::{EditActs, editor_input, field_shell, name_field};
+use super::{EditActs, editor_input, field_shell};
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
@@ -28,10 +28,12 @@ pub struct TextArea {
     plain: bool,
     trailing: Option<El>,
     scroll_bar: AreaScrollBar,
+    stick_bottom: bool,
     invalid: bool,
     read_only: bool,
     state: State,
     edits: EditActs,
+    key_preview: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
 impl TextArea {
@@ -73,6 +75,31 @@ impl TextArea {
         self.edits.visual(move |e| e.line_home_end(on));
         self
     }
+    /// Insert a newline on plain `Return` instead of submitting, and submit on the platform's
+    /// primary shortcut modifier plus `Return` (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere)
+    /// ([`El::return_inserts_newline`](rune::El::return_inserts_newline)). Active IME compositions
+    /// still reserve `Return` to commit composition. Off by default (`false`, chat-composer
+    /// semantics).
+    ///
+    /// ```
+    /// # use rune::{TextEdit, Tx};
+    /// # use rune_kit::{Kit, TextArea};
+    /// # struct App { body: TextEdit }
+    /// # impl App { fn send(&mut self, _: &mut Tx) {} }
+    /// # let s = App { body: TextEdit::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// TextArea::new(&s.body)
+    ///     .return_inserts_newline(true)
+    ///     .on_edit(|s: &mut App| &mut s.body)
+    ///     .on_submit(|s: &mut App, tx: &mut Tx| s.send(tx))
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn return_inserts_newline(mut self, on: bool) -> Self {
+        self.edits.visual(move |e| e.return_inserts_newline(on));
+        self
+    }
     /// Scroll enclosing scroll viewports (including this field's internal [`Self::auto_grow`] or
     /// [`Self::max_height`] viewport) to bring the caret into view when the field gains focus
     /// ([`El::reveal_caret_on_focus`](rune::El::reveal_caret_on_focus)). Off by default (`false`).
@@ -108,10 +135,12 @@ impl TextArea {
             plain: false,
             trailing: None,
             scroll_bar: AreaScrollBar::None,
+            stick_bottom: false,
             invalid: false,
             read_only: false,
             state: State::Rest,
             edits: EditActs::default(),
+            key_preview: None,
         }
     }
     pub fn placeholder(mut self, p: impl Into<String>) -> Self {
@@ -248,8 +277,28 @@ impl TextArea {
         self.scroll_bar = AreaScrollBar::Styled(style);
         self
     }
+    /// Keep the internal scroll viewport pinned to its bottom while at the end as lines grow or
+    /// are pasted (`ScrollSpec { stick_bottom: on }`, off by default). Scrolling up detaches and
+    /// preserves the scroll position until the user returns to the bottom. Applies when
+    /// [`Self::auto_grow`] or [`Self::max_height`] creates an internal scroll viewport; otherwise
+    /// a no-op.
+    ///
+    /// ```
+    /// # use rune::TextEdit;
+    /// # use rune_kit::{Kit, TextArea};
+    /// # struct App { draft: TextEdit }
+    /// # let s = App { draft: TextEdit::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// TextArea::new(&s.draft).auto_grow(1, 6).stick_bottom(true).build(&k)
+    /// # ;
+    /// ```
+    pub fn stick_bottom(mut self, on: bool) -> Self {
+        self.stick_bottom = on;
+        self
+    }
     pub fn animate_edit_layout(mut self) -> Self {
-        self.edits.handlers.push(Box::new(El::animate_edit_layout));
+        self.edits.animate_edit_layout();
         self
     }
     /// See [`El::wrap_anywhere`](rune::El::wrap_anywhere).
@@ -293,6 +342,36 @@ impl TextArea {
         self.edits.key(f);
         self
     }
+    /// Intercept key-down events on the outer field container before [`Self::on_key`], focus
+    /// navigation, and editor text handling ([`El::on_key_preview`](rune::El::on_key_preview)).
+    /// Runs outermost-first while the inner editor (or a [`Self::trailing`] accessory) holds
+    /// focus. Return `true` to consume the key before the editor sees it (for example, to drive a
+    /// slash-command or mention popup on Up/Down/Tab/Enter). Never runs on key-up, stops at an
+    /// active modal or inert boundary, and does not make the outer container focusable. Skipped
+    /// when disabled.
+    ///
+    /// ```
+    /// # use rune::{Key, KeyEvent, TextEdit, Tx};
+    /// # use rune_kit::{Kit, TextArea};
+    /// # struct App { draft: TextEdit, popup_open: bool }
+    /// # let s = App { draft: TextEdit::default(), popup_open: false };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// TextArea::new(&s.draft)
+    ///     .on_edit(|s: &mut App| &mut s.draft)
+    ///     .on_key_preview(|s: &mut App, ev: &KeyEvent, _| {
+    ///         s.popup_open && matches!(ev.key, Key::Up | Key::Down | Key::Tab | Key::Enter)
+    ///     })
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn on_key_preview<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.key_preview = Some(Box::new(move |e: El| e.on_key_preview(f)));
+        self
+    }
     pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.edits.change(f);
         self
@@ -308,11 +387,16 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
-        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
-        let field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
+        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
+        let field = headless::TextField::wrap(raw)
+            .label_opt(self.label)
+            .placeholder_text(self.placeholder)
+            .description_opt(self.description)
+            .disabled(disabled)
             .invalid(self.invalid)
-            .read_only(self.read_only);
-        let field = self.edits.apply(field, disabled);
+            .read_only(self.read_only)
+            .with_edits(self.edits)
+            .build();
         let line = style.line_px();
         let bar_style = match self.scroll_bar {
             AreaScrollBar::None => None,
@@ -324,7 +408,10 @@ impl TextArea {
             None => viewport,
         };
         let (content, min_h) = if let Some((min_rows, max_rows)) = self.grow {
-            let viewport = rune::auto_grow(field, min_rows, max_rows);
+            let mut viewport = rune::auto_grow(field, min_rows, max_rows);
+            if self.stick_bottom {
+                viewport = viewport.scroll(rune::ScrollSpec::stick_bottom());
+            }
             let viewport = match self.max_height {
                 Some(h) => viewport.max_h(h.min(max_rows as f32 * line).max(line)),
                 None => viewport,
@@ -339,7 +426,7 @@ impl TextArea {
                 .shrink()
                 .min_h(min_inner)
                 .max_h(max_inner)
-                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .scroll(rune::ScrollSpec { stick_bottom: self.stick_bottom })
                 .child(field.animate_edit_layout());
             (attach_bar(viewport), Some(min_inner + 2.0 * padding))
         } else {
@@ -347,14 +434,13 @@ impl TextArea {
             (field, Some((self.rows as f32 * line + 2.0 * padding).max(min_height)))
         };
         let mut e = if let Some(t) = self.trailing {
-            row()
-                .role("textbox")
+            headless::TextField::textbox_container(row())
                 .padding(padding)
                 .gap(8.0)
                 .child(content.grow(1.0).shrink().min_w(0.0))
                 .child(row().key("trailing").self_end().child(t))
         } else {
-            col().role("textbox").padding(padding).child(content)
+            headless::TextField::textbox_container(col()).padding(padding).child(content)
         };
         if let Some(h) = min_h {
             e = e.min_h(h);
@@ -363,6 +449,10 @@ impl TextArea {
             Some(w) => e.w(w),
             None => e.w_full(),
         };
-        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
+        let mut e = field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused);
+        if !disabled && let Some(preview) = self.key_preview {
+            e = preview(e);
+        }
+        e
     }
 }

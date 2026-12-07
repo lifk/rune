@@ -15,7 +15,7 @@ pub fn prev_char(s: &str, i: usize) -> usize {
 /// a decomposed syllable), so a typist fixes the last thing they typed without retyping the
 /// cluster; but a CR LF and an emoji sequence (a variation selector, a skin tone, a keycap, a
 /// flag's pair, a tag sequence, a ZWJ sequence of emoji) go whole.
-pub(crate) fn prev_backspace(s: &str, i: usize) -> usize {
+pub fn prev_backspace(s: &str, i: usize) -> usize {
     let start = prev_char(s, i);
     let cluster = &s[start..i];
     let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
@@ -38,27 +38,40 @@ pub(crate) fn count_newlines(s: &[u8]) -> usize {
     s.chunks(255).map(|c| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize).sum()
 }
 
+/// Line breaks that Parley treats as hard breaks (`Whitespace::Newline`): HTML `<input>`'s LF
+/// and CR plus Unicode LS (U+2028) and PS (U+2029).
+pub(crate) fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 impl TextEdit {
-    /// Text typed, pasted or committed into this field. Single-line fields drop control
-    /// characters, line breaks included (stripped, as `<input type=text>` does); multi-line
-    /// fields fold CRLF to LF (and multi-line secure fields also drop control characters other
-    /// than `\n` and `\t`). Sized up front so no partial copy of a secret is left behind by a
+    /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
+    /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
+    /// value sanitization plus Parley's hard-break separators) so tabs and other characters in
+    /// pasted values and passwords stay intact; multi-line fields normalize CRLF (and lone CR in
+    /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
         let mut out = Wiped(String::with_capacity(s.len()));
         if self.is_single_line() {
-            out.extend(s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')));
+            if !s.contains(is_line_break) {
+                out.push_str(s);
+            } else {
+                out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            }
         } else if self.secure {
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\r' {
-                    if chars.peek() != Some(&'\n') {
-                        out.push('\n');
+            if !s.contains('\r') {
+                out.push_str(s);
+            } else {
+                let mut chars = s.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\r' {
+                        if chars.peek() != Some(&'\n') {
+                            out.push('\n');
+                        }
+                    } else {
+                        out.push(c);
                     }
-                    continue;
-                }
-                if (!c.is_control() || matches!(c, '\n' | '\t')) && !matches!(c, '\u{2028}' | '\u{2029}') {
-                    out.push(c);
                 }
             }
         } else if !s.contains('\r') {
@@ -101,6 +114,8 @@ impl TextEdit {
             let added = count_newlines(s.as_bytes());
             self.text.replace_range(a..b, s);
             self.blocks.resize(self.blocks.len() + added - removed, Block::Paragraph);
+            self.shift_display_transforms_for_replace(a, b, ins_len);
+            self.record_group_shift(a, del_len, ins_len);
             self.anchor = a + ins_len;
             self.focus = self.anchor;
             self.cancel_composition();
@@ -223,6 +238,8 @@ impl TextEdit {
         }
         self.marks = updated_marks;
         self.text.replace_range(a..b, s);
+        self.shift_display_transforms_for_replace(a, b, ins_len);
+        self.record_group_shift(a, del_len, ins_len);
         self.anchor = a + ins_len;
         self.focus = self.anchor;
         self.cancel_composition();
@@ -235,7 +252,7 @@ impl TextEdit {
         if a < b {
             // Replacing a selection inherits marks that covered the first character of the selection.
             let line_idx = self.line_of_byte(a);
-            if self.blocks.get(line_idx) == Some(&Block::Code) {
+            if matches!(self.blocks.get(line_idx), Some(Block::Code | Block::Rule)) {
                 Vec::new()
             } else {
                 self.marks
@@ -249,9 +266,30 @@ impl TextEdit {
         }
     }
 
-    pub(crate) fn replace(&mut self, (mut a, mut b): (usize, usize), s: &str, kind: EditKind) {
+    pub(crate) fn replace(&mut self, range: (usize, usize), s: &str, kind: EditKind) {
+        self.replace_with_origin(range, s, kind, EditOrigin::User);
+    }
+
+    pub(crate) fn replace_with_origin(
+        &mut self,
+        (mut a, mut b): (usize, usize),
+        s: &str,
+        kind: EditKind,
+        origin: EditOrigin,
+    ) {
         if self.is_hidden_multiline() && self.is_pristine() {
             (a, b) = (0, self.text.len());
+        }
+        let inserting = !s.is_empty();
+        let budget = self.active_budget(origin);
+        let s = match budget {
+            Some(bgt) => self.fit_with(bgt, a, b, s),
+            None => s,
+        };
+        // Full: a key or paste cut to nothing changes nothing (a selection stays, no undo step),
+        // and one that adds nothing over no selection is no edit.
+        if s.is_empty() && (inserting || a == b) && budget.is_some() {
+            return;
         }
         if self.secure {
             let mut next = String::with_capacity(self.text.len() - (b - a) + s.len());

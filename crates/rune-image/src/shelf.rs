@@ -45,6 +45,11 @@ impl Shelves {
         self.used_rows = 0;
     }
 
+    pub(crate) fn release(&mut self) {
+        self.bands = Vec::new();
+        self.used_rows = 0;
+    }
+
     fn alloc_standalone(&mut self, page_w: u32, page_h: u32, w: u32, h: u32) -> Option<(u32, u32)> {
         if self.used_rows == 0 && w == page_w && h == page_h {
             self.used_rows = h;
@@ -171,8 +176,10 @@ impl Shelves {
 
 /// Backing pixel snapshot for a queued GPU upload rectangle.
 pub(crate) enum PendingData {
-    /// Static image, eager animation, or raw RGBA buffer.
+    /// Static image, eager animation, or raw RGBA buffer (full slot).
     Frame(crate::pixels::FrameData),
+    /// Tightly packed RGBA8 bytes for a partial sub-rectangle update within a slot.
+    Patch(Vec<u8>),
     /// Snapshotted streamed animation frame so advancing or trimming the stream before upload
     /// cannot invalidate the queued GPU write.
     #[cfg(not(target_arch = "wasm32"))]
@@ -183,6 +190,10 @@ impl PendingData {
     pub(crate) fn slice(&self, level: usize, frame: usize, w: u32, h: u32) -> Option<&[u8]> {
         match self {
             PendingData::Frame(data) => data.slice(level, frame, w, h),
+            PendingData::Patch(bytes) => {
+                let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                (bytes.len() == need).then_some(bytes.as_slice())
+            }
             #[cfg(not(target_arch = "wasm32"))]
             PendingData::StreamFrame(mips) => {
                 let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
@@ -192,6 +203,10 @@ impl PendingData {
             }
         }
     }
+
+    pub(crate) fn is_patch(&self) -> bool {
+        matches!(self, PendingData::Patch(_))
+    }
 }
 
 /// A dirty rectangle queued for direct GPU upload when no CPU page shadow buffer is retained.
@@ -200,9 +215,24 @@ pub(crate) struct PendingWrite {
     pub(crate) y: u32,
     pub(crate) w: u32,
     pub(crate) h: u32,
+    /// Owning slot's `(x, y, w)` on this page so freeing or fully replacing the slot clears its
+    /// pending sub-rectangle patches as well.
+    pub(crate) slot_x: u32,
+    pub(crate) slot_y: u32,
+    pub(crate) slot_w: u32,
     pub(crate) level: usize,
     pub(crate) frame: usize,
     pub(crate) data: PendingData,
+}
+
+impl PendingWrite {
+    pub(crate) fn same_slot(&self, x: u32, y: u32, w: u32) -> bool {
+        self.slot_x == x && self.slot_y == y && self.slot_w == w
+    }
+
+    pub(crate) fn is_full_slot(&self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        !self.data.is_patch() && self.x == x && self.y == y && self.w == w && self.h == h
+    }
 }
 
 /// One stable shelf page, or an exact-size standalone page for a large image.
@@ -271,7 +301,7 @@ impl ImagePage {
 
     /// A shelf page starts with the rows its first image needs (at least
     /// `IMAGE_PAGE_START_ROWS`) and grows as its shelves fill (`allocate`), up to
-    /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 512 KiB of it, not 4 MiB.
+    /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 256 KiB of it, not 4 MiB.
     /// In GPU-backed mode (`retain_cpu == false`), `data` stays empty (0 bytes) and dirty
     /// rectangles upload directly from `Pixels`.
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
@@ -295,28 +325,64 @@ impl ImagePage {
         self.data = Vec::new();
     }
 
-    pub(crate) fn queue_pending(&mut self, write: PendingWrite) {
-        if let Some(existing) = self.pending.iter_mut().find(|p| p.x == write.x && p.y == write.y && p.w == write.w && p.h == write.h) {
-            *existing = write;
-        } else {
-            self.pending.push(write);
+    pub(crate) fn mark_dirty_rows(&mut self, y0: u32, y1: u32) {
+        self.dirty = Some(self.dirty.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
+    }
+
+    /// Copies a sub-rectangle `[rx, ry, rw, rh]` from a `src_w`-wide RGBA frame into `self.data`
+    /// at `(slot_x + rx, slot_y + ry)` and marks its rows dirty.
+    pub(crate) fn copy_subrect_cpu(
+        &mut self,
+        slot_x: u32,
+        slot_y: u32,
+        src_w: u32,
+        [rx, ry, rw, rh]: [u32; 4],
+        bytes: &[u8],
+        mut on_copy_row: impl FnMut(usize),
+    ) {
+        let dst_row = (self.width * 4) as usize;
+        let src_row = (src_w * 4) as usize;
+        let copy_bytes = (rw * 4) as usize;
+        for line in 0..rh as usize {
+            let dst = ((slot_y + ry) as usize + line) * dst_row + (slot_x + rx) as usize * 4;
+            let src = (ry as usize + line) * src_row + rx as usize * 4;
+            self.data[dst..dst + copy_bytes].copy_from_slice(&bytes[src..src + copy_bytes]);
+            on_copy_row(ry as usize + line);
         }
+        self.mark_dirty_rows(slot_y + ry, slot_y + ry + rh);
+    }
+
+    pub(crate) fn queue_pending(&mut self, write: PendingWrite) {
+        if !write.data.is_patch() {
+            // A full-slot write supersedes every earlier full or sub-rect write for this slot.
+            self.pending.retain(|p| !p.same_slot(write.slot_x, write.slot_y, write.slot_w));
+        } else {
+            // Drop any earlier patch for this slot covered by the new patch while preserving
+            // chronological order after any earlier full-slot write.
+            let outer = [write.x, write.y, write.w, write.h];
+            self.pending.retain(|p| {
+                !(p.data.is_patch()
+                    && p.same_slot(write.slot_x, write.slot_y, write.slot_w)
+                    && crate::pixels::rect_contains(outer, [p.x, p.y, p.w, p.h]))
+            });
+        }
+        self.pending.push(write);
     }
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
             self.shelves.free(self.is_shelf(), x, y, w);
-            self.pending.retain(|p| !(p.x == x && p.y == y && p.w == w));
+            self.pending.retain(|p| !p.same_slot(x, y, w));
         }
     }
 
     pub(crate) fn empty(&mut self) {
         debug_assert_eq!(self.live_slots, 0, "emptied a page that still holds slots");
-        self.shelves.reset();
+        self.shelves.release();
         self.active = false;
         self.dirty = None;
         self.full_upload = false;
-        self.pending.clear();
+        self.pending = Vec::new();
         self.data = Vec::new();
     }
 

@@ -8,6 +8,7 @@ autotests = false
 
 [dependencies]
 rune = { workspace = true }
+rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
@@ -34,9 +35,12 @@ default = ["syntax"]
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
 syntax = ["dep:rune-highlights"]
-# `Markdown` and `MarkdownStyle`.
-markdown = ["syntax", "dep:pulldown-cmark"]
-# Native ```mermaid diagrams in `Markdown` (flowcharts, sequence and state diagrams), and `mermaid`.
+# `Markdown` and `MarkdownStyle`. Built-in code fence highlighting comes from the default
+# `syntax` feature; with `default-features = false, features = ["markdown"]`, fenced code blocks
+# draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
+# the built-in `rune-highlights` lexers.
+markdown = ["dep:pulldown-cmark"]
+# Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
 mermaid = ["markdown", "dep:rune-mermaid"]
 # Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
 # runs `ratex-math.wasm` inside `wasmi` with hard fuel and 16 MiB linear-memory caps on a lazy
@@ -51,6 +55,8 @@ math = [
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
+# Optional `serde` serialization for headless state models such as `DockLayout`.
+serde = ["rune-headless/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
 frame-profile = ["rune/frame-profile"]
 

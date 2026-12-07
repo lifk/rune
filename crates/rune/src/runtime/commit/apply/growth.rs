@@ -51,6 +51,10 @@ impl RuntimeCore {
         exit_parents: &mut HashSet<NodeId>,
     ) {
         let cid = nodes[c].id;
+        if self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| !v.uses_growth_rows()) {
+            self.motion.stacks.remove(&cid);
+            return;
+        }
         let instant = instant || nodes[c].instant_changes;
         let cut = cut || nodes[c].instant_changes;
         // A reader away from the tail is anchored using measured row heights. Land those
@@ -79,8 +83,19 @@ impl RuntimeCore {
             .and_then(|v| self.tree.path_ids.get(&v.scroll_path))
             .and_then(|id| self.scroll.scrolls.get(id)).is_some_and(|s| !s.pinned());
         let reading = reader && !revealed_now;
+        let list = self.commit.virtuals.get(&nodes[c].path);
+        let is_virtual = list.is_some();
+        let mut pinned_id = None;
         scratch.rows.clear();
-        scratch.rows.extend((c + 1..nodes.len()).filter(|&j| nodes[j].parent == Some(c)));
+        for (j, node) in nodes.iter().enumerate().skip(c + 1) {
+            if node.parent.is_none_or(|p| p < c) { break; }
+            if node.parent != Some(c) { continue; }
+            if is_virtual && !node.in_flow {
+                pinned_id = Some(node.id);
+                continue;
+            }
+            scratch.rows.push(j);
+        }
         let rows = &scratch.rows;
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
@@ -120,28 +135,13 @@ impl RuntimeCore {
         // and the space would only push the rows the change brings in down, out of view. A
         // live tail (`live_rows`) closes the rows it loses even when no input caused the
         // commit, as it grows the ones it gains: a Retry row clearing glides shut.
-        let list = self.commit.virtuals.get(&nodes[c].path);
-        let is_virtual = list.is_some();
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
         let (mut opened, mut shut) = (Vec::new(), Vec::new());
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
-        order.clear();
-        order.reserve(new_ids.len() + 4);
-        let mut ni = 0;
-        for &old in &stack.order {
-            if new_set.contains(&old) {
-                while ni < new_ids.len() && new_ids[ni] != old {
-                    if !order.contains(&new_ids[ni]) {
-                        order.push(new_ids[ni]);
-                    }
-                    ni += 1;
-                }
-                if !order.contains(&old) {
-                    order.push(old);
-                }
-                ni += 1;
-            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
+        let mut order_seen = std::mem::take(&mut scratch.order_seen);
+        merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old| {
+            if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && pinned_id != Some(old) && !(is_virtual && unseen_ids.contains(&old)) {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
@@ -151,17 +151,14 @@ impl RuntimeCore {
                 if hold > 0.0 && cut { exit_parents.insert(cid); }
                 if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
-                order.push(old);
+                true
             } else {
                 self.motion.grows.remove(&old);
                 stack.closing.remove(&old);
+                false
             }
-        }
-        for &id in &new_ids[ni.min(new_ids.len())..] {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
+        });
+        scratch.order_seen = order_seen;
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
@@ -184,19 +181,31 @@ impl RuntimeCore {
             let live = !row_reading && live_rows.as_ref().is_some_and(|range| {
                 nodes[j].key.as_deref().and_then(|key| list?.index_of(key)).is_some_and(|index| range.contains(&index))
             });
-            if streaming && existed && !tx.commit.lands() && !first && !self.reduced_motion && !row_reading {
+            let line_lag = nodes[c].growth.as_deref().is_none_or(|g| g.edge.line_lag);
+            if streaming && line_lag && existed && !tx.commit.lands() && !first && !self.reduced_motion && !row_reading {
                 // Measure the final wrapped text before mutating the growth track. Targets
                 // retain full layout height; only the presented stack extent lags the fill.
                 let mut end = j + 1;
                 while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
-                if let Some(n) = nodes[j..end].iter().rev().find(|n| n.text.as_ref().is_some_and(|t| t.wrap && t.reveal >= 0.0))
-                    && let Some(laid) = &n.text_layout
+                // The lag holds back the trailing line of the text that *ends* the row. An
+                // earlier paragraph's lag must not shorten a row that ends in an image, rule,
+                // diagram, table or code card: only the row's last visible layout element can
+                // lend its unfilled last line.
+                let last_visible = (j..end).rev().find(|&k| {
+                    let n = &nodes[k];
+                    n.in_flow && !n.is_moved_stub() && n.target[3] - n.target[1] > 0.25
+                });
+                if let Some(k) = last_visible
+                    && (nodes[j].target[3] - nodes[k].target[3]).abs() <= 8.0
+                    && nodes[k].text.as_ref().is_some_and(|t| t.wrap && !t.wrap_anywhere && t.reveal >= 0.0)
+                    && let Some(laid) = &nodes[k].text_layout
                 {
+                    let n = &nodes[k];
                     let width = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }
-            let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id))));
+            let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id, j, &mut scratch.old_finder))));
             let hidden = if glide.is_some() { self.fold_hidden_above(nodes, j, h) } else { None };
             if existed && !cut && !nodes[j].virtual_mount && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let g = self.motion.grows.entry(id).or_insert_with(|| {
@@ -216,17 +225,27 @@ impl RuntimeCore {
                     stack.pending_heights.insert(id, t);
                 } else {
                     stack.pending_heights.remove(&id);
-                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live; }
+                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live && !streaming; }
                     let shutting = t < g.target - 1e-4;
                     // A fold opening again while its contents draw lifted, or opening from
                     // rest (not one mounting): `ride_from_end` grows it from its bottom where
                     // its viewport follows its end, and leaves the rest alone.
-                    if t > g.target + 1e-4 && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4)) { reopened.push((j, g.give.is_some())); }
+                    let lifted = g.lift() > 0.0;
+                    if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
+                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
                     g.retarget(t);
-                    if let Some((above, header)) = hidden.filter(|_| shutting && g.shutting_fold()) {
+                    let shutting_fold = shutting && g.shutting_fold();
+                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
                         held_folds.push((id, before - g.h));
                         hidden_cut += g.hide_above(above);
+                        Some(header)
+                    } else {
+                        None
+                    };
+                    g.was_moving |= g.moving();
+                    if g.shutting_fold() { self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene); }
+                    if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }
                 }
@@ -240,7 +259,14 @@ impl RuntimeCore {
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
         if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
-        for (j, giving) in reopened.drain(..) { self.ride_from_end(nodes, c, j, giving); }
+        if !reopened.is_empty() {
+            let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
+            let mut remaining_spare = self.viewport_spare(nodes, c, stack_h);
+            for (j, giving, lifted) in reopened.drain(..) {
+                let consumed = self.ride_from_end(nodes, c, j, giving, lifted, remaining_spare);
+                remaining_spare = (remaining_spare - consumed).max(0.0);
+            }
+        }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
             && let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
@@ -282,5 +308,157 @@ impl RuntimeCore {
         }
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
+    }
+}
+
+/// Above this combined row count, `merge_growth_order` tracks emitted ids in `order_seen` to avoid
+/// O(R²) `Vec::contains` scans while preserving exact element order and duplicate semantics.
+const ORDER_SET_THRESHOLD: usize = 8;
+
+#[inline]
+fn push_unique_order(order: &mut Vec<NodeId>, seen: &mut Option<&mut HashSet<NodeId>>, id: NodeId) {
+    let novel = match seen {
+        Some(set) => set.insert(id),
+        None => !order.contains(&id),
+    };
+    if novel {
+        order.push(id);
+    }
+}
+
+/// Merges `old_order` with `new_ids`, keeping removed rows where `on_removed(old)` returns `true`
+/// (preserving the unconditional push of kept leaving rows) and deduplicating all present rows in
+/// first-seen order.
+fn merge_growth_order(
+    old_order: &[NodeId],
+    new_ids: &[NodeId],
+    new_set: &HashSet<NodeId>,
+    order: &mut Vec<NodeId>,
+    order_seen: &mut HashSet<NodeId>,
+    mut on_removed: impl FnMut(NodeId) -> bool,
+) {
+    order.clear();
+    order.reserve(new_ids.len() + 4);
+    let mut seen = if old_order.len() + new_ids.len() > ORDER_SET_THRESHOLD {
+        order_seen.clear();
+        order_seen.reserve(old_order.len() + new_ids.len());
+        Some(order_seen)
+    } else {
+        None
+    };
+    let mut ni = 0;
+    for &old in old_order {
+        if new_set.contains(&old) {
+            while ni < new_ids.len() && new_ids[ni] != old {
+                push_unique_order(order, &mut seen, new_ids[ni]);
+                ni += 1;
+            }
+            push_unique_order(order, &mut seen, old);
+            ni += 1;
+        } else if on_removed(old) {
+            if let Some(set) = seen.as_deref_mut() {
+                set.insert(old);
+            }
+            order.push(old);
+        }
+    }
+    for &id in &new_ids[ni.min(new_ids.len())..] {
+        push_unique_order(order, &mut seen, id);
+    }
+    if let Some(set) = seen {
+        set.clear();
+    }
+}
+
+/// Whether a row growing at a pinned end rides up from its bottom (`ride_from_end`): a fold
+/// opening from rest or again while lifted. A streaming row, or one still climbing off its
+/// stream, follows its fill from the top instead; riding it would fight the pace.
+fn rides_from_end(g: &GrowTrack) -> bool {
+    !g.streaming && !g.paced() && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::growth::{FoldGlide, GrowTrack};
+    use rune_motion::Spring;
+
+    fn naive_merge(old_order: &[NodeId], new_ids: &[NodeId], keep_removed: &HashSet<NodeId>) -> Vec<NodeId> {
+        let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
+        let mut order = Vec::new();
+        let mut ni = 0;
+        for &old in old_order {
+            if new_set.contains(&old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    if !order.contains(&new_ids[ni]) {
+                        order.push(new_ids[ni]);
+                    }
+                    ni += 1;
+                }
+                if !order.contains(&old) {
+                    order.push(old);
+                }
+                ni += 1;
+            } else if keep_removed.contains(&old) {
+                order.push(old);
+            }
+        }
+        for &id in &new_ids[ni.min(new_ids.len())..] {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        order
+    }
+
+    #[test]
+    fn a_streaming_or_paced_row_never_rides_the_end() {
+        let fold = Some((FoldGlide { spring: Spring::new(0.18, 0.0), feather: None }, 900.0));
+        let mut g = GrowTrack::settled(640.0);
+        g.set_kind(false, true, fold);
+        g.retarget(120.0);
+        g.hide_above(12.0);
+        assert!(g.lift() > 0.0 && rides_from_end(&g), "a lifted fold does ride the end");
+        g.set_kind(true, false, fold);
+        assert!(g.lift() > 0.0 && !rides_from_end(&g), "a streaming row keeps its lift but never rides the end: {g:?}");
+        g.set_kind(false, true, fold);
+        assert!(g.paced() && !rides_from_end(&g), "a row still climbing off its stream never rides the end");
+    }
+
+    #[test]
+    fn merge_growth_order_matches_linear_dedupe_across_threshold() {
+        let ids = |xs: &[u64]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+        let cases: Vec<(Vec<NodeId>, Vec<NodeId>, Vec<NodeId>)> = vec![
+            // Empty / small (<= ORDER_SET_THRESHOLD)
+            (ids(&[]), ids(&[1, 2, 1, 3]), ids(&[])),
+            (ids(&[1, 2, 3, 4]), ids(&[4, 2, 5, 1]), ids(&[3])),
+            // Boundary (old + new == 8 vs 9)
+            (ids(&[1, 2, 3, 4]), ids(&[3, 1, 5, 4]), ids(&[2])),
+            (ids(&[1, 2, 3, 4, 5]), ids(&[4, 2, 6, 1]), ids(&[3, 5])),
+            // Duplicate leaving rows, duplicate new rows, and interleaved reorders (> threshold)
+            (
+                ids(&[10, 20, 30, 30, 40, 50, 60, 70]),
+                ids(&[99, 60, 20, 20, 88, 10, 40, 77, 10]),
+                ids(&[30, 70]),
+            ),
+            // Large reversed & interleaved stack with partial removals
+            (
+                (0u64..120).map(NodeId).collect(),
+                (0u64..120).rev().filter(|x| x % 3 != 0).chain(200..240).map(NodeId).collect(),
+                (0u64..120).filter(|x| x % 6 == 0).map(NodeId).collect(),
+            ),
+        ];
+        let mut order = Vec::new();
+        let mut order_seen = HashSet::default();
+        for (old_order, new_ids, kept) in cases {
+            let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
+            let keep_set: HashSet<NodeId> = kept.iter().copied().collect();
+            let expected = naive_merge(&old_order, &new_ids, &keep_set);
+            merge_growth_order(&old_order, &new_ids, &new_set, &mut order, &mut order_seen, |id| {
+                keep_set.contains(&id)
+            });
+            assert_eq!(order, expected, "mismatch for old={} new={}", old_order.len(), new_ids.len());
+            assert!(order_seen.is_empty(), "scratch set cleared after merge");
+        }
     }
 }

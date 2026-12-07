@@ -32,9 +32,14 @@ pub(in crate::window) struct Native {
     pub(in crate::window) media_keys: Option<crate::input::media_keys::MediaKeys>,
     /// The new window's first frames, which may draw before AppKit reports it on screen.
     pub(in crate::window) prime: Prime,
+    /// Tracks whether the launch window's first drawable has reached the display, triggering one
+    /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
+    pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
+    /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
+    pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
@@ -89,17 +94,47 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drop_seq: crate::machine::Seq,
     /// Unregisters the window's Wayland drop target before the window's `wl_surface` drops.
     pub(in crate::window) drop_target: Option<crate::platform::wayland::drop::DropTarget>,
+    /// The display's `wl_data_device` held for the clipboard where it has no data-control (GNOME).
+    pub(in crate::window) clipboard_hold: Option<crate::platform::wayland::drop::ClipboardHold>,
     /// Unwatched Wayland press/touch serial listener guard kept while `drag_out` is mounted or active.
     pub(in crate::window) drag_serial: Option<crate::platform::wayland::serial::wire::SerialGuard>,
+    /// Registers an X11 window for `DragItem::within_app` muting and origin-close drag cancel.
+    /// Held for its `Drop` implementation.
+    #[cfg(x11)]
+    #[allow(dead_code)]
+    pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
+    pub(in crate::window) wayland_present_probed: bool,
+    /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
+    /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
+    #[allow(dead_code)]
+    pub(in crate::window) wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
     /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
+    /// Whether this window opened without native decorations so Rune draws its caption buttons
+    /// and interior resize bands (`titlebar::linux::choose`), decided once at window creation.
+    pub(in crate::window) own_frame: bool,
+    /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
+    pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
+    /// X11: keeps a replacement window created for runtime transparency switching unmapped until
+    /// its first frame lands (or `deadline` passes) so no blank frame flashes on screen.
+    #[cfg(x11)]
+    pub(in crate::window) x11_pending_show: std::cell::Cell<Option<X11PendingShow>>,
+}
+
+/// Deferred X11 map state applied once a recreated window's first frame presents.
+#[cfg(x11)]
+#[derive(Clone, Copy)]
+pub(in crate::window) struct X11PendingShow {
+    pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) focus: bool,
+    pub(in crate::window) deadline: crate::time::Instant,
 }
 
 #[cfg(target_os = "windows")]

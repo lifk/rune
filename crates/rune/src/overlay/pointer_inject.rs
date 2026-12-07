@@ -203,7 +203,7 @@ impl PointerOwnership {
     }
 
     /// True while an injected press holds capture.
-    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    #[cfg_attr(not(x11), allow(dead_code))]
     pub(super) fn captured_by_injected(self) -> bool {
         matches!(self, Self::Captured { owner: InputSource::Injected, .. })
     }
@@ -295,6 +295,12 @@ impl OverlayCore {
                 OwnershipEffect::CancelCapture => {
                     app.rt_mut().cancel_pointer();
                     self.dirty = true;
+                    let handled = if source == InputSource::Injected {
+                        self.dispatch_immediate_injected_pointer(app)
+                    } else {
+                        self.dispatch_immediate_pointer(app)
+                    };
+                    if !handled { self.release_frame_hold(); }
                 }
                 OwnershipEffect::Dispatch => self.dispatch_pointer_inner(app, source, event),
             }
@@ -371,6 +377,12 @@ impl OverlayCore {
             PointerInput::Cancel => {
                 app.rt_mut().cancel_pointer();
                 self.dirty = true;
+                let handled = if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app)
+                } else {
+                    self.dispatch_immediate_pointer(app)
+                };
+                if !handled { self.release_frame_hold(); }
             }
         }
     }
@@ -496,6 +508,7 @@ impl OverlayCore {
             self.dirty = true;
             self.release_frame_hold();
         }
+        self.begin_drag_out(app.rt_mut());
     }
 
     /// Test helper: publishes an explicit `(origin_px, scale)` snapshot when `presence.shown()`,

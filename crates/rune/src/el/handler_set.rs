@@ -2,9 +2,9 @@
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
 use crate::cold::Empty;
 use crate::el::{
-    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, LanguagesFn, LayoutFn,
-    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn, SelectionCopy,
-    VisibleRowsFn, WindowFocusFn,
+    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
+    LayoutFn, LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
+    SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -13,6 +13,18 @@ pub(crate) struct CustomA11yAction {
     pub id: String,
     pub label: String,
     pub handler: PressFn,
+}
+
+/// How [`crate::El::on_far_from_bottom_if`] and [`crate::El::on_scroll_tail_gap_if`] resolve their
+/// distance threshold above the scroll viewport's bottom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FarFromBottomBasis {
+    /// More than the viewport's own height, and at least `min` points.
+    Viewport,
+    /// More than the nearest ancestor frame keyed by this string, and at least `min` points.
+    Frame(std::rc::Rc<str>),
+    /// Strictly more than `margin` points above the bottom, ignoring viewport height.
+    Fixed,
 }
 
 #[derive(Clone)]
@@ -30,6 +42,14 @@ pub(crate) struct Handlers {
     /// `El::on_spellcheck_languages`: keeps the dictionaries a field's menu chose.
     pub on_spellcheck_languages: Option<LanguagesFn>,
     pub modal: Option<ModalSpec>,
+    /// `El::on_escape`: what closes this open surface (a popover) on Escape.
+    pub on_escape: Option<PressFn>,
+    /// `El::key_layer`: keyboard layer for an open popup while another element keeps focus.
+    pub key_layer: Option<InputKeyFn>,
+    /// `El::key_layer_up`: key-up counterpart to `El::key_layer`.
+    pub key_layer_up: Option<InputKeyFn>,
+    /// `El::on_menu_bar_key`: lone-Alt tap, plain `F10`, and `Alt+<char>` mnemonic activator.
+    pub menu_bar_key: Option<InputKeyFn>,
     pub on_press: Option<PressFn>,
     pub on_double_press: Option<PressFn>,
     pub on_secondary_press: Option<PointerFn>,
@@ -59,17 +79,24 @@ pub(crate) struct Handlers {
     pub touch_at_once: bool,
     /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
     pub touch_drag_axis: Option<bool>,
+    /// `El::claims_drag_axis`: `Some(true)` claims horizontal drags from descendants, `Some(false)` vertical.
+    pub claims_drag_axis: Option<bool>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::press_on_down`.
     pub press_on_down: bool,
+    /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
+    pub control_click_presses: bool,
     pub on_drag_start: Option<PressFn>,
     pub on_drag_end: Option<DragEndFn>,
     pub drop: Option<Box<DropSpec>>,
+    pub app_drag: Option<Box<crate::app_drag::AppDragSourceSpec>>,
+    pub app_drop: Option<Box<crate::app_drag::AppDropSpec>>,
     pub on_at_bottom: Option<AtBottomFn>,
-    /// `on_far_from_bottom`: its least distance, the key of the frame whose height counts in
-    /// place of the viewport's own (`on_far_from_bottom_under`), and its handler.
-    pub on_far_from_bottom: Option<(f32, Option<std::rc::Rc<str>>, AtBottomFn)>,
+    pub on_growth_settled: Option<PressFn>,
+    /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
+    /// clamps against the viewport/frame height or stays fixed, and its handler.
+    pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutTxFn>,
     pub on_screen_layout: Option<LayoutFn>,
@@ -82,10 +109,17 @@ pub(crate) struct Handlers {
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
     pub selection_copy: Option<SelectionCopy>,
+    pub selection_copy_html: Option<SelectionCopy>,
+    pub virtual_document_copy: Option<VirtualDocumentCopy>,
     pub on_selection_change: Option<SelectionChangeFn>,
     pub cursor: Option<Cursor>,
+    /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.
+    pub no_disabled_cursor: bool,
     pub press_scale: Option<f32>,
     pub press_offset: Option<[f32; 2]>,
+    /// `El::local_only`: `Some(true)` keeps handlers and edits on this element (and descendants
+    /// without an explicit override) local to the active shared window / web island.
+    pub local_only: Option<bool>,
     /// Debug builds: where the app set the handlers the commit warnings name.
     #[cfg(debug_assertions)]
     pub sites: HandlerSites,
@@ -138,6 +172,7 @@ impl Handlers {
             || self.on_hover.is_some()
             || self.on_drag.is_some()
             || self.drag_out.is_some()
+            || self.app_drag.is_some()
             || self.pointer_lock.is_some()
     }
 
@@ -153,7 +188,9 @@ impl Handlers {
             || self.on_hover_change.is_some()
             || self.on_drag.is_some()
             || self.drag_out.is_some()
+            || self.app_drag.is_some()
             || self.modal.is_some()
+            || self.control_click_presses
             || self.gestures.as_ref().is_some_and(|g| g.takes_gestures())
     }
 }
@@ -167,6 +204,10 @@ impl Empty for Handlers {
         on_spellcheck: None,
         on_spellcheck_languages: None,
         modal: None,
+        on_escape: None,
+        key_layer: None,
+        key_layer_up: None,
+        menu_bar_key: None,
         on_press: None,
         on_double_press: None,
         on_secondary_press: None,
@@ -186,12 +227,17 @@ impl Empty for Handlers {
         drag_threshold: None,
         touch_at_once: false,
         touch_drag_axis: None,
+        claims_drag_axis: None,
         edge_drags: None,
         press_on_down: false,
+        control_click_presses: false,
         on_drag_start: None,
         on_drag_end: None,
         drop: None,
+        app_drag: None,
+        app_drop: None,
         on_at_bottom: None,
+        on_growth_settled: None,
         on_far_from_bottom: None,
         on_visible_rows: None,
         on_layout: None,
@@ -202,10 +248,14 @@ impl Empty for Handlers {
         drawn_rect: None,
         on_scroll_offset: None,
         selection_copy: None,
+        selection_copy_html: None,
+        virtual_document_copy: None,
         on_selection_change: None,
         cursor: None,
+        no_disabled_cursor: false,
         press_scale: None,
         press_offset: None,
+        local_only: None,
         #[cfg(debug_assertions)]
         sites: HandlerSites { hover: None, hover_change: None, pointer_move: None, pointer_lock: None, layout: None, drawn_layout: None, visible_rows: None },
     };

@@ -187,7 +187,7 @@ pub(crate) fn note_read_at(reads: &mut LayoutReads, key: &str, same: Option<Same
 #[derive(Clone, Default)]
 pub(crate) struct LayoutRects {
     rects: Rc<HashMap<String, Option<[f32; 4]>>>,
-    pub(crate) placements: HashMap<String, Option<(crate::Side, crate::Align)>>,
+    pub(crate) placements: Rc<HashMap<String, Option<(crate::Side, crate::Align)>>>,
     pub(crate) selection: Rc<[[f32; 4]]>,
     pub(crate) field_selection: FieldSelection,
 }
@@ -516,7 +516,7 @@ impl RuntimeCore {
 
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
     /// scrolled to its origin, which only a commit moves.
-    fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
+    pub(in crate::runtime) fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
         let unscrolled;
         let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
         let t = nodes[i].target;
@@ -533,9 +533,9 @@ impl RuntimeCore {
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
         {
-            let at = sticky::anchored_target(nodes, scrolls, k, self.viewport);
+            let at = sticky::anchored_target(nodes, scrolls, &self.commit.virtuals, k, self.viewport);
             let b = anchor::boundary_index(nodes, anc);
-            let bounds = anchor::anchor_bounds(nodes, scrolls, b, self.viewport);
+            let bounds = anchor::anchor_bounds(nodes, scrolls, &self.commit.virtuals, b, self.viewport);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
             dx -= ax - nodes[anc].target[0];
@@ -578,7 +578,7 @@ impl RuntimeCore {
         let a = n.above.as_ref()?;
         let j = anchor_index(nodes, i, a)?;
         let b = anchor::boundary_index(nodes, i);
-        Some(anchor::resolved_placement(nodes, &self.scroll.scrolls, i, j, b, a, (n.local.w, n.local.h), self.viewport))
+        Some(anchor::resolved_placement(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport))
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when
@@ -653,9 +653,12 @@ impl RuntimeCore {
                 if field_selection_read_key(&r.key).is_some() { continue; }
                 if let Some(k) = r.key.strip_prefix(ANCHOR) {
                     let p = now_placements.as_ref().and_then(|v| v[idx]);
-                    match rects.placements.get_mut(k) {
-                        Some(seen) => *seen = p,
-                        None => { rects.placements.insert(k.to_owned(), p); }
+                    if rects.placements.get(k).copied() != Some(p) {
+                        let placements = Rc::make_mut(&mut rects.placements);
+                        match placements.get_mut(k) {
+                            Some(seen) => *seen = p,
+                            None => { placements.insert(k.to_owned(), p); }
+                        }
                     }
                 } else {
                     match rects.get_mut(&r.key) {
@@ -685,7 +688,9 @@ impl RuntimeCore {
                 let now_p: Vec<_> = self.commit.layout_seen.rects.placements.keys()
                     .map(|k| self.anchor_placement_of(&self.tree.nodes, index, k, true))
                     .collect();
-                for (seen, p) in self.commit.layout_seen.rects.placements.values_mut().zip(now_p) { *seen = p; }
+                if self.commit.layout_seen.rects.placements.values().zip(&now_p).any(|(seen, p)| seen != p) {
+                    for (seen, p) in Rc::make_mut(&mut self.commit.layout_seen.rects.placements).values_mut().zip(now_p) { *seen = p; }
+                }
             }
             if self.commit.layout_seen.rects.contains_key(SELECTION) { self.commit.layout_seen.rects.selection = self.selection_boxes().into(); }
         }
@@ -724,7 +729,9 @@ impl RuntimeCore {
         if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }
         let LayoutSeen { rects, reads, .. } = &mut self.commit.layout_seen;
         rects.retain(|k, _| reads.iter().any(|r| r.key == *k));
-        rects.placements.retain(|k, _| reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str())));
+        if rects.placements.keys().any(|k| !reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str()))) {
+            Rc::make_mut(&mut rects.placements).retain(|k, _| reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str())));
+        }
         if !rects.contains_key(SELECTION) { rects.selection = Rc::default(); }
         if !reads.iter().any(|r| field_selection_read_key(&r.key).is_some()) { rects.field_selection = None; }
         measured
@@ -751,7 +758,7 @@ impl RuntimeCore {
     /// pending direct scroll, momentum coast, glide, or wheel ease). Unlike [`Self::scrolling`],
     /// this does not stay true from the one-step `hand.scrolling` latch after a scroll finishes
     /// and no later frame steps it.
-    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "macos", all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
     pub(crate) fn a11y_scroll_active(&self) -> bool {
         self.pointer.touch_scroll().is_some()
             || self.scroll.scrolls.values().any(|st| {

@@ -1,4 +1,6 @@
 //! Painter-stream instances for vector shapes (`El::shape`, `El::shape_with`).
+mod gradient;
+
 use super::*;
 
 /// How `Op::Rect` primitives inside a [`Shape`] map onto device pixels.
@@ -25,6 +27,8 @@ pub(in crate::runtime) enum RectSnap {
 
 /// Instances for a vector shape whose origin sits at `origin` (device px), with `k` device px per
 /// coordinate unit on each axis and `k_px` device px per point for stroke widths and corner radii.
+/// When `direct_turn` is `Some((angle, pivot))`, geometry and gradients rotate clockwise by
+/// `angle` radians about `pivot` (device px) directly without opening an offscreen layer.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_shape(
     out: &mut Vec<Instance>,
@@ -33,13 +37,18 @@ pub(in crate::runtime) fn push_shape(
     k: [f32; 2],
     k_px: f32,
     rect_snap: RectSnap,
+    direct_turn: Option<(f32, [f32; 2])>,
     opacity: f32,
     srgb: bool,
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    let quantize = !matches!(rect_snap, RectSnap::Exact { .. });
-    let at = |p: [f32; 2]| {
+    let quantize = direct_turn.is_none() && !matches!(rect_snap, RectSnap::Exact { .. });
+    let turn_sc = direct_turn.map(|(angle, pivot)| {
+        let (sin, cos) = angle.sin_cos();
+        (sin, cos, pivot)
+    });
+    let at_upright = |p: [f32; 2]| {
         if quantize {
             [
                 origin[0] + pixel_snap::quantize_px(p[0] * k[0]),
@@ -47,6 +56,16 @@ pub(in crate::runtime) fn push_shape(
             ]
         } else {
             [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]]
+        }
+    };
+    let at = |p: [f32; 2]| {
+        let q = at_upright(p);
+        match turn_sc {
+            Some((sin, cos, pivot)) => {
+                let (dx, dy) = (q[0] - pivot[0], q[1] - pivot[1]);
+                [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
+            }
+            None => q,
         }
     };
     for op in &shape.ops {
@@ -76,29 +95,29 @@ pub(in crate::runtime) fn push_shape(
                     });
                 }
             }
-            Op::Fill { points, color } => {
+            Op::Fill { points, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let tris = crate::shape::triangulate(points);
-                push_triangles(out, points, &tris, at, |_| fill, clip, fade);
+                push_triangles(out, points, &tris, *anti_alias, at, |_| fill, clip, fade);
             }
-            Op::FillCompound { contours, rule, color } => {
+            Op::FillCompound { contours, rule, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                push_triangles(out, &verts, &tris, at, |_| fill, clip, fade);
+                push_triangles(out, &verts, &tris, *anti_alias, at, |_| fill, clip, fade);
             }
-            Op::FillArea { area, color } => {
+            Op::FillArea { area, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let (verts, tris) = area.triangles();
-                push_triangles(out, verts, tris, at, |_| fill, clip, fade);
+                push_triangles(out, verts, tris, *anti_alias, at, |_| fill, clip, fade);
             }
             Op::Tris { points, colors } => {
                 if colors.is_empty() || points.len() < 3 {
@@ -109,40 +128,24 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let (tris, fills) = ready_triangles(points, &palette);
-                push_triangles(out, points, &tris, at, |i| fills[i], clip, fade);
+                push_triangles(out, points, &tris, true, at, |i| fills[i], clip, fade);
             }
             Op::Rect { rect, radii, color } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
-                let [rx, ry, rw, rh] = *rect;
+                let [_, _, rw, rh] = *rect;
                 if rw <= 0.0 || rh <= 0.0 {
                     continue;
                 }
-                let [x0, y0, x1, y1] = match rect_snap {
-                    RectSnap::Window { origin_pt, s, rigid } => {
-                        let edge_px = match origin_pt {
-                            Some([ox, oy]) => {
-                                let px = |v: f32| rune_motion::snap::grid(v, s) * s;
-                                [px(ox + rx), px(oy + ry), px(ox + rx + rw), px(oy + ry + rh)]
-                            }
-                            None => [
-                                origin[0] + rx * k[0],
-                                origin[1] + ry * k[1],
-                                origin[0] + (rx + rw) * k[0],
-                                origin[1] + (ry + rh) * k[1],
-                            ],
-                        };
-                        pixel_snap::snap(edge_px, [0.0; 4], rigid, None, |_, c| c).0
-                    }
-                    RectSnap::Exact { origin: ro } => [
-                        ro[0] + rx * k[0],
-                        ro[1] + ry * k[1],
-                        ro[0] + (rx + rw) * k[0],
-                        ro[1] + (ry + rh) * k[1],
-                    ],
-                };
+                if direct_turn.is_some() {
+                    let pts = crate::shape::rounded_rect_points(*rect, *radii);
+                    let tris = crate::shape::triangulate(&pts);
+                    push_triangles(out, &pts, &tris, true, at, |_| fill, clip, fade);
+                    continue;
+                }
+                let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
                 let (bw, bh) = (x1 - x0, y1 - y0);
                 if bw <= 0.0 || bh <= 0.0 {
                     continue;
@@ -158,7 +161,76 @@ pub(in crate::runtime) fn push_shape(
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
             }
+            Op::FillGradient { points, gradient } => {
+                let tris = crate::shape::triangulate(points);
+                gradient::push_gradient_triangles(
+                    out, points, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                );
+            }
+            Op::FillCompoundGradient { contours, rule, gradient } => {
+                let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
+                gradient::push_gradient_triangles(
+                    out, &verts, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                );
+            }
+            Op::FillAreaGradient { area, gradient } => {
+                let (verts, tris) = area.triangles();
+                gradient::push_gradient_triangles(
+                    out, verts, tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                );
+            }
+            Op::RectGradient { rect, radii, gradient } => {
+                let [_, _, rw, rh] = *rect;
+                if rw <= 0.0 || rh <= 0.0 || gradient.is_empty() {
+                    continue;
+                }
+                if direct_turn.is_none() {
+                    let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
+                    let (bw, bh) = (x1 - x0, y1 - y0);
+                    if bw <= 0.0 || bh <= 0.0 {
+                        continue;
+                    }
+                    let radii_px = radii.map(|r| r * k_px);
+                    if gradient::try_push_rect_gradient(
+                        out, [x0, y0, bw, bh], radii_px, origin, k, gradient, opacity, srgb, clip, fade,
+                    ) {
+                        continue;
+                    }
+                }
+                let pts = crate::shape::rounded_rect_points(*rect, *radii);
+                let tris = crate::shape::triangulate(&pts);
+                gradient::push_gradient_triangles(
+                    out, &pts, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                );
+            }
         }
+    }
+}
+
+fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap: RectSnap) -> [f32; 4] {
+    let [rx, ry, rw, rh] = *rect;
+    match rect_snap {
+        RectSnap::Window { origin_pt, s, rigid } => {
+            let edge_px = match origin_pt {
+                Some([ox, oy]) => {
+                    let px = |v: f32| rune_motion::snap::grid(v, s) * s;
+                    [px(ox + rx), px(oy + ry), px(ox + rx + rw), px(oy + ry + rh)]
+                }
+                None => [
+                    origin[0] + rx * k[0],
+                    origin[1] + ry * k[1],
+                    origin[0] + (rx + rw) * k[0],
+                    origin[1] + (ry + rh) * k[1],
+                ],
+            };
+            pixel_snap::snap(edge_px, [0.0; 4], rigid, None, |_, c| c).0
+        }
+        RectSnap::Exact { origin: ro } => [
+            ro[0] + rx * k[0],
+            ro[1] + ry * k[1],
+            ro[0] + (rx + rw) * k[0],
+            ro[1] + (ry + rh) * k[1],
+        ],
     }
 }
 
@@ -210,18 +282,34 @@ fn ready_triangles(
     (tris, fills)
 }
 
+/// Signed orientation matching the shader's canonicalized `owns` edge test.
+#[inline]
+fn owns_side(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    let swap = a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]);
+    let (lo, hi) = if swap { (b, a) } else { (a, b) };
+    (hi[0] - lo[0]) * (c[1] - lo[1]) - (hi[1] - lo[1]) * (c[0] - lo[0])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_triangles(
     out: &mut Vec<Instance>,
     verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
+    anti_alias: bool,
     at: impl Fn([f32; 2]) -> [f32; 2],
     fill: impl Fn(usize) -> [f32; 4],
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
+    let nz = |s: f32| s.is_finite() && s != 0.0;
     for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
         let (a, b, c) = (at(verts[ia]), at(verts[ib]), at(verts[ic]));
+        let mask = if anti_alias { aa } else { 0 };
+        // In `owns`, `side == 0.0` takes the `v < 0.0` branch, so a collinear triangle whose
+        // edges are all hard (`mask == 0`) would fill the half-plane inside its 1 px padded quad.
+        if mask == 0 && !(nz(owns_side(a, b, c)) && nz(owns_side(b, c, a)) && nz(owns_side(c, a, b))) {
+            continue;
+        }
         let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
         let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
         out.push(Instance {
@@ -229,7 +317,7 @@ fn push_triangles(
             radii: [a[0], a[1], b[0], b[1]],
             fill: fill(ti),
             border: [0.0; 4],
-            params: [aa as f32, KIND_TRIANGLE, 0.0, 1.0],
+            params: [mask as f32, KIND_TRIANGLE, 0.0, 1.0],
             uv: [c[0], c[1], 0.0, 0.0],
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
@@ -240,3 +328,9 @@ fn push_triangles(
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "shape_rev_tests.rs"]
+mod rev_tests;
+#[cfg(test)]
+#[path = "shape_live_tests.rs"]
+mod live_tests;

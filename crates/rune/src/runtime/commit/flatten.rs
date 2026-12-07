@@ -1,86 +1,15 @@
-use std::borrow::Cow;
 use crate::el::ElFlags;
 
 use super::*;
 
-/// An `aspect_fit` element's first layout: it takes the free space along its parent's main axis
-/// and the whole cross side, within its max sizes, as the room its fitted box must fit. Its
-/// content never sizes the room: with no max along the main axis it starts from 0 and grows.
-pub(in crate::runtime) fn fit_room(own: &CompactStyle, parent_row: bool) -> CompactStyle {
-    let raw = own.to_style();
-    let zero = |d: LengthPercentageAuto| if d.is_auto() { length(0.0) } else { d };
-    let main_max = if parent_row { raw.max_size.width } else { raw.max_size.height };
-    let size = if parent_row {
-        Size { width: main_max.into(), height: auto() }
-    } else {
-        Size { width: auto(), height: main_max.into() }
-    };
-    CompactStyle::from_style(Style {
-        size,
-        min_size: Size { width: zero(raw.min_size.width), height: zero(raw.min_size.height) },
-        flex_grow: 1.0,
-        flex_shrink: 1.0,
-        flex_basis: if main_max.is_auto() { length(0.0) } else { auto() },
-        align_self: Some(AlignSelf::STRETCH),
-        aspect_ratio: None,
-        ..raw
-    })
-}
+mod source;
 
-/// The largest box at `ratio` inside `room`, as the fixed size an `aspect_fit` element lays
-/// out at once its room is known.
-pub(in crate::runtime) fn fitted(ratio: f32, own: &CompactStyle, room: Size<f32>) -> CompactStyle {
-    let w = room.width.min(room.height * ratio).max(0.0);
-    CompactStyle::from_style(Style {
-        size: Size { width: length(w), height: length(w / ratio) },
-        flex_grow: 0.0,
-        flex_shrink: 0.0,
-        flex_basis: auto(),
-        aspect_ratio: None,
-        ..own.to_style()
-    })
-}
-
-/// Width over height of the image in `pixels`, or 0 while it's empty.
-pub(in crate::runtime) fn pixel_ratio(pixels: &crate::Pixels) -> f32 {
-    let (w, h) = pixels.size();
-    if w > 0 && h > 0 { w as f32 / h as f32 } else { 0.0 }
-}
-
-/// How a picture that takes one side from its image's ratio gets the other. Taffy carries an
-/// aspect ratio over from the preferred size before min and max clamp it (`w_full().max_w(176.0)`
-/// at 4.4:1 in a 696-point column came out 176 wide yet reserved 158 tall), so a side in points
-/// is clamped here first. A percentage under a min or max can't be: that picture measures
-/// instead (`Picture::Measured`), its other side from the side it gets, as a browser sizes an
-/// image.
-fn picture_side(style: &mut CompactStyle) -> Picture {
-    use taffy::util::MaybeResolve;
-    let size = style.size();
-    let tall = size.height.is_auto();
-    let (min, max) = (style.min_size(), style.max_size());
-    let (set, min, max) = if tall { (size.width, min.width, max.width) } else { (size.height, min.height, max.height) };
-    if min.is_auto() && max.is_auto() { return Picture::Styled; }
-    let points = |l: LengthPercentageAuto| l.maybe_resolve(None, |_, _| 0.0);
-    let limits_in_points = (min.is_auto() || points(min).is_some()) && (max.is_auto() || points(max).is_some());
-    let Some(v) = set.maybe_resolve(None, |_, _| 0.0).filter(|_| limits_in_points) else { return Picture::Measured };
-    let v = points(max).map_or(v, |m| v.min(m));
-    let v = points(min).map_or(v, |m| v.max(m));
-    let side = taffy::Dimension::length(v);
-    style.set_size(if tall { Size { width: side, height: size.height } } else { Size { width: size.width, height: side } });
-    Picture::Styled
-}
-
-/// How a picture's ratio reaches layout.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Picture {
-    /// As the style's aspect ratio.
-    Styled,
-    /// As its leaf's measure (`text_layout::compute_layout`), keyed by the ratio.
-    Measured,
-}
-
-/// A measured picture's measure key: its ratio, so a new one measures again.
-fn picture_key(ratio: f32) -> u64 { 0x7069_6300_0000_0000 | u64::from(ratio.to_bits()) }
+pub(in crate::runtime) use source::{fit_room, fitted, pixel_ratio};
+pub(in crate::runtime) use source::{FlattenTarget, Place};
+use source::{
+    ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
+    merge_path_handlers, picture_key, picture_side,
+};
 
 pub(crate) use super::path::in_scope;
 pub(in crate::runtime) use super::path::node_path;
@@ -138,29 +67,69 @@ fn resolve_path_and_id(
     (path, id)
 }
 
-#[derive(Clone, Copy)]
-enum ScrollXChild {
-    Single { vertical: bool },
-    Many { vertical: bool },
-}
-
-fn apply_scroll_x_child(style: &mut CompactStyle, sx: ScrollXChild) {
-    match sx {
-        ScrollXChild::Single { vertical } => unwrapped_width(style, vertical),
-        ScrollXChild::Many { vertical } => {
-            let w = style.size().width;
-            let w_full = w == Dimension::percent(1.0);
-            if w.is_auto() || w_full {
-                style.set_width(Dimension::max_content());
-                if w_full && style.min_size().width.is_auto() {
-                    style.set_min_width(percent(1.0));
-                }
-            }
-            style.set_flex_shrink(0.0);
-            if vertical && style.align_self().is_none() {
-                style.set_align_self(Some(AlignSelf::FLEX_START));
-            }
-        }
+fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'static str> {
+    if input.is_some() {
+        Some("it is an editable text field")
+    } else if t.redacted {
+        Some("it is marked `.secure()`")
+    } else if t.cold.positioned.is_some() {
+        Some("it is a `positioned_text` element")
+    } else if !t.spans.is_empty() {
+        Some("it has rich `.spans(..)`")
+    } else if t.reveal >= 0.0 {
+        Some("it has streaming `.reveal(..)`")
+    } else if t.cold.advance_in.is_some() {
+        Some("it uses `.advance_in(..)`")
+    } else if !t.cold.links.is_empty() {
+        Some("it has inline `.link(..)` spans")
+    } else if !t.cold.helps.is_empty() {
+        Some("it has `.text_help(..)` ranges")
+    } else if !t.cold.pills.is_empty() {
+        Some("it has inline `.pill(..)` chips")
+    } else if !t.cold.isolates.is_empty() {
+        Some("it has bidi `.isolate(..)` ranges")
+    } else if !t.cold.rings.is_empty() {
+        Some("it has span border rings")
+    } else if !t.cold.strikes.is_empty() {
+        Some("it has `.strike(..)` ranges")
+    } else if !t.cold.double_strikes.is_empty() {
+        Some("it has `.double_strike(..)` ranges")
+    } else if !t.cold.double_underlines.is_empty() {
+        Some("it has `.double_underline(..)` ranges")
+    } else if !t.cold.overlines.is_empty() {
+        Some("it has `.overline(..)` ranges")
+    } else if !t.cold.span_boxes.is_empty() {
+        Some("it has `.span_box(..)` ranges")
+    } else if !t.cold.no_wrap_ranges.is_empty() {
+        Some("it has `.no_wrap_range(..)` ranges")
+    } else if !t.cold.case_ranges.is_empty() {
+        Some("it has `.text_case_range(..)` ranges")
+    } else if !t.cold.concealed.is_empty() {
+        Some("it has `.conceal(..)` ranges")
+    } else if !t.cold.replacements.is_empty() {
+        Some("it has `.replace_range(..)` ranges")
+    } else if !t.cold.span_styles.is_empty() {
+        Some("it has `.span_family(..)` or `.span_features(..)` ranges")
+    } else if !t.cold.highlights.is_empty() {
+        Some("it has `.text_highlight(..)` ranges")
+    } else if !t.cold.line_fills.is_empty() {
+        Some("it has `.line_fills(..)`")
+    } else if !t.cold.blocks.is_empty() {
+        Some("it has rich paragraph blocks")
+    } else if !t.cold.soft_breaks.is_empty() {
+        Some("it has soft line breaks")
+    } else if !t.cold.uncopied.is_empty() {
+        Some("it has `.uncopied(..)` ranges")
+    } else if t.cold.trailing_last_line.is_some() {
+        Some("it has `.trailing_on_last_line(..)`")
+    } else if !t.cold.line_widgets.is_empty() {
+        Some("it has `.line_widget(..)`")
+    } else if !t.cold.line_layouts.is_empty() {
+        Some("it has `.line_layouts(..)`")
+    } else if t.cold.text_columns.is_active() {
+        Some("it has `.text_columns(..)`")
+    } else {
+        None
     }
 }
 
@@ -172,26 +141,49 @@ fn prepare_text(
 ) -> (Option<u64>, bool) {
     if let Some(t) = text
         && let dir = crate::el::step_text_dir(t.dir, crate::el::TextDirEvent::Flatten(flow))
-        // A field Ctrl+Shift set reads that way, every line of it.
-        && let dir = input.and_then(|i| i.edit.forced_dir()).map_or(dir, crate::el::TextDir::Fixed)
+        // A field Ctrl+Shift set reads that way, every line of it — unless byte-order mode locks LTR.
+        && let dir = if dir == crate::el::TextDir::ByteOrder {
+            dir
+        } else {
+            input.and_then(|i| i.edit.forced_dir()).map_or(dir, crate::el::TextDir::Fixed)
+        }
         && t.dir != dir
     {
         t.dir = dir;
         t.shape = None;
     }
+    if let Some(t) = text
+        && t.cold.live.is_some()
+        && let Some(reason) = live_text_conflict(t, input)
+    {
+        #[cfg(debug_assertions)]
+        crate::tooling::perf_warn::live_text_ignored(t.cold.live_source, reason);
+        #[cfg(not(debug_assertions))]
+        let _ = reason;
+        t.cold.live = None;
+        #[cfg(debug_assertions)]
+        {
+            t.cold.live_source = None;
+        }
+    }
     if let Some(t) = text && t.redacted {
         // Rich links carry URLs and can expose them through hover, copy and tree children.
         let t: &mut TextSpec = t;
+        let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
         t.selectable = false;
         if let Some(cold) = t.cold.get_mut_if_some() {
-            crate::el::wipe_links(&mut cold.links);
-            cold.rings.clear();
-            cold.overlines.clear();
-            cold.span_boxes.clear();
-            cold.inline_boxes.clear();
-            cold.inline_anchors.clear();
-            cold.line_fills.clear();
+            let (strikes, highlights) = if keep_revealed_deco {
+                (std::mem::take(&mut cold.strikes), std::mem::take(&mut cold.highlights))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            cold.clear_content_ranges(true);
+            cold.strikes = strikes;
+            cold.highlights = highlights;
+            cold.trailing_last_line = None;
             cold.text_indent = 0.0;
+            cold.hanging_indent = crate::text::HangingIndent::None;
+            cold.line_layouts.clear();
             cold.advance_in = None;
             cold.live = None;
         }
@@ -206,28 +198,6 @@ fn prepare_text(
         t.case = None;
         if !t.cold.secure_revealed {
             t.conceal();
-        }
-    }
-    if let Some(t) = text && t.cold.live.is_some() {
-        let incompatible = input.is_some()
-            || t.redacted
-            || !t.spans.is_empty()
-            || t.reveal >= 0.0
-            || t.cold.advance_in.is_some()
-            || !t.cold.links.is_empty()
-            || !t.cold.pills.is_empty()
-            || !t.cold.isolates.is_empty()
-            || !t.cold.rings.is_empty()
-            || !t.cold.strikes.is_empty()
-            || !t.cold.overlines.is_empty()
-            || !t.cold.span_boxes.is_empty()
-            || !t.cold.highlights.is_empty()
-            || !t.cold.line_fills.is_empty()
-            || !t.cold.blocks.is_empty()
-            || !t.cold.soft_breaks.is_empty()
-            || !t.cold.uncopied.is_empty();
-        if incompatible {
-            t.cold.live = None;
         }
     }
     if let Some(pt) = text.as_deref().and_then(TextSpec::positioned) {
@@ -245,7 +215,7 @@ fn prepare_text(
         t.apply_isolates();
     }
     if input.is_none()
-        && text.as_ref().is_some_and(|t| t.redacted || t.case.is_some() || !t.cold.rings.is_empty())
+        && text.as_ref().is_some_and(|t| t.redacted || t.has_display_projection() || !t.cold.rings.is_empty())
         && let Some(t) = text
     {
         t.apply_case();
@@ -261,7 +231,11 @@ fn prepare_text(
         ^ (u64::from(t.wrap_anywhere) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide as u64) << 7)
         ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
-        ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+        ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
+        ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
+        ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };
@@ -334,11 +308,12 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.label.is_some() || c.help.is_some() || c.transition.is_some()
         || !c.live.is_empty() || c.scroll.is_some() || c.matched.is_some()
         || c.wheel_scrolls.is_some()
-        || c.above.is_some() || c.above_boundary.is_some() || c.growth.is_some() || c.sticky.is_some()
+        || c.above.is_some() || c.above_boundary.is_some() || c.span_y_of.is_some() || c.growth.is_some() || c.sticky.is_some()
         || c.trace_name.is_some() || c.ride_bottom.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
         || c.transition_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
         || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
-        || c.help_cut || c.help_side.is_some() || c.help_delay.is_some() || c.help_open || !c.data.is_empty()
+        || c.help_cut || c.help_side.is_some() || c.help_delay.is_some() || c.help_anchor.is_some() || c.help_open || !c.data.is_empty()
+        || c.trailing_space_on_double_click.is_some()
         || c.scroll_axes != crate::el::ScrollAxes::Y
         || c.scroll_edges != crate::el::ScrollEdges::default()
         || c.a11y != crate::el::A11y::default();
@@ -352,160 +327,14 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     NodeCold {
         trace_name: None, trace_namespace: meta.trace_namespace, ride_bottom: None, label: None, live: Vec::new(),
         run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
-        transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
+        transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, sticky: None, growth: None, glide: None,
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
-        material: None, help: None, help_icons: Vec::new(), help_cut: false, help_side: None, help_delay: None, help_open: false, data: Vec::new(),
+        material: None, help: None, help_icons: Vec::new(), help_cut: false, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
+        trailing_space_on_double_click: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     }
-}
-
-#[cold]
-#[inline(never)]
-fn take_cold_input(cold: &mut crate::cold::Cold<crate::el::ElCold>) -> Option<Box<InputSpec>> {
-    cold.get_mut_if_some().and_then(|c| c.input.take())
-}
-
-#[cold]
-#[inline(never)]
-fn merge_path_handlers(
-    dst: &mut crate::cold::Cold<crate::el::Handlers>,
-    patch: &mut crate::el::PathBind,
-) {
-    if let Some(next) = patch.on_pointer_move.take() {
-        let h: &mut crate::el::Handlers = &mut *dst;
-        h.on_pointer_move = Some(match h.on_pointer_move.take() {
-            Some(prev) => Rc::new(move |st, p, tx| {
-                prev(st, p, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                next(p, tx);
-                tx.live_only &= prev_live;
-            }),
-            None => Rc::new(move |_, p, tx| next(p, tx)),
-        });
-        #[cfg(debug_assertions)]
-        if h.sites.pointer_move.is_none() {
-            h.sites.pointer_move = patch.pointer_move_site;
-        }
-    }
-    if let Some(next) = patch.on_hover_change.take() {
-        let h: &mut crate::el::Handlers = &mut *dst;
-        h.on_hover_change = Some(match h.on_hover_change.take() {
-            Some(prev) => Rc::new(move |st, inside, tx| {
-                prev(st, inside, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                next(inside, tx);
-                tx.live_only &= prev_live;
-            }),
-            None => Rc::new(move |_, inside, tx| next(inside, tx)),
-        });
-        #[cfg(debug_assertions)]
-        if h.sites.hover_change.is_none() {
-            h.sites.hover_change = patch.hover_change_site;
-        }
-    }
-    if let Some(next) = patch.on_scroll_offset.take() {
-        let h: &mut crate::el::Handlers = &mut *dst;
-        h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
-            Some(prev) => Rc::new(move |at| {
-                prev(at);
-                next(at);
-            }),
-            None => next,
-        });
-    }
-}
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::El {}
-    impl Sealed for &super::El {}
-}
-
-trait StyleBuf {
-    fn as_ref(&self) -> &CompactStyle;
-    fn into_owned(self) -> CompactStyle;
-}
-
-impl StyleBuf for CompactStyle {
-    #[inline(always)] fn as_ref(&self) -> &CompactStyle { self }
-    #[inline(always)] fn into_owned(self) -> CompactStyle { self }
-}
-
-impl StyleBuf for Cow<'_, CompactStyle> {
-    #[inline(always)] fn as_ref(&self) -> &CompactStyle { self }
-    #[inline(always)] fn into_owned(self) -> CompactStyle {
-        match self { Cow::Borrowed(s) => s.clone(), Cow::Owned(s) => s }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ChildEnv { me: usize, motion: Spring, in_row: RowLayout, row: bool, sx: Option<ScrollXChild>, attach_taffy: bool }
-
-impl ChildEnv {
-    /// Where its child at `index` goes.
-    #[inline(always)]
-    fn place(self, index: usize) -> Place {
-        Place { parent: Some(self.me), index, motion: self.motion, in_row: self.in_row, parent_row: self.row, parent_sx: self.sx }
-    }
-}
-
-/// Where an element flattens to: its parent node, its index among the parent's children, the
-/// motion and row layout it inherits, whether its parent lays children out in a row, and the
-/// horizontal scroll its parent hands it.
-#[derive(Clone, Copy)]
-pub(super) struct Place {
-    parent: Option<usize>,
-    index: usize,
-    motion: Spring,
-    in_row: RowLayout,
-    parent_row: bool,
-    parent_sx: Option<ScrollXChild>,
-}
-
-impl Place {
-    /// Root of a view tree: no parent, index 0, default motion, free row layout, horizontal root.
-    #[inline(always)]
-    pub(super) fn root() -> Self {
-        Self {
-            parent: None,
-            index: 0,
-            motion: crate::tok::motion::DEFAULT,
-            in_row: RowLayout::Free,
-            parent_row: true,
-            parent_sx: None,
-        }
-    }
-
-    /// A child flattened directly under `parent` at `index`, outside a `scroll_x` wrapper.
-    #[inline(always)]
-    pub(super) fn child(parent: usize, index: usize, motion: Spring, in_row: RowLayout, parent_row: bool) -> Self {
-        Self { parent: Some(parent), index, motion, in_row, parent_row, parent_sx: None }
-    }
-}
-
-/// What a flatten writes: the path scratch, the layout engine, the node list and the memo
-/// bookkeeping, with the scale it measures at.
-pub(super) struct FlattenTarget<'a, 'm> {
-    pub(super) path_buf: &'a mut String,
-    pub(super) taffy: &'a mut LayoutEngine,
-    pub(super) nodes: &'a mut Vec<Node>,
-    pub(super) scale: f32,
-    pub(super) memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
-}
-
-struct RefScratch<'a> {
-    style: Cow<'a, CompactStyle>,
-    vis: Visual,
-    text: Option<crate::cold::SharedBox<TextSpec>>,
-}
-
-struct ColdMeta {
-    trace_namespace: Option<(&'static str, &'static str)>,
-    mirror: bool,
-    pixel_aspect: Option<f32>,
-    aspect_fit: Option<Box<(f32, CompactStyle)>>,
 }
 
 macro_rules! take_field {
@@ -528,14 +357,15 @@ macro_rules! node_cold_from {
             opacity_motion: take_field!($mode, $c.opacity_motion), lead: $c.lead,
             transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion),
             enter_in_instant: $c.enter_in_instant,
-            matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), resolved_anchor: None,
+            matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), span_y_of: take_field!($mode, $c.span_y_of), resolved_anchor: None,
             scroll: $c.scroll, scroll_axes: $c.scroll_axes, scroll_edges: $c.scroll_edges,
             wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
             sticky: take_field!($mode, $c.sticky), growth: take_field!($mode, $c.growth),
             glide: $c.glide, a11y: take_field!($mode, $c.a11y),
             pixel_aspect: $m.pixel_aspect, aspect_fit: $m.aspect_fit, material: $c.material,
-            help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_side, help_delay: $c.help_delay, help_open: $c.help_open,
+            help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_side, help_delay: $c.help_delay, help_anchor: take_field!($mode, $c.help_anchor), help_open: $c.help_open,
             data: take_field!($mode, $c.data),
+            trailing_space_on_double_click: $c.trailing_space_on_double_click,
             #[cfg(debug_assertions)]
             scroll_source: $c.scroll_source,
         }
@@ -557,125 +387,7 @@ fn pack_cold_ref(c: Option<&crate::el::ElCold>, meta: ColdMeta) -> crate::cold::
     crate::cold::Cold::from_owned(node_cold_from!(clone, c, meta))
 }
 
-type FinishedWork<S, C, K> = (
-    Option<String>,
-    crate::cold::Cold<crate::el::Handlers>,
-    Option<crate::cold::SharedBox<TextSpec>>,
-    Visual,
-    C,
-    S,
-    K,
-);
-
-trait FlattenEl: sealed::Sealed {
-    type Scratch;
-    type Style: StyleBuf;
-    type Cold;
-    type Children;
-
-    fn as_el(&self) -> &El;
-    fn new_scratch(&mut self) -> (Self::Scratch, Option<Box<InputSpec>>);
-    fn style<'a>(&'a self, s: &'a Self::Scratch) -> &'a CompactStyle;
-    fn style_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> &'a mut CompactStyle;
-    fn replace_style(&mut self, s: &mut Self::Scratch, style: CompactStyle) -> CompactStyle;
-    fn vis<'a>(&'a self, s: &'a Self::Scratch) -> &'a Visual;
-    fn vis_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> &'a mut Visual;
-    fn text_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> &'a mut Option<crate::cold::SharedBox<TextSpec>>;
-    fn text_and_vis_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual);
-    fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut Self::Scratch) -> (&'a mut CompactStyle, &'a Visual);
-    fn finish(self, s: Self::Scratch) -> FinishedWork<Self::Style, Self::Cold, Self::Children>;
-    fn cold_is_empty(cold: &Self::Cold) -> bool;
-    fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold>;
-    fn flatten_children(children: Self::Children, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool;
-}
-
-impl FlattenEl for El {
-    type Scratch = ();
-    type Style = CompactStyle;
-    type Cold = crate::cold::Cold<crate::el::ElCold>;
-    type Children = (Option<Rc<crate::memo::Built>>, Vec<El>);
-
-    #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> ((), Option<Box<InputSpec>>) {
-        // Only a text field's element has to own its cold fields here; a memo placeholder shares them.
-        let input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
-        ((), input)
-    }
-    #[inline(always)] fn style<'a>(&'a self, _: &'a ()) -> &'a CompactStyle { &self.style }
-    #[inline(always)] fn style_mut<'a>(&'a mut self, _: &'a mut ()) -> &'a mut CompactStyle { &mut self.style }
-    #[inline(always)] fn replace_style(&mut self, _: &mut (), style: CompactStyle) -> CompactStyle { std::mem::replace(&mut self.style, style) }
-    #[inline(always)] fn vis<'a>(&'a self, _: &'a ()) -> &'a Visual { &self.vis }
-    #[inline(always)] fn vis_mut<'a>(&'a mut self, _: &'a mut ()) -> &'a mut Visual { &mut self.vis }
-    #[inline(always)] fn text_mut<'a>(&'a mut self, _: &'a mut ()) -> &'a mut Option<crate::cold::SharedBox<TextSpec>> { &mut self.text }
-    #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut self.text, &mut self.vis) }
-    #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut CompactStyle, &'a Visual) { (&mut self.style, &self.vis) }
-    #[inline(always)] fn finish(self, _: ()) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        let El { key, handlers, text, vis, cold, style, memo, children, .. } = self;
-        (key, handlers, text, vis, cold, style, (memo, children))
-    }
-    #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }
-
-    #[inline(always)]
-    fn flatten_children((memo, children): Self::Children, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool {
-        let mut children_dirty = false;
-        let shared_len = memo.as_ref().map_or(0, |b| b.children.children.len());
-        if let Some(built) = &memo {
-            for (i, c) in built.children.children.iter().enumerate() {
-                let (kid, kid_dirty) = flatten_ref(c, env.place(i), t);
-                if env.attach_taffy { t.taffy.push_child(kid); }
-                children_dirty |= kid_dirty;
-            }
-        }
-        for (j, c) in children.into_iter().enumerate() {
-            let (kid, kid_dirty) = flatten_owned(c, env.place(shared_len + j), t);
-            if env.attach_taffy { t.taffy.push_child(kid); }
-            children_dirty |= kid_dirty;
-        }
-        children_dirty
-    }
-}
-
-impl<'e> FlattenEl for &'e El {
-    type Scratch = RefScratch<'e>;
-    type Style = Cow<'e, CompactStyle>;
-    type Cold = Option<&'e crate::el::ElCold>;
-    type Children = &'e El;
-
-    #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
-        let input = self.cold.input.clone();
-        (RefScratch { style: Cow::Borrowed(&self.style), vis: self.vis.clone(), text: self.text.clone() }, input)
-    }
-    #[inline(always)] fn style<'a>(&'a self, s: &'a RefScratch<'e>) -> &'a CompactStyle { &s.style }
-    #[inline(always)] fn style_mut<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> &'a mut CompactStyle { s.style.to_mut() }
-    #[inline(always)] fn replace_style(&mut self, s: &mut RefScratch<'e>, style: CompactStyle) -> CompactStyle {
-        std::mem::replace(&mut s.style, Cow::Owned(style)).into_owned()
-    }
-    #[inline(always)] fn vis<'a>(&'a self, s: &'a RefScratch<'e>) -> &'a Visual { &s.vis }
-    #[inline(always)] fn vis_mut<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> &'a mut Visual { &mut s.vis }
-    #[inline(always)] fn text_mut<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> &'a mut Option<crate::cold::SharedBox<TextSpec>> { &mut s.text }
-    #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut s.text, &mut s.vis) }
-    #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> (&'a mut CompactStyle, &'a Visual) { (s.style.to_mut(), &s.vis) }
-    #[inline(always)] fn finish(self, s: RefScratch<'e>) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        (self.key.clone(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
-    }
-    #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_none() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
-
-    #[inline(always)]
-    fn flatten_children(el: Self::Children, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool {
-        let mut children_dirty = false;
-        for (i, c) in el.all_children().enumerate() {
-            let (kid, kid_dirty) = flatten_ref(c, env.place(i), t);
-            if env.attach_taffy { t.taffy.push_child(kid); }
-            children_dirty |= kid_dirty;
-        }
-        children_dirty
-    }
-}
-
-pub(super) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+pub(in crate::runtime) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
     if t.path_buf.capacity() < t.path_buf.len() + 128 { t.path_buf.reserve(128); }
     flatten_owned(el, at, t)
 }
@@ -751,6 +463,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     };
     let animated_changes = el_ref.cold.animated_changes;
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes) && !animated_changes);
+    let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances);
     let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
     let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
@@ -773,7 +486,15 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         device::border(style, vis, scale);
     }
     if let Some(metrics) = el.as_el().cold.list_disc { device::disc(el.style_mut(&mut s), metrics, scale); }
-    if mirror { crate::el::mirror_visual(el.vis_mut(&mut s)); }
+    if mirror {
+        crate::el::mirror_visual(el.vis_mut(&mut s));
+        if el.as_el().text.as_deref().is_some_and(TextSpec::has_text_gradient)
+            && let Some(t) = el.text_mut(&mut s)
+            && let Some(grad) = t.cold.text_gradient.as_deref_mut()
+        {
+            grad.mirror_x();
+        }
+    }
     let hover_within = inherit_hover_within(el.vis(&s), el.as_el().cold.above.as_ref(), parent, t.nodes);
     let pixel_aspect = el.vis(&s).pixels.as_ref()
         .filter(|_| {
@@ -861,6 +582,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         width_leads: flags.has(ElFlags::WIDTH_LEADS),
         instant_changes,
         animated_changes,
+        instant_entrances,
         streaming: flags.has(ElFlags::STREAMING),
         whole: flags.has(ElFlags::WHOLE),
         inert, selection_off, flow, directed, pin, scale_track: false, group_fade: false,
@@ -875,6 +597,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         in_flow,
         collapsing: false,
         moved_stub: false,
+        text_epoch: 0,
         epoch: crate::runtime::paint_keep::next_epoch(),
     });
     if t.nodes[me].focus.caret_browsing
@@ -890,7 +613,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         r => r,
     };
     let row = matches!(style.as_ref().flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    let attach_taffy = t.nodes[me].text.as_ref().is_none_or(|t| t.cold.inline_boxes.is_empty());
+    let attach_taffy = t.nodes[me].text.as_ref().is_none_or(|t| t.cold.inline_boxes.is_empty() && t.cold.trailing_last_line.is_none() && t.cold.line_widgets.is_empty());
     let child_mark = t.taffy.begin_children();
     let env = ChildEnv { me, motion, in_row: child_in_row, row, sx: child_sx, attach_taffy };
     let mut children_dirty = E::flatten_children(children, env, t);

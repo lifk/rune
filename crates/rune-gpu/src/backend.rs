@@ -29,13 +29,39 @@ static CHOSEN: AtomicU8 = AtomicU8::new(UNSET);
 /// The backend an app that chooses none draws with: the native one on macOS with the feature.
 const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-backend")) { GpuBackend::Metal } else { GpuBackend::Wgpu };
 
+/// The wgpu backends Rune creates instances for and enumerates adapters on: DX12 alone on
+/// Windows (the backend that composites transparent surfaces, avoiding Vulkan ICD probing and
+/// broken vendor drivers), and all wgpu backends elsewhere.
+pub const fn default_wgpu_backends() -> wgpu::Backends {
+    default_wgpu_backends_for(cfg!(target_os = "windows"))
+}
+
+/// Target-parameterized form of [`default_wgpu_backends`] for cross-platform tests.
+pub(crate) const fn default_wgpu_backends_for(windows: bool) -> wgpu::Backends {
+    if windows { wgpu::Backends::DX12 } else { wgpu::Backends::all() }
+}
+
+/// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
+/// Vulkan first, then GLES. Using a separate cached `wgpu::Instance` per backend ensures Vulkan
+/// and EGL never attach HAL surfaces to the same `ANativeWindow` concurrently (`EGL_BAD_ALLOC`).
+pub const ANDROID_SURFACE_BACKENDS: [wgpu::Backends; 2] = [
+    wgpu::Backends::VULKAN,
+    wgpu::Backends::GL,
+];
+
+/// Returns `true` when `expected` selects exactly one wgpu backend bit and `adapter_backend`
+/// matches it, rejecting both cross-backend pairings and combined backend masks.
+pub fn single_backend_matches(adapter_backend: wgpu::Backend, expected: wgpu::Backends) -> bool {
+    expected.bits().count_ones() == 1 && expected.contains(wgpu::Backends::from(adapter_backend))
+}
+
 /// Makes GPUs from now on with `backend`, process-wide. Returns `true` when the active backend
 /// changed, so a caller with a prewarm running on the old backend can start it over.
 #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
 pub fn choose(backend: GpuBackend) -> bool {
     #[cfg(all(target_vendor = "apple", not(feature = "metal-backend")))]
     if backend == GpuBackend::Metal {
-        eprintln!("rune: GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu");
+        report_metal_feature_missing();
     }
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
@@ -79,7 +105,7 @@ pub fn native_instance(instance: &wgpu::Instance) -> bool {
 pub fn mark_metal_unavailable(reason: impl Into<String>) {
     let reason = reason.into();
     if UNAVAILABLE.set(reason.clone()).is_ok() {
-        eprintln!("rune: Rune's Metal backend could not initialize ({reason}); drawing with wgpu");
+        report_metal_unavailable(&reason);
     }
 }
 
@@ -96,8 +122,10 @@ pub fn current() -> GpuBackend {
     let backend = gate(requested, os_major(), unavailable);
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if backend == GpuBackend::Wgpu && requested == GpuBackend::Metal && !unavailable && !defaulted(env().as_deref(), chosen()) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("rune: Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; drawing with wgpu"));
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            report_metal_os_unsupported();
+        }
     }
     backend
 }
@@ -191,8 +219,10 @@ pub fn wgpu_for(wanted: wgpu::Features) -> bool {
         let missing = wanted - crate::metal::FEATURES;
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| eprintln!("rune: the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"));
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                report_metal_feature_fallback(missing);
+            }
             return true;
         }
     }
@@ -288,9 +318,85 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
     !matches!(env, Some("metal" | "wgpu")) && chosen.is_none()
 }
 
+fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
+    eprintln!("rune: {message}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        code,
+        None,
+        message,
+    );
+}
+
+#[cfg_attr(not(any(test, all(target_vendor = "apple", not(feature = "metal-backend")))), allow(dead_code))]
+fn report_metal_feature_missing() {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureMissing,
+        "GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu",
+    );
+}
+
+fn report_metal_unavailable(reason: &str) {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendUnavailable,
+        &format!("Rune's Metal backend could not initialize ({reason}); drawing with wgpu"),
+    );
+}
+
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+fn report_metal_os_unsupported() {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendOsUnsupported,
+        &format!("Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; drawing with wgpu"),
+    );
+}
+
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+fn report_metal_feature_fallback(missing: wgpu::Features) {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,
+        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"),
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, GpuBackend, defaulted, gate, reason_for, resolve};
+    use super::{
+        ANDROID_SURFACE_BACKENDS, DEFAULT, GpuBackend, default_wgpu_backends,
+        default_wgpu_backends_for, defaulted, gate, reason_for, resolve, single_backend_matches,
+    };
+
+    #[test]
+    fn default_wgpu_backends_restricts_windows_to_dx12() {
+        assert_eq!(default_wgpu_backends_for(true), wgpu::Backends::DX12);
+        assert!(!default_wgpu_backends_for(true).contains(wgpu::Backends::VULKAN));
+        assert!(!default_wgpu_backends_for(true).contains(wgpu::Backends::GL));
+        assert_eq!(default_wgpu_backends_for(false), wgpu::Backends::all());
+        #[cfg(target_os = "windows")]
+        assert_eq!(default_wgpu_backends(), wgpu::Backends::DX12);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(default_wgpu_backends(), wgpu::Backends::all());
+    }
+
+    #[test]
+    fn android_surface_backends_orders_vulkan_before_gl_as_single_backends() {
+        assert_eq!(ANDROID_SURFACE_BACKENDS, [wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+        for backend in ANDROID_SURFACE_BACKENDS {
+            assert_eq!(backend.bits().count_ones(), 1, "each Android surface probe must enable one backend: {backend:?}");
+        }
+    }
+
+    #[test]
+    fn single_backend_matches_accepts_exact_and_rejects_mismatched_or_mixed() {
+        assert!(single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::VULKAN));
+        assert!(single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::GL));
+        assert!(!single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::VULKAN));
+        assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::GL));
+        assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::VULKAN | wgpu::Backends::GL));
+        assert!(!single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::all()));
+        assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::empty()));
+    }
 
     #[test]
     fn the_native_backend_falls_back_to_wgpu_below_its_os_floor() {
@@ -363,5 +469,47 @@ mod tests {
     fn macos_draws_with_the_native_backend_by_default_with_the_feature() {
         let expected = if cfg!(feature = "metal-backend") { GpuBackend::Metal } else { GpuBackend::Wgpu };
         assert_eq!(DEFAULT, expected);
+    }
+
+    #[test]
+    fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
+        use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+        use std::sync::{Arc, Mutex};
+
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                sink.lock().unwrap().push((
+                    diag.subsystem(),
+                    diag.severity(),
+                    diag.code(),
+                    diag.window().map(str::to_owned),
+                    diag.message().to_owned(),
+                ));
+            }
+        });
+
+        super::report_metal_feature_missing();
+        super::report_metal_unavailable("no MTLSharedEvent");
+        super::report_metal_os_unsupported();
+        super::report_metal_feature_fallback(wgpu::Features::POLYGON_MODE_LINE);
+
+        let list = seen.lock().unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].2, DiagnosticCode::GpuBackendFeatureMissing);
+        assert!(list[0].4.contains("metal-backend"));
+        assert_eq!(list[1].2, DiagnosticCode::GpuBackendUnavailable);
+        assert!(list[1].4.contains("no MTLSharedEvent"));
+        assert_eq!(list[2].2, DiagnosticCode::GpuBackendOsUnsupported);
+        assert!(list[2].4.contains("macOS 13"));
+        assert_eq!(list[3].2, DiagnosticCode::GpuBackendFeatureFallback);
+        assert!(list[3].4.contains("POLYGON_MODE_LINE"));
+        for item in list.iter() {
+            assert_eq!(item.0, DiagnosticSubsystem::Gpu);
+            assert_eq!(item.1, DiagnosticSeverity::Degraded);
+            assert_eq!(item.3, None);
+        }
     }
 }

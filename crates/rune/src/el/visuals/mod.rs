@@ -7,6 +7,7 @@ mod image;
 mod interaction;
 mod motion;
 mod paint;
+pub(crate) mod shape_builder;
 
 /// A CSS-style box shadow. Outer shadows draw behind the element; `inset` ones draw inside its
 /// shape, over the fill. A zero-blur, zero-offset outer shadow with a spread is a ring outside
@@ -26,27 +27,7 @@ pub struct Shadow {
     pub inset: bool,
 }
 
-/// Radius of [`El::radial_gradient`], in points: a circle (`f32`) or an `[rx, ry]` ellipse.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RadialRadius(pub [f32; 2]);
-
-impl From<f32> for RadialRadius {
-    fn from(r: f32) -> Self {
-        Self([r, r])
-    }
-}
-
-impl From<[f32; 2]> for RadialRadius {
-    fn from(r: [f32; 2]) -> Self {
-        Self(r)
-    }
-}
-
-impl From<(f32, f32)> for RadialRadius {
-    fn from((rx, ry): (f32, f32)) -> Self {
-        Self([rx, ry])
-    }
-}
+pub use rune_core::RadialRadius;
 
 /// CSS writes an eased fade as a list of stops: 16 holds the eased gradients Desktop draws.
 pub(crate) const MAX_GRADIENT_STOPS: usize = 16;
@@ -55,9 +36,10 @@ pub(crate) const MAX_GRADIENT_STOPS: usize = 16;
 pub(crate) enum GradientGeometry {
     Radial { center: [f32; 2], radius: [f32; 2] },
     Linear { angle: f32 },
+    Conic { center: [f32; 2], from_angle: f32 },
 }
 
-/// A radial or angled linear gradient painted over an element's fill.
+/// A radial, angled linear or conic gradient painted over an element's fill.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RadialGradient {
     pub(crate) geometry: GradientGeometry,

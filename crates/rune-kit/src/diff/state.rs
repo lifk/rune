@@ -11,10 +11,12 @@ use crate::syntax::Highlighter;
 
 mod chunks;
 mod layout;
+mod measure;
 mod nav;
 
 use chunks::ChunkCache;
 use layout::gaps;
+pub(crate) use measure::mono_advance;
 
 /// How a diff lays out its two sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -163,6 +165,7 @@ pub(crate) struct Gap {
 /// A diff and everything about how it is shown: the app keeps one in its state and
 /// [`DiffView`](super::DiffView) draws it.
 pub struct DiffState {
+    text_scale: std::cell::Cell<f32>,
     files: Vec<FileDiff>,
     ui: Vec<FileUi>,
     mode: DiffMode,
@@ -182,8 +185,11 @@ pub struct DiffState {
     gaps: Vec<Vec<Gap>>,
     /// Per file, the digits its line numbers take (at least three).
     digits: Vec<u32>,
-    /// The widest line of any file, in columns.
-    columns: u32,
+    /// Per file, widest rendered unwrapped code line in points, cached per `(font, font_epoch)`.
+    file_widths: RefCell<Option<measure::MeasuredWidths>>,
+    /// Horizontal code shift `[-scroll_x, 0]` for unwrapped split mode, updated live from the
+    /// viewport's `on_scroll_offset` with zero view commits.
+    split_scroll_x: rune::Live<[f32; 2]>,
     pub(crate) rows: Vec<Row>,
     pub(crate) keys: Vec<String>,
     row_of: HashMap<(u32, Side, u32), u32>,
@@ -232,7 +238,8 @@ impl DiffState {
             hunks_ordered: Vec::new(),
             gaps: Vec::new(),
             digits: Vec::new(),
-            columns: 0,
+            file_widths: RefCell::new(None),
+            split_scroll_x: rune::Live::new([0.0, 0.0]),
             rows: Vec::new(),
             keys: Vec::new(),
             row_of: HashMap::new(),
@@ -243,6 +250,7 @@ impl DiffState {
             visible_rows: 0..0,
             view_w: std::cell::Cell::new(0.0),
             line_h: std::cell::Cell::new(LINE_H),
+            text_scale: std::cell::Cell::new(1.0),
             visible: 0,
             reported: None,
             nav: None,
@@ -283,7 +291,7 @@ impl DiffState {
             .collect();
         self.gaps = files.iter().map(gaps).collect();
         self.digits = files.iter().map(|f| f.last_line().max(1).ilog10() + 1).map(|d| d.max(3)).collect();
-        self.columns = files.iter().map(FileDiff::columns).max().unwrap_or(0);
+        *self.file_widths.borrow_mut() = None;
         self.files = files;
         self.set_selection(None);
         self.chunks.borrow_mut().clear();
@@ -331,13 +339,13 @@ impl DiffState {
         self.wrap
     }
 
-    /// Whether long lines wrap as drawn: split always wraps, each side half the width.
+    /// Whether long lines wrap as drawn.
     pub(crate) fn wraps(&self) -> bool {
-        self.wrap || self.mode == DiffMode::Split
+        self.wrap
     }
 
-    /// Wrap long lines (rows grow), or keep them on one line and scroll sideways (the default).
-    /// Split wraps either way, as side-by-side review does, so both sides stay in view.
+    /// Wrap long lines (rows grow), or keep them on one line and scroll sideways (the default),
+    /// in both [`DiffMode::Unified`] and [`DiffMode::Split`].
     pub fn set_wrap(&mut self, wrap: bool) {
         if self.wrap != wrap {
             self.wrap = wrap;
@@ -506,9 +514,9 @@ impl DiffState {
         self.digits.get(file).copied().unwrap_or(3)
     }
 
-    /// The widest line of any file, in columns.
-    pub(crate) fn columns(&self) -> u32 {
-        self.columns
+    /// Live horizontal offset `[-scroll_x, 0]` shared by unwrapped split code cells.
+    pub(crate) fn split_scroll_x(&self) -> &rune::Live<[f32; 2]> {
+        &self.split_scroll_x
     }
 }
 

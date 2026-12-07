@@ -12,8 +12,11 @@ impl<S: 'static> App<S> {
     /// with `Tx::input_time` for input latency. It changes nothing about when or what the window
     /// draws; without it, each frame checks an `Option`. A single-window headless run reports
     /// every frame on its virtual clock as `Drawn`, with wall-clock instants and `refresh_hz` at
-    /// its `--fps`, so an app's own meter reads its build and encode costs there too. Overlays,
-    /// multi-window headless runs and the web never call it.
+    /// its `--fps`, so an app's own meter reads its build and encode costs there too. A page
+    /// reports each frame it draws, on the CPU canvas or the GPU, as `Drawn`, without
+    /// `presents_at` or `refresh_hz` (frames it doesn't draw aren't reported there); an island
+    /// made from its own `App` reports its frames with its window key, a sibling island sharing
+    /// one state reports none. Overlays and multi-window headless runs never call it.
     pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + 'static) -> Self {
         self.on_frame_encoded = Some(Box::new(f));
         self
@@ -102,7 +105,45 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn on_frame_stage(mut self, f: impl FnMut(&crate::FrameStageEvent) + 'static) -> Self {
-        self.observability.on_frame_stage = Some(Box::new(f));
+        self.observability.on_frame_stage = Some(crate::frame::stage::StageRegistration {
+            gate: None,
+            hook: Box::new(f),
+        });
+        self
+    }
+
+    /// Like [`App::on_frame_stage`], but only activates when `gate` is enabled at scope entry.
+    ///
+    /// Sampled once before `FrameStage::Redraw` begins (and separately at out-of-frame scopes),
+    /// so toggling `gate` mid-frame never splits a `Begin`/`End` pair. Replaces any prior stage
+    /// callback registered on this window without affecting `on_frame_observation_when`.
+    pub fn on_frame_stage_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(&crate::FrameStageEvent) + 'static,
+    ) -> Self {
+        self.observability.on_frame_stage = Some(crate::frame::stage::StageRegistration {
+            gate: Some(gate),
+            hook: Box::new(f),
+        });
+        self
+    }
+
+    /// Runs on the UI thread for both stage boundaries and finished frame reports
+    /// ([`FrameObservation`](crate::FrameObservation)) whenever `gate` is enabled at redraw entry.
+    ///
+    /// Keeps any independent `on_frame_encoded` / `on_frame_stage` consumers unaffected,
+    /// preserves frame sequence continuity across disabled gaps, and closes `Redraw::End` before
+    /// delivering `FrameObservation::Encoded`.
+    pub fn on_frame_observation_when(
+        mut self,
+        gate: crate::FrameGate,
+        f: impl FnMut(crate::FrameObservation<'_>) + 'static,
+    ) -> Self {
+        self.observability.on_frame_observation = Some(crate::frame::stage::ObservationRegistration {
+            gate,
+            hook: Box::new(f),
+        });
         self
     }
 

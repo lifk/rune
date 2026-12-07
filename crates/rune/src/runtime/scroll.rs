@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) mod anchor;
 pub(super) mod bottom;
+pub(super) mod drag_edge;
 pub(super) mod drawn;
 pub(super) mod edge;
 pub(super) mod mode;
@@ -13,6 +14,7 @@ pub(super) mod requests;
 pub(super) mod reveal;
 pub(super) mod sticky;
 pub(super) mod touch;
+pub(super) mod trackpad;
 pub(super) mod watch;
 pub(super) mod wheel;
 pub(super) mod x;

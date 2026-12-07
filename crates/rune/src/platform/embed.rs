@@ -24,7 +24,7 @@ use crate::time::Instant;
 use crate::tooling::AppSpec;
 #[cfg(target_vendor = "apple")]
 use crate::tooling::runtime_for;
-#[cfg(target_os = "android")]
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 use crate::tooling::runtime_for_configured;
 use crate::window::Missed;
 
@@ -67,23 +67,45 @@ pub(crate) unsafe fn create_android_surface(
 #[cfg(target_os = "android")]
 pub(crate) unsafe fn android_gpu_and_surface(
     native_window: *mut c_void,
+    transparent: bool,
 ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
+    if native_window.is_null() {
+        return Err("null ANativeWindow pointer".to_owned());
+    }
     let mut slot = ANDROID_SHARED_GPU
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(gpu) = slot.as_ref() {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
         let surface = unsafe { create_android_surface(&gpu.instance, native_window) }?;
+        if !gpu.adapter.is_surface_supported(&surface) {
+            let backend = gpu.adapter.get_info().backend;
+            drop(surface);
+            return Err(format!(
+                "cached Android GPU adapter ({backend:?}) does not support ANativeWindow surface"
+            ));
+        }
         return Ok((Arc::clone(gpu), surface));
     }
-    let instance = Gpu::instance();
-    // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-    let surface = unsafe { create_android_surface(&instance, native_window) }?;
-    let gpu = Arc::new(Gpu::try_with_features(
-        instance,
-        Some(&surface),
-        wgpu::Features::empty(),
-    )?);
+    let (gpu, surface) = crate::platform::android::surface::select_android_gpu_and_surface(
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        Gpu::wgpu_instance_for,
+        |instance, _| {
+            // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+            unsafe { create_android_surface(instance, native_window) }
+        },
+        |instance, surface, _| {
+            let gpu = Gpu::try_with_surface(
+                instance.clone(),
+                surface,
+                wgpu::Features::empty(),
+                transparent,
+            )?;
+            let actual_backend = gpu.adapter.get_info().backend;
+            let supported = gpu.adapter.is_surface_supported(surface);
+            Ok((Arc::new(gpu), actual_backend, supported))
+        },
+    )?;
     *slot = Some(Arc::clone(&gpu));
     Ok((gpu, surface))
 }
@@ -151,6 +173,8 @@ struct LayerHostCore {
     clock: FrameClock,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
+    #[cfg(target_os = "ios")]
+    last_system_text_scale: f32,
 }
 
 impl LayerHostCore {
@@ -181,6 +205,8 @@ impl LayerHostCore {
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
+            #[cfg(target_os = "ios")]
+            last_system_text_scale: crate::platform::text_scale::DEFAULT,
         };
         Ok((core, size, scale, now))
     }
@@ -211,7 +237,7 @@ impl LayerHostCore {
         scale: f32,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
-        let (gpu, surface) = unsafe { android_gpu_and_surface(native_window) }?;
+        let (gpu, surface) = unsafe { android_gpu_and_surface(native_window, false) }?;
         Self::from_gpu_and_surface(gpu, surface, viewport, scale)
 
     }
@@ -238,6 +264,55 @@ impl LayerHostCore {
         self.suspended = true;
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    fn attach_surface(
+        &mut self,
+        rt: &mut RuntimeCore,
+        surface: wgpu::Surface<'static>,
+        viewport: (f32, f32),
+        scale: f32,
+        unsupported_msg: &'static str,
+    ) -> Result<(), String> {
+        let scale = scale.max(1.0);
+        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
+        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let srgb_blend = rt.srgb_blend();
+        let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
+            .ok_or_else(|| unsupported_msg.to_owned())?;
+        crate::window::configure(&surface, &self.gpu, &config)?;
+        let target_format = crate::window::blend_target(config.format, srgb_blend);
+        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
+        self.surface = Some(AttachedSurface { surface, config });
+        self.surface_health.step(EmbedSurfaceEvent::Resized);
+        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
+        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
+        Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    unsafe fn attach_core_animation_layer(
+        &mut self,
+        rt: &mut RuntimeCore,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        if layer.is_null() {
+            return Err("null CAMetalLayer pointer".into());
+        }
+        // Drop any previous swapchain before creating a new surface.
+        self.surface = None;
+        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+        let surface = unsafe {
+            self.gpu
+                .instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .map_err(|e| format!("create_surface_unsafe: {e}"))?
+        };
+        self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
+    }
+
     #[cfg(target_os = "android")]
     unsafe fn attach_native_window(
         &mut self,
@@ -250,21 +325,7 @@ impl LayerHostCore {
         self.surface = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let surface = unsafe { create_android_surface(&self.gpu.instance, native_window) }?;
-        let scale = scale.max(1.0);
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
-        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let srgb_blend = rt.srgb_blend();
-        let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
-            .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
-        crate::window::configure(&surface, &self.gpu, &config)?;
-        let target_format = crate::window::blend_target(config.format, srgb_blend);
-        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
-        self.surface = Some(AttachedSurface { surface, config });
-        self.surface_health.step(EmbedSurfaceEvent::Resized);
-        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
-        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
-        Ok(())
+        self.attach_surface(rt, surface, viewport, scale, "Android ANativeWindow has no supported wgpu surface configuration")
     }
 
     fn resize(&mut self, rt: &mut RuntimeCore, viewport: (f32, f32), scale: f32) {
@@ -320,7 +381,7 @@ impl LayerHostCore {
             return false;
         };
         let mut alpha = None;
-        crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt)
+        crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt, None)
     }
 
     fn prepare_draw(&mut self, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
@@ -361,6 +422,8 @@ impl LayerHostCore {
 pub struct LayerHost<S: 'static> {
     core: LayerHostCore,
     compositor: Option<Box<dyn Compositor<S>>>,
+    clipboard: Option<crate::clipboard::Client>,
+    wake: Waker,
     rt: Runtime<S>,
 }
 
@@ -383,18 +446,61 @@ impl<S: 'static> LayerHost<S> {
         wake: Waker,
     ) -> Result<Self, String> {
         // SAFETY: caller upholds `from_core_animation_layer`'s safety contract.
+        unsafe { Self::from_core_animation_layer_configured(layer, spec, state, viewport, scale, dark, wake, None) }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_core_animation_layer_configured(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+    ) -> Result<Self, String> {
+        // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (mut core, size, scale, now) = unsafe { LayerHostCore::from_core_animation_layer(layer, viewport, scale) }?;
+        let host_wake = wake.clone();
         #[cfg(target_os = "ios")]
         let text_scale_wake = wake.clone();
-        let mut rt = runtime_for(spec, state, size, Env::new(dark, scale), wake);
+        let mut rt = match config {
+            None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
+            Some(cfg) => *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, Some(cfg)),
+        };
         #[cfg(target_os = "ios")]
         {
             rt.set_touch_controls(true);
-            rt.set_system_text_scale(crate::platform::text_scale::current());
+            rt.core_mut().host.open_urls_natively = true;
+            rt.core_mut().host.text_menus = true;
+            let text_scale = crate::platform::text_scale::current();
+            core.last_system_text_scale = text_scale;
+            rt.set_system_text_scale(text_scale);
+            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_accent(crate::system_accent());
             crate::platform::text_scale::follow_waker(text_scale_wake);
         }
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, rt })
+        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
+    }
+
+    /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing
+    /// [`Runtime`] and app state intact.
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives the attached surface until
+    /// the next [`Self::detach_surface`] or drop.
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn attach_core_animation_layer(
+        &mut self,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
+        unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
     }
 
     /// Attaches a new Rune runtime and GPU surface to an Android `ANativeWindow *`.
@@ -430,12 +536,13 @@ impl<S: 'static> LayerHost<S> {
     ) -> Result<Self, String> {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
         let (mut core, size, scale, now) = unsafe { LayerHostCore::from_native_window(native_window, viewport, scale) }?;
-        let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
+        let host_wake = wake.clone();
+        let mut rt = *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, config);
         rt.set_touch_controls(true);
         rt.core_mut().host.open_urls_natively = true;
         rt.core_mut().host.text_menus = true;
         core.configure_runtime(rt.core_mut(), now);
-        Ok(Self { core, compositor: None, rt })
+        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
     }
 
     /// Detaches and drops the active GPU swapchain surface while keeping the Rune [`Runtime`],
@@ -469,10 +576,44 @@ impl<S: 'static> LayerHost<S> {
 
     /// Attaches a custom [`Compositor`] (e.g. for [`El::effect`](crate::El::effect) shader passes)
     /// and turns on `Runtime::track_marks` so `rt.marks` aligns with `rt.instances`.
-    pub fn with_compositor(mut self, compositor: impl Compositor<S>) -> Self {
+    pub fn with_compositor(self, compositor: impl Compositor<S>) -> Self {
+        self.with_boxed_compositor(Box::new(compositor))
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn with_boxed_compositor(mut self, compositor: Box<dyn Compositor<S>>) -> Self {
         self.rt.track_marks = true;
-        self.compositor = Some(Box::new(compositor));
+        self.compositor = Some(compositor);
         self
+    }
+
+    /// Connects this embedded host to the OS clipboard (`NSPasteboard` on macOS, `UIPasteboard`
+    /// on iOS, `ClipboardManager` on Android) using the waker passed at construction, matching
+    /// `rune::run`.
+    ///
+    /// Receives asynchronous clipboard replies before each [`Self::frame`] step and flushes
+    /// copy/paste/read requests after stepping. Runtimes with a test
+    /// [`MemoryClipboard`](crate::clipboard::MemoryClipboard) installed continue to route through
+    /// that memory clipboard.
+    pub fn with_system_clipboard(mut self) -> Self {
+        let mut client = crate::clipboard::Client::default();
+        client.connect(self.wake.clone());
+        self.clipboard = Some(client);
+        self
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn receive_clipboard(&mut self) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_some_and(|cb| cb.receive_core(self.rt.core_mut()))
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn flush_clipboard(&mut self) {
+        if let Some(cb) = &self.clipboard {
+            cb.flush_core(self.rt.core_mut());
+        }
     }
 
     pub fn runtime(&self) -> &Runtime<S> {
@@ -499,13 +640,49 @@ impl<S: 'static> LayerHost<S> {
         self.core.resize(self.rt.core_mut(), viewport, scale);
     }
 
-    /// Steps animations and layout to `Instant::now()` and presents one frame, following the
-    /// shared [`crate::frame::host_step`] order. Returns `drew: false` when suspended or detached.
-    pub fn frame(&mut self) -> EmbedFrame {
-        #[cfg(target_os = "ios")]
-        self.rt.set_system_text_scale(crate::platform::text_scale::cached());
-        embed_frame::run_embed_frame(self).into()
+    /// Releases cached glyph layouts, dormant scene slots, spare buffers, image atlas pages
+    /// (when `all` is true), and GPU scratch/staging allocations.
+    ///
+    /// Safe to call while backgrounded or in response to an OS memory warning
+    /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS). Never acquires a swapchain
+    /// drawable or blocks on the GPU.
+    pub fn trim_memory(&mut self, all: bool) {
+        let rt = self.rt.core_mut();
+        if all {
+            rt.drop_images();
+            if !rt.live_visible() {
+                rt.drop_hidden_masks();
+            }
+        }
+        rt.rest();
+        self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        if all {
+            rune_gpu::health::poll(&self.core.gpu.device, wgpu::PollType::Poll).ok();
+            self.core.renderer.trim_uploads();
+        }
     }
+
+    fn frame_inner(&mut self, target: Option<Instant>) -> EmbedFrame {
+        #[cfg(target_os = "ios")]
+        {
+            let cached = crate::platform::text_scale::cached();
+            if cached.to_bits() != self.core.last_system_text_scale.to_bits() {
+                self.core.last_system_text_scale = cached;
+                self.rt.set_system_text_scale(cached);
+            }
+        }
+        let _ = self.receive_clipboard();
+        let out: EmbedFrame = embed_frame::run_embed_frame_at(self, target).into();
+        self.flush_clipboard();
+        out
+    }
+
+    /// Steps animations and layout to `Instant::now()` and presents one frame, following the
+    /// shared `frame::host_step` order. Returns `drew: false` when suspended or detached.
+    pub fn frame(&mut self) -> EmbedFrame { self.frame_inner(None) }
+
+    /// Steps animations to display-link target `at` (`CADisplayLink.targetTimestamp`) and presents.
+    pub fn frame_at(&mut self, at: Instant) -> EmbedFrame { self.frame_inner(Some(at)) }
 }
 
 impl<S: 'static> EmbedSurface for LayerHost<S> {
@@ -521,7 +698,7 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
         self.core.prepare_draw(self.rt.core_mut(), drawable)
     }
-    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) }
+    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
 
     fn render(&mut self, prepared: &mut PreparedEmbedFrame, dt: f64, update_ms: f64) -> bool {
         if self.compositor.is_some() {
@@ -558,150 +735,5 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
-
-    use objc2::{
-        msg_send,
-        rc::Retained,
-        runtime::{AnyClass, AnyObject},
-    };
-
-    use super::LayerHost;
-    use crate::compose::{Compositor, Frame};
-    use crate::render::KIND_EFFECT;
-    use crate::tooling::AppSpec;
-    use crate::{Cx, El, col, effect};
-
-    struct MarkProbe(Arc<AtomicU32>);
-
-    impl Compositor<()> for MarkProbe {
-        fn render(&mut self, f: &mut Frame<'_, ()>) {
-            for (idx, inst) in f.rt.instances.iter().enumerate() {
-                if inst.params[1] == KIND_EFFECT {
-                    self.0.store(f.rt.marks.get(idx).copied().unwrap_or(0), Ordering::Relaxed);
-                }
-            }
-            f.draw_ui();
-        }
-    }
-
-    /// A fresh `CAMetalLayer` and the host core made on it, or `None` without a GPU.
-    #[allow(clippy::type_complexity)]
-    fn layer_core() -> Option<(Retained<AnyObject>, super::LayerHostCore, (f32, f32), f32, crate::time::Instant)> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        // SAFETY: `layer` is a valid retained `CAMetalLayer` the caller keeps alive past the core.
-        let made = unsafe { super::LayerHostCore::from_core_animation_layer(Retained::as_ptr(&layer) as *mut std::ffi::c_void, (120.0, 80.0), 2.0) };
-        let (core, size, scale, now) = made.ok()?;
-        Some((layer, core, size, scale, now))
-    }
-
-    #[test]
-    fn layer_host_keeps_srgb_blending_by_default() {
-        let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
-        let view = |_: &(), _: &mut Cx<()>| -> El { col() };
-        let mut rt = crate::Runtime::new((), view, size, crate::Env::new(true, scale));
-        core.configure_runtime(rt.core_mut(), now);
-        assert!(rt.srgb_blend());
-        assert!(core.renderer.srgb_blend());
-        let format = core.surface.as_ref().expect("attached").config.format;
-        assert!(!crate::window::blend_target(format, true).is_srgb(), "sRGB blending renders through an unencoded view");
-        drop(core);
-        drop(layer);
-    }
-
-    #[test]
-    fn layer_host_keeps_a_runtime_that_blends_linear() {
-        let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
-        let view = |_: &(), _: &mut Cx<()>| -> El { col() };
-        let mut rt = crate::Runtime::new((), view, size, crate::Env::new(true, scale));
-        // As `App::srgb_blend(false)` configures a runtime before the host readies it.
-        rt.set_srgb_blend(false);
-        core.configure_runtime(rt.core_mut(), now);
-        assert!(!rt.srgb_blend(), "the host must not switch an app's linear blending back to sRGB");
-        assert!(!core.renderer.srgb_blend());
-        let format = core.surface.as_ref().expect("attached").config.format;
-        assert!(format.is_srgb(), "linear blending needs an sRGB-encoding surface, got {format:?}");
-        assert_eq!(crate::window::blend_target(format, false), format);
-        drop(core);
-        drop(layer);
-    }
-
-    #[test]
-    fn layer_host_runs_compositor_with_tracked_marks() {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        let seen = Arc::new(AtomicU32::new(0));
-        let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0).child(effect(42).size(60.0, 20.0)) };
-        let spec = AppSpec::new("embed-test", (120.0, 80.0), || (), view);
-        // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and outlives `host` (dropped before `layer`).
-        let host = unsafe {
-            LayerHost::from_core_animation_layer(
-                Retained::as_ptr(&layer) as *mut std::ffi::c_void,
-                &spec,
-                (),
-                (120.0, 80.0),
-                2.0,
-                true,
-                Arc::new(|| {}),
-            )
-        };
-        let Ok(mut host) = host else { return };
-        host = host.with_compositor(MarkProbe(seen.clone()));
-        let out = host.frame();
-        assert!(out.drew);
-        assert_eq!(seen.load(Ordering::Relaxed), 42);
-    }
-
-    #[test]
-    fn layer_host_compositor_receives_instance_and_adapter() {
-        use std::sync::Mutex;
-        #[derive(Default)]
-        struct Seen {
-            has_instance: bool,
-            adapter_info: Option<wgpu::AdapterInfo>,
-            device_info: Option<wgpu::AdapterInfo>,
-        }
-        struct HostProbe(Arc<Mutex<Seen>>);
-        impl Compositor<()> for HostProbe {
-            fn render(&mut self, f: &mut Frame<'_, ()>) {
-                let mut seen = self.0.lock().unwrap();
-                seen.has_instance = f.instance().is_some();
-                seen.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
-                seen.device_info = Some(f.device.adapter_info());
-                f.restore_device_callbacks();
-                f.draw_ui();
-            }
-        }
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        let seen = Arc::new(Mutex::new(Seen::default()));
-        let view = |_: &(), _: &mut Cx<()>| -> El { col().size(120.0, 80.0) };
-        let spec = AppSpec::new("embed-host-probe", (120.0, 80.0), || (), view);
-        // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and outlives `host`.
-        let host = unsafe {
-            LayerHost::from_core_animation_layer(
-                Retained::as_ptr(&layer) as *mut std::ffi::c_void,
-                &spec,
-                (),
-                (120.0, 80.0),
-                2.0,
-                true,
-                Arc::new(|| {}),
-            )
-        };
-        let Ok(mut host) = host else { return };
-        host = host.with_compositor(HostProbe(Arc::clone(&seen)));
-        let out = host.frame();
-        assert!(out.drew);
-        let seen = seen.lock().unwrap();
-        assert!(seen.has_instance, "LayerHost Frame::instance must be Some");
-        assert_eq!(
-            seen.adapter_info,
-            seen.device_info,
-            "LayerHost Frame::adapter info must match Frame::device.adapter_info()",
-        );
-    }
-}
+#[path = "embed_tests.rs"]
+mod tests;

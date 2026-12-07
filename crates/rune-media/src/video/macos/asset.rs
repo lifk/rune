@@ -16,9 +16,13 @@ use objc2_av_foundation::{
     AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
+};
 use objc2_core_media::{CMTime, CMTimeFlags, kCMTimePositiveInfinity};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use rune_image::ColorGamut;
 
 /// The source's lowercase extension, if any.
 pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
@@ -99,7 +103,7 @@ fn local_asset(url: &NSURL) -> Retained<AVURLAsset> {
     unsafe { AVURLAsset::URLAssetWithURL_options(url, Some(&options)) }
 }
 
-fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<AVURLAsset>, String> {
+pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<AVURLAsset>, String> {
     let url = url(source)?;
     if matches!(source, MediaSource::File(_)) || url.isFileURL() {
         return Ok(local_asset(&url));
@@ -147,8 +151,23 @@ pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kin
     }
     #[cfg(not(feature = "ogg-audio"))]
     {
-        let () = decoded;
+        let Decoded = decoded;
         opened(asset(source, headers)?)
+    }
+}
+
+/// Whether `player_asset` opens a local filesystem file (or a locally decoded temp WAV), where
+/// `AVPlayer` has no network stream to buffer.
+pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
+    #[cfg(feature = "ogg-audio")]
+    if matches!(decoded.get(), Some(Ok(Some(_)))) {
+        return true;
+    }
+    #[cfg(not(feature = "ogg-audio"))]
+    let Decoded = decoded;
+    match source {
+        MediaSource::File(_) => true,
+        MediaSource::Url(url) => url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:"),
     }
 }
 
@@ -159,7 +178,7 @@ pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], d
         return asset(&MediaSource::File(wav.path().into()), &[]);
     }
     #[cfg(not(feature = "ogg-audio"))]
-    let () = decoded;
+    let Decoded = decoded;
     asset(source, headers)
 }
 
@@ -200,6 +219,11 @@ fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, 
     Ok(data.to_vec())
 }
 
+/// Whether `t` is valid and finite (neither invalid, indefinite, nor infinite; `CMTIME_IS_NUMERIC`).
+pub(super) fn is_numeric(t: CMTime) -> bool {
+    t.flags.contains(CMTimeFlags::Valid) && !t.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask)
+}
+
 pub(super) fn seconds(t: CMTime) -> f64 {
     // SAFETY: `CMTimeGetSeconds` accepts any `CMTime` value and returns non-finite for invalid times.
     let s = unsafe { t.seconds() };
@@ -223,7 +247,7 @@ pub(super) fn same_cm(a: CMTime, b: CMTime) -> bool {
 
 /// Blocks until the asset's tracks load (a network fetch for URLs).
 #[allow(deprecated)] // The synchronous loaders are what a worker or headless run wants.
-fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
+pub(super) fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
     let duration = || {
         // SAFETY: `asset` is a live `AVURLAsset` queried synchronously on a worker or headless thread.
         seconds(unsafe { asset.duration() })
@@ -266,6 +290,14 @@ fn track_frame_duration(track: &objc2_av_foundation::AVAssetTrack) -> Option<f64
     // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
     let nominal = f64::from(unsafe { track.nominalFrameRate() });
     (nominal.is_finite() && nominal > 0.0).then(|| 1.0 / nominal)
+}
+
+/// Container duration in seconds from the asset header, used as a fallback if
+/// `AVPlayerItem.duration` is still `kCMTimeIndefinite` on the first `ReadyToPlay` frame.
+#[allow(deprecated)] // As `meta`: fallback once the item is already ready to play.
+pub(super) fn asset_duration(asset: &AVAsset) -> f64 {
+    // SAFETY: `asset` is a live `AVAsset` accessed after its player item reached `ReadyToPlay`.
+    seconds(unsafe { asset.duration() })
 }
 
 /// Nominal seconds per video frame from the first video track (`minFrameDuration`, else
@@ -317,38 +349,58 @@ pub(super) fn generator(asset: &AVURLAsset, max: Option<f64>) -> Retained<AVAsse
     g
 }
 
-#[allow(deprecated)] // copyCGImageAtTime is the synchronous form.
 pub(super) fn image(generator: &AVAssetImageGenerator, at: f64) -> Result<(ByteFrame, f64), String> {
-    let mut actual = zero();
-    // SAFETY: `generator` is a live `AVAssetImageGenerator` and `&mut actual` is a valid writable `CMTime` out-pointer.
-    let image = unsafe { generator.copyCGImageAtTime_actualTime_error(cm(at), &mut actual) }
-        .map_err(|e| e.localizedDescription().to_string())?;
-    // SAFETY: `CMTimeGetSeconds` accepts any `CMTime` value and returns non-finite for invalid times.
-    let s = unsafe { actual.seconds() };
-    let pts = if s.is_finite() { s.max(0.0) } else { at.max(0.0) };
-    Ok((bgra(&image)?, pts))
+    let (cg, pts) = copy_cgimage(generator, at)?;
+    Ok((bgra(&cg)?, pts))
 }
 
-/// Draws a decoded image into sRGB BGRA bytes (opaque, so premultiplied equals straight).
-fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+/// Selects the destination colour gamut for `image`: Display P3 for wide-gamut RGB sources
+/// (Display P3, Rec.2020, etc.) and sRGB for sRGB, Rec.709, grayscale, or untagged images.
+fn image_gamut(image: &CGImage) -> ColorGamut {
+    if CGImage::color_space(Some(image)).is_some_and(|space| space.is_wide_gamut_rgb()) {
+        ColorGamut::DisplayP3
+    } else {
+        ColorGamut::Srgb
+    }
+}
+
+/// Draws `image` into an 8-bpc 32-bpp bitmap context configured with `info`, preserving wide-gamut
+/// RGB sources in Display P3 and non-wide-gamut sources in sRGB.
+fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     if w == 0 || h == 0 {
         return Err("decoded an empty frame".into());
     }
+    let gamut = image_gamut(image);
     let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
-    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    // SAFETY: `bytes` has length `w * h * 4` matching 8 bpc BGRA with stride `w * 4`, and outlives `context`.
+    // SAFETY: `kCGColorSpaceDisplayP3` and `kCGColorSpaceSRGB` are immutable static CoreGraphics
+    // color space name constants.
+    let space_name = unsafe {
+        if gamut == ColorGamut::DisplayP3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB }
+    };
+    let space = CGColorSpace::with_name(Some(space_name));
+    // SAFETY: `bytes` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`, and outlives `context`.
     let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
         .ok_or("CGBitmapContextCreate failed")?;
     CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
     drop(context);
+    Ok((w as u32, h as u32, bytes, gamut))
+}
+
+/// Draws a decoded image into BGRA bytes (opaque, so premultiplied equals straight), preserving
+/// Display P3 primaries for wide-gamut sources.
+pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    let (width, height, bytes, gamut) = draw_cgimage(image, info)?;
     Ok(ByteFrame {
-        width: w as u32,
-        height: h as u32,
+        width,
+        height,
         format: Format::Bgra,
-        color: ColorInfo { matrix: crate::native_surface::Matrix::Bt709, transfer: crate::native_surface::Transfer::Srgb },
+        color: ColorInfo {
+            matrix: crate::native_surface::Matrix::Bt709,
+            transfer: crate::native_surface::Transfer::Srgb,
+            gamut,
+        },
         planes: [bytes, Vec::new()],
     })
 }
@@ -429,7 +481,6 @@ pub(in crate::video) fn open_thumbnails(
 }
 
 impl ThumbnailDecoder {
-    #[allow(deprecated)] // copyCGImageAtTime is the synchronous form for worker threads.
     pub(in crate::video) fn decode(&mut self, at: f64, max_size: u32, _: ThumbnailPrecision) -> Result<DecodedFrame, String> {
         autoreleasepool(|_| {
             let target = if self.duration > 0.0 { at.min(self.duration) } else { at }.max(0.0);
@@ -449,14 +500,15 @@ impl ThumbnailDecoder {
                 }
                 Err(err) => return Err(err),
             };
-            let (w, h, bytes) = rgba(&cg)?;
+            let (w, h, bytes, gamut) = rgba(&cg)?;
             let (width, height, rgba) = if w.max(h) > max_size {
                 let (tw, th) = rune_image::scaled_dimensions(w, h, max_size);
+                // Display P3 shares the sRGB transfer curve, so linear-light downsampling is exact.
                 rune_image::downsample_rgba(w, h, bytes, tw, th).map_err(|e| e.to_string())?
             } else {
                 (w, h, bytes)
             };
-            Ok(DecodedFrame { width, height, rgba, actual_time })
+            Ok(DecodedFrame { width, height, rgba, gamut, actual_time })
         })
     }
 }
@@ -473,23 +525,13 @@ fn copy_cgimage(generator: &AVAssetImageGenerator, at: f64) -> Result<(Retained<
     Ok((image, pts))
 }
 
-/// Draws a decoded `CGImage` directly into opaque sRGB RGBA8 bytes (`PremultipliedLast | Order32Big`).
-fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>), String> {
-    let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-    if w == 0 || h == 0 {
-        return Err("decoded an empty frame".into());
-    }
-    let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+/// Draws a decoded `CGImage` directly into opaque RGBA8 bytes (`PremultipliedLast | Order32Big`),
+/// preserving Display P3 primaries for wide-gamut sources.
+pub(super) fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
     let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-    // SAFETY: `bytes` has length `w * h * 4` matching 8 bpc RGBA with stride `w * 4`, and outlives `context`.
-    let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
-        .ok_or("CGBitmapContextCreate failed")?;
-    CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
-    drop(context);
+    let (w, h, mut bytes, gamut) = draw_cgimage(image, info)?;
     for px in bytes.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    Ok((w as u32, h as u32, bytes))
+    Ok((w, h, bytes, gamut))
 }

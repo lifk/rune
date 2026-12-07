@@ -17,14 +17,20 @@ fn spec<'a>(content: &'a str, text_indent: f32, dir: TextDir, pretty: bool, by_p
         content,
         spans: &[],
         blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        line_widgets: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style: body(),
         shape_key: None,
         wrap_anywhere: false,
         pretty,
+        total_fit: false,
         redacted: false,
         by_line: false,
         by_paragraph,
@@ -116,13 +122,21 @@ fn rtl_mirrors_positive_and_negative_indent_to_inline_start_edge() {
     assert!((p1_right - max_w).abs() < 1.5, "RTL line 1 right edge={p1_right}, expected {max_w}");
 
     // Negative RTL indent shifts line 0's right (inline-start) edge outward past `max_w` by 28 px,
-    // fitting more characters on line 0 while keeping its left edge inside `>= 0`.
+    // fitting more characters on line 0 while keeping its visible left edge inside `>= 0`
+    // (Parley hangs trailing RTL whitespace to the left by `hanging_advance`, mirroring LTR's
+    // `advance - hanging_advance` at the right edge).
     let n0 = *neg.get(0).unwrap().metrics();
     let n1 = *neg.get(1).unwrap().metrics();
     let n0_right = n0.offset + n0.advance;
+    let n0_left = n0.offset + n0.hanging_advance;
     let n1_right = n1.offset + n1.advance;
     assert!((n0_right - (max_w + 28.0)).abs() < 1.5, "RTL hanging right edge={n0_right}, expected {}", max_w + 28.0);
-    assert!(n0.offset >= -1.0, "RTL hanging line 0 left edge should stay within container: {}", n0.offset);
+    assert!(
+        n0_left >= -1.0,
+        "RTL hanging line 0 visible left edge should stay within container: {n0_left} (offset={}, hanging_advance={})",
+        n0.offset,
+        n0.hanging_advance,
+    );
     assert!((n1_right - max_w).abs() < 1.5, "RTL hanging line 1 right edge={n1_right}, expected {max_w}");
     assert!(neg.get(0).unwrap().text_range().end > pos.get(0).unwrap().text_range().end);
 }
@@ -219,12 +233,12 @@ fn cache_key_separates_indents_and_rebreaks_without_reshaping() {
     let sample = "Rebreaking a cached paragraph across text_indent values never shapes twice.";
     let s0 = spec(sample, 0.0, TextDir::Fixed(Flow::Ltr), false, false);
     let shape = s0.fresh_shape_key(1.0);
-    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, 0.0), shape);
-    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, -0.0), shape);
-    assert_ne!(hash::break_key(shape, None, Alignment::Start, None, 16.0), shape);
+    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, 0.0, crate::HangingIndent::None), shape);
+    assert_eq!(hash::break_key(shape, None, Alignment::Start, None, -0.0, crate::HangingIndent::None), shape);
+    assert_ne!(hash::break_key(shape, None, Alignment::Start, None, 16.0, crate::HangingIndent::None), shape);
     assert_ne!(
-        hash::break_key(shape, Some(180.0), Alignment::Start, None, 16.0),
-        hash::break_key(shape, Some(180.0), Alignment::Start, None, -16.0),
+        hash::break_key(shape, Some(180.0), Alignment::Start, None, 16.0, crate::HangingIndent::None),
+        hash::break_key(shape, Some(180.0), Alignment::Start, None, -16.0, crate::HangingIndent::None),
     );
 
     let before = ts.shaped;
@@ -358,6 +372,7 @@ fn misplaced_pills_single_paragraph_scales_sublinearly_and_keeps_every_pill_whol
                 start,
                 end,
                 icon: None,
+                icon_anim_rate: None, icon_playback: None,
                 image: None,
                 bg: None,
                 fg: None,
@@ -393,6 +408,7 @@ fn misplaced_pills_single_paragraph_scales_sublinearly_and_keeps_every_pill_whol
             start,
             end,
             icon: None,
+            icon_anim_rate: None, icon_playback: None,
             image: None,
             bg: None,
             fg: None,

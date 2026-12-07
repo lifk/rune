@@ -240,10 +240,13 @@ impl timer_wake::FrameState {
         let mut visit = |node: &Node| {
             let tc = node.text.as_ref().and_then(|t| t.cold.get());
             let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
-            let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
+            let vc = node.vis.cold.get();
+            let pixels = vc.and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
+            let shape_live = vc.and_then(|v| v.shape_builder.as_ref()).and_then(|sb| sb.live_source());
+            let has_shader_live = vc.and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
             let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
-            if !has_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
+            if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && shape_live.is_none() && !has_pill_pixels {
                 return;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
@@ -255,7 +258,11 @@ impl timer_wake::FrameState {
                 .into_iter()
                 .flat_map(|c| c.pills.iter())
                 .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
-            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels) {
+            let shader_live = vc
+                .and_then(|v| v.shader.as_ref())
+                .into_iter()
+                .flat_map(|s| s.live_sources());
+            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(shape_live).chain(pill_pixels).chain(shader_live) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
@@ -307,6 +314,7 @@ impl timer_wake::FrameState {
                                     let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
                                     Some((
                                         scale.to_bits(),
+                                        node.text_epoch,
                                         super::super::commit::text_layout::text_width(l.full_width()) / scale,
                                         super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
                                     ))
@@ -324,8 +332,8 @@ impl timer_wake::FrameState {
                         spec.apply_case();
                         node_text_changed = true;
                         has_inline_boxes = !spec.cold.inline_boxes.is_empty();
-                        if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes {
-                            let tabular_ok = spec.cold.text_indent == 0.0
+                        if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative {
+                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
                                 && spec.dir != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                             if tabular_ok {
                                 let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
@@ -334,6 +342,7 @@ impl timer_wake::FrameState {
                                 cold.tabular_layout = None;
                                 node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
                             }
+                            node.text_epoch = text.text_epoch();
                         } else {
                             cold.tabular_layout = None;
                             layout_text_in_place = true;
@@ -381,6 +390,16 @@ impl timer_wake::FrameState {
                                 None => scene.set(id, prop, v),
                             }
                         }
+                        LatchOp::Moving { to, velocity } => {
+                            let v = decode(to);
+                            // The velocity's lanes as published, unclamped.
+                            let vel = T::read_lanes(&[0, 1, 2, 3].map(|l| f32::decode(velocity >> (32 * l))));
+                            let anim = if choose_leave(scene.get(id, prop), v) { leave.or(enter) } else { enter };
+                            match anim {
+                                Some(a) => scene.animate_with_velocity(id, prop, v, vel, a),
+                                None => scene.set(id, prop, v),
+                            }
+                        }
                         LatchOp::Pulse { active, rest, hold } => {
                             let rest_v = decode(rest);
                             let Some(enter_s) = enter else {
@@ -410,6 +429,16 @@ impl timer_wake::FrameState {
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
+                    Property::WidthFrac => apply(
+                        scene, node.id, P_W_FRAC, enter, leave,
+                        |b| f32::decode(b).max(0.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
+                    Property::HeightFrac => apply(
+                        scene, node.id, P_H_FRAC, enter, leave,
+                        |b| f32::decode(b).max(0.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
                     Property::Rotation => apply(
                         scene, node.id, prop::ROTATION, enter, leave,
                         f32::decode, op,
@@ -425,9 +454,14 @@ impl timer_wake::FrameState {
                         |b| { let [s, e] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(s, e) }, op,
                         |_, _| false,
                     ),
+                    Property::IconProgress => apply(
+                        scene, node.id, P_ICON_PROGRESS, enter, leave,
+                        |b| f32::decode(b).clamp(0.0, 1.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {
-                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         // The renderer uses the exact authored colour after its track settles.
                         let c = Color::decode(bits);
@@ -455,7 +489,7 @@ impl timer_wake::FrameState {
                     Property::RangeValue => {
                         // Assistive technology hears where a smoothed value lands, not each spring step.
                         let bits = match op {
-                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         let v = f64::from(f32::decode(bits));
                         if let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
@@ -471,10 +505,10 @@ impl timer_wake::FrameState {
                             MRect::new(x, y, w.max(0.0), h.max(0.0))
                         };
                         match (op, enter) {
-                            (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b), None) => {
+                            (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, None) => {
                                 scene.land_frame(node.id, frame_of(b));
                             }
-                            (LatchOp::Set(b), Some(spring)) => {
+                            (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, Some(spring)) => {
                                 scene.set_frame(node.id, frame_of(b), LayoutAnim::new(spring));
                             }
                         }
@@ -508,15 +542,29 @@ impl RuntimeCore {
     pub(crate) fn set_live_visible(&mut self, app: &mut dyn AppDriver, visible: bool) {
         let changed = visible != self.frame.live.visible();
         self.frame.live.set_visible(visible);
-        if !visible { self.motion.clear_loop_wake(); }
+        if !visible {
+            self.motion.clear_loop_wake();
+            self.edit.caret_blink.deactivate();
+        }
         // The window's own setup shows and hides it before the first frame; the app hears the
         // changes after that (`App::on_visibility`), and its poll runs once to read
         // `Tx::window_visible`, which a window that stops drawing wouldn't otherwise run.
         if changed && self.commit.commits > 0 && app.has_poll() { self.schedule_wakes([std::time::Duration::ZERO]); }
         if changed && self.commit.commits > 0 && app.has_on_visibility() {
             let (mut one, stall) = self.begin_update(app);
-            app.on_visibility(visible, &mut one);
-            self.finish_update(app, stall, one, true, false);
+            if self.panic_recovery_enabled() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_visibility(visible, &mut one))) {
+                    Ok(()) => { self.finish_update(app, stall, one, true, false); }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("on_visibility");
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    }
+                }
+            } else {
+                app.on_visibility(visible, &mut one);
+                self.finish_update(app, stall, one, true, false);
+            }
         }
     }
     /// What asks for this runtime's next frame as a live value does, from any thread.

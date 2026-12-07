@@ -32,8 +32,48 @@ impl El {
     /// while preserving any explicit [`El::min_w`] and leaving `min-height` untouched.
     #[inline]
     pub fn set_shrink(&mut self) -> &mut Self {
-        self.style.set_flex_shrink(1.0);
-        if self.style.min_size().width.is_auto() {
+        self.set_shrink_by(1.0)
+    }
+    /// Sets `flex-shrink` to `factor`, so siblings give up space at different rates when a flex
+    /// container narrows. As in CSS Flexbox, overflow is split in proportion to `factor * basis`;
+    /// if the sum of unfrozen items' shrink factors is below `1.0`, only that fraction of the
+    /// overflow is absorbed (so to keep a final sibling shrinking all the way to fit after
+    /// earlier siblings hit their minimums, give it [`El::shrink`] (`1.0`) and give the earlier
+    /// siblings a larger factor such as `shrink_by(20.0)`).
+    ///
+    /// When `factor` is positive, this lowers an automatic `min-width` to `0` while preserving
+    /// any explicit [`El::min_w`] regardless of call order and leaving `min-height` untouched
+    /// (the same rules as [`El::shrink`]). Non-positive or non-finite values (`<= 0.0`, `NaN`,
+    /// `±∞`) clamp to `0.0` (no shrinking) without changing `min-width`.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el, row};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| row().w(200.0)
+    ///         .child(el().key("steady").w(200.0).h(20.0).shrink())
+    ///         .child(el().key("yielding").w(200.0).h(20.0).shrink_by(3.0)),
+    ///     (200.0, 40.0),
+    ///     Env::new(true, 1.0),
+    /// );
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.presented("steady").unwrap().0[2], 150.0);
+    /// assert_eq!(rt.presented("yielding").unwrap().0[2], 50.0);
+    /// ```
+    #[inline]
+    pub fn shrink_by(mut self, factor: f32) -> Self {
+        self.set_shrink_by(factor);
+        self
+    }
+    /// [`El::shrink_by`] in place: sets `flex-shrink` to `factor` (clamping non-positive or
+    /// non-finite values to `0.0`), lowering an automatic `min-width` to `0` when positive while
+    /// preserving any explicit [`El::min_w`] and leaving `min-height` untouched.
+    #[inline]
+    pub fn set_shrink_by(&mut self, factor: f32) -> &mut Self {
+        let factor = if factor.is_finite() && factor > 0.0 { factor } else { 0.0 };
+        self.style.set_flex_shrink(factor);
+        if factor > 0.0 && self.style.min_size().width.is_auto() {
             self.style.set_min_width(length(0.0));
         }
         self
@@ -108,6 +148,34 @@ impl El {
     #[inline]
     pub fn set_auto_fill_columns(&mut self, min_width: f32) -> &mut Self {
         self.style.set_auto_fill_columns(min_width);
+        self
+    }
+    /// Lay children out in a grid of these columns (CSS `grid-template-columns`, each track
+    /// `minmax(min, share fr)`): each column as wide as its share of the width, never narrower
+    /// than its `min`, and a column with no share exactly its `min`. Rows are as tall as their
+    /// cells need, and a cell over several rows shares the height it needs beyond theirs among
+    /// them (CSS `grid-auto-rows: auto`), as a table's merged cell does. Children fill the
+    /// cells in order unless placed with [`El::grid_place`].
+    ///
+    /// ```
+    /// # use rune::{GridTrack, col, text};
+    /// // A label column at least 80 points wide, a value column taking twice its share.
+    /// # let _ =
+    /// col().grid_columns(&[GridTrack::new(80.0, 1.0), GridTrack::new(40.0, 2.0)])
+    ///     .child(text("Rows that span").grid_place(0, 1, 0, 2))
+    ///     .child(text("first"))
+    ///     .child(text("second").grid_place(1, 1, 1, 1));
+    /// ```
+    pub fn grid_columns(mut self, tracks: &[GridTrack]) -> Self {
+        let tracks: Vec<(f32, f32)> = tracks.iter().map(|t| (t.min, t.share)).collect();
+        self.style.set_grid_columns(&tracks);
+        self
+    }
+    /// Place this child of an [`El::grid_columns`] grid over columns `col..col + cols` and rows
+    /// `row..row + rows` (0-based; a span under 1 is 1), as CSS `grid-column` and `grid-row`
+    /// place it. Rows past the last are added as needed.
+    pub fn grid_place(mut self, col: usize, cols: usize, row: usize, rows: usize) -> Self {
+        self.style.set_grid_place(col, cols, row, rows);
         self
     }
     /// Place this child of an `equal_columns` element in `column` (0-based) of the first row.

@@ -42,8 +42,18 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
-        self.gpu = None;
+        self.recover_wake.disconnect();
+        let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            drop(renderer);
+            gpu
+        });
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        {
+            self.parked_gpu = None;
+        }
+        evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
+        drop(old_gpu);
         {
             let rt = self.app.rt_mut();
             rt.text.atlas.invalidate();
@@ -105,6 +115,7 @@ impl Host {
                 message: format_window_setup_error(e),
             })?,
         };
+        self.meter.configured();
         let gpu = Arc::new(gpu);
         // A surface that fell back to opaque draws an opaque window, as the first one did.
         self.app.rt_mut().transparent = transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
@@ -133,11 +144,11 @@ impl Host {
         w.damage.reset();
         #[cfg(target_os = "windows")]
         {
-            w.native.video_layers.hold_premultiplied(
-                !transparent
-                    && handover::vrr_guard(gpu.adapter.get_info().vendor)
-                    && w.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
-            );
+            w.native.video_layers.hold_premultiplied(handover::hold_premultiplied(
+                transparent,
+                gpu.adapter.get_info().vendor,
+                w.config.alpha_mode,
+            ));
             w.native.slot.reset();
             w.native.dxgi_present.reset();
             w.native.mode.rebind();
@@ -146,13 +157,15 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
+            w.reset_launch_display();
+            w.reset_present_drain();
             w.note_surface_configured();
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
         // A Terminal window watches the new device as it did the old one (the CPU-first handover
         // switches a window to the GPU through here too).
-        install_gpu(&mut self.gpu, &self.terminal_loss, gpu, renderer);
+        install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, self.life.shown(), gpu, renderer);
         self.sync_window_backdrop(true);
         Ok(())
     }
@@ -190,6 +203,7 @@ impl Host {
         let mut config = w.config.clone();
         config.alpha_mode = alpha;
         configure(&surface, gpu, &config)?;
+        self.meter.configured();
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
@@ -239,10 +253,7 @@ impl Host {
         let mode = match step {
             SurfaceStep::Replace { mode, switched_to_software } => {
                 if switched_to_software {
-                    eprintln!(
-                        "rune: the GPU device was lost {SURFACE_TRIES} times within {} minutes; falling back to the software adapter",
-                        crate::gpu::fallback::FORGIVE_LOSS.as_secs() / 60,
-                    );
+                    report_software_fallback(self.app.rt().window_key());
                 }
                 mode
             }
@@ -270,7 +281,7 @@ impl Host {
                 if let Some(w) = self.win.as_mut() { w.surface_retries.note_replace_failed(now); }
                 match self.win.as_ref().and_then(|w| w.surface_retries.retry(now, policy, software_available)) {
                     Some(at) => {
-                        eprintln!("rune: could not replace the window's GPU surface, trying again: {}", err.message);
+                        report_surface_replace_retry(self.app.rt().window_key(), &err.message);
                         if let Some(w) = self.win.as_mut() {
                             w.surface_ok = false;
                             w.backoff_step(BackoffEvent::At(at));
@@ -289,11 +300,11 @@ impl Host {
     /// surface go. An app sees `window_error` and can `open` the window again.
     pub(in crate::window) fn give_up_surface(&mut self, reason: String) -> bool {
         self.assert_no_live_frame_texture();
-        eprintln!("rune: {reason}");
+        report_surface_give_up(self.app.rt().window_key(), &reason);
         self.record_live_window_state();
         self.stop_showing();
         self.wind_down();
-        self.release();
+        self.release_dropping_gpu();
         self.idle = true;
         self.shared.set_window_error(Some(reason));
         false
@@ -360,15 +371,120 @@ pub(in crate::window::host) fn set_window_alpha(
     let _ = gpu;
 }
 
+/// Clears `gpu_pool` if it still upgrades to the evicted `old_gpu` or to any GPU already marked
+/// lost, without dropping a healthy replacement GPU another window already installed.
+pub(in crate::window) fn evict_stale_gpu_pool(
+    gpu_pool: &std::cell::RefCell<Weak<Gpu>>,
+    old_gpu: Option<&Arc<Gpu>>,
+) -> bool {
+    let should_clear = {
+        let pool = gpu_pool.borrow();
+        match (old_gpu, pool.upgrade()) {
+            (Some(old), Some(pooled)) => Arc::ptr_eq(&pooled, old) || pooled.is_lost(),
+            (None, Some(pooled)) => pooled.is_lost(),
+            (_, None) => false,
+        }
+    };
+    if should_clear {
+        *gpu_pool.borrow_mut() = Weak::default();
+    }
+    should_clear
+}
+
 /// Installs a freshly made device as the window's GPU, attaching the window's terminal latch to it
 /// first so a loss on the new device latches (`GpuLossPolicy::Terminal`) and a latch detached by a
-/// clean release re-arms.
+/// clean release re-arms, and registering the one-shot `GpuLossPolicy::Recover` wake when the
+/// window is `active` (shown).
 pub(in crate::window) fn install_gpu(
     slot: &mut Option<(Arc<Gpu>, Renderer)>,
     terminal_loss: &TerminalLoss,
+    recover_wake: &mut crate::window::host::gpu_loss::RecoverLossWake,
+    active: bool,
     gpu: Arc<Gpu>,
     renderer: Renderer,
 ) {
     terminal_loss.attach_gpu(&gpu);
+    recover_wake.bind(active, terminal_loss, &gpu);
     *slot = Some((gpu, renderer));
+}
+
+fn report_software_fallback(window: Option<&str>) {
+    let msg = format!(
+        "the GPU device was lost {SURFACE_TRIES} times within {} minutes; falling back to the software adapter",
+        crate::gpu::fallback::FORGIVE_LOSS.as_secs() / 60,
+    );
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::GpuSoftwareFallback,
+        window,
+        &msg,
+    );
+}
+
+fn report_surface_replace_retry(window: Option<&str>, error: &str) {
+    let msg = format!("could not replace the window's GPU surface, trying again: {error}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuSurfaceReplaceRetry,
+        window,
+        &msg,
+    );
+}
+
+fn report_surface_give_up(window: Option<&str>, reason: &str) {
+    eprintln!("rune: {reason}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Fatal,
+        rune_core::diagnostic::DiagnosticCode::GpuSurfaceGiveUp,
+        window,
+        reason,
+    );
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn surface_recovery_sites_emit_window_scoped_diagnostics() {
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = crate::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                sink.lock().unwrap().push(diag.clone());
+            }
+        });
+
+        report_software_fallback(Some("main"));
+        report_surface_replace_retry(Some("inspector"), "DXGI_ERROR_DEVICE_REMOVED");
+        report_surface_give_up(Some("main"), "the window's GPU surface was lost 3 times; giving up");
+
+        let list = seen.lock().unwrap();
+        assert_eq!(list.len(), 3);
+
+        assert_eq!(list[0].subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(list[0].severity(), crate::DiagnosticSeverity::Degraded);
+        assert_eq!(list[0].code(), crate::DiagnosticCode::GpuSoftwareFallback);
+        assert_eq!(list[0].window(), Some("main"));
+        assert!(list[0].message().contains("falling back to the software adapter"));
+
+        assert_eq!(list[1].subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(list[1].severity(), crate::DiagnosticSeverity::Error);
+        assert_eq!(list[1].code(), crate::DiagnosticCode::GpuSurfaceReplaceRetry);
+        assert_eq!(list[1].window(), Some("inspector"));
+        assert!(list[1].message().contains("DXGI_ERROR_DEVICE_REMOVED"));
+
+        assert_eq!(list[2].subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(list[2].severity(), crate::DiagnosticSeverity::Fatal);
+        assert_eq!(list[2].code(), crate::DiagnosticCode::GpuSurfaceGiveUp);
+        assert_eq!(list[2].window(), Some("main"));
+        assert!(list[2].message().contains("giving up"));
+    }
 }

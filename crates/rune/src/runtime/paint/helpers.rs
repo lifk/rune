@@ -8,6 +8,7 @@ pub(in crate::runtime) struct TextPaint<'a> {
     pub(in crate::runtime) spec: &'a TextSpec,
     pub(in crate::runtime) layout: TextFlow<'a>,
     pub(in crate::runtime) origin: [f32; 2],
+    pub(in crate::runtime) still_origin: Option<[f32; 2]>,
     pub(in crate::runtime) x: (f32, f32),
     pub(in crate::runtime) s: f32,
     pub(in crate::runtime) tk: f32,
@@ -30,7 +31,7 @@ pub(in crate::runtime) fn emit_block_decorations(
     paint: &TextPaint<'_>,
 ) {
     let &TextPaint {
-        spec, layout, origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
+        spec, layout, origin, still_origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
     } = paint;
     use crate::edit::{Block, MAX_LIST_LEVEL};
     let line_h_default = spec.style.line_px() * s * tk;
@@ -38,20 +39,28 @@ pub(in crate::runtime) fn emit_block_decorations(
     let mut para_idx = 0usize;
     let mut first_line_of_para = true;
     let mut list_counts = [0u32; (MAX_LIST_LEVEL as usize) + 1];
-    let mut code_run: Option<(f32, f32)> = None;
+    let code_style = spec.cold.code_block_style;
+    type CodeGutterRun = (f32, f32, usize, Vec<(f32, u32)>);
+    let mut code_run: Option<CodeGutterRun> = None;
     let mut quote_run: Option<(f32, f32)> = None;
     let mut markers: Vec<(f32, f32, Block, u32)> = Vec::new();
+    let mut code_gutter_runs: Vec<CodeGutterRun> = Vec::new();
 
-    let flush_code = |instances: &mut Vec<Instance>, run: &mut Option<(f32, f32)>| {
-        if let Some((top, bot)) = run.take() {
-            let pad_y = if tk == 1.0 { (2.0 * s).round() } else { 2.0 * s * tk };
+    let mut flush_code = |instances: &mut Vec<Instance>, run: &mut Option<CodeGutterRun>| {
+        if let Some((top, bot, para_count, nums)) = run.take() {
+            let pad_y = code_style.layout().paint_pad_y_px(s, tk);
+            let bg_top = top - pad_y;
+            let bg_h = (bot - top) + 2.0 * pad_y;
             instances.push(rect_inst(
-                [x0 + glide[0], top - pad_y + glide[1], box_w, (bot - top) + 2.0 * pad_y],
+                [x0 + glide[0], bg_top + glide[1], box_w, bg_h],
                 premul(spec.rich_style().code_block_bg, o, srgb),
                 6.0 * s * tk,
                 clip,
                 fade,
             ));
+            if code_style.has_line_numbers() {
+                code_gutter_runs.push((bg_top, bg_h, para_count, nums));
+            }
         }
     };
     let flush_quote = |instances: &mut Vec<Instance>, run: &mut Option<(f32, f32)>| {
@@ -81,8 +90,22 @@ pub(in crate::runtime) fn emit_block_decorations(
         if blk == Block::Code {
             flush_quote(instances, &mut quote_run);
             match &mut code_run {
-                Some((_, b)) => *b = bot,
-                None => code_run = Some((top, bot)),
+                Some((_, b, count, nums)) => {
+                    *b = bot;
+                    if first_line_of_para {
+                        *count += 1;
+                        if code_style.has_line_numbers() {
+                            nums.push((baseline, *count as u32));
+                        }
+                    }
+                }
+                None => {
+                    let mut nums = Vec::new();
+                    if first_line_of_para && code_style.has_line_numbers() {
+                        nums.push((baseline, 1));
+                    }
+                    code_run = Some((top, bot, 1, nums));
+                }
             }
         } else if blk == Block::Quote {
             flush_code(instances, &mut code_run);
@@ -93,6 +116,18 @@ pub(in crate::runtime) fn emit_block_decorations(
         } else {
             flush_code(instances, &mut code_run);
             flush_quote(instances, &mut quote_run);
+            if blk == Block::Rule {
+                let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+                let mid_y = (top + bot) * 0.5 - rule_h * 0.5;
+                let ry = if tk == 1.0 { mid_y.round() } else { mid_y };
+                instances.push(rect_inst(
+                    [x0 + glide[0], ry + glide[1], box_w, rule_h],
+                    premul(spec.rich_style().quote_bar, o, srgb),
+                    rule_h * 0.5,
+                    clip,
+                    fade,
+                ));
+            }
         }
 
         if first_line_of_para {
@@ -119,7 +154,7 @@ pub(in crate::runtime) fn emit_block_decorations(
                         markers.push((indent, baseline, blk, list_counts[l]));
                     }
                 }
-                Block::Paragraph | Block::Quote | Block::Code => {
+                Block::Paragraph | Block::Quote | Block::Code | Block::Heading(_) | Block::Rule => {
                     if !is_soft {
                         list_counts = [0; (MAX_LIST_LEVEL as usize) + 1];
                     }
@@ -142,7 +177,10 @@ pub(in crate::runtime) fn emit_block_decorations(
         let bot = top + line_h_default;
         let baseline = top + spec.style.size * 0.8 * s * tk;
         match blk {
-            Block::Code => code_run = Some((top, bot)),
+            Block::Code => {
+                let nums = if code_style.has_line_numbers() { vec![(baseline, 1)] } else { Vec::new() };
+                code_run = Some((top, bot, 1, nums));
+            }
             Block::Quote => quote_run = Some((top, bot)),
             Block::Bullet(_) => {
                 let indent = (blk.indent_pt(spec.style.size) * s).round();
@@ -152,12 +190,80 @@ pub(in crate::runtime) fn emit_block_decorations(
                 let indent = (blk.indent_pt(spec.style.size) * s).round();
                 markers.push((indent, baseline, blk, 1));
             }
-            Block::Paragraph => {}
+            Block::Rule => {
+                let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+                let mid_y = (top + bot) * 0.5 - rule_h * 0.5;
+                let ry = if tk == 1.0 { mid_y.round() } else { mid_y };
+                instances.push(rect_inst(
+                    [x0 + glide[0], ry + glide[1], box_w, rule_h],
+                    premul(spec.rich_style().quote_bar, o, srgb),
+                    rule_h * 0.5,
+                    clip,
+                    fade,
+                ));
+            }
+            Block::Paragraph | Block::Heading(_) => {}
         }
     }
 
     flush_code(instances, &mut code_run);
     flush_quote(instances, &mut quote_run);
+
+    if !code_gutter_runs.is_empty() {
+        let num_color = code_style.line_number_color_value().unwrap_or_else(|| {
+            spec.rich_style().marker.unwrap_or_else(|| text_color.alpha(0.5))
+        });
+        let nc = premul(num_color, o, srgb);
+        let div_color = code_style.gutter_divider_value().unwrap_or_else(|| {
+            let qb = spec.rich_style().quote_bar;
+            qb.alpha(qb.a * 0.45)
+        });
+        let dc = premul(div_color, o, srgb);
+        let num_style = crate::tok::TextStyle { family: crate::tok::Family::Mono, ..spec.style };
+        let div_w = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+        let cull_pad = spec.style.line_px() * 2.0 * s * tk;
+        for (bg_top, bg_h, para_count, nums) in code_gutter_runs {
+            let digits = crate::text::code_digits_for_count(para_count);
+            let geom = code_style.layout().line_geometry(spec.style.size, s, digits);
+            if let Some(div_x_px) = geom.divider_x && div_color.a > 0.0 {
+                let dx = origin[0] + div_x_px * tk;
+                let dx = if tk == 1.0 { dx.round() } else { dx };
+                instances.push(rect_inst([dx + glide[0], bg_top + glide[1], div_w, bg_h], dc, 0.0, clip, fade));
+            }
+            for (baseline_y, num) in nums {
+                if baseline_y + glide[1] + cull_pad < clip[1] || baseline_y + glide[1] - cull_pad > clip[3] {
+                    continue;
+                }
+                let label = num.to_string();
+                let nl = text_sys.layout_rich(&label, &[], num_style, s, None);
+                let nw = nl.full_width();
+                let n_base = nl.lines().next().map_or(spec.style.size * 0.8 * s, |l| l.metrics().baseline);
+                let nx = origin[0] + (geom.number_right_x - nw) * tk;
+                let ny = baseline_y - n_base * tk;
+                let n_origin = if tk == 1.0 { [nx.round(), ny.round()] } else { [nx, ny] };
+                let n_r_origin = match (scale_motion, still_origin) {
+                    (ScaleMotion::Still, _) => n_origin,
+                    (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => {
+                        let sx = so[0] + (geom.number_right_x - nw) * raster;
+                        let sy = so[1] + (baseline_y - origin[1]) * (raster / tk) - n_base * raster;
+                        if (raster - 1.0).abs() <= 1e-5 { [sx.round(), sy.round()] } else { [sx, sy] }
+                    }
+                    _ => [0.0, 0.0],
+                };
+                glyph_scratch.clear();
+                text_sys.set_glyph_inks(num_color, &[]);
+                text_sys.set_glide(glide);
+                text_sys.glyphs_for_layout_scaled(&nl, n_r_origin, raster, false, glyph_scratch);
+                text_sys.set_glide([0.0; 2]);
+                for q in &*glyph_scratch {
+                    instances.extend(
+                        glyph_or_image(q, text_sys, images, nc, clip, fade)
+                            .map(|g| zoom_glyph(g, n_origin, n_r_origin, tk / raster)),
+                    );
+                }
+            }
+        }
+    }
 
     if !markers.is_empty() {
         let marker_color = spec.rich_style().marker.unwrap_or_else(|| text_color.alpha(0.68));
@@ -181,7 +287,15 @@ pub(in crate::runtime) fn emit_block_decorations(
                     let mx = origin[0] + (indent_px - (5.0 * s).round() - mw) * tk;
                     let my = baseline_y - m_base * tk;
                     let m_origin = if tk == 1.0 { [mx.round(), my.round()] } else { [mx, my] };
-                    let m_r_origin = if scale_motion == ScaleMotion::Still { m_origin } else { [0.0, 0.0] };
+                    let m_r_origin = match (scale_motion, still_origin) {
+                        (ScaleMotion::Still, _) => m_origin,
+                        (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => {
+                            let sx = so[0] + (indent_px - (5.0 * s).round() - mw) * raster;
+                            let sy = so[1] + (baseline_y - origin[1]) * (raster / tk) - m_base * raster;
+                            if (raster - 1.0).abs() <= 1e-5 { [sx.round(), sy.round()] } else { [sx, sy] }
+                        }
+                        _ => [0.0, 0.0],
+                    };
                     glyph_scratch.clear();
                     text_sys.set_glyph_inks(marker_color, &[]);
                     text_sys.set_glide(glide);
@@ -246,11 +360,100 @@ pub(in crate::runtime) fn emit_line_fills(instances: &mut Vec<Instance>, fills: 
     }
 }
 
+/// Horizontal centering shift (in device px or logical points matching `caret_w`'s units) for a
+/// custom-width caret. Returns `0.0` at the default 1.5 pt width so existing carets stay exact.
+#[inline]
+pub(in crate::runtime) fn caret_center_offset_px(style: Option<crate::CaretStyle>, caret_w: f32) -> f32 {
+    if style.is_some_and(|st| (st.width - crate::CaretStyle::DEFAULT_WIDTH).abs() > 1e-6) {
+        caret_w * 0.5
+    } else {
+        0.0
+    }
+}
+
+/// Applies the built-in 10% top/bottom line-box trim plus any extra [`crate::CaretStyle::inset`],
+/// clamping so the caret stays vertically centered with height at least `min(base_h, 1.0)` px.
+#[inline]
+pub(in crate::runtime) fn caret_vertical_span(
+    cy: f32,
+    h: f32,
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> (f32, f32) {
+    let base_inset = h * 0.1;
+    let base_h = h * 0.8;
+    let extra_pt = style.map_or(0.0, |st| st.inset);
+    if extra_pt <= 0.0 {
+        return (cy + base_inset, base_h);
+    }
+    let max_extra = (base_h - 1.0).max(0.0) * 0.5;
+    let extra = (extra_pt * s * scale).clamp(0.0, max_extra);
+    (cy + base_inset + extra, (base_h - 2.0 * extra).max(base_h.min(1.0)))
+}
+
+/// Computes the painted caret rectangle `[x, y, w, h]` in device pixels from layout origin
+/// `(origin_x, origin_y)` (device px), unscaled layout-space caret top-left `(bb_x0, bb_y0)` and
+/// `line_h`, element scale `scale`, display scale `s`, optional glide `glide_x`, and `style`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn caret_pixel_rect(
+    origin_x: f32,
+    origin_y: f32,
+    bb_x0: f32,
+    bb_y0: f32,
+    line_h: f32,
+    scale: f32,
+    s: f32,
+    glide_x: Option<f32>,
+    style: Option<crate::CaretStyle>,
+) -> [f32; 4] {
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let caret_w = if (scale - 1.0).abs() <= 1e-5 {
+        (width_pt * s).round().max(1.0)
+    } else {
+        (width_pt * s * scale).max(1.0)
+    };
+    let half = caret_center_offset_px(style, caret_w);
+    let unshifted_x = bb_x0 * scale;
+    let local_x = if half > 0.0 { (unshifted_x - half).max(0.0) } else { unshifted_x };
+    let cx = origin_x + local_x;
+    let caret_x = if (scale - 1.0).abs() <= 1e-5 {
+        let gx = glide_x.unwrap_or(0.0);
+        (cx - gx).round() + gx
+    } else {
+        cx
+    };
+    let cy = origin_y + bb_y0 * scale;
+    let (caret_y, caret_h) = caret_vertical_span(cy, line_h * scale, scale, s, style);
+    [caret_x, caret_y, caret_w, caret_h]
+}
+
+/// Corner radius in device pixels for a painted caret rect, capped at half the shorter edge so
+/// radii `>= width * 0.5` yield pill caps.
+#[inline]
+pub(in crate::runtime) fn caret_radius_px(
+    rect: [f32; 4],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> f32 {
+    let radius_pt = style.map_or(0.0, |st| st.radius);
+    if radius_pt <= 0.0 {
+        return 0.0;
+    }
+    (radius_pt * s * scale).clamp(0.0, rect[2].min(rect[3]).max(0.0) * 0.5)
+}
+
 /// Pixel caret and logical-point IME area use the same shaped cursor geometry.
 pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32, gliding: bool, scrolls: &mut HashMap<String, f32>) -> Option<([f32; 4], [f32; 4])> {
     let (spec, laid, input) = (n.text.as_ref()?, n.text_layout.as_ref()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
+    let style = input.caret_style;
+    if let Some(g) = input.geometry.as_deref() {
+        return geometry_caret(g, &spec.content, e, r, scale, s, style);
+    }
     let ins = n.inset.map(|v| v * scale * s);
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
@@ -260,15 +463,13 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     if input.single_line && let Some(l) = laid.single() {
         x -= single_line_scroll(scrolls, &n.path, input, &spec.content, l, s, (x1 - x0) / scale.max(1e-4)) * scale;
     }
-    let bb = layout.caret(caret_index(e, &spec.content), e.affinity, 1.5 * s);
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let bb = layout.caret(caret_index(e, &spec.content), e.affinity, width_pt * s);
     let (cx, cy) = (x + bb.x0 as f32 * scale, y + bb.y0 as f32 * scale);
-    let h = (if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s }) * scale;
-    let (caret_x, caret_w) = if (scale - 1.0).abs() <= 1e-5 {
-        let gx = if gliding { pixel_snap::text_glide(r[0]) } else { 0.0 };
-        ((cx - gx).round() + gx, (1.5 * s).round().max(1.0))
-    } else {
-        (cx, (1.5 * s * scale).max(1.0))
-    };
+    let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+    let h = line_h * scale;
+    let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
+    let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.
     let area = match (e.preedit_target(), e.range().0) {
@@ -281,7 +482,39 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
         }
         (None, _) => [cx / s, cy / s, 2.0 * scale, h / s],
     };
-    Some(([caret_x, cy + h * 0.1, caret_w, h * 0.8], area))
+    Some((caret_rect, area))
+}
+
+/// `input_caret` for a field the app lays out (`El::text_geometry`): the caret and the input
+/// method's area from the app's lines, from the field's top-left `r` (device pixels).
+fn geometry_caret(
+    g: &[crate::el::TextGeometryLine],
+    content: &str,
+    e: &crate::edit::TextEdit,
+    r: [f32; 4],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> Option<([f32; 4], [f32; 4])> {
+    let at = |b: usize| crate::el::TextGeometryLine::caret(g, content, b.min(content.len()));
+    let px = |v: f32| v * scale * s;
+    let [gx, gy, gh] = at(caret_index(e, content))?;
+    let (cx, cy, h) = (r[0] + px(gx), r[1] + px(gy), px(gh));
+    let point = |c: [f32; 3]| [(r[0] + px(c[0])) / s, (r[1] + px(c[1])) / s];
+    // Under the clause being converted, its left edge at the clause's start, as in a native field.
+    // The clause's end on the line it ends, even where that line breaks.
+    let end = |b: usize| crate::el::TextGeometryLine::caret_end(g, content, b.min(content.len()));
+    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), if tb > ta { end(e.range().0 + tb) } else { at(e.range().0 + tb) })) {
+        Some((Some(a), Some(b))) if (a[1] - b[1]).abs() < 0.5 && b[0] > a[0] => { let p = point(a); [p[0], p[1], (b[0] - a[0]) * scale, a[2] * scale] }
+        Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
+        _ => [cx / s, cy / s, 2.0 * scale, h / s],
+    };
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let caret_w = (width_pt * s * scale).max(1.0);
+    let half = caret_center_offset_px(style, caret_w);
+    let caret_x = if half > 0.0 { r[0] + (px(gx) - half).max(0.0) } else { cx };
+    let (caret_y, caret_h) = caret_vertical_span(cy, h, scale, s, style);
+    Some(([caret_x, caret_y, caret_w, caret_h], area))
 }
 
 /// Whether `looping`'s sampled value multiplies the element's opacity.
@@ -289,19 +522,93 @@ pub(in crate::runtime) fn fades(looping: Option<rune_motion::LoopSpec>) -> bool 
     matches!(looping.map(|l| l.kind), Some(rune_motion::LoopKind::Opacity { .. } | rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::Sequence(_)))
 }
 
+/// Whether rotated node `i` is a pure vector-shape leaf whose geometry can rotate directly
+/// about its pivot without allocating an offscreen `Kind::Layer` pass.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn can_direct_rotate_shape(
+    nodes: &[Node],
+    i: usize,
+    next: Option<usize>,
+    p: &rune_motion::Presented,
+    rounded: Option<([f32; 4], [f32; 4])>,
+    scene: &Scene,
+    node_index: &node_index::NodeIndex,
+    default_ring: Option<usize>,
+) -> bool {
+    let n = &nodes[i];
+    if !n.vis.has_shape()
+        || rounded.is_some()
+        || !p.mask.is_none()
+        || p.blur > 0.0
+        || n.vis_flags.cache()
+        || default_ring == Some(i)
+    {
+        return false;
+    }
+    if next.is_some_and(|j| nodes[j].parent == Some(i))
+        || nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
+        || scene
+            .exiting()
+            .iter()
+            .any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent == Some(i)))
+    {
+        return false;
+    }
+    let store = scene.store();
+    if store.is_animating(n.id, P_FILL)
+        || store.is_animating(n.id, P_BORDER)
+        || store.is_animating(n.id, P_HOVER_C)
+        || store.is_animating(n.id, P_PRESS_C)
+    {
+        return false;
+    }
+    let v = &n.vis;
+    v.fill.a == 0.0
+        && v.group_fill.is_none()
+        && v.hover_fill.is_none()
+        && v.press_fill.is_none()
+        && v.hover().a == 0.0
+        && v.press().a == 0.0
+        && v.border_width() == 0.0
+        && v.border_bottom.is_none()
+        && v.group_border.is_none()
+        && v.hover_border.is_none()
+        && v.press_border.is_none()
+        && v.gradient.is_none()
+        && v.radial.is_none()
+        && v.outline.is_none()
+        && v.shadows.is_empty()
+        && v.icon.is_none()
+        && v.pixels.is_none()
+        && v.surface.is_none()
+        && v.grid.is_none()
+        && v.effect.is_none()
+        && v.backdrop_blur == 0.0
+        && v.clip.is_none()
+        && v.clip_radius.is_none()
+        && v.cutouts.is_empty()
+        && v.cold.get().is_none_or(|c| c.web_image.is_none())
+        && n.text.is_none()
+        && n.input.is_none()
+        && n.material.is_none()
+        && n.sticky.is_none()
+        && n.focus.get().is_none_or(|f| !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none())
+}
+
 /// How many separate things node `n` paints itself (fill, border, gradient, shape, image,
 /// shadows, words), which can lie one over another.
 pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
     let v = &n.vis;
     [
-        v.fill.a > 0.0 || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0),
-        v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
+        v.fill.a > 0.0 || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0),
+        v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
         v.gradient.is_some() || v.radial.is_some() || v.surface.is_some(),
         v.has_shape(),
         v.grid.is_some(),
         v.pixels.is_some(),
         !v.shadows.is_empty(),
         n.text.is_some(),
+        n.text.as_deref().is_some_and(TextSpec::has_glyph_effects),
     ].into_iter().filter(|&b| b).count()
 }
 
@@ -349,6 +656,17 @@ pub(in crate::runtime) fn zoom_glyph(mut g: Instance, origin: [f32; 2], r_origin
     g
 }
 
+/// Base `KIND_IMAGE` flags for a placed atlas image (`IMAGE_FLAG_PREMULTIPLIED` and
+/// `IMAGE_FLAG_DISPLAY_P3`).
+#[inline]
+pub(in crate::runtime) fn placed_image_flags(image: &crate::pixels::Placed) -> u32 {
+    let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+    if image.gamut == crate::ColorGamut::DisplayP3 {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_DISPLAY_P3;
+    }
+    flags
+}
+
 /// A text glyph's instance: alpha-atlas coverage tinted by `fill`, or a colour glyph's image
 /// at `fill`'s alpha. None when the image atlas can't place it.
 pub(in crate::runtime) fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, images: &mut crate::pixels::ImageAtlas, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Option<Instance> {
@@ -363,7 +681,7 @@ pub(in crate::runtime) fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, image
         radii: [0.0; 4],
         fill: [0.0, 0.0, 0.0, fill[3]],
         border: [0.0; 4],
-        params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
         uv: image.rect.map(|v| v as f32),
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),
@@ -381,6 +699,17 @@ pub(in crate::runtime) fn rect_inst(rect: [f32; 4], fill: [f32; 4], radius: f32,
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),
     }
+}
+
+/// Whether the box `r` (`[x0, y0, x1, y1]` in physical pixels) has positive area and strictly
+/// overlaps the intersection of `clip` and `vp`.
+#[inline]
+pub(in crate::runtime) fn box_reaches_clip(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
+    let x0 = clip[0].max(vp[0]);
+    let y0 = clip[1].max(vp[1]);
+    let x1 = clip[2].min(vp[2]);
+    let y1 = clip[3].min(vp[3]);
+    r[2] > r[0] && r[3] > r[1] && x1 > x0 && y1 > y0 && r[2] > x0 && r[0] < x1 && r[3] > y0 && r[1] < y1
 }
 
 /// A misspelled word's marker: Chromium's red, on macOS a row of dots and elsewhere a wavy line.

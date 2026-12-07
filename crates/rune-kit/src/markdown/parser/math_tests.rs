@@ -206,7 +206,7 @@ fn scan_before(src: &str, run: Range<usize>, opaque: &[Range<usize>], out: &mut 
                 continue;
             }
             b'$' if s.get(i + 1) == Some(&b'$') => display_at(s, i, end),
-            b'$' => inline_at(s, i, end),
+            b'$' => inline_at(s, i, end, false),
             _ => None,
         };
         match found {
@@ -247,7 +247,7 @@ fn the_one_pass_scan_finds_what_the_old_scan_found() {
         }
         let run = next(len)..len;
         let (mut now, mut before) = (Vec::new(), Vec::new());
-        scan(&src, run.clone(), &opaque, &mut now);
+        scan(&src, run.clone(), &opaque, false, &mut now);
         scan_before(&src, run, &opaque, &mut before);
         assert_eq!(now, before, "{src:?} {opaque:?}");
     }
@@ -397,4 +397,355 @@ fn repeated_unclosed_display_math_with_equals_scans_linearly() {
     let t = rune::time::now();
     assert!(display(&hostile).is_empty());
     assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+#[test]
+fn single_line_trailing_double_dollars_without_opener_stay_prose() {
+    // Regression test for #3508: a single-line paragraph ending in `$$` without an opening `$$`
+    // previously passed `display_at`, misclassifying ASCII prose and panicking on multibyte UTF-8
+    // at `t.start + 2`.
+    for src in [
+        "你好$$",
+        "公式：$$",
+        "—$$",
+        "€$$",
+        "🎉$$",
+        "a🎉$$",
+        "hello$$",
+        "abc$$",
+        "  你好$$  ",
+    ] {
+        assert!(display(src).is_empty(), "{src:?}: {:?}", display(src));
+        assert!(maths(src).is_empty(), "{src:?}: {:?}", maths(src));
+        assert_eq!(para(src).text, src.trim(), "{src:?}");
+    }
+    // Escaped opening dollar stays literal text, not display math.
+    assert!(display(r"\$x$$").is_empty());
+    assert_eq!(para(r"\$x$$").text, "$x$$");
+    // Same inside containers (quotes and list items).
+    assert!(display("> 你好$$\n").is_empty());
+    assert!(display("- 你好$$\n").is_empty());
+    // Valid single-line display math (ASCII and multibyte UTF-8) still works.
+    assert_eq!(display("$$x^2$$"), vec![("x^2".to_owned(), Some("math".to_owned()))]);
+    assert_eq!(display("$$φ + ∫$$"), vec![("φ + ∫".to_owned(), Some("math".to_owned()))]);
+    assert_eq!(display("  $$x^2$$  "), vec![("x^2".to_owned(), Some("math".to_owned()))]);
+    assert_eq!(display("> $$x^2$$\n"), vec![("x^2".to_owned(), Some("math".to_owned()))]);
+    // Delimiter helpers respect `end` bounds and verify their own opening delimiter.
+    assert_eq!(display_at("你好$$".as_bytes(), 0, "你好$$".len()), None);
+    assert_eq!(display_at(b"$$x$$", 0, 4), None);
+    assert_eq!(display_at(b"$$x$$", 0, 2), None);
+    assert_eq!(paren_at(b"\\(a\\)", 0, 4), Err(4));
+    assert_eq!(inline_at(b"$a$", 0, 2, false), None);
+    assert_eq!(inline_at(b"$a$", 0, 2, true), None);
+}
+
+#[test]
+fn streaming_unicode_prefixes_around_display_math_never_panic() {
+    for full in [
+        "公式：$$x^2 + y^2$$",
+        "你好$$\nφ_2(x)\n=\n∫ ∂P/∂y\n$$\n",
+        "$$φ + ∫$$\n",
+        "> 中文：$$a + b$$\n",
+    ] {
+        for (i, _) in full.char_indices().skip(1) {
+            let prefix = &full[..i];
+            let _ = parse_doc(prefix, true);
+            let _ = crate::markdown::stream::parse_streaming(prefix, true);
+            let _ = crate::markdown::cache::stream_cached(prefix);
+        }
+        let _ = crate::markdown::stream::parse_streaming(full, true);
+        let _ = crate::markdown::cache::stream_cached(full);
+    }
+    assert_eq!(
+        display("公式：$$x^2 + y^2$$"),
+        Vec::<(String, Option<String>)>::new()
+    );
+    assert_eq!(maths("公式：$$x^2 + y^2$$"), ["$$x^2 + y^2$$"]);
+    assert_eq!(para("公式：$$x^2 + y^2$$").text, "公式：$$x^2 + y^2$$");
+}
+
+#[test]
+fn inline_dollar_math_before_cjk_text_and_punctuation() {
+    // Settled paragraphs: Chinese text, full-width punctuation, and other non-ASCII neighbors.
+    for (src, expected) in [
+        ("若$x$成立", vec!["$x$"]),
+        ("令 $x^2$，再求导", vec!["$x^2$"]),
+        ("结果为 $x^2$。", vec!["$x^2$"]),
+        ("因此$x^2$是正数", vec!["$x^2$"]),
+        ("若 $x$ 成立", vec!["$x$"]),
+        ("若$x$和$y$满足$x^2+y^2=1$，则成立。", vec!["$x$", "$y$", "$x^2+y^2=1$"]),
+        ("（$x$）与「$y$」—$z$—说明", vec!["$x$", "$y$", "$z$"]),
+        ("値は$a+b$です", vec!["$a+b$"]),
+    ] {
+        assert_eq!(maths(src), expected, "{src:?}");
+        assert_eq!(para(src).text, src, "{src:?}");
+        assert!(display(src).is_empty(), "{src:?}");
+    }
+
+    // Also inside headings, lists, quotes, tables, emphasis, and links.
+    assert_eq!(maths("# 若$x$成立"), ["$x$"]);
+    assert_eq!(maths("- 令 $x^2$，再求导\n"), ["$x^2$"]);
+    assert_eq!(maths("> 结果为 $x^2$。\n"), ["$x^2$"]);
+    assert_eq!(maths("| 若$x$成立 |\n|---|\n| $x^2$。 |\n"), ["$x$", "$x^2$"]);
+    assert_eq!(maths("**若$x$成立**"), ["$x$"]);
+    assert_eq!(maths("[若$x$成立](https://example.com)"), ["$x$"]);
+
+    // Preserves exact source byte positions in SpanMap.
+    for (src, needle) in [
+        ("若$x$成立", "$x$"),
+        ("令 $x^2$，再求导", "$x^2$"),
+        ("结果为 $x^2$。", "$x^2$"),
+    ] {
+        let (blocks, _, _, _, _, maps) = parse_doc(src, true);
+        let Block::Para(inl) = &blocks[0] else { panic!("{blocks:?}") };
+        let BlockMap::Inline(map) = &maps[0] else { panic!("{maps:?}") };
+        let start = src.find(needle).unwrap();
+        let end = start + needle.len();
+        assert_eq!(inl.text, src);
+        assert!(inl.spans.contains(&(start, end, Style::Math)), "{src:?}: {:?}", inl.spans);
+        assert!(
+            map.0.iter().any(|(s, o)| s.start <= start && end <= s.end && o.start <= start && end <= o.end),
+            "{src:?}: {map:?}",
+        );
+    }
+
+    // Existing ASCII boundary, price, shell-variable, escaping, whitespace, code-span, and unclosed rules stay intact.
+    for literal in [
+        "$x$y",
+        "$x$1",
+        "$x$_",
+        "$x$A",
+        "若$x$y",
+        "a$x$成立",
+        "1$x$。",
+        "价格从$5到$10元",
+        "花费 $5 和 $6。",
+        r"若\$x$成立",
+        r"若$x\$成立",
+        "若$ x$成立",
+        "若$x $成立",
+        "若`$x$`成立",
+        "若$x成立",
+    ] {
+        assert!(maths(literal).is_empty(), "{literal:?}: {:?}", maths(literal));
+    }
+
+    // `inline_at` respects `end` on its right boundary check too.
+    assert_eq!(inline_at(b"$x$y", 0, 3, false), Some(3));
+    assert_eq!(inline_at(b"$x$y", 0, 4, false), None);
+    assert_eq!(inline_at(b"$x$y", 0, 4, true), Some(3));
+    assert_eq!(inline_at(b"$x$1", 0, 3, true), Some(3));
+    assert_eq!(inline_at(b"$x$1", 0, 4, true), None);
+}
+
+#[test]
+fn streaming_inline_dollar_math_before_cjk_stays_recognized() {
+    for (full, needle) in [
+        ("若$x$成立", "$x$"),
+        ("令 $x^2$，再求导", "$x^2$"),
+        ("结果为 $x^2$。", "$x^2$"),
+        ("因此$x^2$是正数", "$x^2$"),
+        ("前文\n\n若$x$成立", "$x$"),
+    ] {
+        let close_end = full.find(needle).unwrap() + needle.len();
+        for (i, _) in full.char_indices().skip(1).chain(std::iter::once((full.len(), '\0'))) {
+            let prefix = &full[..i];
+            let expected: Vec<String> = if i >= close_end { vec![needle.to_owned()] } else { Vec::new() };
+            assert_eq!(streamed(prefix), expected, "parse_streaming({prefix:?})");
+            let cached_blocks = crate::markdown::cache::stream_cached(prefix).0;
+            assert_eq!(maths_in(&cached_blocks), expected, "stream_cached({prefix:?})");
+        }
+    }
+}
+
+fn maths_with(src: &str, dialect: Dialect) -> Vec<String> {
+    maths_in(&parse_with(src, dialect))
+}
+
+#[test]
+fn math_allow_suffix_is_opt_in_and_follows_pandoc_closing_rule() {
+    let opt_in = Dialect::new().math_allow_suffix(true);
+    let default = Dialect::default();
+
+    // Default keeps OpenCode-compatible closing rule: ASCII word suffix stays plain text.
+    for src in [
+        "Implement a $(2+1)$D UPPE solver.",
+        "$(2+1)$D",
+        "$n$th order",
+        "$x$s",
+        "$x$y",
+        "$x$_",
+        "$HOME/$USER",
+        "$PATH:$HOME",
+    ] {
+        assert!(maths(src).is_empty(), "default parse({src:?}): {:?}", maths(src));
+        assert!(maths_with(src, default).is_empty(), "default parse_with({src:?})");
+    }
+
+    // Opt-in allows non-digit ASCII suffixes immediately after closing `$` with no inserted space.
+    for (src, expected) in [
+        ("Implement a $(2+1)$D UPPE solver.", vec!["$(2+1)$"]),
+        ("$(2+1)$D", vec!["$(2+1)$"]),
+        ("The $n$th term and $x$s in $(3+1)$D.", vec!["$n$", "$x$", "$(3+1)$"]),
+        ("$k$th-order and $x$_0", vec!["$k$", "$x$"]),
+    ] {
+        let bs = parse_with(src, opt_in);
+        assert_eq!(maths_in(&bs), expected, "opt-in {src:?}");
+        let [Block::Para(inl)] = bs.as_slice() else { panic!("{bs:?}") };
+        assert_eq!(inl.text, src, "suffix stays immediately adjacent with no space: {src:?}");
+    }
+
+    // Exact SpanMap byte positions for `Implement a $(2+1)$D UPPE solver.`
+    let repro = "Implement a $(2+1)$D UPPE solver.";
+    let (blocks, _, _, _, _, maps) = parse_doc_with(repro, opt_in);
+    let Block::Para(inl) = &blocks[0] else { panic!("{blocks:?}") };
+    let BlockMap::Inline(map) = &maps[0] else { panic!("{maps:?}") };
+    let start = repro.find("$(2+1)$").unwrap();
+    let end = start + "$(2+1)$".len();
+    assert_eq!(inl.text, repro);
+    assert_eq!(inl.spans, vec![(start, end, Style::Math)]);
+    assert_eq!(&inl.text[end..end + 1], "D");
+    assert!(
+        map.0.iter().any(|(s, o)| s.start <= start && end <= s.end && o.start <= start && end <= o.end),
+        "SpanMap covers math span: {map:?}",
+    );
+
+    // Works across headings, lists, block quotes, tables, pending tables, emphasis, and links.
+    assert_eq!(maths_with("# $(2+1)$D solver", opt_in), ["$(2+1)$"]);
+    assert_eq!(maths_with("- $n$th item\n", opt_in), ["$n$"]);
+    assert_eq!(maths_with("> $(2+1)$D\n", opt_in), ["$(2+1)$"]);
+    assert_eq!(maths_with("| a | b |\n|---|---|\n| $(2+1)$D | $n$th |\n", opt_in), ["$(2+1)$", "$n$"]);
+    assert_eq!(maths_with("| $(2+1)$D | $n$th |", opt_in), ["$(2+1)$", "$n$"]);
+    assert_eq!(maths_with("**$(2+1)$D** and *$n$th*", opt_in), ["$(2+1)$", "$n$"]);
+    assert_eq!(maths_with("[$(2+1)$D](https://example.com)", opt_in), ["$(2+1)$"]);
+
+    // Currency, trailing digits, opening-delimiter, escaping, whitespace, code-span, and unclosed rules stay literal.
+    for literal in [
+        "$0.60",
+        "$5",
+        "$10",
+        "$5 and $6",
+        "costs $5 and $10.",
+        "$10 to $20",
+        "$5.00/$6.00",
+        "$5$10",
+        "$x$0",
+        "$x$1",
+        "a$x$ b",
+        "a$(2+1)$D",
+        "1$(2+1)$D",
+        r"\$(2+1)$D",
+        r"$(2+1)\$D",
+        "$ (2+1)$D",
+        "$(2+1) $D",
+        "`$(2+1)$D`",
+        "$(2+1)D",
+        "$$",
+        "$$$x$$$",
+    ] {
+        assert!(maths_with(literal, opt_in).is_empty(), "opt-in literal {literal:?}: {:?}", maths_with(literal, opt_in));
+    }
+    assert_eq!(maths_with("costs $5 and $10 for $(2+1)$D", opt_in), ["$(2+1)$"]);
+}
+
+#[test]
+fn streaming_math_allow_suffix_stays_math_as_suffix_arrives() {
+    let opt_in = Dialect::new().math_allow_suffix(true);
+    let default = Dialect::default();
+    for (full, needle) in [
+        ("Implement a $(2+1)$D UPPE solver.", "$(2+1)$"),
+        ("Before\n\nImplement a $(2+1)$D UPPE solver.", "$(2+1)$"),
+        ("The $n$th order term.", "$n$"),
+        ("**$(2+1)$D solver**", "$(2+1)$"),
+    ] {
+        let close_end = full.find(needle).unwrap() + needle.len();
+        for (i, _) in full.char_indices().skip(1).chain(std::iter::once((full.len(), '\0'))) {
+            let prefix = &full[..i];
+            let expected: Vec<String> = if i >= close_end { vec![needle.to_owned()] } else { Vec::new() };
+            let (raw_blocks, ..) = crate::markdown::stream::parse_streaming_with(prefix, opt_in);
+            assert_eq!(maths_in(&raw_blocks), expected, "parse_streaming_with(opt_in, {prefix:?})");
+            let (cached_blocks, ..) = crate::markdown::cache::stream_cached_with_meta(prefix, opt_in).0;
+            assert_eq!(maths_in(&cached_blocks), expected, "stream_cached_with_meta(opt_in, {prefix:?})");
+        }
+    }
+
+    // Default mode reverts `$(2+1)$` to plain text once `D` arrives.
+    let before_suffix = "Implement a $(2+1)$";
+    let with_suffix = "Implement a $(2+1)$D";
+    assert_eq!(maths_in(&crate::markdown::stream::parse_streaming_with(before_suffix, default).0), ["$(2+1)$"]);
+    assert!(maths_in(&crate::markdown::stream::parse_streaming_with(with_suffix, default).0).is_empty());
+}
+
+#[test]
+fn math_allow_suffix_cache_keys_and_dialect_search_stay_isolated() {
+    let src = "Unique cache suffix $(2+1)$D and $n$th.";
+    let default = Dialect::default();
+    let opt_in = Dialect::new().math_allow_suffix(true);
+
+    // Document cache keeps default and opt-in parses distinct for the exact same source string.
+    let off_blocks = parse_cached_with(src, default);
+    let on_blocks = parse_cached_with(src, opt_in);
+    assert!(maths_in(&off_blocks).is_empty(), "default cached parse must not gain math");
+    assert_eq!(maths_in(&on_blocks), ["$(2+1)$", "$n$"], "opt-in cached parse must find math");
+    // Re-reading default after opt-in still returns the default parse (no cache poisoning).
+    assert!(maths_in(&parse_cached_with(src, default)).is_empty());
+    CACHE.with_borrow(|c| {
+        assert!(c.peek(src, default).is_some(), "default entry cached");
+        assert!(c.peek(src, opt_in).is_some(), "opt-in entry cached");
+    });
+
+    // Stream cache keeps default and opt-in parses distinct too.
+    let stream_src = "Unique stream suffix\n\nImplement a $(2+1)$D solver.";
+    let s_off = crate::markdown::cache::stream_cached_with_meta(stream_src, default).0.0;
+    let s_on = crate::markdown::cache::stream_cached_with_meta(stream_src, opt_in).0.0;
+    assert!(maths_in(&s_off).is_empty());
+    assert_eq!(maths_in(&s_on), ["$(2+1)$"]);
+    assert!(maths_in(&crate::markdown::cache::stream_cached_with_meta(stream_src, default).0.0).is_empty());
+    STREAMS.with_borrow(|c| {
+        assert!(c.peek(stream_src, default).is_some());
+        assert!(c.peek(stream_src, opt_in).is_some());
+    });
+
+    // find_with and Rendered::new_with share CACHE with parse_cached_with(src, opt_in).
+    let p0 = PARSES.get();
+    let found = find_with(src, "UPPE", Case::Sensitive, opt_in);
+    assert!(found.is_empty());
+    let d_at = src.find('D').unwrap();
+    assert_eq!(find_with(src, "D", Case::Sensitive, opt_in), vec![vec![d_at..d_at + 1]]);
+    let rendered = Rendered::new_with(src, opt_in);
+    assert_eq!(rendered.texts().collect::<Vec<_>>(), [src]);
+    assert_eq!(PARSES.get(), p0, "find_with and Rendered::new_with reuse opt-in CACHE entry");
+
+    // Toggling math_allow_suffix on a live streaming Runtime forces a full re-parse instead of
+    // extending the other dialect's cached prefix.
+    struct Live { src: String, allow: bool }
+    let mut rt = rune::Runtime::new(
+        Live { src: "Settled $(2+1)$D block.\n\nTail ".into(), allow: false },
+        |s: &Live, _: &mut rune::Cx<Live>| {
+            col().w(480.0).child(
+                Markdown::new(&s.src)
+                    .streaming(true)
+                    .math_allow_suffix(s.allow)
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (480.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let p_before = PARSES.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.allow = true;
+        s.src.push_str("more");
+    });
+    rt.frame(1.0 / 60.0);
+    let p_after = PARSES.get();
+    assert_eq!((p_after.0 - p_before.0, p_after.1 - p_before.1), (1, 0), "toggling math_allow_suffix forces full parse");
+    let final_src = "Settled $(2+1)$D block.\n\nTail more";
+    STREAMS.with_borrow(|c| {
+        let entry = c.peek(final_src, opt_in).expect("opt-in stream entry cached");
+        assert_eq!(maths_in(&entry.doc.0), ["$(2+1)$"]);
+    });
 }

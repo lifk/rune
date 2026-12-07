@@ -13,13 +13,13 @@ mod store_tests;
 /// Texels per row of the store's texture.
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
-/// Rows the store may fill (64 MB of texels) before it starts again.
-const MAX_ROWS: u32 = 4096;
+/// Rows the store may fill (32 MiB of texels) before it starts again.
+const MAX_ROWS: u32 = 2048;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
-const MAX_GLYPHS: usize = 65_536;
+const MAX_GLYPHS: usize = 32_768;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
 /// live GPU outline records.
-const MAX_EMPTY_GLYPHS: usize = 16_384;
+const MAX_EMPTY_GLYPHS: usize = 8_192;
 
 /// A glyph outline: font, face index, glyph, variation coordinates, synthetic oblique, and the
 /// ppem its TrueType hints ran at (f32 bits; 0 for the design outline).
@@ -86,17 +86,8 @@ pub struct OutlineStore {
 
 impl Default for OutlineStore {
     fn default() -> Self {
-        OutlineStore {
-            texels: vec![[0; 4]; WIDTH as usize],
-            used: 1,
-            glyphs: Default::default(),
-            empty_glyphs: 0,
-            hints: Default::default(),
-            dirty: None,
-            full: false,
-            support: Support::Untried,
-            max_rows: MAX_ROWS,
-        }
+        // Grown lazily on first `push` so measure-only and non-outline text systems allocate 0 B.
+        Self::empty()
     }
 }
 
@@ -165,7 +156,7 @@ impl OutlineStore {
 
     /// Appends `texels`, moving a glyph record's offsets (`relative`) to where it lands.
     fn push(&mut self, texels: &[[u32; 4]], relative: bool) -> Option<u32> {
-        let at = self.used;
+        let at = self.used.max(1);
         let end = at + texels.len();
         if end > (self.max_rows * WIDTH) as usize {
             self.full = true;
@@ -195,12 +186,62 @@ impl OutlineStore {
             return false;
         }
         self.full = false;
-        self.used = 1;
+        self.used = usize::from(!self.texels.is_empty());
         self.texels.truncate((self.max_rows * WIDTH) as usize);
+        self.clamp_dirty_to_rows();
         self.glyphs.clear();
         self.empty_glyphs = 0;
         self.hints.clear();
         true
+    }
+
+    fn clamp_dirty_to_rows(&mut self) {
+        let rows = self.rows();
+        self.dirty = self.dirty.and_then(|(y0, y1)| {
+            let y1 = y1.min(rows);
+            (y1 > y0).then_some((y0, y1))
+        });
+    }
+
+    /// Shrinks `texels` and lookup tables after an overflow reset with 2× hysteresis without
+    /// discarding any live outline record or pending dirty row.
+    pub(crate) fn trim_unused(&mut self) {
+        self.clamp_dirty_to_rows();
+        let dirty_end = self.dirty.map_or(0, |(_, y1)| y1);
+        if self.used <= 1 && dirty_end == 0 {
+            if self.texels.capacity() > 0 {
+                self.texels = Vec::new();
+                self.used = 0;
+            }
+        } else {
+            let used_rows = (self.used as u32).div_ceil(WIDTH).max(dirty_end);
+            let target_len = used_rows as usize * WIDTH as usize;
+            let keep_cap = target_len.saturating_mul(2).max(32 * WIDTH as usize);
+            if self.texels.capacity() > keep_cap {
+                self.texels.truncate(target_len);
+                self.texels.shrink_to(keep_cap);
+            }
+        }
+        let glyphs_cap = self.glyphs.len().saturating_mul(2).max(64);
+        if self.glyphs.capacity() > glyphs_cap {
+            self.glyphs.shrink_to(glyphs_cap);
+        }
+        let hints_cap = self.hints.len().saturating_mul(2).max(16);
+        if self.hints.capacity() > hints_cap {
+            self.hints.shrink_to(hints_cap);
+        }
+    }
+
+    /// Releases every outline record and frees its backing storage, keeping the renderer's
+    /// [`Support`] and row limit.
+    pub(crate) fn release(&mut self) {
+        self.texels = Vec::new();
+        self.used = 0;
+        self.glyphs = Default::default();
+        self.empty_glyphs = 0;
+        self.hints = Default::default();
+        self.dirty = None;
+        self.full = false;
     }
 
     /// The texels records fill so far (texel 0 included), as a recording keeps them.
@@ -248,6 +289,7 @@ impl OutlineStore {
     #[doc(hidden)]
     pub fn take_dirty(&mut self) -> Option<(u32, &[u8])> {
         let (y0, y1) = self.dirty.take()?;
+        if y1 <= y0 { return None; }
         let rows = &self.texels[(y0 * WIDTH) as usize..(y1 * WIDTH) as usize];
         Some((y0, bytemuck::cast_slice(rows)))
     }
@@ -255,6 +297,7 @@ impl OutlineStore {
     /// Marks every row for upload (a new texture).
     #[doc(hidden)]
     pub fn invalidate(&mut self) {
-        self.dirty = Some((0, self.rows()));
+        let rows = self.rows();
+        self.dirty = (rows > 0).then_some((0, rows));
     }
 }

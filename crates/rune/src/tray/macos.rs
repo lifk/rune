@@ -1,6 +1,11 @@
-//! `NSStatusBar` / `NSStatusItem` on macOS. Primary clicks send `TrayEvent::Activate`;
-//! secondary clicks and Control-clicks open the flat `NSMenu`, whose picks send
-//! `TrayEvent::Menu`. `Tray::new` must run on the main thread; `set_menu`, `set_tooltip`,
+//! `NSStatusBar` / `NSStatusItem` on macOS. By default primary clicks send
+//! `TrayEvent::Activate` and secondary clicks / Control-clicks send `TrayEvent::MenuOpened`
+//! before opening the `NSMenu` (with optional nested submenus and key equivalents), whose picks
+//! send `TrayEvent::Menu`. With
+//! `TraySpec::menu_on_primary_click` a long-lived `NSMenu` is attached to `NSStatusItem` while
+//! the menu has items so AppKit opens it on mouse-down (`menuNeedsUpdate:` emits
+//! `TrayEvent::MenuOpened` before refilling).
+//! `Tray::new` must run on the main thread; `set_menu`, `set_tooltip`, `set_accessibility_label`,
 //! `set_icon`, `set_icon_name`, `set_title`, `set_highlighted`, `rect` and `Drop` may be
 //! called from any thread (AppKit calls dispatch to the main queue when off the main thread).
 
@@ -17,33 +22,41 @@ use std::{
 };
 
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::AnyObject,
+    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSBitmapFormat, NSBitmapImageRep, NSCellImagePosition, NSColorSpace,
-    NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
-    NSFontWeightRegular, NSImage, NSImageScaling, NSMenu, NSMenuItem, NSScreen, NSStatusBar,
-    NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
+    NSAccessibility, NSApplication, NSCellImagePosition, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontWeightRegular, NSImage, NSImageScaling,
+    NSMenu, NSMenuDelegate, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
+    NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSSize, NSString};
+use objc2_foundation::{NSObject, NSString};
+
+#[path = "macos_menu.rs"]
+mod menu;
+use menu::{
+    MenuTarget, build_menu, clear_menu_targets, make_image, populate_menu, validate_icon_layout,
+};
 
 use super::{
     Handler, MacClickAction, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    classify_mac_click, macos_icon_point_size, macos_screen_rect_to_physical, premultiply_rgba,
+    classify_mac_click, macos_screen_rect_to_physical, primary_click_opens_menu,
 };
 
 const DEFAULT_BAR_THICKNESS: f64 = 22.0;
 
 struct Model {
+    id: String,
     accessibility_label: String,
     title: String,
     tooltip: String,
     icon: TrayIcon,
     thickness: f64,
     menu: Vec<TrayItem>,
+    menu_on_primary_click: bool,
     rect: Option<[i32; 4]>,
     highlighted: bool,
 }
@@ -55,8 +68,10 @@ trait StatusItemHost: 'static {
     fn set_image(&self, image: &NSImage);
     fn set_title(&self, title: &str);
     fn set_tooltip(&self, tooltip: Option<&str>);
+    fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>);
     fn set_highlighted(&self, highlighted: bool);
     fn screen_rect(&self, mtm: MainThreadMarker) -> Option<[i32; 4]>;
+    fn set_menu(&self, menu: Option<&NSMenu>);
     fn pop_up_menu(&self, menu: &NSMenu);
     fn on_main(&self, work: Box<dyn FnOnce() + Send>) {
         crate::platform::main_queue::on_main(work);
@@ -119,6 +134,19 @@ impl StatusItemHost for SystemStatusItem {
         self.button.setToolTip(tip.as_deref());
     }
 
+    fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>) {
+        if self.removed.get() {
+            return;
+        }
+        let identifier = identifier.filter(|s| !s.is_empty()).map(NSString::from_str);
+        let label = label.filter(|s| !s.is_empty()).map(NSString::from_str);
+        self.button.setAccessibilityIdentifier(identifier.as_deref());
+        self.button.setAccessibilityLabel(label.as_deref());
+        if let Some(image) = self.button.image() {
+            image.setAccessibilityDescription(label.as_deref());
+        }
+    }
+
     fn set_highlighted(&self, highlighted: bool) {
         if !self.removed.get() {
             self.button.highlight(highlighted);
@@ -142,6 +170,12 @@ impl StatusItemHost for SystemStatusItem {
             primary_height,
             scale,
         )
+    }
+
+    fn set_menu(&self, menu: Option<&NSMenu>) {
+        if !self.removed.get() {
+            self.item.setMenu(menu);
+        }
     }
 
     fn pop_up_menu(&self, menu: &NSMenu) {
@@ -181,49 +215,13 @@ thread_local! {
     static ITEMS: RefCell<HashMap<u64, LiveItem>> = RefCell::new(HashMap::new());
 }
 
-struct MenuEntry {
-    id: String,
-    enabled: bool,
-}
-
-struct MenuIvars {
-    entries: Vec<MenuEntry>,
-    on_event: Handler,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneTrayMenuTarget"]
-    #[ivars = MenuIvars]
-    struct MenuTarget;
-
-    impl MenuTarget {
-        #[unsafe(method(runeTrayMenuPick:))]
-        fn pick(&self, sender: &NSMenuItem) {
-            // AppKit's item target doesn't retain this; `ButtonTarget::last_menu` does, and a
-            // callback that drops the tray releases it, so keep it alive until the pick returns.
-            let _keep = self.retain();
-            let tag = sender.tag();
-            let picked = usize::try_from(tag)
-                .ok()
-                .and_then(|i| self.ivars().entries.get(i))
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.id.clone());
-            if let Some(id) = picked {
-                let on_event = self.ivars().on_event.clone();
-                dispatch_event(&on_event, TrayEvent::Menu(id));
-            }
-        }
-    }
-);
-
 struct ButtonIvars {
     id: u64,
     model: Arc<Mutex<Model>>,
     on_event: Handler,
     showing_menu: Cell<bool>,
     last_menu: RefCell<Option<(Retained<NSMenu>, Retained<MenuTarget>)>>,
+    attached_menu: RefCell<Option<(Retained<NSMenu>, Option<Retained<MenuTarget>>)>>,
 }
 
 define_class!(
@@ -232,6 +230,24 @@ define_class!(
     #[name = "RuneTrayButtonTarget"]
     #[ivars = ButtonIvars]
     struct ButtonTarget;
+
+    // SAFETY: `ButtonTarget` inherits from `NSObject`, which implements `NSObjectProtocol`.
+    unsafe impl NSObjectProtocol for ButtonTarget {}
+
+    // SAFETY: `ButtonTarget` is `MainThreadOnly` and each method matches AppKit's
+    // `NSMenuDelegate` selector ABI.
+    unsafe impl NSMenuDelegate for ButtonTarget {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            self.refill_attached_menu(mtm, menu);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            self.handle_menu_did_close();
+        }
+    }
 
     impl ButtonTarget {
         #[unsafe(method(runeTrayClick:))]
@@ -266,6 +282,10 @@ impl ButtonTarget {
                 dispatch_event(&on_event, TrayEvent::Activate { token: None });
             }
             MacClickAction::ShowMenu => {
+                let _ = refresh_rect(id, mtm);
+                ivars.showing_menu.set(true);
+                let _guard = ShowingMenuGuard(&ivars.showing_menu);
+                dispatch_event(&on_event, TrayEvent::MenuOpened);
                 let items = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
                 if !items.is_empty()
                     && let Some((host, _)) = live_entry(id)
@@ -275,15 +295,67 @@ impl ButtonTarget {
                     if let Some((old_menu, _)) = previous {
                         clear_menu_targets(&old_menu);
                     }
-                    ivars.showing_menu.set(true);
-                    let _guard = ShowingMenuGuard(&ivars.showing_menu);
                     host.pop_up_menu(&menu);
+                    // `pop_up_menu` clears `NSStatusItem.menu` after tracking; restore any
+                    // attached menu that `set_menu` installed during `MenuOpened` or a pick.
+                    let attached = ivars.attached_menu.borrow().as_ref().map(|(m, _)| m.clone());
+                    if let Some(attached) = attached
+                        && let Some((host, _)) = live_entry(id)
+                    {
+                        host.set_menu(Some(&attached));
+                    }
                 }
             }
         }
         // Button click and menu tracking clear the button's highlight when tracking ends, so
         // restore an app-held highlight on the next main-queue turn for every click action.
         let highlighted = model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
+        if highlighted && let Some((host, _)) = live_entry(id) {
+            host.on_main(Box::new(move || reapply_highlight(id)));
+        }
+    }
+
+    fn refill_attached_menu(&self, mtm: MainThreadMarker, menu: &NSMenu) {
+        let _keep = self.retain();
+        let ivars = self.ivars();
+        if ivars.showing_menu.get() {
+            return;
+        }
+        let is_attached = || {
+            ivars
+                .attached_menu
+                .borrow()
+                .as_ref()
+                .is_some_and(|(attached, _)| std::ptr::eq(&**attached, menu))
+        };
+        if !is_attached() {
+            return;
+        }
+        let _ = refresh_rect(ivars.id, mtm);
+        ivars.showing_menu.set(true);
+        let _guard = ShowingMenuGuard(&ivars.showing_menu);
+        let on_event = ivars.on_event.clone();
+        dispatch_event(&on_event, TrayEvent::MenuOpened);
+        clear_menu_targets(menu);
+        menu.removeAllItems();
+        if !is_attached() {
+            return;
+        }
+        let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+        if items.is_empty() {
+            return;
+        }
+        let menu_target = populate_menu(mtm, menu, &items, on_event);
+        if let Some((_, target_slot)) = ivars.attached_menu.borrow_mut().as_mut() {
+            *target_slot = Some(menu_target);
+        }
+    }
+
+    fn handle_menu_did_close(&self) {
+        let _keep = self.retain();
+        let ivars = self.ivars();
+        let highlighted = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
+        let id = ivars.id;
         if highlighted && let Some((host, _)) = live_entry(id) {
             host.on_main(Box::new(move || reapply_highlight(id)));
         }
@@ -315,159 +387,6 @@ fn non_empty(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-fn validate_icon_layout(icon: &TrayIcon, thickness: f64) -> Result<(f64, f64, isize, isize, isize), TrayError> {
-    let Some((pt_w, pt_h)) = macos_icon_point_size(icon.width, icon.height, thickness) else {
-        return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-    };
-    let w = isize::try_from(icon.width)
-        .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
-    let h = isize::try_from(icon.height)
-        .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-    let row_bytes = w
-        .checked_mul(4)
-        .ok_or_else(|| TrayError::Backend("tray icon row size overflow".into()))?;
-    let expected = usize::try_from(h)
-        .ok()
-        .and_then(|rows| usize::try_from(row_bytes).ok()?.checked_mul(rows));
-    if expected != Some(icon.rgba.len()) {
-        return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-    }
-    Ok((pt_w, pt_h, w, h, row_bytes))
-}
-
-/// Builds a premultiplied sRGB `NSBitmapImageRep` wrapped in an `NSImage` sized in points to
-/// `thickness` high while preserving the pixel buffer's aspect ratio.
-fn make_image(icon: &TrayIcon, thickness: f64, description: &str) -> Result<Retained<NSImage>, TrayError> {
-    let (pt_w, pt_h, w, h, row_bytes) = validate_icon_layout(icon, thickness)?;
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: null planes asks NSBitmapImageRep to allocate its own width × height × 4 buffer;
-        // NSDeviceRGBColorSpace is an immutable AppKit constant.
-        let rep = unsafe {
-            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
-                std::ptr::null_mut(),
-                w,
-                h,
-                8,
-                4,
-                true,
-                false,
-                NSDeviceRGBColorSpace,
-                NSBitmapFormat::empty(),
-                row_bytes,
-                32,
-            )
-        }
-        .ok_or_else(|| TrayError::Backend("could not allocate tray bitmap".into()))?;
-        let data = rep.bitmapData();
-        let stride = rep.bytesPerRow();
-        if data.is_null() || stride < row_bytes {
-            return Err(TrayError::Backend("tray bitmap has no pixel buffer".into()));
-        }
-        let src_row_bytes = icon.width as usize * 4;
-        for (y, row) in icon.rgba.chunks_exact(src_row_bytes).enumerate() {
-            // SAFETY: `rep` owns `h` rows of `stride >= src_row_bytes` bytes starting at `data`.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(data.offset(y as isize * stride), src_row_bytes)
-            };
-            premultiply_rgba(row, dst);
-        }
-        let rep = rep
-            .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
-            .unwrap_or(rep);
-        let point_size = NSSize::new(pt_w, pt_h);
-        rep.setSize(point_size);
-        let image = NSImage::initWithSize(NSImage::alloc(), point_size);
-        image.addRepresentation(&rep);
-        image.setTemplate(icon.template);
-        if !description.is_empty() {
-            image.setAccessibilityDescription(Some(&NSString::from_str(description)));
-        }
-        Ok(image)
-    })
-}
-
-fn build_menu(
-    mtm: MainThreadMarker,
-    items: &[TrayItem],
-    on_event: Handler,
-) -> (Retained<NSMenu>, Retained<MenuTarget>) {
-    let entries: Vec<MenuEntry> = items
-        .iter()
-        .filter_map(|item| match item {
-            TrayItem::Action { id, enabled, .. } | TrayItem::Check { id, enabled, .. } => {
-                Some(MenuEntry { id: id.clone(), enabled: *enabled })
-            }
-            TrayItem::Separator => None,
-        })
-        .collect();
-    // SAFETY: main-thread NSObject initialization immediately following set_ivars.
-    let target: Retained<MenuTarget> =
-        unsafe { msg_send![super(mtm.alloc().set_ivars(MenuIvars { entries, on_event })), init] };
-    let menu = NSMenu::new(mtm);
-    menu.setAutoenablesItems(false);
-    crate::native_menu::set_layout_direction(&menu);
-    let target_obj: &AnyObject = &target;
-    let mut tag = 0isize;
-    for item in items {
-        match item {
-            TrayItem::Action { label, enabled, .. } => {
-                let ns_item = make_menu_item(mtm, label, *enabled, None, target_obj, tag);
-                tag += 1;
-                menu.addItem(&ns_item);
-            }
-            TrayItem::Check { label, enabled, checked, .. } => {
-                let ns_item = make_menu_item(mtm, label, *enabled, Some(*checked), target_obj, tag);
-                tag += 1;
-                menu.addItem(&ns_item);
-            }
-            TrayItem::Separator => {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-        }
-    }
-    (menu, target)
-}
-
-fn make_menu_item(
-    mtm: MainThreadMarker,
-    label: &str,
-    enabled: bool,
-    checked: Option<bool>,
-    target_obj: &AnyObject,
-    tag: isize,
-) -> Retained<NSMenuItem> {
-    // SAFETY: main-thread NSMenuItem; `target` is kept alive in `ButtonTarget::last_menu`
-    // until replaced or removed, and `clear_menu_targets` clears it before release.
-    let ns_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &NSString::from_str(label),
-            Some(sel!(runeTrayMenuPick:)),
-            &NSString::from_str(""),
-        )
-    };
-    // SAFETY: `target_obj` responds to `runeTrayMenuPick:`.
-    unsafe { ns_item.setTarget(Some(target_obj)) };
-    ns_item.setTag(tag);
-    ns_item.setEnabled(enabled);
-    if let Some(is_checked) = checked {
-        ns_item.setState(if is_checked { 1 } else { 0 });
-    }
-    ns_item
-}
-
-fn clear_menu_targets(menu: &NSMenu) {
-    for i in 0..menu.numberOfItems() {
-        let Some(item) = menu.itemAtIndex(i) else { continue };
-        // SAFETY: main-thread menu item; clearing target/action prevents sends after release.
-        unsafe {
-            item.setTarget(None);
-            item.setAction(None);
-        }
-    }
-}
-
 fn alloc_button_target(
     mtm: MainThreadMarker,
     id: u64,
@@ -480,6 +399,7 @@ fn alloc_button_target(
         on_event,
         showing_menu: Cell::new(false),
         last_menu: RefCell::new(None),
+        attached_menu: RefCell::new(None),
     };
     // SAFETY: main-thread NSObject initialization immediately following set_ivars.
     unsafe { msg_send![super(mtm.alloc().set_ivars(ivars)), init] }
@@ -494,12 +414,17 @@ fn install_native(
     image: &NSImage,
 ) -> Native {
     host.set_image(image);
-    let initial_tip = model.lock().unwrap_or_else(|e| e.into_inner()).tooltip.clone();
+    let (spec_id, initial_label, initial_tip) = {
+        let m = model.lock().unwrap_or_else(|e| e.into_inner());
+        (m.id.clone(), m.accessibility_label.clone(), m.tooltip.clone())
+    };
+    host.set_accessibility(non_empty(&spec_id), non_empty(&initial_label));
     host.set_tooltip(non_empty(&initial_tip));
     model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
     ITEMS.with(|map| {
         map.borrow_mut().insert(id, LiveItem { host, target, model: model.clone() });
     });
+    apply_menu(id, mtm);
     Native { id, model }
 }
 
@@ -509,6 +434,60 @@ fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {
         .try_with(|map| map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone())))
         .ok()
         .flatten()
+}
+
+#[allow(clippy::type_complexity)]
+fn live_entry_with_target(
+    id: u64,
+) -> Option<(Rc<dyn StatusItemHost>, Retained<ButtonTarget>, Arc<Mutex<Model>>)> {
+    ITEMS
+        .try_with(|map| {
+            map.borrow()
+                .get(&id)
+                .map(|live| (live.host.clone(), live.target.clone(), live.model.clone()))
+        })
+        .ok()
+        .flatten()
+}
+
+fn detach_attached_menu(target: &ButtonTarget) {
+    if let Some((menu, _)) = target.ivars().attached_menu.borrow_mut().take() {
+        menu.setDelegate(None);
+        clear_menu_targets(&menu);
+    }
+}
+
+fn apply_menu(id: u64, mtm: MainThreadMarker) {
+    let Some((host, target, model)) = live_entry_with_target(id) else { return };
+    let should_attach = {
+        let m = model.lock().unwrap_or_else(|e| e.into_inner());
+        primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty())
+    };
+    let ivars = target.ivars();
+    if should_attach {
+        let mut slot = ivars.attached_menu.borrow_mut();
+        if slot.is_none() {
+            let menu = NSMenu::new(mtm);
+            menu.setAutoenablesItems(false);
+            crate::native_menu::set_layout_direction(&menu);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+            *slot = Some((menu.clone(), None));
+            drop(slot);
+            host.set_menu(Some(&menu));
+        }
+    } else if ivars.attached_menu.borrow().is_some() {
+        host.set_menu(None);
+        detach_attached_menu(&target);
+    }
+}
+
+fn apply_accessibility(id: u64) {
+    let Some((host, model)) = live_entry(id) else { return };
+    let (spec_id, label) = {
+        let m = model.lock().unwrap_or_else(|e| e.into_inner());
+        (m.id.clone(), m.accessibility_label.clone())
+    };
+    host.set_accessibility(non_empty(&spec_id), non_empty(&label));
 }
 
 fn apply_tooltip(id: u64) {
@@ -562,6 +541,7 @@ fn refresh_rect(id: u64, mtm: MainThreadMarker) -> Option<[i32; 4]> {
 
 fn remove_item(id: u64) {
     let Some(live) = ITEMS.try_with(|map| map.borrow_mut().remove(&id)).ok().flatten() else { return };
+    detach_attached_menu(&live.target);
     if let Some((menu, _)) = live.target.ivars().last_menu.borrow_mut().take() {
         clear_menu_targets(&menu);
     }
@@ -599,12 +579,14 @@ impl Native {
         let image = make_image(&spec.icon, thickness, &label)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let model = Arc::new(Mutex::new(Model {
+            id: spec.id,
             accessibility_label: label,
             title: String::new(),
             tooltip: spec.tooltip,
             icon: spec.icon,
             thickness,
             menu: spec.menu,
+            menu_on_primary_click: spec.menu_on_primary_click,
             rect: None,
             highlighted: false,
         }));
@@ -614,7 +596,24 @@ impl Native {
     }
 
     pub(super) fn set_menu(&self, menu: Vec<TrayItem>) {
-        self.model.lock().unwrap_or_else(|e| e.into_inner()).menu = menu;
+        let should_sync = {
+            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.menu = menu;
+            m.menu_on_primary_click
+        };
+        if !should_sync {
+            return;
+        }
+        let id = self.id;
+        if let Some(mtm) = MainThreadMarker::new() {
+            apply_menu(id, mtm);
+        } else {
+            crate::platform::main_queue::on_main(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    apply_menu(id, mtm);
+                }
+            });
+        }
     }
 
     pub(super) fn set_tooltip(&self, tooltip: String) {
@@ -624,6 +623,16 @@ impl Native {
             apply_tooltip(id);
         } else {
             crate::platform::main_queue::on_main(move || apply_tooltip(id));
+        }
+    }
+
+    pub(super) fn set_accessibility_label(&self, label: String) {
+        self.model.lock().unwrap_or_else(|e| e.into_inner()).accessibility_label = label;
+        let id = self.id;
+        if MainThreadMarker::new().is_some() {
+            apply_accessibility(id);
+        } else {
+            crate::platform::main_queue::on_main(move || apply_accessibility(id));
         }
     }
 

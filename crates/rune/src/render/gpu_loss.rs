@@ -23,29 +23,126 @@ const PRINTED: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 type TerminalLatches = Arc<Mutex<Vec<Arc<super::loss_latch::GpuLossLatch>>>>;
 
+/// One-shot wake hooks registered by `GpuLossPolicy::Recover` hosts on a [`Gpu`]'s shared
+/// [`GpuCallbacks`]. Drained once when the device is reported lost unintentionally, so idle
+/// `Recover` windows wake promptly to recreate their device and surface.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct RecoverWakes {
+    next_id: u64,
+    fired: bool,
+    hooks: Vec<(u64, crate::runtime::Waker)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type RecoverHooks = Arc<Mutex<RecoverWakes>>;
+
+/// Drop guard that unregisters one `GpuLossPolicy::Recover` wake hook from [`GpuCallbacks`].
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "dropping a RecoverWake unregisters its wake hook"]
+pub(crate) struct RecoverWake {
+    hooks: std::sync::Weak<Mutex<RecoverWakes>>,
+    id: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RecoverWake {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let Some(hooks) = self.hooks.upgrade() else { return };
+        let removed = {
+            let mut wakes = hooks.lock().unwrap_or_else(|e| e.into_inner());
+            wakes
+                .hooks
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|idx| wakes.hooks.remove(idx))
+        };
+        drop(removed);
+    }
+}
+
+/// Registers `wake` on `recover` until the returned [`RecoverWake`] drops, or invokes `wake`
+/// immediately once outside the lock if an unintentional loss has already fired.
+#[cfg(not(target_arch = "wasm32"))]
+fn register_recover_wake(recover: &RecoverHooks, wake: crate::runtime::Waker) -> RecoverWake {
+    let registered = {
+        let mut wakes = recover.lock().unwrap_or_else(|e| e.into_inner());
+        if wakes.fired {
+            None
+        } else {
+            let id = wakes.next_id.wrapping_add(1).max(1);
+            wakes.next_id = id;
+            wakes.hooks.push((id, Arc::clone(&wake)));
+            Some(id)
+        }
+    };
+    match registered {
+        Some(id) => RecoverWake {
+            hooks: Arc::downgrade(recover),
+            id,
+        },
+        None => {
+            wake();
+            RecoverWake {
+                hooks: std::sync::Weak::new(),
+                id: 0,
+            }
+        }
+    }
+}
+
+/// Marks `recover` as fired and invokes every registered wake hook once outside the lock.
+/// Repeated loss notifications (such as `mark_lost`/`notify_removed` followed by wgpu's
+/// device-lost callback) are no-ops.
+#[cfg(not(target_arch = "wasm32"))]
+fn fire_recover_wakes(recover: &RecoverHooks) {
+    let wakes = {
+        let mut wakes = recover.lock().unwrap_or_else(|e| e.into_inner());
+        if wakes.fired {
+            return;
+        }
+        wakes.fired = true;
+        std::mem::take(&mut wakes.hooks)
+    };
+    for (_, wake) in wakes {
+        wake();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GpuCallbacks {
     lost: Arc<AtomicBool>,
     uncaptured_logged: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pipelines: super::pipelines::cache::WeakCache,
+    #[cfg(target_arch = "wasm32")]
+    pipeline_id: Option<super::pipelines::cache::DeviceId>,
     #[cfg(not(target_arch = "wasm32"))]
     printed: Arc<Mutex<Printed>>,
     #[cfg(not(target_arch = "wasm32"))]
     terminal: TerminalLatches,
     #[cfg(not(target_arch = "wasm32"))]
     clean_drop: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recover: RecoverHooks,
     #[cfg(target_arch = "wasm32")]
     web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
 }
 
 /// Host GPU handles and callback state attached to a [`Renderer`] for [`crate::compose::Frame`].
 ///
-/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, and [`GpuCallbacks`] — never a
-/// `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
+/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, [`GpuCallbacks`] and a `Weak` lease
+/// — never a `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
 /// a removed `ID3D12Device`.
 pub(crate) struct GpuHost {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     callbacks: GpuCallbacks,
+    /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
+    lease: std::sync::Weak<crate::compose::Lease>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,25 +153,48 @@ impl GpuHost {
 }
 
 impl GpuCallbacks {
-    pub(crate) fn new(device: &wgpu::Device, draws_surfaces: bool) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        draws_surfaces: bool,
+        pipelines: &super::pipelines::cache::DevicePipelineGuard,
+    ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipelines = pipelines.downgrade();
+        #[cfg(target_arch = "wasm32")]
+        let pipeline_id = pipelines.id();
         #[cfg(not(target_arch = "wasm32"))]
         let terminal: TerminalLatches = Arc::default();
         #[cfg(not(target_arch = "wasm32"))]
         let clean_drop = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
-        install_lost_callback(device, &lost, Arc::clone(&terminal), Arc::clone(&clean_drop));
+        let recover = RecoverHooks::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        install_lost_callback(
+            device,
+            &lost,
+            pipelines.clone(),
+            Arc::clone(&terminal),
+            Arc::clone(&clean_drop),
+            Arc::clone(&recover),
+        );
         #[cfg(target_arch = "wasm32")]
-        install_lost_callback_web(device, &lost);
+        install_lost_callback_web(device, &lost, pipeline_id);
         let callbacks = Self {
             lost,
             uncaptured_logged: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            pipelines,
+            #[cfg(target_arch = "wasm32")]
+            pipeline_id,
             #[cfg(not(target_arch = "wasm32"))]
             printed: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             terminal,
             #[cfg(not(target_arch = "wasm32"))]
             clean_drop,
+            #[cfg(not(target_arch = "wasm32"))]
+            recover,
             #[cfg(target_arch = "wasm32")]
             web: Arc::default(),
         };
@@ -100,7 +220,14 @@ impl GpuCallbacks {
             list.push(latch);
         }
         self.uncaptured_logged.store(true, Ordering::Release);
-        install_lost_callback(device, &self.lost, Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+        install_lost_callback(
+            device,
+            &self.lost,
+            self.pipelines.clone(),
+            Arc::clone(&self.terminal),
+            Arc::clone(&self.clean_drop),
+            Arc::clone(&self.recover),
+        );
         install_uncaptured_terminal(
             device,
             Arc::clone(&self.printed),
@@ -132,6 +259,10 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        if let Some(cache) = self.pipelines.upgrade() {
+            cache.evict();
+        }
+        fire_recover_wakes(&self.recover);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -140,8 +271,21 @@ impl GpuCallbacks {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_recover_wake(&self, wake: crate::runtime::Waker) -> RecoverWake {
+        register_recover_wake(&self.recover, wake)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn recover_wake_count(&self) -> usize {
+        self.recover.lock().unwrap_or_else(|e| e.into_inner()).hooks.len()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
+        if let Some(cache) = self.pipelines.upgrade() {
+            cache.evict();
+        }
         let latches = self.terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for latch in latches {
             let _ = latch.record_failure(
@@ -149,6 +293,7 @@ impl GpuCallbacks {
                 "the GPU device was removed (D3D12)",
             );
         }
+        fire_recover_wakes(&self.recover);
     }
 
     pub(crate) fn install_surface_error_policy(&self, device: &wgpu::Device) {
@@ -175,7 +320,6 @@ impl GpuCallbacks {
         self.lost.load(Ordering::Acquire)
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lost)
     }
@@ -189,7 +333,14 @@ impl GpuCallbacks {
     pub(crate) fn restore(&self, device: &wgpu::Device) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            install_lost_callback(device, &self.lost, Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+            install_lost_callback(
+                device,
+                &self.lost,
+                self.pipelines.clone(),
+                Arc::clone(&self.terminal),
+                Arc::clone(&self.clean_drop),
+                Arc::clone(&self.recover),
+            );
             let has_terminal = !self.terminal.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if has_terminal {
                 install_uncaptured_terminal(
@@ -209,7 +360,7 @@ impl GpuCallbacks {
             } else if device.as_webgpu().is_some() {
                 crate::platform::web::health::restore_webgpu(device);
             } else {
-                install_lost_callback_web(device, &self.lost);
+                install_lost_callback_web(device, &self.lost, self.pipeline_id);
             }
         }
     }
@@ -219,42 +370,116 @@ impl GpuCallbacks {
 fn install_lost_callback(
     device: &wgpu::Device,
     lost: &Arc<AtomicBool>,
+    pipelines: super::pipelines::cache::WeakCache,
     terminal: TerminalLatches,
     clean_drop: Arc<AtomicBool>,
+    recover: RecoverHooks,
 ) {
     let lost_by_callback = Arc::clone(lost);
     device.set_device_lost_callback(move |reason, message| {
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
+        if let Some(cache) = pipelines.upgrade() {
+            cache.evict();
+        }
         let destroyed = matches!(reason, wgpu::DeviceLostReason::Destroyed);
         let intentional_drop = destroyed && clean_drop.load(Ordering::Acquire);
         if !intentional_drop {
             let latches = terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if !latches.is_empty() {
-                let text = if message.trim().is_empty() {
-                    format!("the GPU device was lost ({reason:?})")
-                } else {
-                    format!("the GPU device was lost ({reason:?}): {message}")
-                };
+                let text = format_device_lost_message(reason, &message);
                 for latch in latches {
                     let _ = latch.record_device_lost(destroyed, text.clone());
                 }
             }
+            fire_recover_wakes(&recover);
         }
         // No panic here, in tests either: wgpu calls this inside its own work (a submission,
         // a queue's drop) and a panic there could abort the process. A test fails at its
         // next wait instead (`rune_gpu::health::poll` returns `Lost`).
         eprintln!("rune: the GPU device was lost ({reason:?}): {message}");
+        report_device_lost(intentional_drop, reason, &message);
     });
 }
 
 #[cfg(target_arch = "wasm32")]
-fn install_lost_callback_web(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
+fn install_lost_callback_web(
+    device: &wgpu::Device,
+    lost: &Arc<AtomicBool>,
+    pipeline_id: Option<super::pipelines::cache::DeviceId>,
+) {
     let lost_by_callback = Arc::clone(lost);
     device.set_device_lost_callback(move |_reason, _message| {
         lost_by_callback.store(true, Ordering::Release);
+        super::pipelines::cache::evict_by_id(pipeline_id);
     });
+}
+
+/// Minimum uniform buffer binding size Rune's blur passes bind (`layer_blur::Uniforms` is 2080 bytes).
+const MIN_UNIFORM_BINDING_BYTES: u64 = 2080;
+/// Minimum buffer size needed for globals, blur uniforms, and the initial instance buffer.
+const MIN_BUFFER_BYTES: u64 = 4096;
+/// Number of inter-stage shader variables `shader.wgsl` `struct Out` passes (`@location(0..=8)`).
+const MIN_INTER_STAGE_VARIABLES: u32 = 9;
+
+/// Checks that `limits` satisfies the minimum hardware limits Rune's renderer depends on.
+pub(super) fn validate_wgpu_limits(limits: &wgpu::Limits) -> Result<(), String> {
+    let min_tex = crate::text::ATLAS_SIZE;
+    let min_attrs = super::metallib::UBER_VERTEX_ATTRS.len() as u32;
+    let min_stride = std::mem::size_of::<super::Instance>() as u32;
+    let checks_u32: [(&str, u32, u32); 12] = [
+        ("max_texture_dimension_2d", limits.max_texture_dimension_2d, min_tex),
+        ("max_bind_groups", limits.max_bind_groups, 1),
+        ("max_bindings_per_bind_group", limits.max_bindings_per_bind_group, 5),
+        ("max_uniform_buffers_per_shader_stage", limits.max_uniform_buffers_per_shader_stage, 2),
+        ("max_sampled_textures_per_shader_stage", limits.max_sampled_textures_per_shader_stage, 3),
+        ("max_samplers_per_shader_stage", limits.max_samplers_per_shader_stage, 1),
+        ("max_dynamic_uniform_buffers_per_pipeline_layout", limits.max_dynamic_uniform_buffers_per_pipeline_layout, 1),
+        ("max_vertex_buffers", limits.max_vertex_buffers, 1),
+        ("max_vertex_attributes", limits.max_vertex_attributes, min_attrs),
+        ("max_vertex_buffer_array_stride", limits.max_vertex_buffer_array_stride, min_stride),
+        ("max_inter_stage_shader_variables", limits.max_inter_stage_shader_variables, MIN_INTER_STAGE_VARIABLES),
+        ("max_color_attachments", limits.max_color_attachments, 1),
+    ];
+    for (name, actual, min) in checks_u32 {
+        if actual < min {
+            return Err(format!("wgpu device limit {name} is {actual}, but Rune requires at least {min}"));
+        }
+    }
+    let checks_u64: [(&str, u64, u64); 2] = [
+        ("max_uniform_buffer_binding_size", limits.max_uniform_buffer_binding_size, MIN_UNIFORM_BINDING_BYTES),
+        ("max_buffer_size", limits.max_buffer_size, MIN_BUFFER_BYTES),
+    ];
+    for (name, actual, min) in checks_u64 {
+        if actual < min {
+            return Err(format!("wgpu device limit {name} is {actual}, but Rune requires at least {min}"));
+        }
+    }
+    if limits.min_uniform_buffer_offset_alignment == 0 || limits.min_uniform_buffer_offset_alignment > 256 {
+        return Err(format!(
+            "wgpu device limit min_uniform_buffer_offset_alignment is {}, but Rune requires 1..=256",
+            limits.min_uniform_buffer_offset_alignment,
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that an externally supplied `adapter` and `device` match and meet Rune's minimum
+/// renderer limits and feature requirements.
+pub(super) fn validate_wgpu_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Result<(), String> {
+    let adapter_info = adapter.get_info();
+    let device_info = device.adapter_info();
+    if adapter_info != device_info {
+        return Err(format!(
+            "wgpu device adapter ({}, {:?}) does not match the provided adapter ({}, {:?})",
+            device_info.name, device_info.backend, adapter_info.name, adapter_info.backend,
+        ));
+    }
+    if !adapter.features().contains(device.features()) {
+        return Err("wgpu device enables features not supported by the provided adapter".into());
+    }
+    validate_wgpu_limits(&device.limits())
 }
 
 impl Gpu {
@@ -272,19 +497,23 @@ impl Gpu {
     /// under `cfg(test)` nothing logs so Rune's own tests see wgpu's panic.
     pub(crate) fn made(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue,
         draws_surfaces: bool) -> Gpu {
-        #[cfg(not(target_arch = "wasm32"))]
         let backend = adapter.get_info().backend;
-        let callbacks = GpuCallbacks::new(&device, draws_surfaces);
+        super::gpu_events::record_ready(draws_surfaces, backend);
+        let pipelines = super::pipelines::cache::DevicePipelineGuard::register(&device);
+        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
         let removal = rune_gpu::health::Removal::watch(&device);
+        let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
+            pipelines,
             device,
             queue,
             #[cfg(not(target_arch = "wasm32"))]
             backend,
             callbacks,
             removal,
+            lease,
         }
     }
 
@@ -315,7 +544,29 @@ impl Gpu {
     /// Nothing can be drawn with it, and its surfaces can't be configured, so its owner makes a
     /// new GPU and surface instead (`Host::reattach`).
     /// On D3D12 the device is asked too: wgpu hears of a removal only at the next submission.
-    pub fn is_lost(&self) -> bool { self.callbacks.is_lost() || self.removal.removed() }
+    pub fn is_lost(&self) -> bool {
+        if self.callbacks.is_lost() {
+            return true;
+        }
+        if self.removal.removed() {
+            self.pipelines.evict();
+            return true;
+        }
+        false
+    }
+
+    /// Registers a one-shot wake hook for an active `GpuLossPolicy::Recover` host until the
+    /// returned [`RecoverWake`] drops. Invokes `wake` immediately if an unintentional loss already
+    /// fired on this device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_recover_wake(&self, wake: crate::runtime::Waker) -> RecoverWake {
+        self.callbacks.add_recover_wake(wake)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn recover_wake_count(&self) -> usize {
+        self.callbacks.recover_wake_count()
+    }
 
     /// Attaches a `GpuLossPolicy::Terminal` latch onto this GPU's shared `GpuCallbacks`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -363,12 +614,20 @@ impl Gpu {
         }
     }
 
+    /// A handle to this GPU's device for worker threads, for the frames whose key is `key` (the
+    /// renderer drawing them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn handle(&self, key: crate::compose::DeviceKey) -> crate::compose::GpuHandle {
+        crate::compose::GpuHandle::new(Arc::downgrade(&self.lease), self.callbacks.lost_flag(), key)
+    }
+
     /// Captures the owning instance, adapter, and shared callback state for a [`Renderer`].
     pub(crate) fn host(&self) -> GpuHost {
         GpuHost {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
             callbacks: self.callbacks.clone(),
+            lease: Arc::downgrade(&self.lease),
         }
     }
 
@@ -398,6 +657,11 @@ impl Renderer {
         self.gpu_host.as_ref().map(|host| &host.adapter)
     }
 
+    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
+        let host = self.gpu_host.as_ref()?;
+        Some(crate::compose::GpuHandle::new(host.lease.clone(), host.callbacks.lost_flag(), self.device_key()))
+    }
+
     pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {
         if let Some(host) = &self.gpu_host {
             host.callbacks.restore(device);
@@ -415,21 +679,66 @@ struct Printed {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn format_device_lost_message(reason: wgpu::DeviceLostReason, message: &str) -> String {
+    if message.trim().is_empty() {
+        format!("the GPU device was lost ({reason:?})")
+    } else {
+        format!("the GPU device was lost ({reason:?}): {message}")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn report_device_lost(intentional_drop: bool, reason: wgpu::DeviceLostReason, message: &str) {
+    if intentional_drop {
+        return;
+    }
+    let text = format_device_lost_message(reason, message);
+    // `rune_core::diagnostic::emit` runs hooks inside `catch_unwind` so a panicking hook never
+    // unwinds through wgpu's `set_device_lost_callback`.
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuDeviceLost,
+        None,
+        &text,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn print_once(printed: &Mutex<Printed>, message: String) {
-    let line = {
+    let entry = {
         let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
         if printed.silenced || printed.seen.contains(&message) {
             None
         } else if printed.seen.len() < PRINTED {
-            let line = format!("rune: a GPU error went uncaptured: {message}");
+            let diag = format!("a GPU error went uncaptured: {message}");
             printed.seen.push(message);
-            Some(line)
+            Some((
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::GpuUncapturedError,
+                diag,
+            ))
         } else {
             printed.silenced = true;
-            Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
+            Some((
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::DiagnosticsMuted,
+                format!("{PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"),
+            ))
         }
     };
-    if let Some(line) = line { eprintln!("{line}"); }
+    if let Some((severity, code, diag)) = entry {
+        eprintln!("rune: {diag}");
+        // `rune_core::diagnostic::emit` runs hooks inside `catch_unwind` so a panicking hook
+        // never unwinds through wgpu's `on_uncaptured_error` callback.
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            severity,
+            code,
+            None,
+            &diag,
+        );
+    }
 }
 
 /// Prints each uncaptured error once, up to `PRINTED` distinct messages, then one line saying

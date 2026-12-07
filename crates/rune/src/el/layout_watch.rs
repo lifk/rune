@@ -102,6 +102,30 @@ impl El {
         { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
+    /// Like [`El::on_layout_tx`], but preserves any previously installed layout handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no layout handler is installed yet, behaves identically to [`El::on_layout_tx`] with
+    /// zero extra `Rc` indirection. When a handler is already installed, runs the previously
+    /// installed handler first and `f` second, reborrowing state across both layers.
+    #[track_caller]
+    pub fn chain_on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(match h.on_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.layout.is_none() {
+            h.sites.layout = Some(std::panic::Location::caller());
+        }
+        self
+    }
     /// [`El::on_layout_tx`] for a component that doesn't read the app's state, so it works in
     /// any app.
     ///
@@ -138,7 +162,9 @@ impl El {
     /// space across displays of any scale. Elsewhere the window's desktop pixel position is
     /// divided by its own scale, so it's exact on the primary display and wherever displays
     /// share a scale; on Wayland, which hides window positions, the origin reads `(0, 0)`.
-    /// Headless runs place windows on the script's virtual desktop.
+    /// Headless script runs place windows on the script's virtual desktop; unit tests on
+    /// [`Runtime`](crate::Runtime) can move the window with
+    /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
     pub fn on_screen_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.handlers.on_screen_layout = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
         self
@@ -186,9 +212,35 @@ impl El {
         { self.handlers.sites.drawn_layout = Some(std::panic::Location::caller()); }
         self
     }
+    /// Like [`El::on_drawn_layout_tx`], but preserves any previously installed drawn-layout
+    /// handler on this element instead of overwriting it.
+    ///
+    /// When no drawn-layout handler is installed yet, behaves identically to
+    /// [`El::on_drawn_layout_tx`] with zero extra `Rc` indirection. When a handler is already
+    /// installed, runs the previously installed handler first and `f` second, reborrowing state
+    /// across both layers.
+    #[track_caller]
+    pub fn chain_on_drawn_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_drawn_layout = Some(match h.on_drawn_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.drawn_layout.is_none() {
+            h.sites.drawn_layout = Some(std::panic::Location::caller());
+        }
+        self
+    }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
     /// web page's `IntersectionObserver` reports: on screen is half of it showing in the window
-    /// (or it covering half the window), where the frame drew it after scroll viewports and a
+    /// (or, for an element taller or wider than the window, half of what the window could show
+    /// of it), where the frame drew it after scroll viewports and a
     /// web page's own scroll ([`App::web_document`](crate::App::web_document)). It starts off
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
@@ -289,9 +341,15 @@ impl El {
         self
     }
 
-    #[doc(hidden)]
+    /// Like [`El::on_scroll_offset`], but preserves any previously installed scroll-offset
+    /// observer on this element instead of overwriting it.
+    ///
+    /// When no observer is installed yet, behaves identically to [`El::on_scroll_offset`] with
+    /// zero extra `Rc` indirection. When an observer is already installed, runs the previously
+    /// installed observer first and `f` second.
     pub fn chain_scroll_offset(mut self, f: impl Fn(ScrollPos) + 'static) -> Self {
-        self.handlers.on_scroll_offset = Some(match self.handlers.get_mut_if_some().and_then(|h| h.on_scroll_offset.take()) {
+        let h = &mut *self.handlers;
+        h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
             Some(prev) => Rc::new(move |at| {
                 prev(at);
                 f(at);

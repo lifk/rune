@@ -11,7 +11,7 @@ use crate::TextSystem;
 
 use super::super::blobs;
 use super::super::worker::OnDemandWorker;
-use super::{FallbackResult, SlotLoadState};
+use super::{FallbackResult, FallbackSlot, SlotLoadState};
 
 static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -101,8 +101,10 @@ fn async_fallback_arrival_registers_preloaded_blobs_bumps_epoch_and_clears_ready
     assert!(ts.async_fallbacks_ready());
     assert!(ts.families_behind());
 
+    let emit_before = ts.emit_key();
     assert!(ts.follow_async_fallbacks(), "first follow must register arrived faces and request relayout");
     assert_ne!(ts.shaped_epoch, epoch_before, "follow must invalidate shaped layouts");
+    assert_ne!(ts.emit_key(), emit_before, "follow must advance emit_key so PaintKeep and grid caches invalidate");
     assert!(!ts.async_fallbacks_ready());
     assert!(ts.font_cx.collection.family_id("IBM Plex Mono").is_some());
     assert!(ts.font_files.contains_key(&mono_path));
@@ -119,6 +121,10 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
 
     ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk {
         entries: Vec::new(),
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_entries: Vec::new(),
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_weights: super::super::windows_fast_path::MsyhWeights::NONE,
     });
     assert!(ts.async_fallbacks_ready());
     assert!(!ts.follow_async_fallbacks(), "empty CJK result adds no faces and needs no relayout");
@@ -129,13 +135,17 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
 #[test]
 fn slot_load_state_deduplicates_pending_dispatches() {
     let mut state = super::AsyncFallbacks::default();
-    assert_eq!(state.math, SlotLoadState::Idle);
-    assert!(state.mark_math_pending());
-    assert!(state.math_pending());
-    assert!(!state.mark_math_pending(), "second pending mark while in-flight must be ignored");
-    state.mark_math_loaded();
-    assert!(!state.math_pending());
-    assert!(!state.mark_math_pending(), "loaded slot must not re-enter pending");
+    assert_eq!(state.slots, [SlotLoadState::Idle; FallbackSlot::COUNT]);
+    assert!(!state.is_pending(FallbackSlot::Math));
+    assert!(state.mark_pending(FallbackSlot::Math));
+    assert!(state.is_pending(FallbackSlot::Math));
+    assert!(!state.mark_pending(FallbackSlot::Math), "second pending mark while in-flight must be ignored");
+    assert!(state.mark_loaded(FallbackSlot::Math), "the load was in flight");
+    assert!(!state.is_pending(FallbackSlot::Math));
+    assert!(!state.mark_pending(FallbackSlot::Math), "loaded slot must not re-enter pending");
+    // One slot's state never speaks for another's.
+    assert!(state.mark_pending(FallbackSlot::MonoScripts));
+    assert_eq!(state.slots[FallbackSlot::Math.index()], SlotLoadState::Loaded);
 }
 
 #[test]
@@ -154,19 +164,43 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
     // Frame 0: uncached CJK dispatches off-thread and returns immediately without loading CJK files synchronously.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
 
-    // Wait for the background worker to finish and fire the wake callback.
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("background fallback worker must wake caller once CJK lookup finishes");
-    assert!(ts.async_fallbacks_ready());
+    #[cfg(windows)]
+    let hit_cached_msyh = !ts.fallbacks.cjk_families.is_empty();
+    #[cfg(not(windows))]
+    let hit_cached_msyh = false;
 
-    let files_before = ts.font_files.len();
-    let changed = ts.follow_async_fallbacks();
-    // On hosts with a system CJK font, the fallback registers with zero extra wake loops;
-    // on minimal containers with no CJK font installed, changed may be false.
-    if changed {
-        assert!(ts.font_files.len() >= files_before);
+    if hit_cached_msyh {
+        // An earlier test in the same Windows test binary already cached `msyh.ttc` in `blobs`,
+        // so Frame 0 registered `Microsoft YaHei` synchronously with zero I/O or worker dispatch.
+        #[cfg(windows)]
+        {
+            assert!(ts.fallbacks.windows_fast.msyh.used());
+            assert!(!ts.font_files.is_empty());
+            assert!(!ts.async_fallbacks_ready());
+            assert!(
+                ts.fallbacks
+                    .system_cjk
+                    .iter()
+                    .any(|&id| ts.font_cx.collection.family_name(id) == Some("Microsoft YaHei")),
+                "cached fast path must register Microsoft YaHei in system_cjk"
+            );
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        }
+    } else {
+        // Wait for the background worker to finish and fire the wake callback.
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("background fallback worker must wake caller once CJK lookup finishes");
+        assert!(ts.async_fallbacks_ready());
+
+        let files_before = ts.font_files.len();
+        let changed = ts.follow_async_fallbacks();
+        // On hosts with a system CJK font, the fallback registers with zero extra wake loops;
+        // on minimal containers with no CJK font installed, changed may be false.
+        if changed {
+            assert!(ts.font_files.len() >= files_before);
+        }
+        assert!(!ts.async_fallbacks_ready());
     }
-    assert!(!ts.async_fallbacks_ready());
 
     // Frame 1: laying out the same CJK text must not re-dispatch a second background job.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
@@ -367,4 +401,188 @@ fn fallback_worker_exits_after_idle_and_respawns_for_next_request() {
         wait_until(Duration::from_secs(2), || !has_fallback_thread_in_proc()),
         "respawned rune-font-fallback thread must exit from /proc/self/task once idle"
     );
+}
+
+fn count_notdef_glyphs(layout: &parley::Layout<crate::Ink>) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut notdef = 0usize;
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                for g in gr.glyphs() {
+                    total += 1;
+                    if g.id == 0 {
+                        notdef += 1;
+                    }
+                }
+            }
+        }
+    }
+    (total, notdef)
+}
+
+#[test]
+fn sync_cjk_fallback_registration_advances_text_epoch_and_invalidates_notdef_layout() {
+    if !super::super::system_fonts_enabled() {
+        return;
+    }
+    let _guard = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    // Enable async fallbacks without draining the inbox so Frame 0 shapes CJK as `.notdef`
+    // before CJK fallbacks are registered.
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+
+    let style = TextStyle::new(14.0, 400.0);
+    let early = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
+    let (early_total, early_notdef) = count_notdef_glyphs(&early);
+    if early_notdef == 0 {
+        // Host already had CJK prewarmed in fontconfig cache before this test ran; still verify
+        // a fresh isolated sync registration below.
+        assert_eq!(early_total, 9);
+    } else {
+        assert_eq!(early_total, 9);
+        assert_eq!(early_notdef, 4, "before CJK fallback loads, the 4 Han characters shape as .notdef");
+
+        let epoch_before = ts.text_epoch();
+        // Switch to synchronous fallback registration (same non-async path, or cached hit on Linux)
+        // and lay out a later CJK string so CJK families register synchronously.
+        ts.set_async_fallback_waker(None);
+        let later = ts.layout_rich("中文测试", &[], style, 1.0, None);
+        let (_, later_notdef) = count_notdef_glyphs(&later);
+
+        if later_notdef == 0 && !ts.fallbacks.cjk_families.is_empty() {
+            assert!(
+                ts.text_epoch() > epoch_before,
+                "synchronous CJK fallback registration must advance text_epoch via drop_shaped()",
+            );
+            let reshaped = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
+            let (reshaped_total, reshaped_notdef) = count_notdef_glyphs(&reshaped);
+            assert_eq!(reshaped_total, 9);
+            assert_eq!(
+                reshaped_notdef, 0,
+                "earlier cached .notdef layout must be invalidated after synchronous CJK fallback registration",
+            );
+        }
+    }
+}
+
+fn preloaded_covers_chars(entries: &[super::PreloadedFont], text: &str) -> bool {
+    use skrifa::MetadataProvider;
+    text.chars().all(|ch| {
+        entries.iter().any(|(_, blob)| {
+            let Ok(file) = skrifa::raw::FileRef::new(blob.as_ref()) else {
+                return false;
+            };
+            file.fonts()
+                .flatten()
+                .any(|face| face.charmap().map(ch).is_some_and(|gid| gid.to_u32() != 0))
+        })
+    })
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
+fn linux_prewarm_cached_hit_cjk_registration_invalidates_earlier_notdef_layout() {
+    if !super::super::system_fonts_enabled() {
+        return;
+    }
+    let _guard = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Ensure fontconfig & blob caches are warm for Han/zh-CN so the later layout hits the
+    // synchronous `try_cached_fallback_entries` branch while async fallbacks remain enabled.
+    let files = super::super::fontconfig::fallback_family_files(&['汉'], Some("zh-CN"));
+    let preloaded = blobs::preload_paths(files.into_iter().take(16));
+    if preloaded.is_empty() {
+        return;
+    }
+    // On minimal Linux hosts without CJK fonts (such as bare Ubuntu CI runners), fontconfig still
+    // returns its generic sans fallback (e.g. DejaVu Sans) which carries zero Han glyphs.
+    let has_cjk_glyphs = preloaded_covers_chars(&preloaded, "字体修复中文测试");
+
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Pre-seed the exact early-frame state: `"字体修复issue"` shaped with `.notdef` before CJK
+    // families were registered in this `TextSystem`, without touching process-global switches.
+    ts.fallbacks.cjk.push(Some("zh-CN".to_owned()));
+    ts.fallbacks.cjk.push(None);
+    ts.fallbacks.asked.extend("字体修复".chars());
+    let early = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
+    let (early_total, early_notdef) = count_notdef_glyphs(&early);
+    assert_eq!((early_total, early_notdef), (9, 4));
+    assert!(ts.fallbacks.cjk_families.is_empty());
+
+    let epoch_before = ts.text_epoch();
+    // Reset per-instance CJK query state so laying out a later CJK string with async fallbacks
+    // STILL enabled takes the synchronous `try_cached_fallback_entries` cache-hit branch.
+    ts.fallbacks.cjk.clear();
+    let later = ts.layout_rich("中文测试", &[], style, 1.0, None);
+    if !ts.fallbacks.cjk_families.is_empty() {
+        assert!(
+            ts.text_epoch() > epoch_before,
+            "synchronous cached-hit CJK registration must advance text_epoch via drop_shaped()",
+        );
+    }
+    if !has_cjk_glyphs {
+        return;
+    }
+
+    let (_, later_notdef) = count_notdef_glyphs(&later);
+    assert_eq!(later_notdef, 0, "prewarmed cached hit must shape later CJK with zero .notdef");
+    assert!(
+        ts.text_epoch() > epoch_before,
+        "synchronous cached-hit CJK registration must advance text_epoch via drop_shaped()",
+    );
+
+    let reshaped = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
+    let (reshaped_total, reshaped_notdef) = count_notdef_glyphs(&reshaped);
+    assert_eq!(reshaped_total, 9);
+    assert_eq!(
+        reshaped_notdef, 0,
+        "earlier .notdef layout must re-shape with zero .notdef after cached-hit CJK registration",
+    );
+}
+
+#[test]
+fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+
+    let style = TextStyle::new(14.0, 400.0);
+    // Pre-seed the exact early-frame state without mutating process-global system font flags.
+    ts.fallbacks.cjk.push(Some("zh-CN".to_owned()));
+    ts.fallbacks.cjk.push(None);
+    ts.fallbacks.asked.extend("字体修复".chars());
+    let early = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
+    assert_eq!(count_notdef_glyphs(&early), (9, 4));
+
+    let mock_cjk = parley::fontique::Blob::new(Arc::new(super::super::tests::make_test_font(
+        "Sync Mock CJK 3399",
+        &['字', '体', '修', '复', '中', '文'],
+        false,
+    )));
+    let entries = vec![(PathBuf::from("sync-mock-cjk-3399.ttf"), mock_cjk)];
+    assert!(preloaded_covers_chars(&entries, "字体修复中文"));
+    assert!(!preloaded_covers_chars(&entries, "测试"));
+
+    let epoch0 = ts.text_epoch();
+    let emit0 = ts.emit_key();
+    assert!(
+        ts.apply_cached_cjk_entries(entries.clone()),
+        "first synchronous cached-hit CJK registration must report change",
+    );
+    assert!(ts.text_epoch() > epoch0, "synchronous CJK registration must advance text_epoch");
+    assert_ne!(ts.emit_key(), emit0, "synchronous CJK registration must advance emit_key");
+
+    let reshaped = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
+    assert_eq!(
+        count_notdef_glyphs(&reshaped),
+        (9, 0),
+        "re-laying out earlier text after synchronous CJK registration must have zero .notdef",
+    );
+
+    // Repeating registration with already-loaded entries must not spuriously bump text_epoch.
+    let epoch1 = ts.text_epoch();
+    assert!(!ts.apply_cached_cjk_entries(entries));
+    assert_eq!(ts.text_epoch(), epoch1);
 }

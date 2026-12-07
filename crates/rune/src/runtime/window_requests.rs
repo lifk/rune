@@ -23,6 +23,8 @@ pub(crate) struct HostState {
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     pub(in crate::runtime) backdrop_opaque_fallback: bool,
     pub(in crate::runtime) system_reduced_motion: bool,
+    /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
+    pub(in crate::runtime) system_caret_blink: Option<crate::platform::caret_blink::CaretBlinkTiming>,
     pub(in crate::runtime) system_accent: crate::SystemAccent,
     /// What [`Cx::system_contrast`] reports.
     pub(in crate::runtime) system_contrast: Option<crate::SystemContrast>,
@@ -43,25 +45,45 @@ pub(crate) struct HostState {
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
     pub(crate) native_overlay: bool,
+    /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
+    /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
+    /// and blinks its caret even while `window_focused` stays `None` or `Some(false)`.
+    pub(crate) nonactivating_overlay: bool,
     /// The window or overlay surface's frame counts, published by its host.
     pub(crate) surface_stats: Option<std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>>,
     /// `App::dev_stats`.
     pub(crate) app_stats: Option<fn() -> String>,
+    /// Validated HTML attribute name for `El::test_id` (`App::test_id_attribute`; `None` means `"data-testid"`).
+    pub(crate) test_id_attribute: Option<String>,
+    /// Opt-in web automation mode (`App::web_automation` / `globalThis.RUNE_AUTOMATION`).
+    pub(crate) web_automation: bool,
     /// The window's content top-left in global screen points, as its host last saw it.
     window_origin: (f32, f32),
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
     pub(in crate::runtime) window_pixels: Option<(i32, i32)>,
     pub(in crate::runtime) window_focused: Option<bool>,
+    /// Per-window focus/press state for classifying [`Tx::press_activation`].
+    pub(in crate::runtime) press_activation: crate::input::press_activation::WindowFocusActivation,
     /// The host's window frame isn't moving or about to: set by the host before each frame.
     pub(crate) window_resting: bool,
     /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
     pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
+    /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
+    pub(in crate::runtime) window_key: Option<Rc<str>>,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
     pub(crate) window_color_scheme: Option<crate::ColorScheme>,
+    /// Active per-window color scheme (`App::color_scheme`, `WindowSpec::color_scheme`,
+    /// `Tx::set_color_scheme`, `WindowHandle::set_color_scheme`), defaulting to `System`.
+    pub(crate) color_scheme: crate::ColorScheme,
+    /// Optional CLI `--theme light|dark` override set by the host; takes precedence over
+    /// `color_scheme` and the app-wide scheme when resolving menu and tooltip polarity.
+    pub(crate) theme_override: Option<crate::ColorScheme>,
     /// Per-window system backdrop requested via `Tx::set_window_backdrop`, taken by the host.
     pub(crate) window_backdrop_request: Option<crate::WindowBackdrop>,
+    /// Per-window surface transparency requested via `Tx::set_window_transparent`, taken by the host.
+    pub(crate) window_transparent_request: Option<bool>,
     /// Per-window resize anchor requested via `Tx::set_resize_anchor`, taken by the host.
     pub(crate) window_resize_anchor: Option<crate::ResizeAnchor>,
     /// Active resize anchor of the window (seeded from `App::resize_anchor` and updated on
@@ -73,6 +95,11 @@ pub(crate) struct HostState {
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// Per-window content aspect ratio requested via `Tx::set_window_aspect_ratio`, taken by the host.
     pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+    /// Active keep-awake request for this window (`App::keep_awake`, `Tx::set_keep_awake`,
+    /// `WindowHandle::set_keep_awake`), reported by [`Cx::keep_awake`].
+    pub(crate) keep_awake: bool,
+    /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
+    pub(crate) window_keep_awake: Option<bool>,
 
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
@@ -108,8 +135,21 @@ pub(crate) struct HostState {
     url_scheme_requests: Vec<String>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
+    /// True on a live Wayland window host that defers external link opens so it can attach an
+    /// `xdg_activation_v1` token non-blockingly before spawning `xdg-open`.
+    pub(crate) defer_open_urls: bool,
+    /// External links queued for the Wayland window host to launch once `defer_open_urls` is set.
+    pending_open_urls: Vec<crate::open_url::Link>,
+    /// True when at least one external link was refused during an offscreen turn.
+    offscreen_urls_refused: bool,
+    /// `Tx::open_url_then` callbacks refused during an offscreen turn, drained inside the same turn.
+    offscreen_url_refusals: Vec<crate::open_url::OpenedFn>,
+    /// File dialog ids refused during an offscreen turn (including concurrent or while-busy asks).
+    offscreen_file_dialog_refusals: Vec<u64>,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
+    /// Opt-in (`App::in_window_popup_menus`) routing pop-up and field menus to `on_popup_menu` / `on_field_menu` on macOS and Windows too.
+    pub(in crate::runtime) in_window_popup_menus: bool,
     /// Lifecycle state of the in-window fallback pop-up menu delivered to `App::on_popup_menu`.
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
@@ -139,6 +179,21 @@ pub(crate) struct HostState {
     /// File dialog callbacks, by id, until their answer runs.
     pub(in crate::runtime) file_dialog_answers: Vec<(u64, crate::file_dialog::AnswerFn)>,
     pub(in crate::runtime) next_file_dialog: u64,
+    /// True when the embedding host presents share sheets itself rather than refusing them.
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+    pub(crate) share_sheets: bool,
+    /// The system share sheet asked for (`Tx::share`) and not yet answered.
+    pub(crate) sharing: crate::share::Sharing,
+    /// True when the embedding host presents user-presence prompts itself rather than refusing them.
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) user_presence_host: bool,
+    /// The user-presence request (`Tx::request_user_presence`) and id-fenced callbacks.
+    pub(in crate::runtime) user_presence: crate::user_presence::Presence,
+    /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
+    pub(crate) frame_captures: crate::frame::capture::CaptureQueue,
+    pub(crate) after_presented: crate::frame::after_presented::AfterPresentedQueue,
+    /// `Tx::capture_subtree` pending requests and callbacks.
+    pub(crate) subtree_captures: crate::runtime::subtree_capture::SubtreeCaptures,
     /// `Tx::announce`'s last words, for the accessibility tree's live region.
     pub(crate) announcement: crate::a11y::Announcement,
     /// `Tx::haptic` requests waiting for `Runtime::take_haptics`.
@@ -167,10 +222,19 @@ pub(crate) struct HostState {
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
     pub(in crate::runtime) keyboard_inset: f32,
+    /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
+    /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
+    pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
     /// Visible vertical band `(top, bottom)` of the host's visual viewport in window points when
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
+    /// promote state and launch them.
+    pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
+    /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
+    /// call order so requests across windows resolve last-call-wins.
+    pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
 }
 
 impl HostState {
@@ -189,6 +253,7 @@ impl HostState {
             renderer_kind: crate::RendererKind::Gpu,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
+            system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
             system_accent: crate::SystemAccent::DEFAULT,
             system_contrast: None,
             system_increased_contrast: false,
@@ -201,21 +266,31 @@ impl HostState {
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
             native_overlay: false,
+            nonactivating_overlay: false,
             surface_stats: None,
             app_stats: None,
+            test_id_attribute: None,
+            web_automation: false,
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
+            press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
+            window_key: None,
             window_title: Default::default(),
             window_color_scheme: None,
+            color_scheme: crate::ColorScheme::System,
+            theme_override: None,
             window_backdrop_request: None,
+            window_transparent_request: None,
             window_resize_anchor: None,
             resize_anchor: crate::ResizeAnchor::TopLeft,
             committed_resize_anchor: crate::ResizeAnchor::TopLeft,
             window_size_limits: None,
             window_aspect_ratio: None,
+            keep_awake: false,
+            window_keep_awake: None,
 
             represented_file: Default::default(),
             document_edited: Default::default(),
@@ -231,7 +306,13 @@ impl HostState {
             path_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
+            defer_open_urls: false,
+            pending_open_urls: Vec::new(),
+            offscreen_urls_refused: false,
+            offscreen_url_refusals: Vec::new(),
+            offscreen_file_dialog_refusals: Vec::new(),
             popups: Default::default(),
+            in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
             #[cfg(test)]
@@ -246,6 +327,13 @@ impl HostState {
             file_dialog: Default::default(),
             file_dialog_answers: Vec::new(),
             next_file_dialog: 0,
+            share_sheets: false,
+            sharing: Default::default(),
+            user_presence_host: false,
+            user_presence: Default::default(),
+            frame_captures: Default::default(),
+            after_presented: Default::default(),
+            subtree_captures: Default::default(),
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,
@@ -260,7 +348,18 @@ impl HostState {
             tablet_setting_gen: 0,
             safe_area: None,
             keyboard_inset: 0.0,
+            display_features: None,
             visual_viewport_y: None,
+            pending_shared_windows: Vec::new(),
+            pending_focus_window: None,
+        }
+    }
+
+    /// Records a `Tx::focus_window` request when its monotonic `order` is at least as recent as
+    /// any currently latched request.
+    pub(crate) fn queue_focus_window(&mut self, order: std::num::NonZeroU64, key: String) {
+        if self.pending_focus_window.as_ref().is_none_or(|(prev, _)| order >= *prev) {
+            self.pending_focus_window = Some((order, key));
         }
     }
 
@@ -272,7 +371,7 @@ impl HostState {
     /// Updates the cached global screen origin; returns true when it changed.
     #[inline]
     pub(super) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if self.window_origin == origin { return false; }
+        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
         self.window_origin = origin;
         true
     }
@@ -288,6 +387,33 @@ impl HostState {
     pub(crate) fn push_url_request(&mut self, url: String) {
         self.url_requests.push(url);
     }
+
+    #[inline]
+    pub(crate) fn push_pending_open_urls(&mut self, links: Vec<crate::open_url::Link>) {
+        self.pending_open_urls.extend(links);
+    }
+
+    #[cfg_attr(
+        not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn take_pending_open_urls(&mut self) -> Vec<crate::open_url::Link> {
+        std::mem::take(&mut self.pending_open_urls)
+    }
+
+    #[inline]
+    pub(crate) fn note_offscreen_url_refused(&mut self) { self.offscreen_urls_refused = true; }
+    #[inline]
+    pub(crate) fn take_offscreen_urls_refused(&mut self) -> bool { std::mem::take(&mut self.offscreen_urls_refused) }
+    #[inline]
+    pub(crate) fn push_offscreen_url_refusal(&mut self, callback: crate::open_url::OpenedFn) { self.offscreen_url_refusals.push(callback); }
+    #[inline]
+    pub(crate) fn take_offscreen_url_refusals(&mut self) -> Vec<crate::open_url::OpenedFn> { std::mem::take(&mut self.offscreen_url_refusals) }
+    #[inline]
+    pub(crate) fn push_offscreen_file_dialog_refusal(&mut self, id: u64) { self.offscreen_file_dialog_refusals.push(id); }
+    #[inline]
+    pub(crate) fn take_offscreen_file_dialog_refusals(&mut self) -> Vec<u64> { std::mem::take(&mut self.offscreen_file_dialog_refusals) }
 
     /// Takes the schemes `AppHandle::register_url_scheme` asked to claim that this runtime
     /// didn't claim: all of them in a headless run or test, none in a window.
@@ -374,13 +500,15 @@ impl HostState {
         }
         if !self.content_sizing.fits_height() { return; }
         let height = size.1.ceil_to(scale).max(1.0);
+        let center = self.fit.take_center_on_first_fit();
         if !self.fit.ask(height, viewport.1) { return; }
         let jump = first || tx.commit.snaps() || tx.relayout || reduced_motion;
         // Only a macOS window and headless runs move the frame on a spring.
         if !jump && self.window_resting && (cfg!(target_os = "macos") || headless) { self.fit.hold = FitHold::Asked; }
         let request = crate::window::frame::FrameRequest {
             size: Some((viewport.0, height)), animate: !jump,
-            spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)), center: false,
+            spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)),
+            center,
             resize_drag: None,
         };
         self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
@@ -394,6 +522,17 @@ impl HostState {
     #[inline]
     pub(crate) fn set_fit_height(&mut self, on: bool) {
         self.content_sizing = if on { crate::ContentSizing::FitHeight } else { crate::ContentSizing::Fixed };
+    }
+
+    #[inline]
+    pub(crate) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
+        self.color_scheme = scheme;
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn set_theme_override(&mut self, scheme: Option<crate::ColorScheme>) {
+        self.theme_override = scheme;
     }
 
     #[inline]
@@ -566,6 +705,9 @@ pub(crate) struct FitWindow {
     /// None until it asks, and again once someone else resizes the window.
     asked: Option<f32>,
     hold: FitHold,
+    /// When `App::fit_content_height` is paired with `App::centered`, the first content-fit commit
+    /// carries `center: true` so the fitted height lands centred instead of keeping the pre-fit top.
+    center_on_first_fit: bool,
 }
 
 /// A fitting window at rest asked to move. The window can't move until the next frame, so the
@@ -609,6 +751,18 @@ impl FitWindow {
     /// window's move. The hold ends with it.
     pub(crate) fn take_held(&mut self) -> bool {
         std::mem::take(&mut self.hold) == FitHold::Held
+    }
+
+    /// Arms or clears one-shot centring on the first content-fit commit after native creation.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_center_on_first_fit(&mut self, on: bool) {
+        self.center_on_first_fit = on;
+    }
+
+    /// Consumes the pending first-fit centring flag so at most one initial fit commit centres the
+    /// window and later content-height changes honour `ResizeAnchor`.
+    fn take_center_on_first_fit(&mut self) -> bool {
+        std::mem::take(&mut self.center_on_first_fit)
     }
 }
 

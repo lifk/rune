@@ -232,12 +232,23 @@ impl Host {
     /// Marks the native window created and runs the creation callbacks in order: `on_created`,
     /// `on_window`, host chrome/window state sync, and the initial `App::on_window_geometry`
     /// sample (before the first focus and frame). Every native window open path (GPU
-    /// creation/recreation, Linux CPU-first, and Windows CPU-first) calls this helper so none
+    /// creation/recreation, Linux CPU-first, macOS CPU, and Windows CPU-first) calls this helper so none
     /// can skip syncing maximized/full-screen state or taking the creation sample. Returns
     /// `false` if `check_gpu_loss` observed a lost GPU during `on_window`.
     pub(in crate::window) fn announce_created(&mut self, check_gpu_loss: bool) -> bool {
         crate::marks::mark("window.created");
-        self.hooks.announce(&self.native_handle);
+        if self.app.rt().panic_recovery_enabled() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.hooks.announce(&self.native_handle))) {
+                let mut caught = Some(payload);
+                self.app.with_driver(&mut |core, driver| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
+            }
+        } else {
+            self.hooks.announce(&self.native_handle);
+        }
         if check_gpu_loss && self.poll_gpu_loss() { return false; }
         // Sync confirmed chrome and window state (including `rt.host.maximized`,
         // `rt.host.full_screen`, and macOS `FullScreenWatch`) after `on_window` and before
@@ -248,6 +259,8 @@ impl Host {
         }
         // After `on_window`, which may resize it, and before its first focus and frame.
         self.creation_geometry();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.hold_wayland_clipboard();
         self.placement_watch.mark_dirty();
         true
     }
@@ -257,7 +270,20 @@ impl Host {
     /// before the native window is destroyed or dropped. Idempotent until the next
     /// `announce_created`.
     pub(in crate::window) fn notify_window_released(&mut self) {
-        self.hooks.release(&self.native_handle, self.win.is_some());
+        if self.app.rt().panic_recovery_enabled() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.hooks.release(&self.native_handle, self.win.is_some());
+            })) {
+                let mut caught = Some(payload);
+                self.app.with_driver(&mut |core, driver| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
+            }
+        } else {
+            self.hooks.release(&self.native_handle, self.win.is_some());
+        }
     }
 
     /// Whether `on_created`, `on_window`, or `on_window_geometry` already asked to close, quit,

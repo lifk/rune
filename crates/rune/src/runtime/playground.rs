@@ -44,6 +44,9 @@ impl RuntimeCore {
         if !app.playground_apply(clock) { return; }
         self.commit.clear_memo();
         if swaps { self.leave_stage(app, was_open); }
+        if let Some(setup) = app.playground_mut().and_then(crate::runtime::driver::PlaygroundDriver::take_scene_setup) {
+            self.frame.merge_scene_setup(setup);
+        }
         // A new stage state gets its first poll on the next frame, as an app's does.
         if app.playground().is_some_and(|p| p.polls()) { self.schedule_wakes([std::time::Duration::ZERO]); }
     }
@@ -57,6 +60,7 @@ impl RuntimeCore {
         self.drop_drag_out_request();
         self.select_step(selectable::phase::Event::Release);
         self.edit.clear_input_click();
+        self.stop_drag_edge_scroll();
         self.pointer.clear_for_stage();
         self.host.clear_titlebar();
         let Some(playground) = app.playground_mut() else { return };
@@ -231,7 +235,7 @@ impl RuntimeCore {
     /// Routes a key a step pressed as [`Runtime::route_key`] routes a person's, with the stage
     /// holding the keyboard. Focus outside the stage (the list's filter, a side control) is set
     /// aside for it, and the keyboard goes back where the person left it.
-    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> input::KeyOutcome {
         let Some(region) = app.playground().filter(|p| p.is_open()).map(|p| p.region()) else { return self.route_key(app, ev, false, one) };
         let aside = self.focused_index().filter(|&i| !self.tree.under(i, crate::playground::is_stage)).and_then(|_| self.kbd.focus.set_aside());
         if let Some(p) = app.playground_mut() {

@@ -215,6 +215,15 @@ impl El {
         self.cold_mut().animated_changes = true;
         self
     }
+    /// Mount what this element and its subtree gain whole, as on a first frame, in any commit:
+    /// no entrance effect, whatever their transitions. Exits keep their transition (a closing
+    /// popover still fades), and layout, matched flights and colours keep their motion, unlike
+    /// [`Self::instant_changes`]. An app whose rule is that nothing fades in sets it once on its
+    /// root and on each overlay.
+    pub fn instant_entrances(mut self) -> Self {
+        self.cold_mut().instant_entrances = true;
+        self
+    }
     /// How this element enters and exits when mounted or removed after the first frame
     /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
     /// every element has this default fade, removing an element in an animated commit
@@ -394,6 +403,16 @@ impl El {
     /// (holding its calm first pose under Reduce Motion and cooling smoothly on removal).
     pub fn sequence(self, frames: rune_motion::Sequence) -> Self {
         self.looping(rune_motion::LoopSpec::sequence(frames))
+    }
+
+    /// A box-shadow keyframe sequence ([`ShadowBeat`](rune_motion::ShadowBeat)) on the shared
+    /// render clock driving this element's first [`El::box_shadow`] (offset, blur, spread and
+    /// alpha multiplier): one-shot holding its final pose by default, returning to the element's
+    /// resting shadow with [`ShadowSequence::release`](rune_motion::ShadowSequence::release), or
+    /// looping continuously with [`ShadowSequence::repeating`](rune_motion::ShadowSequence::repeating)
+    /// (holding its calm first pose under Reduce Motion and cooling smoothly on removal).
+    pub fn shadow_sequence(self, frames: rune_motion::ShadowSequence) -> Self {
+        self.looping(rune_motion::LoopSpec::shadow(frames))
     }
 
     /// A renderer-owned periodic or finite presentation track, on the shared clock.

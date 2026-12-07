@@ -5,6 +5,43 @@ use super::*;
 use crate::machine::Effects;
 use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 
+/// Rubber-band resistance coefficient and asymptote dimension shared by touch pans,
+/// trackpad pans and anchor-shift alignment.
+pub(in crate::runtime) const RUBBER_COEFF: f64 = 0.55;
+pub(in crate::runtime) const RUBBER_DIM: f64 = 300.0;
+
+/// Applies the elastic rubber-band curve to raw target offset `to` against `[0.0, max]`.
+pub(in crate::runtime) fn rubber_band(to: f64, max: f64) -> f64 {
+    let edge = to.clamp(0.0, max);
+    let over = to - edge;
+    edge + over * RUBBER_COEFF / (1.0 + over.abs() * RUBBER_COEFF / RUBBER_DIM)
+}
+
+/// Inverse of [`rubber_band`], recovering the unbanded target offset from a visual offset
+/// against `[0.0, max]` so catching an overscrolled viewport or shifting a virtual-list anchor
+/// stays aligned with zero jump.
+pub(in crate::runtime) fn inv_rubber_band(offset: f64, max: f64) -> f64 {
+    let edge = offset.clamp(0.0, max);
+    let pulled = offset - edge;
+    if pulled == 0.0 {
+        return offset;
+    }
+    let abs_p = pulled.abs().min(RUBBER_DIM * 0.99);
+    let over = abs_p / (RUBBER_COEFF * (1.0 - abs_p / RUBBER_DIM));
+    edge + pulled.signum() * over
+}
+
+/// How an active [`TouchScroll`] owns a viewport axis during a virtual-list anchor shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum TouchHold {
+    /// No touch or phased trackpad pan owns this viewport and axis.
+    None,
+    /// A finger or trackpad holds or drags this viewport and axis (`Held` / `Dragging`).
+    Active,
+    /// The finger lifted and this viewport and axis is coasting or rebounding (`Coasting`).
+    Coasting,
+}
+
 /// What a touch holds: the viewport its finger went down on, one it pans, or one it let go
 /// that is still settling.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,14 +57,14 @@ pub(in crate::runtime) enum TouchScroll {
 
 impl TouchScroll {
     /// The viewport it holds.
-    fn id(self) -> NodeId {
+    pub(in crate::runtime) fn id(self) -> NodeId {
         match self {
             Self::Held { id, .. } | Self::Dragging { id, .. } | Self::Coasting { id, .. } => id,
         }
     }
 
     /// Whether it moves the viewport's horizontal axis (`El::scroll_x`).
-    fn horizontal(self) -> bool {
+    pub(in crate::runtime) fn horizontal(self) -> bool {
         match self {
             Self::Held { horizontal, .. } | Self::Dragging { horizontal, .. } | Self::Coasting { horizontal, .. } => horizontal,
         }
@@ -44,6 +81,21 @@ impl TouchScroll {
     /// Whether the finger has let go and the viewport settles on its own.
     fn coasting(self) -> bool {
         matches!(self, Self::Coasting { .. })
+    }
+
+    /// How `touch` currently owns viewport `id` on `horizontal`.
+    pub(in crate::runtime) fn hold_for(touch: Option<Self>, id: NodeId, horizontal: bool) -> TouchHold {
+        match touch {
+            Some(Self::Held { id: tid, horizontal: th, .. } | Self::Dragging { id: tid, horizontal: th, .. })
+                if tid == id && th == horizontal =>
+            {
+                TouchHold::Active
+            }
+            Some(Self::Coasting { id: tid, horizontal: th }) if tid == id && th == horizontal => {
+                TouchHold::Coasting
+            }
+            _ => TouchHold::None,
+        }
     }
 }
 
@@ -63,6 +115,9 @@ pub(in crate::runtime) enum TouchEvent {
     Tick { id: NodeId, horizontal: bool, overflow: f64, dt: f32 },
     /// A settling viewport is still moving (`true`) or has come to rest (`false`).
     Settled { moving: bool },
+    /// A virtual list shifted viewport `id`'s anchor on `horizontal` by `delta` points while
+    /// a finger held or dragged it, so `origin` shifts by the same amount.
+    AnchorShift { id: NodeId, horizontal: bool, delta: f64 },
 }
 
 /// What carrying out a transition does to the scroll viewports.
@@ -138,6 +193,18 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
         }
         (Some(t), TouchEvent::Settled { moving: false }) if t.coasting() => {
             *state = None;
+            Effects::none()
+        }
+        (Some(TouchScroll::Held { id: held, origin, horizontal: h }), TouchEvent::AnchorShift { id, horizontal, delta })
+            if held == id && h == horizontal =>
+        {
+            *state = Some(TouchScroll::Held { id: held, origin: origin + delta, horizontal: h });
+            Effects::none()
+        }
+        (Some(TouchScroll::Dragging { id: held, origin, horizontal: h }), TouchEvent::AnchorShift { id, horizontal, delta })
+            if held == id && h == horizontal =>
+        {
+            *state = Some(TouchScroll::Dragging { id: held, origin: origin + delta, horizontal: h });
             Effects::none()
         }
         (_, _) => Effects::none(),
@@ -231,10 +298,7 @@ impl RuntimeCore {
                     let toward = if horizontal { st.x.toward(f64::from(d)) } else { -f64::from(d) };
                     let (offset, max) = st.axis(horizontal);
                     let before = *offset;
-                    let to = origin + toward;
-                    let edge = to.clamp(0.0, max);
-                    let over = to - edge;
-                    *offset = edge + over * 0.55 / (1.0 + over.abs() * 0.55 / 300.0);
+                    *offset = rubber_band(origin + toward, max);
                     let moved = (*offset - before).abs() > 1e-6;
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
@@ -244,6 +308,10 @@ impl RuntimeCore {
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                     if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
+                    if self.reduced_motion || self.settled {
+                        let (offset, max) = st.axis(horizontal);
+                        *offset = offset.clamp(0.0, max);
+                    }
                     let _ = mode::step(&mut st.mode, ModeEvent::Hold);
                     active = Some(false);
                 }
@@ -256,7 +324,11 @@ impl RuntimeCore {
                         let (offset, max) = st.axis(horizontal);
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
-                        let source = if *offset != edge {
+                        let source = if self.reduced_motion || self.settled {
+                            *offset = edge;
+                            v = 0.0;
+                            if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
+                        } else if *offset != edge {
                             (*offset, v) = rebound(*offset, v, edge, dt);
                             if (*offset - edge).abs() < 0.1 && v.abs() < 1.0 { *offset = edge; v = 0.0; }
                             if dt > 0.0 || (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
@@ -267,7 +339,7 @@ impl RuntimeCore {
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
                         let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max;
-                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0, source });
+                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge, source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
                         moving
                     };

@@ -346,6 +346,231 @@ impl Player {
         &self.surface
     }
 
+    /// On web (`wasm32`, with the `web-video` feature), returns the detached browser
+    /// `HTMLVideoElement` (or `HTMLAudioElement` for [`Player::audio`]) backing this clip,
+    /// creating it lazily when playback is active and the source is valid.
+    ///
+    /// Typed as [`wasm_bindgen::JsValue`] (matching `WebFile::js_file` and `FileHandle::js_file`)
+    /// so Rune's public API does not pin callers to a specific `web-sys` version; callers can
+    /// immediately invoke browser APIs such as `requestPictureInPicture()`.
+    ///
+    /// Returns `None` in headless runs (before a windowed web event loop starts), on failed
+    /// clips, or if the browser document is unavailable.
+    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    pub fn js_element(&self) -> Option<wasm_bindgen::JsValue> {
+        backend::js_element(&self.shared)
+    }
+
+    /// Registers a WebVTT subtitle track by `url`, BCP 47 `language` tag (for example `"en"`),
+    /// and optional display `label`, returning its stable track ID.
+    ///
+    /// On web (`wasm32`, with `web-video`), tracks attach as `<track kind="subtitles">` children
+    /// of the underlying media element (immediately if it exists, or once it is created) with the
+    /// selected track in `"hidden"` mode (switching to `"showing"` during Picture-in-Picture if
+    /// opted in via [`set_pip_native_captions`](Self::set_pip_native_captions)) so the browser
+    /// fetches and parses cues while the app draws them in Rune via
+    /// [`active_text_cues`](Self::active_text_cues) or
+    /// [`active_text_cue`](Self::active_text_cue). When the track list is empty, the newly added
+    /// track is selected automatically; adding more tracks keeps the current selection (including
+    /// an explicit [`select_text_track(None)`](Self::select_text_track) disable).
+    ///
+    /// Returns `None` for empty or `file://` URLs, failed clips, or platforms without WebVTT
+    /// text-track support.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::url("https://example.com/movie.mp4");
+    /// if let Some(en) = clip.add_text_track("https://example.com/en.vtt", "en", Some("English")) {
+    ///     clip.replace_text_track(en, "https://example.com/fr.vtt", "fr", Some("French"));
+    /// }
+    /// ```
+    pub fn add_text_track(&self, url: &str, language: &str, label: Option<&str>) -> Option<u64> {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::add_text_track(&self.shared, url, language, label)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            let _ = (url, language, label);
+            None
+        }
+    }
+
+    /// Replaces the WebVTT track identified by `id` in place with a new `url`, `language`, and
+    /// optional `label`, keeping `id` and whether the track is currently active.
+    ///
+    /// Calling this with the same normalized `(url, language, label)` is a no-op and returns
+    /// `true` without reloading the track. If the replaced track was active and changed, stale
+    /// cues clear immediately until the new WebVTT resource emits cues.
+    ///
+    /// Returns `false` if `id` is unknown, `url` is invalid, the clip has failed, or the platform
+    /// does not support WebVTT text tracks.
+    pub fn replace_text_track(&self, id: u64, url: &str, language: &str, label: Option<&str>) -> bool {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::replace_text_track(&self.shared, id, url, language, label)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            let _ = (id, url, language, label);
+            false
+        }
+    }
+
+    /// Removes the WebVTT track identified by `id`. If it was active, clears the active track and
+    /// any active cues and wakes windows drawing this clip.
+    ///
+    /// Returns `false` if `id` is unknown or unsupported on this platform.
+    pub fn remove_text_track(&self, id: u64) -> bool {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::remove_text_track(&self.shared, id)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Removes all registered WebVTT text tracks, clearing the active selection and cues.
+    /// No-op on platforms without WebVTT text-track support.
+    pub fn clear_text_tracks(&self) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        backend::clear_text_tracks(&self.shared);
+    }
+
+    /// Selects the active WebVTT track by `id` (`Some(id)`), or disables all tracks (`None`).
+    ///
+    /// Returns `true` on web when `id` is `None` or matches a registered track; `false` when `id`
+    /// is unknown or on platforms without WebVTT text-track support.
+    pub fn select_text_track(&self, id: Option<u64>) -> bool {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::select_text_track(&self.shared, id)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Returns the ID of the currently selected WebVTT text track, or `None` when disabled or
+    /// unsupported.
+    pub fn active_text_track(&self) -> Option<u64> {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::active_text_track(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            None
+        }
+    }
+
+    /// Returns the non-empty cue texts currently active on the selected WebVTT track, in DOM
+    /// order, for rendering subtitles inside Rune over the video surface.
+    ///
+    /// Views drawing this player automatically wake and re-run when browser `cuechange` updates
+    /// the active cue list. Returns an empty `Vec` when no track is active, between cues, or on
+    /// platforms without WebVTT text-track support.
+    pub fn active_text_cues(&self) -> Vec<String> {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::active_text_cues(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Convenience wrapper over [`active_text_cues`](Self::active_text_cues) that joins all
+    /// simultaneous active cues with `"\n"`, returning `None` when no cue is active.
+    pub fn active_text_cue(&self) -> Option<String> {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::active_text_cue(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            None
+        }
+    }
+
+    /// Requests browser Picture-in-Picture for this video clip on web (`wasm32`, `web-video`).
+    ///
+    /// Dispatches `HTMLVideoElement.requestPictureInPicture()` synchronously so calling it from a
+    /// click or key handler preserves transient user activation, lazily creating the detached
+    /// `<video>` element when needed. Missing APIs, disabled Picture-in-Picture, audio clips,
+    /// headless runs, failed clips, and rejected promises are ignored without panicking.
+    ///
+    /// No-op on non-web platforms.
+    pub fn request_picture_in_picture(&self) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        backend::request_picture_in_picture(&self.shared);
+    }
+
+    /// Exits browser Picture-in-Picture if this clip's `<video>` element is currently the active
+    /// Picture-in-Picture element. Missing APIs and rejected promises are ignored cleanly.
+    ///
+    /// No-op on non-web platforms or for [`Player::audio`].
+    pub fn exit_picture_in_picture(&self) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        backend::exit_picture_in_picture(&self.shared);
+    }
+
+    /// Whether this video clip is currently in browser Picture-in-Picture mode.
+    ///
+    /// Updated from `enterpictureinpicture` and `leavepictureinpicture` events (never
+    /// optimistically), waking views when state changes. Always `false` on non-web platforms or
+    /// for [`Player::audio`].
+    pub fn is_picture_in_picture(&self) -> bool {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::is_picture_in_picture(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            false
+        }
+    }
+
+    /// Controls whether the active WebVTT text track switches from `"hidden"` to `"showing"`
+    /// while this video clip is in browser Picture-in-Picture on web (`wasm32`, `web-video`).
+    ///
+    /// Defaults to `false`, keeping active tracks in `"hidden"` mode so apps draw cues on top of
+    /// the canvas via [`active_text_cues`](Self::active_text_cues) /
+    /// [`active_text_cue`](Self::active_text_cue) without double-rendering. Set `true` to let
+    /// the browser render native captions inside the Picture-in-Picture window (which mirrors the
+    /// `<video>` element directly); the active track returns to `"hidden"` on
+    /// `leavepictureinpicture`, while `activeCues` and `cuechange` keep updating in both modes.
+    /// Inactive tracks stay `"disabled"`.
+    ///
+    /// Calling this while already in Picture-in-Picture updates the active track's mode
+    /// immediately. No-op on non-web platforms or for [`Player::audio`].
+    pub fn set_pip_native_captions(&self, show: bool) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        backend::set_pip_native_captions(&self.shared, show);
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        let _ = show;
+    }
+
+    /// Whether browser-native captions are enabled for the active WebVTT track while this video
+    /// clip is in Picture-in-Picture mode.
+    ///
+    /// Defaults to `false`. Always `false` on non-web platforms or for [`Player::audio`].
+    pub fn pip_native_captions(&self) -> bool {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::pip_native_captions(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            false
+        }
+    }
+
     fn read(&self) -> MutexGuard<'_, Control> {
         if self.shared.kind == Kind::Audio && !playback_enabled() {
             self.shared.open_now();

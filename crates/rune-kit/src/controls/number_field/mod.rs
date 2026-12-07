@@ -2,107 +2,31 @@
 //! bounds, step and page-step increments, empty optional values distinct from zero, editable
 //! intermediate text (such as `-` or `1.`), optional prefix/suffix labels, and optional
 //! increment/decrement buttons.
-
-mod bind;
-mod draft;
-mod spec;
+//!
+//! Parsing, formatting, clamping, draft/scrub state machines, and WAI-ARIA/handler wiring are
+//! delegated to [`crate::headless::NumberField`] as the single source of truth.
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{El, Icon, KeyEvent, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
+use rune::{
+    BoolHandler, CaretStyle, Color, El, Icon, KeyEvent, KeyHandler, SelectionStyle, TextStyle, Tx,
+    el, icon, row, text, text_input,
+};
 
-use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
-use self::draft::{DraftEvent, DraftState};
-use self::spec::{Spec, format_number, normalize_zero};
 use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
-use crate::{Kit, State, glyphs};
+use crate::controls::time_field::field_look_setters;
+use crate::headless::number_field::{
+    DEFAULT_SCRUB_RATE, NumberFieldLens, NumberFieldScrubHandler, NumberFieldValueHandler,
+    NumberFieldWiring,
+};
+pub use crate::headless::{
+    CodecDraft, FixedDecimalCodec, Int64Codec, NumberFieldCodec, NumberFieldScrubTextHandler,
+    NumberFieldState, NumberFieldTextHandler, ScrubPhase, Uint64Codec,
+};
+use crate::{Kit, State, glyphs, headless};
 
-/// State for an editable [`NumberField`]: owns the [`TextEdit`] buffer alongside the last
-/// accepted typed numeric value (`Option<f64>`, where `None` is an empty optional field,
-/// distinct from `Some(0.0)`).
-#[derive(Clone, Debug, Default)]
-pub struct NumberFieldState {
-    edit: TextEdit,
-    value: Option<f64>,
-    draft: DraftState,
-}
-
-impl NumberFieldState {
-    /// Creates state initialized to `value`. Non-finite values are treated as empty (`None`),
-    /// and `-0.0` is normalized to `0.0`.
-    pub fn new(value: Option<f64>) -> NumberFieldState {
-        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
-        NumberFieldState { edit: TextEdit::new(&text), value, draft: DraftState::Synced }
-    }
-
-    /// Creates an empty state (`value() == None`, distinct from `Some(0.0)`).
-    pub fn empty() -> NumberFieldState {
-        NumberFieldState::default()
-    }
-
-    /// The last accepted typed numeric value (`None` when empty, distinct from `Some(0.0)`).
-    pub fn value(&self) -> Option<f64> {
-        self.value
-    }
-
-    /// Convenience accessor for integer fields: rounds [`Self::value`] to `i64`.
-    pub fn as_i64(&self) -> Option<i64> {
-        self.value.map(|v| v.round() as i64)
-    }
-
-    /// The live text inside the editor, including editable intermediate text such as `-` or `1.`.
-    pub fn text(&self) -> &str {
-        &self.edit.text
-    }
-
-    /// The underlying [`TextEdit`] buffer.
-    pub fn edit(&self) -> &TextEdit {
-        &self.edit
-    }
-
-    /// Mutable access to the underlying [`TextEdit`] buffer (for focus, selection, or caret control).
-    pub fn edit_mut(&mut self) -> &mut TextEdit {
-        &mut self.edit
-    }
-
-    /// Whether the accepted value is empty (`None`), distinct from `Some(0.0)`.
-    pub fn is_empty(&self) -> bool {
-        self.value.is_none()
-    }
-
-    /// Whether the inner editor currently has keyboard focus.
-    pub fn is_focused(&self) -> bool {
-        self.edit.focused
-    }
-
-    /// Whether the current draft text is unparseable, exceeds configured decimal places, or lies
-    /// outside configured bounds before commit.
-    pub fn is_invalid(&self) -> bool {
-        self.draft.is_invalid()
-    }
-
-    /// Programmatically sets the value and updates the editor text to match, clearing any draft
-    /// validation error.
-    pub fn set_value(&mut self, value: Option<f64>) {
-        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
-        self.set_value_formatted(value, text);
-    }
-
-    /// Programmatically sets the value alongside explicit formatted display text.
-    pub fn set_value_formatted(&mut self, value: Option<f64>, text: impl Into<String>) {
-        self.value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = text.into();
-        if self.edit.text != text {
-            self.edit.replace_text(text);
-        }
-        draft::step(&mut self.draft, DraftEvent::Settled);
-    }
-}
-
-/// An editable numeric input (`role="spinbutton"`) styled with [`Kit::field_metrics`].
+/// An editable numeric input (`role="spinbutton"`) styled with `Kit::field_metrics`.
 ///
 /// Supports integer and decimal entry, optional minimum/maximum bounds, configurable step and
 /// page-step increments, optional empty values (`None`) distinct from `0`, editable intermediate
@@ -139,12 +63,16 @@ pub struct NumberField {
     decimals: Option<u8>,
     fixed_decimals: bool,
     allow_empty: bool,
+    decimal_separator: char,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
     prefix: Option<String>,
     suffix: Option<String>,
     stepper: bool,
+    scrub: bool,
+    scrub_whole_field: bool,
+    scrub_rate: f32,
     large: bool,
     style: Option<TextStyle>,
     height: Option<f32>,
@@ -152,13 +80,23 @@ pub struct NumberField {
     plain: bool,
     invalid: bool,
     read_only: bool,
+    autofocus: bool,
+    caret_color: Option<Color>,
+    caret_blink: Option<bool>,
+    caret_style: Option<CaretStyle>,
+    selection_color: Option<Color>,
+    selection_style: Option<SelectionStyle>,
     visual_state: State,
-    lens: Option<LensFn>,
-    on_change: Option<ValueFn>,
-    on_commit: Option<ValueFn>,
-    on_focus_change: Option<FocusFn>,
-    on_key: Option<KeyFn>,
-    bind: Option<Rc<dyn Bind>>,
+    codec: Option<Rc<dyn NumberFieldCodec>>,
+    lens: Option<NumberFieldLens>,
+    on_change: Option<NumberFieldValueHandler>,
+    on_change_text: Option<NumberFieldTextHandler>,
+    on_commit: Option<NumberFieldValueHandler>,
+    on_commit_text: Option<NumberFieldTextHandler>,
+    on_scrub: Option<NumberFieldScrubHandler>,
+    on_scrub_text: Option<NumberFieldScrubTextHandler>,
+    on_focus_change: Option<BoolHandler>,
+    on_key: Option<KeyHandler>,
 }
 
 impl NumberField {
@@ -174,12 +112,16 @@ impl NumberField {
             decimals: None,
             fixed_decimals: false,
             allow_empty: true,
+            decimal_separator: '.',
             label: None,
             description: None,
             placeholder: String::new(),
             prefix: None,
             suffix: None,
             stepper: false,
+            scrub: false,
+            scrub_whole_field: false,
+            scrub_rate: DEFAULT_SCRUB_RATE,
             large: false,
             style: None,
             height: None,
@@ -187,14 +129,38 @@ impl NumberField {
             plain: false,
             invalid: false,
             read_only: false,
+            autofocus: false,
+            caret_color: None,
+            caret_blink: None,
+            caret_style: None,
+            selection_color: None,
+            selection_style: None,
             visual_state: State::Rest,
+            codec: None,
             lens: None,
             on_change: None,
+            on_change_text: None,
             on_commit: None,
+            on_commit_text: None,
+            on_scrub: None,
+            on_scrub_text: None,
             on_focus_change: None,
             on_key: None,
-            bind: None,
         }
+    }
+
+    /// Installs a non-generic [`NumberFieldCodec`] for exact (non-`f64`) values. Takes precedence
+    /// over `min`, `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`, and
+    /// `decimal_separator`.
+    pub fn codec(mut self, codec: impl NumberFieldCodec + 'static) -> Self {
+        self.codec = Some(Rc::new(codec));
+        self
+    }
+
+    /// Installs a pre-boxed shared [`NumberFieldCodec`] without extra `Rc` wrapping.
+    pub fn codec_shared(mut self, codec: Rc<dyn NumberFieldCodec>) -> Self {
+        self.codec = Some(codec);
+        self
     }
 
     /// Sets the inclusive minimum value. Values below `min` stay editable while typing and clamp on
@@ -257,6 +223,16 @@ impl NumberField {
         self
     }
 
+    /// Sets the decimal separator character used when formatting, stepping, scrubbing, and
+    /// committing, while accepting either the configured separator or `'.'` (at most one total)
+    /// during draft and commit parsing. Default `'.'`.
+    ///
+    /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
+    pub fn decimal_separator(mut self, sep: char) -> Self {
+        self.decimal_separator = sep;
+        self
+    }
+
     /// Placeholder text shown when the field is empty.
     pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
         self.placeholder = placeholder.into();
@@ -282,58 +258,78 @@ impl NumberField {
         self
     }
 
-    /// Accessible name for assistive technology (not drawn; wrap in [`crate::Field`] for a visible label).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
+    /// Enables sideways pointer scrubbing (default `false`).
+    ///
+    /// When a non-empty [`Self::prefix`] is set, dragging the prefix sideways adjusts the value
+    /// (both focused and unfocused). When no prefix is set, dragging anywhere on the unfocused
+    /// field scrubs while clicking without movement focuses the editor for typing and selection.
+    pub fn scrub(mut self, enabled: bool) -> Self {
+        self.scrub = enabled;
         self
     }
 
-    /// Accessible description for assistive technology (not drawn).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
+    /// Allows dragging anywhere on the unfocused field to scrub (Blender / egui `DragValue`
+    /// style), even when [`Self::prefix`] is also set. Clicking without movement focuses the
+    /// field for typing and mouse drag-selection; once focused, dragging inside the digits
+    /// selects text while any prefix handle still scrubs.
+    pub fn scrub_whole_field(mut self, whole: bool) -> Self {
+        self.scrub_whole_field = whole;
+        if whole {
+            self.scrub = true;
+        }
         self
     }
 
-    /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-    pub fn large(mut self) -> Self {
-        self.large = true;
+    /// Horizontal pointer travel in window points per `step` while scrubbing (default `4.0`).
+    /// Non-finite or non-positive values fall back to `4.0`.
+    pub fn scrub_rate(mut self, points_per_step: f32) -> Self {
+        self.scrub_rate = points_per_step;
         self
     }
 
-    /// Overrides the editor text style (defaults to `k.ty.ui_compact`).
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = Some(style);
+    field_look_setters!(label, description, large, text_style, height, width, plain, invalid, read_only);
+
+    /// Overrides the insertion caret colour, keeping the kit's selection highlight
+    /// ([`El::caret_color`](rune::El::caret_color)). Defaults to the field's text colour.
+    pub fn caret_color(mut self, color: Color) -> Self {
+        self.caret_color = Some(color);
         self
     }
 
-    /// Overrides the box height in points (clamped to at least the text style's line height).
-    pub fn height(mut self, points: f32) -> Self {
-        self.height = Some(points.max(1.0));
+    /// Whether the insertion caret blinks while focused ([`El::caret_blink`](rune::El::caret_blink)).
+    /// On by default; pass `false` for a steady caret.
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        self.caret_blink = Some(on);
         self
     }
 
-    /// Width in points (default `Some(160.0)`); pass `None` to fill the parent (such as a [`crate::Field`]).
-    pub fn width(mut self, width: Option<f32>) -> Self {
-        self.width = width;
+    /// Configures the insertion caret's geometry and optional smooth pulse animation
+    /// ([`El::caret_style`](rune::El::caret_style)).
+    pub fn caret_style(mut self, style: CaretStyle) -> Self {
+        self.caret_style = Some(style);
         self
     }
 
-    /// Borderless appearance with no fill, shadow, hover tint, or focus outline (matching [`crate::TextInput::plain`]).
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
+    /// Overrides the text selection highlight colour, keeping the caret colour
+    /// ([`El::selection_color`](rune::El::selection_color)). Defaults to [`Kit::selection`].
+    pub fn selection_color(mut self, color: Color) -> Self {
+        self.selection_color = Some(color);
         self
     }
 
-    /// Marks the field invalid in addition to internal draft validation errors.
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
+    /// Active and inactive selection highlight and glyph ink
+    /// ([`El::selection_style`](rune::El::selection_style)). Takes precedence over
+    /// [`Self::selection_color`].
+    pub fn selection_style(mut self, style: SelectionStyle) -> Self {
+        self.selection_style = Some(style);
         self
     }
 
-    /// Keeps focus, caret, selection, and Copy while refusing typing, stepping, stepper buttons,
-    /// and assistive `SetValue`.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+    /// Mark the inner editor as the control an enclosing [`El::modal`](rune::El::modal) (or
+    /// popover under [`Cx::focus_into_popovers`](rune::Cx::focus_into_popovers)) focuses when it
+    /// opens ([`El::autofocus`](rune::El::autofocus)).
+    pub fn autofocus(mut self) -> Self {
+        self.autofocus = true;
         self
     }
 
@@ -349,8 +345,22 @@ impl NumberField {
         mut self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        self.lens = Some(erase_lens::<S>(f));
-        self.bind = Some(typed::<S>());
+        self.lens = Some(NumberFieldLens::new(f));
+        self
+    }
+
+    pub(crate) fn on_edit_lens(mut self, lens: NumberFieldLens) -> Self {
+        self.lens = Some(lens);
+        self
+    }
+
+    pub(crate) fn on_change_handler(mut self, handler: NumberFieldValueHandler) -> Self {
+        self.on_change = Some(handler);
+        self
+    }
+
+    pub(crate) fn on_commit_handler(mut self, handler: NumberFieldValueHandler) -> Self {
+        self.on_commit = Some(handler);
         self
     }
 
@@ -361,9 +371,11 @@ impl NumberField {
     }
 
     /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(mut self, f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
-        self.on_change = Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_change_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change = Some(NumberFieldValueHandler::new(f));
         self
     }
 
@@ -374,23 +386,85 @@ impl NumberField {
     }
 
     /// [`Self::on_commit`] with access to [`Tx`].
-    pub fn on_commit_tx<S: 'static>(mut self, f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
-        self.on_commit = Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_commit_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_commit = Some(NumberFieldValueHandler::new(f));
+        self
+    }
+
+    /// Called during pointer scrubbing with the numeric value and [`ScrubPhase`]:
+    /// [`ScrubPhase::Began`] once pointer travel crosses the click dead zone,
+    /// [`ScrubPhase::Changed`] whenever the scrubbed value updates, and one terminal
+    /// [`ScrubPhase::Ended`] (on release or lost release) or [`ScrubPhase::Cancelled`] (on Escape).
+    ///
+    /// When unset, scrubbing calls [`Self::on_change`] during the drag and [`Self::on_commit`]
+    /// once on release.
+    pub fn on_scrub<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_scrub = Some(NumberFieldScrubHandler::new(f));
+        self
+    }
+
+    /// Called whenever the authoritative committed canonical text changes (`None` when empty).
+    pub fn on_change_text<S: 'static>(self, f: impl Fn(&mut S, Option<&str>) + 'static) -> Self {
+        self.on_change_text_tx(move |s: &mut S, t, _| f(s, t))
+    }
+
+    /// [`Self::on_change_text`] with access to [`Tx`].
+    pub fn on_change_text_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change_text = Some(NumberFieldTextHandler::new(f));
+        self
+    }
+
+    /// Called when the user commits a value via Enter, blur after editing, stepping, or assistive
+    /// `SetValue`, passing the authoritative committed canonical text (`None` when empty).
+    pub fn on_commit_text<S: 'static>(self, f: impl Fn(&mut S, Option<&str>) + 'static) -> Self {
+        self.on_commit_text_tx(move |s: &mut S, t, _| f(s, t))
+    }
+
+    /// [`Self::on_commit_text`] with access to [`Tx`].
+    pub fn on_commit_text_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_commit_text = Some(NumberFieldTextHandler::new(f));
+        self
+    }
+
+    /// Called during pointer scrubbing with the authoritative canonical text (`None` when empty)
+    /// and [`ScrubPhase`]. When neither `on_scrub` nor `on_scrub_text` is set, scrubbing falls
+    /// back to `on_change` / `on_change_text` during the drag and `on_commit` / `on_commit_text`
+    /// once on release.
+    pub fn on_scrub_text<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, ScrubPhase, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_scrub_text = Some(NumberFieldScrubTextHandler::new(f));
         self
     }
 
     /// Called with `true` when the editor gains in-window focus and `false` when it loses it.
-    pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_focus_change = Some(Rc::new(move |s: &mut Erased, focused, tx: &mut Tx| f(state::<S>(s), focused, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_focus_change<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_focus_change = Some(BoolHandler::new(f));
         self
     }
 
     /// Intercepts keys on the focused inner editor (`El::on_input_key`).
-    pub fn on_key<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.on_key = Some(Rc::new(move |s: &mut Erased, ev, tx: &mut Tx| f(state::<S>(s), ev, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_key<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_key = Some(KeyHandler::new(f));
         self
     }
 
@@ -398,28 +472,74 @@ impl NumberField {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.visual_state == State::Disabled;
-        let spec = Spec::normalized(
-            self.min,
-            self.max,
-            self.step,
-            self.page_step,
-            self.decimals,
-            self.fixed_decimals,
-            self.allow_empty,
-        );
-        let show_invalid = (self.invalid || self.state.is_invalid()) && !disabled;
+        let mut h = headless::NumberField::new(&self.state)
+            .step(self.step)
+            .fixed_decimals(self.fixed_decimals)
+            .allow_empty(self.allow_empty)
+            .decimal_separator(self.decimal_separator)
+            .invalid(self.invalid)
+            .read_only(self.read_only)
+            .disabled(disabled)
+            .scrub(self.scrub)
+            .scrub_rate(self.scrub_rate);
+        if let Some(min) = self.min {
+            h = h.min(min);
+        }
+        if let Some(max) = self.max {
+            h = h.max(max);
+        }
+        if let Some(ps) = self.page_step {
+            h = h.page_step(ps);
+        }
+        if let Some(d) = self.decimals {
+            h = h.decimals(d);
+        }
+        if let Some(codec) = self.codec {
+            h = h.codec_shared(codec);
+        }
+        if let Some(lens) = self.lens {
+            h = h.on_edit_lens(lens);
+        }
+        if let Some(cb) = self.on_change {
+            h = h.on_change_handler(cb);
+        }
+        if let Some(cb) = self.on_change_text {
+            h = h.on_change_text_handler(cb);
+        }
+        if let Some(cb) = self.on_commit {
+            h = h.on_commit_handler(cb);
+        }
+        if let Some(cb) = self.on_commit_text {
+            h = h.on_commit_text_handler(cb);
+        }
+        if let Some(cb) = self.on_scrub {
+            h = h.on_scrub_handler(cb);
+        }
+        if let Some(cb) = self.on_scrub_text {
+            h = h.on_scrub_text_handler(cb);
+        }
+        if let Some(cb) = self.on_focus_change {
+            h = h.on_focus_change_handler(cb);
+        }
+        if let Some(cb) = self.on_key {
+            h = h.on_key_handler(cb);
+        }
+        let wire = h.wiring();
+
+        let show_invalid = wire.is_invalid();
         let red = show_invalid && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
         let style = self.style.unwrap_or(k.ty.ui_compact);
         let m = k.field_metrics();
         let base = if self.large { m.large_height } else { m.height };
-        let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
+        let height = self
+            .height
+            .map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
 
-        let mut field = text_input(&self.state.edit, style)
+        let mut field = text_input(self.state.edit(), style)
             .single_line()
             .key("input")
-            .role("spinbutton")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -427,54 +547,69 @@ impl NumberField {
             .rich_style(kit_rich_style(k))
             .placeholder(self.placeholder.clone(), hint)
             .caret(ink, k.selection());
-        field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
-            .invalid(show_invalid)
-            .read_only(self.read_only);
-
-        if let (Some(v), Some((min, max))) = (self.state.value, spec.finite_bounds()) {
-            field = field.range_value(v, min, max).range_step(spec.step);
+        if let Some(color) = self.caret_color {
+            field = field.caret_color(color);
         }
-
-        let wire = (!disabled)
-            .then(|| {
-                let bind = self.bind.as_ref()?;
-                let lens = self.lens.as_ref()?;
-                Some(Wiring {
-                    bind: Rc::clone(bind),
-                    lens: Rc::clone(lens),
-                    on_change: self.on_change.clone(),
-                    on_commit: self.on_commit.clone(),
-                    spec,
-                })
-            })
-            .flatten();
-
-        if let Some(w) = &wire {
-            field = w.bind.edit(field, Rc::clone(&w.lens));
-            if let Some(f) = self.on_focus_change {
-                field = w.bind.focus_change(field, f);
-            }
-            if let Some(f) = self.on_key {
-                field = w.bind.input_key(field, f);
-            }
-            if !self.read_only {
-                field = w.bind_interactive(field);
-            }
+        if let Some(blink) = self.caret_blink {
+            field = field.caret_blink(blink);
         }
+        if let Some(style) = self.caret_style {
+            field = field.caret_style(style);
+        }
+        if let Some(color) = self.selection_color {
+            field = field.selection_color(color);
+        }
+        if let Some(sel_style) = self.selection_style {
+            field = field.selection_style(sel_style);
+        }
+        if self.autofocus {
+            field = field.autofocus();
+        }
+        field = name_field(
+            field,
+            self.label.as_deref(),
+            &self.placeholder,
+            self.description.as_deref(),
+            disabled,
+        );
+        field = wire.bind_input(field);
 
-        let mut value_row = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0);
+        let has_prefix = self.prefix.as_deref().is_some_and(|p| !p.is_empty());
+        let scrub_active = wire.scrub_active();
+        let whole_field_scrub = scrub_active && (self.scrub_whole_field || !has_prefix);
+        let prefix_scrub = scrub_active && has_prefix;
+
+        let mut value_row = row()
+            .key("value")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .clip_rounded(0.0);
         if let Some(prefix) = self.prefix.filter(|p| !p.is_empty()) {
-            value_row = value_row.child(
-                el().key("prefix")
-                    .pl(m.padding_x)
-                    .center()
-                    .child(text(prefix).font(style).color(c.text_muted))
-                    .a11y_hidden(),
-            );
+            let mut prefix_el = el()
+                .key("prefix")
+                .pl(m.padding_x)
+                .center()
+                .child(text(prefix).font(style).color(c.text_muted))
+                .a11y_hidden();
+            if prefix_scrub {
+                prefix_el = wire.bind_scrub(prefix_el.h_full());
+            }
+            value_row = value_row.child(prefix_el);
         } else {
             value_row = value_row.child(el().w((m.padding_x - 6.0).max(0.0)));
         }
         value_row = value_row.child(field);
+        if whole_field_scrub && !self.state.is_focused() {
+            let cover = wire.bind_scrub(
+                el().key("scrub")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .a11y_hidden(),
+            );
+            value_row = value_row.child(cover);
+        }
 
         let pr = if self.stepper { 4.0 } else { m.padding_x };
         let mut box_el = row().role("textbox").h(height).pr(pr).gap(6.0).child(value_row);
@@ -484,21 +619,30 @@ impl NumberField {
         };
 
         if let Some(suffix) = self.suffix.filter(|s| !s.is_empty()) {
-            box_el = box_el.child(
-                text(suffix)
-                    .key("suffix")
-                    .font(style)
-                    .color(c.text_muted)
-                    .self_center()
-                    .a11y_hidden(),
-            );
+            if whole_field_scrub && !self.state.is_focused() {
+                let suffix_el = wire.bind_scrub(
+                    el().key("suffix")
+                        .h_full()
+                        .center()
+                        .child(text(suffix).font(style).color(c.text_muted))
+                        .a11y_hidden(),
+                );
+                box_el = box_el.child(suffix_el);
+            } else {
+                box_el = box_el.child(
+                    text(suffix)
+                        .key("suffix")
+                        .font(style)
+                        .color(c.text_muted)
+                        .self_center()
+                        .a11y_hidden(),
+                );
+            }
         }
 
         if self.stepper {
-            let btn_side = (height - 8.0).clamp(18.0, 24.0);
-            let icon_side = (btn_side - 6.0).clamp(12.0, 16.0);
-            let dec_disabled = disabled || self.read_only || spec.at_min(&self.state);
-            let inc_disabled = disabled || self.read_only || spec.at_max(&self.state);
+            let btn_side = (height - 8.0).clamp(k.text_size(18.0), k.text_size(24.0));
+            let icon_side = (btn_side - 6.0).clamp(k.text_size(12.0), k.text_size(16.0));
             let dec = step_button(
                 k,
                 "decrement",
@@ -506,8 +650,8 @@ impl NumberField {
                 &glyphs::MINUS,
                 btn_side,
                 icon_side,
-                dec_disabled,
-                wire.as_ref(),
+                wire.decrement_disabled(),
+                &wire,
                 -1,
             );
             let inc = step_button(
@@ -517,130 +661,18 @@ impl NumberField {
                 &glyphs::PLUS,
                 btn_side,
                 icon_side,
-                inc_disabled,
-                wire.as_ref(),
+                wire.increment_disabled(),
+                &wire,
                 1,
             );
-            box_el = box_el.child(row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc));
+            box_el = box_el.child(
+                row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc),
+            );
         }
 
-        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.edit.focused)
-    }
-}
+        box_el = wire.bind_scrub_observer(box_el);
 
-struct Wiring {
-    bind: Rc<dyn Bind>,
-    lens: LensFn,
-    on_change: Option<ValueFn>,
-    on_commit: Option<ValueFn>,
-    spec: Spec,
-}
-
-impl Wiring {
-    fn bind_interactive(&self, mut e: El) -> El {
-        let (lens, on_change, spec) = (Rc::clone(&self.lens), self.on_change.clone(), self.spec);
-        e = self.bind.input_change(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                if let Some(next) = spec.apply_input_change(lens(s))
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, next, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        e = self.bind.submit(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let out = spec.commit(lens(s), true);
-                if let Some(v) = out.changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(v) = out.committed
-                    && let Some(cb) = &on_commit
-                {
-                    cb(s, v, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        e = self.bind.focus_lost(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let out = spec.commit(lens(s), false);
-                if let Some(v) = out.changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(v) = out.committed
-                    && let Some(cb) = &on_commit
-                {
-                    cb(s, v, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        e = self.bind.step(
-            e,
-            Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                let (changed, committed) = spec.step_by(lens(s), delta);
-                if let Some(v) = changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(cb) = &on_commit {
-                    cb(s, committed, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        self.bind.set_value(
-            e,
-            Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                if let Some((changed, committed)) = spec.set_numeric(lens(s), target) {
-                    if let Some(v) = changed
-                        && let Some(cb) = &on_change
-                    {
-                        cb(s, v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb(s, committed, tx);
-                    }
-                }
-            }),
-        )
-    }
-
-    fn bind_step_press(&self, e: El, delta: i32) -> El {
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        self.bind.press(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let (changed, committed) = spec.step_by(lens(s), delta);
-                if let Some(v) = changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(cb) = &on_commit {
-                    cb(s, committed, tx);
-                }
-            }),
-        )
+        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.is_focused())
     }
 }
 
@@ -653,31 +685,35 @@ fn step_button(
     side: f32,
     icon_side: f32,
     disabled: bool,
-    wire: Option<&Wiring>,
+    wire: &NumberFieldWiring,
     delta: i32,
 ) -> El {
     let c = &k.c;
     let color = if disabled { c.icon_faint } else { c.icon_muted };
     let mut b = row()
         .key(key)
-        .role("button")
-        .label(label)
         .size(side, side)
         .center()
         .radius(k.radius.sm)
-        .focusable(false)
-        .preserve_focus_on_press(true)
-        .child(icon(glyph, icon_side).color(color))
-        .disabled(disabled);
+        .child(icon(glyph, icon_side).color(color));
     if !disabled {
         b = k.interactive(b.hit());
-        if let Some(w) = wire {
-            b = w.bind_step_press(b, delta);
-        }
     }
-    b
+    wire.bind_stepper(b, label, delta, disabled)
 }
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draft_tests.rs"]
+mod draft_tests;
+
+#[cfg(test)]
+#[path = "scrub_tests.rs"]
+mod scrub_tests;
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod codec_tests;

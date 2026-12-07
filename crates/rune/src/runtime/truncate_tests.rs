@@ -183,7 +183,7 @@ fn trimming_spaces_keeps_graphemes_whole() {
 #[test]
 fn elision_maps_ranges_across_the_cut() {
     // "abcdefgh" drawn "ab…gh".
-    let e = Elision { head: 2, tail: 6 };
+    let e = Elision::new(2, 6, Elision::ELLIPSIS.len());
     assert_eq!(e.content(0), 0);
     assert_eq!(e.content(2), 2, "before the ellipsis");
     assert_eq!(e.content(5), 6, "after it: where the hidden middle ends");
@@ -418,4 +418,452 @@ fn single_line_truncation_preserves_explicit_min_w_in_either_order() {
             assert_eq!(w_of("override_zero"), row_w, "row_w={row_w}: trailing min_w(0.0) overrides earlier min_w");
         }
     }
+}
+
+#[test]
+fn shrink_by_distributes_overflow_by_weighted_factor() {
+    use crate::{el, row};
+
+    assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 64, "CompactStyle keeps its 64-byte size");
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(400.0, 200.0)
+                // 1.0 vs 3.0 on equal 200 pt children in a 200 pt row (200 pt overflow -> 50 vs 150 pt loss).
+                .child(
+                    row().w(200.0)
+                        .child(el().key("ratio_1").w(200.0).h(20.0).shrink())
+                        .child(el().key("ratio_3").w(200.0).h(20.0).shrink_by(3.0)),
+                )
+                // In-place `set_shrink_by` matches `shrink_by`.
+                .child(
+                    row().w(200.0)
+                        .child(el().key("inplace_1").w(200.0).h(20.0).shrink_by(1.0))
+                        .child({
+                            let mut e = el().key("inplace_3").w(200.0).h(20.0);
+                            e.set_shrink_by(3.0);
+                            e
+                        }),
+                )
+                // Non-bf16 small factor (cold CompactStyle path): 1.0 vs 0.05 on equal 200 pt children
+                // in a 295 pt row (105 pt overflow -> 200:10 weights -> 100 pt vs 5 pt loss).
+                .child(
+                    row().w(295.0)
+                        .child(el().key("crumb_early").w(200.0).h(20.0).shrink())
+                        .child(el().key("crumb_last").w(200.0).h(20.0).shrink_by(0.05)),
+                )
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let w = |k: &str| rt.presented(k).expect(k).0[2];
+
+    assert!((w("ratio_1") - 150.0).abs() < 0.5, "1:3 ratio steady child: got {}", w("ratio_1"));
+    assert!((w("ratio_3") - 50.0).abs() < 0.5, "1:3 ratio yielding child: got {}", w("ratio_3"));
+    assert!((w("inplace_1") - 150.0).abs() < 0.5, "in-place 1:3 steady child: got {}", w("inplace_1"));
+    assert!((w("inplace_3") - 50.0).abs() < 0.5, "in-place 1:3 yielding child: got {}", w("inplace_3"));
+    assert!((w("crumb_early") - 100.0).abs() < 0.5, "1.0 vs 0.05 earlier crumb: got {}", w("crumb_early"));
+    assert!((w("crumb_last") - 195.0).abs() < 0.5, "1.0 vs 0.05 last crumb: got {}", w("crumb_last"));
+}
+
+#[test]
+fn shrink_by_zero_negative_and_non_finite_clamp_to_zero_without_shrinking() {
+    use crate::{el, row};
+
+    // Fresh `shrink_by(0.0)` and invalid inputs clamp to `0.0` and leave `min-width` automatic.
+    for bad in [0.0_f32, -0.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let e = el().w(200.0).shrink_by(bad);
+        assert_eq!(e.style.flex_shrink(), 0.0, "input {bad:?} must clamp flex_shrink to 0.0");
+        assert!(e.style.min_size().width.is_auto(), "input {bad:?} must leave auto min_w untouched");
+    }
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(400.0, 300.0)
+                .child(row().w(100.0).child(el().key("zero").w(200.0).h(20.0).shrink_by(0.0)))
+                .child(row().w(100.0).child(el().key("neg").w(200.0).h(20.0).shrink_by(-2.5)))
+                .child(row().w(100.0).child(el().key("nan").w(200.0).h(20.0).shrink_by(f32::NAN)))
+                .child(row().w(100.0).child(el().key("pos_inf").w(200.0).h(20.0).shrink_by(f32::INFINITY)))
+                .child(row().w(100.0).child(el().key("neg_inf").w(200.0).h(20.0).shrink_by(f32::NEG_INFINITY)))
+                // Disabling shrinking after `.shrink()` restores non-shrinking layout.
+                .child(row().w(100.0).child(el().key("disable").w(200.0).h(20.0).shrink().shrink_by(0.0)))
+                // Paired with a shrinking sibling: only the positive sibling yields space.
+                .child(
+                    row().w(250.0)
+                        .child(el().key("fixed_bad").w(200.0).h(20.0).shrink_by(f32::NAN))
+                        .child(el().key("sibling").w(200.0).h(20.0).shrink()),
+                )
+        },
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for key in ["zero", "neg", "nan", "pos_inf", "neg_inf", "disable"] {
+        let rect = rt.presented(key).expect(key).0;
+        assert!(rect.iter().all(|v| v.is_finite()), "{key}: rect must stay finite: {rect:?}");
+        assert_eq!(rect[2], 200.0, "{key}: clamped shrink_by must not shrink");
+    }
+    assert_eq!(rt.presented("fixed_bad").unwrap().0[2], 200.0, "NaN shrink_by keeps full width");
+    assert_eq!(rt.presented("sibling").unwrap().0[2], 50.0, "shrinking sibling absorbs all overflow");
+}
+
+#[test]
+fn shrink_by_preserves_min_w_leaves_min_h_and_composes_with_truncate_in_either_order() {
+    use crate::{el, row};
+
+    const CRUMB_A: &str = "workspace-root-directory-name";
+    const CRUMB_B: &str = "currently-opened-folder-name";
+
+    // Single-line truncation variants must preserve an earlier positive `shrink_by` factor.
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate().style.flex_shrink(), 0.05);
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate_middle().style.flex_shrink(), 0.05);
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate_head().style.flex_shrink(), 0.05);
+    assert_eq!(crate::text(CRUMB_B).shrink_by(0.05).truncate_fade().style.flex_shrink(), 0.05);
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().size(400.0, 320.0)
+                // Explicit min_w preserved in either order with shrink_by; auto min_w lowered to 0.
+                .child(row().w(100.0).child(el().key("min_first").w(300.0).h(20.0).min_w(160.0).shrink_by(2.0)))
+                .child(row().w(100.0).child(el().key("shrink_first").w(300.0).h(20.0).shrink_by(2.0).min_w(160.0)))
+                .child(row().w(100.0).child(el().key("auto_min").h(20.0).shrink_by(2.0).child(el().w(300.0).h(20.0))))
+                // CSS Flexbox §9.7: when the sum of flex-shrink factors is < 1.0, only that
+                // fraction of the overflow is absorbed (300 - 0.5 * 200 = 200).
+                .child(row().w(100.0).child(el().key("sub_unit").w(300.0).h(20.0).shrink_by(0.5)))
+                // min_h left untouched in a column, matching shrink().
+                .child(col().w(100.0).h(100.0).child(col().key("no_min_h").shrink_by(2.0).child(el().w(40.0).h(300.0))))
+                // Breadcrumb row: truncate().shrink_by(0.05) and shrink_by(0.05).truncate() match.
+                .child(
+                    row().w(240.0)
+                        .child(crate::text(CRUMB_A).key("t_first_a").font(style()).truncate())
+                        .child(crate::text(CRUMB_B).key("t_first_b").font(style()).truncate().shrink_by(0.05)),
+                )
+                .child(
+                    row().w(240.0)
+                        .child(crate::text(CRUMB_A).key("s_first_a").font(style()).truncate())
+                        .child(crate::text(CRUMB_B).key("s_first_b").font(style()).shrink_by(0.05).truncate()),
+                )
+                // Even narrower than the last crumb alone: giving earlier crumbs a higher factor
+                // (20.0 vs 1.0) keeps sum(unfrozen) >= 1.0 after earlier crumbs hit 0, so the last
+                // crumb shrinks all the way to fit 90 pt with ellipsis.
+                .child(
+                    row().w(90.0)
+                        .child(crate::text(CRUMB_A).key("narrow_a").font(style()).shrink_by(20.0).truncate())
+                        .child(crate::text(CRUMB_B).key("narrow_b").font(style()).truncate()),
+                )
+        },
+        (400.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let w = |k: &str| rt.presented(k).expect(k).0[2];
+
+    assert_eq!(w("min_first"), 160.0);
+    assert_eq!(w("shrink_first"), 160.0);
+    assert_eq!(w("auto_min"), 100.0);
+    assert_eq!(w("sub_unit"), 200.0, "sub-unit flex-shrink absorbs its fraction of overflow");
+    assert_eq!(rt.presented("no_min_h").unwrap().0[3], 300.0, "shrink_by leaves auto min_h alone");
+
+    // In both call orders, the 0.05 last crumb stays much wider than the 1.0 earlier crumb.
+    assert!(w("t_first_b") > w("t_first_a") * 2.0, "truncate().shrink_by(0.05): a={} b={}", w("t_first_a"), w("t_first_b"));
+    assert_eq!(w("s_first_a"), w("t_first_a"), "shrink_by().truncate() matches truncate().shrink_by() (earlier)");
+    assert_eq!(w("s_first_b"), w("t_first_b"), "shrink_by().truncate() matches truncate().shrink_by() (last)");
+
+    // When the row is narrower than the last crumb itself, both fit within 90 pt without clipping off the edge.
+    assert!(
+        w("narrow_a") + w("narrow_b") <= 90.5 && w("narrow_b") <= 90.5 && w("narrow_b") > w("narrow_a"),
+        "narrow breadcrumb shrinks last crumb inside 90 pt row: a={} b={}",
+        w("narrow_a"),
+        w("narrow_b"),
+    );
+}
+#[test]
+fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
+    use crate::MiddleTruncate;
+    use crate::render::KIND_GLYPH;
+
+    const FILE: &str = "quarterly_financial_report_v3.pdf";
+    let opts = MiddleTruncate::tail(7).ellipsis("...");
+    let full_w = crate::text::advance(FILE, style());
+    let tail_w = crate::text::advance("..._v3.pdf", style());
+    let mid_w = (tail_w + full_w) * 0.5;
+
+    let mut rt = Runtime::new(
+        opts.clone(),
+        |o: &MiddleTruncate, _: &mut Cx<MiddleTruncate>| {
+            col().w_full().child(crate::text(FILE).key("t").font(style()).truncate_middle_with(o.clone()))
+        },
+        (mid_w, 40.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    fn find(rt: &Runtime<MiddleTruncate>) -> &Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
+    }
+
+    let n = find(&rt);
+    let e = n.elided.expect("file overflows mid_w");
+    assert_eq!(e.ellipsis_len, 3);
+    assert_eq!(&FILE[e.tail..], "_v3.pdf");
+    assert!(e.head > 0 && e.head < e.tail, "expected non-empty prefix: {e:?}");
+    let lw = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().full_width();
+    assert!(lw <= (n.target[2] - n.target[0]) * 2.0 + 0.5, "drawn width {lw} overflows box");
+    let a11y_el = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
+    assert_eq!(a11y_el.text.as_deref(), Some(FILE), "accessibility keeps full original string");
+
+    // Wide enough for the full string -> no elision.
+    rt.set_viewport((full_w + 60.0, 40.0), 2.0);
+    rt.frame(0.1);
+    assert!(find(&rt).elided.is_none());
+
+    // Narrower than `ellipsis + tail` -> falls back cleanly to standard end truncation.
+    let ell_w = crate::text::advance("...", style());
+    let fallback_w = ell_w + (tail_w - ell_w) * 0.55;
+    rt.set_viewport((fallback_w, 40.0), 2.0);
+    rt.frame(0.2);
+    let fe = find(&rt).elided.expect("narrow box elides via end fallback");
+    assert_eq!(fe.tail, FILE.len(), "fallback must drop suffix (end truncation)");
+    assert_eq!(fe.ellipsis_len, 3);
+    assert!(fe.head > 0 && fe.head < FILE.len());
+
+    // Very narrow box (< ellipsis width) keeps first grapheme clipped, matching El::truncate.
+    rt.set_viewport((5.0, 40.0), 2.0);
+    rt.frame(0.3);
+    let te = find(&rt).elided.expect("5 pt box elides");
+    assert_eq!(te.head, 1);
+    assert_eq!(te.tail, FILE.len());
+
+    // Zero-width box paints no glyphs and keeps full accessibility text.
+    rt.set_viewport((0.0, 40.0), 2.0);
+    rt.frame(0.4);
+    let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    assert_eq!(glyphs, 0);
+    let a11y_zero = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("t")).unwrap();
+    assert_eq!(a11y_zero.text.as_deref(), Some(FILE));
+}
+
+#[test]
+fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
+    use crate::MiddleTruncate;
+
+    const SHORT: &str = "report.pdf";
+    let full_w = crate::text::advance(SHORT, style());
+
+    for tail_g in [0usize, SHORT.len(), SHORT.len() + 40, usize::MAX] {
+        let mut rt = Runtime::new(
+            tail_g,
+            |&tg, _| {
+                col().w_full().child(
+                    crate::text(SHORT)
+                        .key("t")
+                        .font(style())
+                        .truncate_middle_with(MiddleTruncate::tail(tg).ellipsis("...")),
+                )
+            },
+            (full_w + 40.0, 40.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        assert!(n.elided.is_none(), "tail_g={tail_g}: should fit uncut");
+
+        rt.set_viewport((full_w * 0.65, 40.0), 2.0);
+        rt.frame(0.1);
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e = n.elided.expect("overflowing text must truncate");
+        assert_eq!(e.tail, SHORT.len(), "tail_g={tail_g}: expected end-truncation fallback");
+        assert_eq!(e.ellipsis_len, 3);
+        assert!(e.head > 0 && e.head < SHORT.len(), "tail_g={tail_g}: {e:?}");
+    }
+
+    // Single grapheme with zero tail stays clipped rather than replaced by an ellipsis.
+    let mut single = Runtime::new(
+        (),
+        |_, _| {
+            col().w_full().child(
+                crate::text("W")
+                    .key("w")
+                    .w(4.0)
+                    .font(style())
+                    .truncate_middle_with(MiddleTruncate::tail(0).ellipsis("...")),
+            )
+        },
+        (100.0, 40.0),
+        Env::new(true, 2.0),
+    );
+    single.frame(0.0);
+    let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
+    assert!(wn.elided.is_none());
+    assert!(wn.text_cut(2.0));
+}
+
+#[test]
+fn truncate_middle_with_utf8_cjk_emoji_and_copy_across_custom_ellipsis() {
+    use crate::MiddleTruncate;
+
+    const MIXED: &str = "👩‍👩‍👧‍👦 cafe\u{301} 東京大阪 שלום 🇯🇵 नमस्ते_第3版.pdf";
+    const ELL: &str = " ⋯ ";
+    assert_eq!(ELL.len(), 5);
+    let bounds: Vec<usize> = MIXED.grapheme_indices(true).map(|(i, _)| i).chain([MIXED.len()]).collect();
+    let full_w = crate::text::advance(MIXED, style());
+    let tail_w = crate::text::advance(&format!("{ELL}_第3版.pdf"), style());
+    let mid_w = (tail_w + full_w) * 0.55;
+
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            col().w_full().child(
+                crate::text(MIXED)
+                    .key("t")
+                    .font(style())
+                    .selectable(true)
+                    .truncate_middle_with(MiddleTruncate::tail(8).ellipsis(ELL)),
+            )
+        },
+        (mid_w, 40.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let e = n.elided.expect("mixed string elides");
+    assert_eq!(e.ellipsis_len, ELL.len());
+    assert_eq!(&MIXED[e.tail..], "_第3版.pdf");
+    assert!(bounds.contains(&e.head) && bounds.contains(&e.tail), "split grapheme: {e:?}");
+
+    // Drag across the 5-byte custom ellipsis copies the full original string.
+    let r = n.target;
+    let (y, left, right) = ((r[1] + r[3]) / 2.0, r[0] + 0.5, r[2] - 0.5);
+    rt.pointer_move(left, y);
+    rt.pointer_down(left, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(right, y);
+    rt.frame(2.0 / 60.0);
+    rt.pointer_up(right, y);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(MIXED));
+
+    // Empty custom ellipsis (0 bytes) also respects grapheme boundaries across widths.
+    let mut empty_rt = Runtime::new(
+        (),
+        |_, _| {
+            col().w_full().child(
+                crate::text(MIXED)
+                    .key("t")
+                    .font(style())
+                    .truncate_middle_with(MiddleTruncate::tail(8).ellipsis("")),
+            )
+        },
+        (mid_w, 40.0),
+        Env::new(true, 2.0),
+    );
+    for w in (30..=(full_w as usize)).step_by(23) {
+        empty_rt.set_viewport((w as f32, 40.0), 2.0);
+        empty_rt.frame(1.0);
+        let en = empty_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        if let Some(ee) = en.elided {
+            assert_eq!(ee.ellipsis_len, 0);
+            assert!(bounds.contains(&ee.head) && bounds.contains(&ee.tail), "w={w}: {ee:?}");
+        }
+    }
+}
+
+#[test]
+fn truncate_middle_with_cold_alloc_cache_isolation_links_and_max_lines() {
+    use crate::{MiddleTruncate, TextEdit, text_input};
+
+    // Default MiddleTruncate matches truncate_middle without allocating TextCold.
+    let default_el = crate::text(PATH).truncate_middle_with(MiddleTruncate::default());
+    assert!(default_el.text.as_ref().unwrap().cold.get().is_none());
+
+    // Calling truncate_middle / truncate clears any prior custom middle_truncate options.
+    let cleared = crate::text(PATH)
+        .truncate_middle_with(MiddleTruncate::tail(5).ellipsis("..."))
+        .truncate_middle();
+    assert!(cleared.text.as_ref().unwrap().cold.middle_truncate.is_none());
+
+    // Preserves explicit min_w and sub-unit flex_shrink; text_input ignores it.
+    let constrained = crate::text(PATH)
+        .min_w(80.0)
+        .shrink_by(0.1)
+        .truncate_middle_with(MiddleTruncate::tail(6).ellipsis("..."));
+    assert_eq!(constrained.style.flex_shrink(), 0.1);
+    assert!(!constrained.style.min_size().width.is_auto());
+
+    let edit = TextEdit::new(PATH.to_owned());
+    let inp = text_input(&edit, style()).truncate_middle_with(MiddleTruncate::tail(6).ellipsis("..."));
+    let inp_t = inp.text.as_ref().unwrap();
+    assert!(!inp_t.truncate && inp_t.elide == Elide::End && inp_t.cold.middle_truncate.is_none());
+
+    // Identical content + width with distinct options get distinct elision cache entries, and
+    // mutating options invalidates keep_epoch and updates the cut.
+    const FILE: &str = "quarterly_financial_report_revised_final_v3.pdf";
+    let mut rt = Runtime::new(
+        MiddleTruncate::tail(4).ellipsis("…"),
+        |opt: &MiddleTruncate, _| {
+            let link_start = FILE.len() - 4;
+            let spans = vec![Span { mono: true, bg: Some(pill()), ..Span::new(link_start, FILE.len()) }];
+            col()
+                .w(180.0)
+                .child(crate::text(FILE).key("a").font(style()).truncate_middle_with(opt.clone()))
+                .child(
+                    rich(FILE, spans)
+                        .key("b")
+                        .font(style())
+                        .link(Link::new(link_start..FILE.len(), "ext"))
+                        .on_link(|_: &mut MiddleTruncate, _, _| {})
+                        .truncate_middle_with(MiddleTruncate::tail(10).ellipsis(" ⋯ ")),
+                )
+                .child(
+                    crate::text(FILE)
+                        .key("clamp_after")
+                        .w(120.0)
+                        .font(style())
+                        .max_lines(2)
+                        .elide_middle_with(MiddleTruncate::tail(7).ellipsis("...")),
+                )
+                .child(
+                    crate::text(FILE)
+                        .key("clamp_before")
+                        .w(120.0)
+                        .font(style())
+                        .elide_middle_with(MiddleTruncate::tail(7).ellipsis("..."))
+                        .max_lines(2),
+                )
+        },
+        (240.0, 160.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    fn node_by<'a>(rt: &'a Runtime<MiddleTruncate>, k: &str) -> &'a Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+    }
+    let ea0 = node_by(&rt, "a").elided.expect("a elides");
+    let eb = node_by(&rt, "b").elided.expect("b elides");
+    assert_eq!(&FILE[ea0.tail..], ".pdf");
+    assert_eq!(ea0.ellipsis_len, "…".len());
+    assert_eq!(&FILE[eb.tail..], "nal_v3.pdf");
+    assert_eq!(eb.ellipsis_len, " ⋯ ".len());
+    assert!(rt.elements().iter().any(|el| el.path.ends_with("#link-0")), "tail link after 5-byte ellipsis stays active");
+
+    // Multi-line elide_middle_with is order-independent and preserves tail with custom ellipsis.
+    let ca = node_by(&rt, "clamp_after").elided.expect("clamp_after elides");
+    let cb = node_by(&rt, "clamp_before").elided.expect("clamp_before elides");
+    assert_eq!(ca, cb);
+    assert_eq!(&FILE[ca.tail..], "_v3.pdf");
+    assert_eq!(ca.ellipsis_len, 3);
+    let ca_lines = node_by(&rt, "clamp_after").text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len();
+    assert!(ca_lines <= 2);
+
+    // Changing MiddleTruncate options on node "a" updates its elided cut and epoch.
+    let epoch_before = node_by(&rt, "a").epoch;
+    rt.update(|opt, _| *opt = MiddleTruncate::tail(7).ellipsis("..."));
+    rt.frame(0.1);
+    let ea1 = node_by(&rt, "a").elided.expect("a still elides");
+    assert_eq!(&FILE[ea1.tail..], "_v3.pdf");
+    assert_eq!(ea1.ellipsis_len, 3);
+    assert_ne!(node_by(&rt, "a").epoch, epoch_before);
 }

@@ -34,10 +34,13 @@ pub(crate) enum SyncOutcome {
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn shutdown_globals() {
     crate::platform::wayland::primary_selection::wire::shutdown();
+    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    crate::platform::wayland::foreign::wire::shutdown();
     crate::platform::wayland::drop::shutdown();
     crate::platform::wayland::backdrop::shutdown();
     crate::platform::wayland::presentation::shutdown();
     crate::platform::wayland::serial::wire::shutdown();
+    crate::platform::wayland::transient::shutdown();
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

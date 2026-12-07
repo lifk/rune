@@ -1,21 +1,40 @@
-//! A system tray icon with a flat menu: StatusNotifierItem and `com.canonical.dbusmenu` over
+//! A system tray icon with a native menu (including nested submenus and display-only shortcut
+//! hints): StatusNotifierItem and `com.canonical.dbusmenu` over
 //! zbus on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
-//! message-only window on Windows. A primary click sends [`TrayEvent::Activate`]; a secondary
-//! click (or Control-click on macOS) opens the menu, whose picks send [`TrayEvent::Menu`].
-//! Dropping the [`Tray`] removes the icon.
+//! hidden top-level window on Windows. By default a primary click sends [`TrayEvent::Activate`]
+//! and a secondary click (or Control-click on macOS, or keyboard `WM_CONTEXTMENU` on Windows)
+//! sends [`TrayEvent::MenuOpened`] before opening the menu, whose picks send [`TrayEvent::Menu`];
+//! [`TraySpec::menu_on_primary_click`] opts into opening the menu on a primary click whenever the
+//! menu is non-empty. Dropping the [`Tray`] removes the icon.
 //!
 //! Linux and Windows run each tray on its own thread, so it needs no event loop of the app's
 //! and answers while the app's window is closed. On macOS [`Tray::new`] must run on the main
 //! thread (and works while every window is hidden, including in an accessory app), while
-//! [`Tray::set_menu`], [`Tray::set_tooltip`], [`Tray::set_icon`], [`Tray::set_icon_name`],
-//! [`Tray::set_title`], [`Tray::set_highlighted`], [`Tray::rect`] and dropping [`Tray`] may
-//! happen from any thread.
+//! [`Tray::set_menu`], [`Tray::set_tooltip`], [`Tray::set_accessibility_label`],
+//! [`Tray::set_icon`], [`Tray::set_icon_name`], [`Tray::set_title`], [`Tray::set_highlighted`],
+//! [`Tray::rect`] and dropping [`Tray`] may happen from any thread.
 //!
 //! Linux shows the icon only where a tray host runs (KDE, waybar, most bars; GNOME needs an
 //! extension). Without one, [`Tray::new`] still succeeds and the icon appears once a host
-//! starts. The Linux backend needs the default `dbus` feature.
+//! starts; call [`Tray::host_shown`] or listen for [`TrayEvent::HostChanged`] to tell whether a
+//! host currently displays it. On Windows, if initial registration fails while Explorer is
+//! unavailable, the hidden top-level window stays alive and registers automatically once
+//! `TaskbarCreated` arrives. The Linux backend needs the default `dbus` feature.
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
+
+use crate::Shortcut;
+
+/// Maximum submenu nesting depth honored across all tray backends.
+///
+/// Depth `0` is the root menu; a submenu at depth `MAX_SUBMENU_DEPTH` renders empty and omits
+/// deeper descendants. `16` keeps `com.canonical.dbusmenu`'s `(ia{sv}av)` wire layout within the
+/// D-Bus specification's container nesting limits (32 struct/array, 64 total).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(super) const MAX_SUBMENU_DEPTH: usize = 16;
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[path = "tray/sni.rs"]
@@ -26,36 +45,30 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "tray/win32.rs"]
 mod native;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[path = "tray/dbusmenu.rs"]
+mod dbusmenu;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+use dbusmenu::{DBUSMENU_ROOT, DbusMenu, DbusMenuValue};
+#[cfg(test)]
+use dbusmenu::{dbusmenu_label, dbusmenu_shortcut};
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[path = "tray/sni_state.rs"]
+mod sni_state;
+#[cfg(any(target_os = "windows", test))]
+#[path = "tray/win32_state.rs"]
+mod win32_state;
 
-/// The icon as straight (not premultiplied) RGBA rows, `width × height × 4` bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrayIcon {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
-    pub(crate) template: bool,
-}
-impl TrayIcon {
-    pub fn rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
-        Self { width, height, rgba: pixels, template: false }
-    }
-
-    /// Marks the icon as a macOS template image (`NSImage.isTemplate`).
-    ///
-    /// Template images use their alpha channel as a mask so macOS tints the glyph for light and
-    /// dark menu bars. Ignored on other platforms. Defaults to `false`.
-    ///
-    /// ```
-    /// use rune::TrayIcon;
-    ///
-    /// let icon = TrayIcon::rgba(32, 32, vec![0; 32 * 32 * 4]).template(true);
-    /// # let _ = icon;
-    /// ```
-    pub fn template(mut self, template: bool) -> Self {
-        self.template = template;
-        self
-    }
-}
+#[path = "tray/icon.rs"]
+mod icon;
+pub use icon::TrayIcon;
+#[cfg(test)]
+use icon::{MAX_PNG_SIDE, scaled_icon_size};
+#[cfg(target_os = "macos")]
+use icon::TrayBitmapRef;
+#[cfg(any(target_os = "windows", test))]
+use icon::select_bitmap_for_size;
+use icon::validate_icon;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -68,8 +81,49 @@ pub enum TrayItem {
     /// Drawn with a native checkmark on macOS (`NSMenuItem.state`), Windows (`MF_CHECKED`), and
     /// Linux (`com.canonical.dbusmenu` `toggle-type = "checkmark"`, `toggle-state = 0 | 1`).
     Check { id: String, label: String, enabled: bool, checked: bool },
+    /// A titled submenu holding nested [`TrayItem`] entries. Picking an enabled descendant emits
+    /// that item's `id` in [`TrayEvent::Menu`]; disabling a submenu prevents any descendant from
+    /// firing. Nesting beyond the backend depth bound (`16` levels) renders an empty submenu.
+    ///
+    /// Drawn with a child `NSMenu` on macOS, `AppendMenuW(MF_POPUP)` on Windows, and
+    /// `com.canonical.dbusmenu` `children-display = "submenu"` on Linux.
+    Submenu { label: String, enabled: bool, items: Vec<TrayItem> },
+    /// An [`Action`](Self::Action) or [`Check`](Self::Check) paired with a display-only keyboard
+    /// shortcut hint set via [`TrayItem::key_equivalent`].
+    ///
+    /// Kept as a separate `#[non_exhaustive]` variant so existing `TrayItem::Action` and
+    /// `TrayItem::Check` struct literals and exhaustive patterns stay source-compatible.
+    #[non_exhaustive]
+    KeyEquivalent { item: Box<TrayItem>, shortcut: Shortcut },
     Separator,
 }
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(super) enum ResolvedTrayItem<'a> {
+    Action {
+        id: &'a str,
+        label: &'a str,
+        enabled: bool,
+        shortcut: Option<&'a Shortcut>,
+    },
+    Check {
+        id: &'a str,
+        label: &'a str,
+        enabled: bool,
+        checked: bool,
+        shortcut: Option<&'a Shortcut>,
+    },
+    Submenu {
+        label: &'a str,
+        enabled: bool,
+        items: &'a [TrayItem],
+    },
+    Separator,
+}
+
 impl TrayItem {
     pub fn action(id: impl Into<String>, label: impl Into<String>) -> Self {
         Self::Action { id: id.into(), label: label.into(), enabled: true }
@@ -87,8 +141,61 @@ impl TrayItem {
         Self::Check { id: id.into(), label: label.into(), enabled: true, checked }
     }
 
-    /// Sets whether an [`Action`](Self::Action) or [`Check`](Self::Check) item can be picked.
-    /// Leaves [`Separator`](Self::Separator) unchanged.
+    /// Creates an enabled submenu containing `items`.
+    ///
+    /// ```
+    /// use rune::TrayItem;
+    ///
+    /// let sub = TrayItem::submenu("Recent", [TrayItem::action("doc1", "Notes.md")]);
+    /// assert!(matches!(sub, TrayItem::Submenu { enabled: true, .. }));
+    /// ```
+    pub fn submenu(
+        label: impl Into<String>,
+        items: impl IntoIterator<Item = TrayItem>,
+    ) -> Self {
+        Self::Submenu { label: label.into(), enabled: true, items: items.into_iter().collect() }
+    }
+
+    /// Attaches a display-only keyboard shortcut hint beside an [`Action`](Self::Action) or
+    /// [`Check`](Self::Check) item, matching [`MenuItem::key_equivalent`](crate::MenuItem::key_equivalent)
+    /// and [`PopupItem::key_equivalent`](crate::PopupItem::key_equivalent). Does not register a
+    /// global hotkey. Calling it again replaces the previous shortcut; leaves
+    /// [`Submenu`](Self::Submenu) and [`Separator`](Self::Separator) unchanged.
+    ///
+    /// - macOS: `NSMenuItem.keyEquivalent` and `keyEquivalentModifierMask`.
+    /// - Windows: right-aligned shortcut text after `\t` (for example `"Quit\tCtrl+Q"`).
+    /// - Linux: `com.canonical.dbusmenu` `shortcut` property (`aas`, e.g. `[["Control", "q"]]`).
+    ///
+    /// ```
+    /// use rune::{Shortcut, TrayItem};
+    ///
+    /// let shortcut: Shortcut = "mod+q".parse().unwrap();
+    /// let item = TrayItem::action("quit", "Quit").key_equivalent(shortcut.clone());
+    /// assert_eq!(item.key_equivalent_shortcut(), Some(&shortcut));
+    /// ```
+    pub fn key_equivalent(self, shortcut: Shortcut) -> Self {
+        let (inner, _) = self.unwrap_key_equivalent();
+        match inner {
+            Self::Action { .. } | Self::Check { .. } => {
+                Self::KeyEquivalent { item: Box::new(inner), shortcut }
+            }
+            other => other,
+        }
+    }
+
+    /// Returns the display-only keyboard shortcut hint attached with
+    /// [`TrayItem::key_equivalent`], if any.
+    pub fn key_equivalent_shortcut(&self) -> Option<&Shortcut> {
+        match self.resolve() {
+            ResolvedTrayItem::Action { shortcut, .. }
+            | ResolvedTrayItem::Check { shortcut, .. } => shortcut,
+            ResolvedTrayItem::Submenu { .. } | ResolvedTrayItem::Separator => None,
+        }
+    }
+
+    /// Sets whether an [`Action`](Self::Action), [`Check`](Self::Check), or
+    /// [`Submenu`](Self::Submenu) can be picked or opened. Preserves any attached
+    /// [`key_equivalent`](Self::key_equivalent) and leaves [`Separator`](Self::Separator) unchanged.
     ///
     /// ```
     /// use rune::TrayItem;
@@ -97,15 +204,23 @@ impl TrayItem {
     /// assert!(matches!(item, TrayItem::Check { enabled: false, checked: true, .. }));
     /// ```
     pub fn enabled(self, enabled: bool) -> Self {
-        match self {
+        let (inner, shortcut) = self.unwrap_key_equivalent();
+        let updated = match inner {
             Self::Action { id, label, .. } => Self::Action { id, label, enabled },
             Self::Check { id, label, checked, .. } => Self::Check { id, label, enabled, checked },
+            Self::Submenu { label, items, .. } => Self::Submenu { label, enabled, items },
             Self::Separator => Self::Separator,
+            Self::KeyEquivalent { .. } => return inner,
+        };
+        match shortcut {
+            Some(shortcut) => updated.key_equivalent(shortcut),
+            None => updated,
         }
     }
 
     /// Sets the checked state of a menu item, converting [`Action`](Self::Action) into
-    /// [`Check`](Self::Check) while keeping its id, label, and enabled state. Leaves
+    /// [`Check`](Self::Check) while keeping its id, label, enabled state, and any attached
+    /// [`key_equivalent`](Self::key_equivalent). Leaves [`Submenu`](Self::Submenu) and
     /// [`Separator`](Self::Separator) unchanged.
     ///
     /// ```
@@ -115,11 +230,60 @@ impl TrayItem {
     /// assert!(matches!(item, TrayItem::Check { checked: true, .. }));
     /// ```
     pub fn checked(self, checked: bool) -> Self {
-        match self {
+        let (inner, shortcut) = self.unwrap_key_equivalent();
+        let updated = match inner {
             Self::Action { id, label, enabled } | Self::Check { id, label, enabled, .. } => {
                 Self::Check { id, label, enabled, checked }
             }
-            Self::Separator => Self::Separator,
+            Self::Submenu { .. } | Self::Separator => inner,
+            Self::KeyEquivalent { .. } => return inner,
+        };
+        match shortcut {
+            Some(shortcut) => updated.key_equivalent(shortcut),
+            None => updated,
+        }
+    }
+
+    fn unwrap_key_equivalent(mut self) -> (Self, Option<Shortcut>) {
+        let mut outer = None;
+        while let Self::KeyEquivalent { item, shortcut } = self {
+            if outer.is_none() {
+                outer = Some(shortcut);
+            }
+            self = *item;
+        }
+        (self, outer)
+    }
+
+    #[cfg_attr(
+        not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn resolve(&self) -> ResolvedTrayItem<'_> {
+        let mut current = self;
+        let mut shortcut = None;
+        while let Self::KeyEquivalent { item, shortcut: eq } = current {
+            if shortcut.is_none() {
+                shortcut = Some(eq);
+            }
+            current = item;
+        }
+        match current {
+            Self::Action { id, label, enabled } => {
+                ResolvedTrayItem::Action { id, label, enabled: *enabled, shortcut }
+            }
+            Self::Check { id, label, enabled, checked } => ResolvedTrayItem::Check {
+                id,
+                label,
+                enabled: *enabled,
+                checked: *checked,
+                shortcut,
+            },
+            Self::Submenu { label, enabled, items } => {
+                ResolvedTrayItem::Submenu { label, enabled: *enabled, items }
+            }
+            Self::Separator => ResolvedTrayItem::Separator,
+            Self::KeyEquivalent { .. } => ResolvedTrayItem::Separator,
         }
     }
 }
@@ -130,29 +294,62 @@ pub enum TrayEvent {
     /// The icon's primary click. `token` is the XDG activation token a Wayland tray host hands
     /// over with it, for showing a window with focus.
     Activate { token: Option<String> },
+    /// The tray's context menu is about to open.
+    ///
+    /// Calling [`Tray::set_menu`] synchronously from this callback updates the items before the
+    /// menu is shown on macOS, Windows, and Linux hosts that invoke `com.canonical.dbusmenu`
+    /// `AboutToShow`.
+    MenuOpened,
     /// A menu item's `id`.
     Menu(String),
+    /// Whether a tray host is currently showing the icon resolved or changed.
+    ///
+    /// Emitted only when [`Tray::host_shown`] transitions to a new `Some(bool)` value (including
+    /// the initial `None -> Some(bool)` resolution on Linux). On Windows, emitted when an icon
+    /// transitions between pending and registered (for example after `TaskbarCreated`). Never
+    /// emitted on macOS, where [`Tray::host_shown`] is `Some(true)` from construction.
+    HostChanged(bool),
 }
 
 #[derive(Clone, Debug)]
 #[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
 pub struct TraySpec {
-    /// A stable application id (Linux `Id`).
+    /// A stable application id (Linux `Id`, macOS `NSStatusBarButton.accessibilityIdentifier`).
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) tooltip: String,
     pub(crate) icon_name: String,
     pub(crate) icon: TrayIcon,
     pub(crate) menu: Vec<TrayItem>,
+    pub(crate) menu_on_primary_click: bool,
 }
 impl TraySpec {
     pub fn new(id: impl Into<String>, title: impl Into<String>, icon: TrayIcon) -> Self {
-        Self { id: id.into(), title: title.into(), tooltip: String::new(), icon_name: String::new(), icon, menu: Vec::new() }
+        Self {
+            id: id.into(),
+            title: title.into(),
+            tooltip: String::new(),
+            icon_name: String::new(),
+            icon,
+            menu: Vec::new(),
+            menu_on_primary_click: false,
+        }
     }
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self { self.tooltip = tooltip.into(); self }
     /// A freedesktop icon theme name (Linux `IconName`) a host may draw instead of the pixels.
     pub fn icon_name(mut self, name: impl Into<String>) -> Self { self.icon_name = name.into(); self }
     pub fn menu(mut self, menu: Vec<TrayItem>) -> Self { self.menu = menu; self }
+    /// Opens the tray menu on a primary click while the menu is non-empty, instead of sending
+    /// [`TrayEvent::Activate`].
+    ///
+    /// Off by default. When enabled and the menu has items, a primary click opens the native
+    /// menu (on mouse-down on macOS, on button-up on Windows, and via `ItemIsMenu = true` on
+    /// Linux StatusNotifierItem hosts). When the menu is empty, a primary click still sends
+    /// [`TrayEvent::Activate`].
+    pub fn menu_on_primary_click(mut self, enabled: bool) -> Self {
+        self.menu_on_primary_click = enabled;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,17 +383,6 @@ pub(crate) fn remove_all() {
     native::remove_all();
 }
 
-pub(super) fn validate_icon(icon: &TrayIcon) -> Result<(), TrayError> {
-    let expected = usize::try_from(icon.width)
-        .ok()
-        .and_then(|w| usize::try_from(icon.height).ok()?.checked_mul(w))
-        .and_then(|pixels| pixels.checked_mul(4));
-    if expected != Some(icon.rgba.len()) {
-        return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-    }
-    Ok(())
-}
-
 impl Tray {
     pub fn new(spec: TraySpec, on_event: impl Fn(TrayEvent) + Send + Sync + 'static) -> Result<Self, TrayError> {
         validate_icon(&spec.icon)?;
@@ -216,6 +402,31 @@ impl Tray {
         self.native.set_tooltip(tooltip.into());
         #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
         let _ = tooltip;
+    }
+
+    /// Updates the tray item's accessibility label without adding visible text beside the icon.
+    ///
+    /// Pass an empty string to clear it. Callable from any thread.
+    ///
+    /// - macOS: updates `NSStatusBarButton`'s `accessibilityLabel` (passing `None` when empty)
+    ///   and keeps the icon image's `accessibilityDescription` in sync across future
+    ///   [`Tray::set_icon`] calls.
+    /// - Windows: used as the notification icon's tooltip text (which Narrator reads) while
+    ///   [`Tray::set_tooltip`] is empty; a non-empty tooltip takes precedence.
+    /// - Linux StatusNotifierItem and other platforms: no-op (hosts read `Title` and `ToolTip`).
+    ///
+    /// ```no_run
+    /// use rune::{Tray, TrayIcon, TraySpec};
+    ///
+    /// let icon = TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true);
+    /// let tray = Tray::new(TraySpec::new("dev.rune.app", "App", icon), |_| {}).unwrap();
+    /// tray.set_accessibility_label("Agent unavailable");
+    /// ```
+    pub fn set_accessibility_label(&self, label: impl Into<String>) {
+        #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
+        self.native.set_accessibility_label(label.into());
+        #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
+        let _ = label;
     }
 
     /// Replaces the tray icon while running, without recreating the tray item.
@@ -329,6 +540,36 @@ impl Tray {
         #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
         { None }
     }
+
+    /// Returns whether a system tray host is currently showing the icon, or `None` while unknown.
+    ///
+    /// - Linux (`dbus` feature): `None` until the initial `org.kde.StatusNotifierWatcher`
+    ///   registration and `IsStatusNotifierHostRegistered` query completes, then `Some(true)` when
+    ///   a watcher is on the session bus with a registered host and `Some(false)` otherwise.
+    ///   Subsequent changes also fire [`TrayEvent::HostChanged`].
+    /// - Windows: `Some(true)` once `Shell_NotifyIconW(NIM_ADD, ...)` succeeds, or `Some(false)`
+    ///   while waiting for Explorer (`TaskbarCreated`). Transitions fire [`TrayEvent::HostChanged`].
+    /// - macOS: always `Some(true)` (the `NSStatusItem` is registered synchronously in
+    ///   [`Tray::new`]).
+    /// - Other platforms: `None`.
+    ///
+    /// ```no_run
+    /// use rune::{Tray, TrayIcon, TraySpec};
+    ///
+    /// let icon = TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]);
+    /// let tray = Tray::new(TraySpec::new("dev.rune.app", "App", icon), |_| {}).unwrap();
+    /// if tray.host_shown() == Some(false) {
+    ///     // No tray host is showing the icon; keep a window open as fallback.
+    /// }
+    /// ```
+    pub fn host_shown(&self) -> Option<bool> {
+        #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "windows"))]
+        { self.native.host_shown() }
+        #[cfg(target_os = "macos")]
+        { Some(true) }
+        #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
+        { None }
+    }
 }
 
 /// Escapes a tray menu label so Win32 `AppendMenuW` shows it literally: `&` would underline the
@@ -348,157 +589,24 @@ pub(super) fn win32_menu_label(label: &str) -> String {
     out
 }
 
-/// Escapes a tray menu label so `com.canonical.dbusmenu` shows it literally: a single `_` marks
-/// a keyboard mnemonic and is stripped by tray hosts unless doubled.
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-pub(super) fn dbusmenu_label(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
-    for c in label.chars() {
-        match c {
-            '_' => out.push_str("__"),
-            '\0' => {}
-            _ => out.push(c),
+/// Formats a Win32 tray menu label with an optional right-aligned shortcut hint after `\t`.
+/// The base label escapes `&`, `\t`, and `\0` via [`win32_menu_label`]; the shortcut text uses
+/// `Shortcut::menu_keycaps().join("+")` (matching `native_menu::win32::format_item_label`),
+/// with interior NULs stripped.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn win32_menu_label_with_shortcut(label: &str, shortcut: Option<&Shortcut>) -> String {
+    let base = win32_menu_label(label);
+    match shortcut {
+        Some(shortcut) => {
+            let hint: String = shortcut
+                .menu_keycaps()
+                .join("+")
+                .chars()
+                .filter(|&c| c != '\0')
+                .collect();
+            if hint.is_empty() { base } else { format!("{base}\t{hint}") }
         }
-    }
-    out
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-pub(super) const DBUSMENU_ROOT: i32 = 0;
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum DbusMenuValue {
-    StaticStr(&'static str),
-    Str(String),
-    Bool(bool),
-    Int(i32),
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DbusMenuKey {
-    Action(String, usize),
-    Check(String, usize),
-    Separator(usize),
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-struct DbusMenuEntry {
-    id: i32,
-    key: DbusMenuKey,
-    item: TrayItem,
-}
-
-/// Assigns `com.canonical.dbusmenu` item ids that stay stable for items kept across updates and
-/// never reuse an id for another item or kind (KDE Plasma's `libdbusmenu-qt` keeps an existing
-/// id's separator/action type across `LayoutUpdated`).
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-pub(super) struct DbusMenu {
-    entries: Vec<DbusMenuEntry>,
-    next_id: i32,
-    revision: u32,
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-impl DbusMenu {
-    pub(super) fn new(items: Vec<TrayItem>) -> Self {
-        let mut menu = Self { entries: Vec::new(), next_id: 1, revision: 1 };
-        menu.assign(items);
-        menu
-    }
-
-    pub(super) fn update(&mut self, items: Vec<TrayItem>) -> u32 {
-        self.assign(items);
-        self.revision = self.revision.wrapping_add(1);
-        if self.revision == 0 { self.revision = 1; }
-        self.revision
-    }
-
-    pub(super) fn revision(&self) -> u32 { self.revision }
-
-    pub(super) fn ids(&self) -> impl Iterator<Item = i32> + '_ {
-        self.entries.iter().map(|entry| entry.id)
-    }
-
-    pub(super) fn action_id(&self, id: i32) -> Option<&str> {
-        if id <= DBUSMENU_ROOT { return None; }
-        match &self.entries.iter().find(|entry| entry.id == id)?.item {
-            TrayItem::Action { id, enabled: true, .. }
-            | TrayItem::Check { id, enabled: true, .. } => Some(id.as_str()),
-            _ => None,
-        }
-    }
-
-    pub(super) fn properties(&self, id: i32) -> Vec<(&'static str, DbusMenuValue)> {
-        if id == DBUSMENU_ROOT {
-            return vec![("children-display", DbusMenuValue::StaticStr("submenu"))];
-        }
-        if id < DBUSMENU_ROOT { return Vec::new(); }
-        match self.entries.iter().find(|entry| entry.id == id).map(|entry| &entry.item) {
-            Some(TrayItem::Action { label, enabled, .. }) => vec![
-                ("type", DbusMenuValue::StaticStr("standard")),
-                ("label", DbusMenuValue::Str(dbusmenu_label(label))),
-                ("enabled", DbusMenuValue::Bool(*enabled)),
-            ],
-            Some(TrayItem::Check { label, enabled, checked, .. }) => vec![
-                ("type", DbusMenuValue::StaticStr("standard")),
-                ("label", DbusMenuValue::Str(dbusmenu_label(label))),
-                ("enabled", DbusMenuValue::Bool(*enabled)),
-                ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
-                ("toggle-state", DbusMenuValue::Int(if *checked { 1 } else { 0 })),
-            ],
-            Some(TrayItem::Separator) => vec![("type", DbusMenuValue::StaticStr("separator"))],
-            None => Vec::new(),
-        }
-    }
-
-    fn assign(&mut self, items: Vec<TrayItem>) {
-        let mut previous: std::collections::HashMap<DbusMenuKey, i32> =
-            self.entries.drain(..).map(|entry| (entry.key, entry.id)).collect();
-        let mut action_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut check_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut separators = 0usize;
-        let mut assigned_ids: Vec<i32> = Vec::with_capacity(items.len());
-        let mut entries = Vec::with_capacity(items.len());
-        for item in items {
-            let key = match &item {
-                TrayItem::Action { id, .. } => {
-                    let count = action_counts.entry(id.clone()).or_insert(0);
-                    let key = DbusMenuKey::Action(id.clone(), *count);
-                    *count += 1;
-                    key
-                }
-                TrayItem::Check { id, .. } => {
-                    let count = check_counts.entry(id.clone()).or_insert(0);
-                    let key = DbusMenuKey::Check(id.clone(), *count);
-                    *count += 1;
-                    key
-                }
-                TrayItem::Separator => {
-                    let key = DbusMenuKey::Separator(separators);
-                    separators += 1;
-                    key
-                }
-            };
-            let id = match previous.remove(&key) {
-                Some(existing) => existing,
-                None => self.alloc_id(&previous, &assigned_ids),
-            };
-            assigned_ids.push(id);
-            entries.push(DbusMenuEntry { id, key, item });
-        }
-        self.entries = entries;
-    }
-
-    fn alloc_id(&mut self, previous: &std::collections::HashMap<DbusMenuKey, i32>, assigned: &[i32]) -> i32 {
-        loop {
-            let id = self.next_id;
-            self.next_id = if id == i32::MAX { 1 } else { id + 1 };
-            if !assigned.contains(&id) && !previous.values().any(|&old| old == id) {
-                return id;
-            }
-        }
+        None => base,
     }
 }
 
@@ -549,20 +657,26 @@ pub(super) fn macos_icon_point_size(width: u32, height: u32, bar_thickness: f64)
     if width == 0 || height == 0 || !bar_thickness.is_finite() || bar_thickness <= 0.0 {
         return None;
     }
-    let pt_w = bar_thickness * (f64::from(width) / f64::from(height));
+    let pt_w = (bar_thickness * f64::from(width)) / f64::from(height);
     pt_w.is_finite().then_some((pt_w, bar_thickness))
+}
+
+/// Resolves the logical point size `(width, height)` for a macOS `NSImage`: uses
+/// `icon.point_size` when explicitly set, otherwise sizes the primary bitmap's aspect ratio to
+/// `bar_thickness`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn macos_resolved_point_size(icon: &TrayIcon, bar_thickness: f64) -> Option<(f64, f64)> {
+    if let Some(size) = icon.point_size {
+        let (w, h) = size.as_f64();
+        return (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
+    }
+    macos_icon_point_size(icon.width, icon.height, bar_thickness)
 }
 
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
-    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(straight_rgba.as_chunks::<4>().0.iter()) {
-        let a = u32::from(src[3]);
-        dst[0] = ((u32::from(src[0]) * a + 127) / 255) as u8;
-        dst[1] = ((u32::from(src[1]) * a + 127) / 255) as u8;
-        dst[2] = ((u32::from(src[2]) * a + 127) / 255) as u8;
-        dst[3] = src[3];
-    }
+    crate::pixels::premultiply(straight_rgba, out);
 }
 
 /// What a macOS status-bar click should trigger.
@@ -571,6 +685,24 @@ pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
 pub(super) enum MacClickAction {
     Activate,
     ShowMenu,
+}
+
+/// Whether a primary click on the tray icon opens the native menu instead of sending
+/// [`TrayEvent::Activate`]. Holds only when `menu_on_primary_click` is enabled and the menu has
+/// at least one item.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(super) fn primary_click_opens_menu(menu_on_primary_click: bool, has_items: bool) -> bool {
+    menu_on_primary_click && has_items
+}
+
+/// Resolves the Win32 `NOTIFYICONDATAW::szTip` text: a non-empty tooltip wins, otherwise falls
+/// back to the accessibility label (which Narrator reads).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn win32_resolved_tip<'a>(tooltip: &'a str, accessibility_label: &'a str) -> &'a str {
+    if !tooltip.is_empty() { tooltip } else { accessibility_label }
 }
 
 /// Primary click activates; secondary click or Control-click opens the tray menu.
@@ -624,386 +756,4 @@ pub(super) fn macos_screen_rect_to_physical(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tray_is_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<Tray>();
-    }
-
-    #[test]
-    fn tray_icon_template_defaults_false_and_toggles() {
-        let plain = TrayIcon::rgba(2, 2, vec![0; 16]);
-        assert!(!plain.template);
-        let templated = plain.clone().template(true);
-        assert!(templated.template);
-        assert_ne!(plain, templated);
-        assert_eq!(templated.template(false), plain);
-    }
-
-    #[test]
-    fn macos_icon_point_size_preserves_aspect_ratio_and_rejects_invalid() {
-        assert_eq!(macos_icon_point_size(32, 32, 22.0), Some((22.0, 22.0)));
-        assert_eq!(macos_icon_point_size(44, 44, 22.0), Some((22.0, 22.0)));
-        assert_eq!(macos_icon_point_size(64, 32, 22.0), Some((44.0, 22.0)));
-        assert_eq!(macos_icon_point_size(16, 32, 22.0), Some((11.0, 22.0)));
-        assert_eq!(macos_icon_point_size(48, 24, 24.0), Some((48.0, 24.0)));
-        assert_eq!(macos_icon_point_size(0, 32, 22.0), None);
-        assert_eq!(macos_icon_point_size(32, 0, 22.0), None);
-        assert_eq!(macos_icon_point_size(0, 0, 22.0), None);
-        assert_eq!(macos_icon_point_size(32, 32, 0.0), None);
-        assert_eq!(macos_icon_point_size(32, 32, -22.0), None);
-        assert_eq!(macos_icon_point_size(32, 32, f64::NAN), None);
-        assert_eq!(macos_icon_point_size(32, 32, f64::INFINITY), None);
-    }
-
-    #[test]
-    fn premultiply_rgba_scales_rgb_and_preserves_alpha() {
-        let src = [
-            255, 128, 64, 255, // opaque
-            255, 128, 64, 0,   // transparent -> RGB zeroed
-            200, 100, 50, 128, // ~50% alpha
-        ];
-        let mut dst = [0u8; 12];
-        premultiply_rgba(&src, &mut dst);
-        assert_eq!(dst, [
-            255, 128, 64, 255,
-            0, 0, 0, 0,
-            100, 50, 25, 128,
-        ]);
-    }
-
-    #[test]
-    fn mac_click_classification_splits_primary_and_secondary_or_control() {
-        assert_eq!(classify_mac_click(false, false), MacClickAction::Activate);
-        assert_eq!(classify_mac_click(true, false), MacClickAction::ShowMenu);
-        assert_eq!(classify_mac_click(false, true), MacClickAction::ShowMenu);
-        assert_eq!(classify_mac_click(true, true), MacClickAction::ShowMenu);
-    }
-
-    #[test]
-    fn enabled_and_checked_handle_action_check_and_separator() {
-        assert_eq!(TrayItem::Separator.enabled(false), TrayItem::Separator);
-        assert_eq!(TrayItem::Separator.checked(true), TrayItem::Separator);
-        assert_eq!(
-            TrayItem::action("q", "Quit").enabled(false),
-            TrayItem::Action { id: "q".into(), label: "Quit".into(), enabled: false }
-        );
-        assert_eq!(
-            TrayItem::check("hud", "Show HUD", false),
-            TrayItem::Check { id: "hud".into(), label: "Show HUD".into(), enabled: true, checked: false }
-        );
-        assert_eq!(
-            TrayItem::check("hud", "Show HUD", false).checked(true).enabled(false),
-            TrayItem::Check { id: "hud".into(), label: "Show HUD".into(), enabled: false, checked: true }
-        );
-        assert_eq!(
-            TrayItem::action("mute", "Mute").enabled(false).checked(true),
-            TrayItem::Check { id: "mute".into(), label: "Mute".into(), enabled: false, checked: true }
-        );
-    }
-
-    #[test]
-    fn validate_icon_checks_pixel_count_and_overflow() {
-        assert!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 16])).is_ok());
-        assert!(validate_icon(&TrayIcon::rgba(0, 0, Vec::new())).is_ok());
-        assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 15])), Err(TrayError::Backend(_))));
-        assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 20])), Err(TrayError::Backend(_))));
-        assert!(matches!(validate_icon(&TrayIcon::rgba(u32::MAX, 2, Vec::new())), Err(TrayError::Backend(_))));
-    }
-
-    #[test]
-    fn win32_icon_bits_packs_a_word_aligned_one_bit_mask_and_bgra() {
-        // A transparent pixel sets its mask bit; an opaque or partly opaque one leaves it clear.
-        let (mask, bgra) = win32_icon_bits(1, 2, &[10, 20, 30, 0, 40, 50, 60, 255]).unwrap();
-        assert_eq!(mask, [0x80, 0x00, 0x00, 0x00]);
-        assert_eq!(bgra, [30, 20, 10, 0, 60, 50, 40, 255]);
-        assert_eq!(win32_icon_bits(1, 1, &[1, 2, 3, 128]).unwrap().0, [0x00, 0x00]);
-
-        for (w, stride) in [(1u32, 2usize), (15, 2), (16, 2), (17, 4), (32, 4), (33, 6)] {
-            let h = 3;
-            let n = (w * h) as usize;
-            let (mask, bgra) = win32_icon_bits(w, h, &[0, 0, 0, 0].repeat(n)).unwrap();
-            assert_eq!(mask.len(), stride * h as usize, "width {w}");
-            assert_eq!(bgra.len(), n * 4, "width {w}");
-            // Every pixel is transparent; padding bits past the last pixel of each row stay clear.
-            for row in mask.chunks_exact(stride) {
-                for x in 0..stride * 8 {
-                    let bit = row[x / 8] & (0x80 >> (x % 8)) != 0;
-                    assert_eq!(bit, x < w as usize, "width {w} bit {x}");
-                }
-            }
-            let (mask, _) = win32_icon_bits(w, h, &[0, 0, 0, 255].repeat(n)).unwrap();
-            assert_eq!(mask, vec![0; stride * h as usize], "width {w}");
-        }
-
-        // Rows run top-down: the transparent pixel at (16, 1) lands in row 1, byte 2, top bit.
-        let mut rgba = [9, 9, 9, 255].repeat(17 * 2);
-        rgba[(17 + 16) * 4 + 3] = 0;
-        assert_eq!(win32_icon_bits(17, 2, &rgba).unwrap().0, [0, 0, 0, 0, 0, 0, 0x80, 0]);
-    }
-
-    #[test]
-    fn win32_icon_bits_rejects_empty_and_mismatched_icons() {
-        assert!(win32_icon_bits(0, 0, &[]).is_none());
-        assert!(win32_icon_bits(0, 4, &[]).is_none());
-        assert!(win32_icon_bits(4, 0, &[]).is_none());
-        assert!(win32_icon_bits(2, 2, &[0; 15]).is_none());
-        assert!(win32_icon_bits(2, 2, &[0; 20]).is_none());
-        assert!(win32_icon_bits(u32::MAX, u32::MAX, &[]).is_none());
-    }
-
-    #[test]
-    fn macos_screen_rect_to_physical_flips_y_scales_and_rejects_invalid() {
-        // Retina 2x primary display (height 982 pt); menu bar at top: AppKit y = 982 - 24 = 958.
-        assert_eq!(
-            macos_screen_rect_to_physical(1200.0, 958.0, 28.0, 24.0, 982.0, 2.0),
-            Some([2400, 0, 56, 48])
-        );
-        // Secondary display to the left of primary (negative x and negative top_y when taller).
-        assert_eq!(
-            macos_screen_rect_to_physical(-200.0, 1056.0, 28.0, 24.0, 982.0, 1.0),
-            Some([-200, -98, 28, 24])
-        );
-        // Invalid / zero / negative / non-finite dimensions return None.
-        assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 0.0, 24.0, 982.0, 2.0), None);
-        assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 28.0, -1.0, 982.0, 2.0), None);
-        assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 28.0, 24.0, 0.0, 2.0), None);
-        assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 28.0, 24.0, 982.0, 0.0), None);
-        assert_eq!(macos_screen_rect_to_physical(f64::NAN, 0.0, 28.0, 24.0, 982.0, 2.0), None);
-        assert_eq!(macos_screen_rect_to_physical(0.0, f64::INFINITY, 28.0, 24.0, 982.0, 2.0), None);
-    }
-
-    #[test]
-    fn a_short_icon_is_refused() {
-        let spec = TraySpec::new("t", "T", TrayIcon::rgba(2, 2, vec![0; 3]));
-        assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))));
-    }
-
-    #[test]
-    fn overflowing_icon_dimensions_are_refused() {
-        for (width, height) in [(1u32 << 31, 1u32 << 31), (u32::MAX, u32::MAX), (u32::MAX, 2)] {
-            let spec = TraySpec::new("t", "T", TrayIcon::rgba(width, height, Vec::new()));
-            assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))));
-        }
-    }
-
-    #[test]
-    fn tray_menu_labels_escape_platform_mnemonics_and_control_markers() {
-        assert_eq!(win32_menu_label("Save & Quit"), "Save && Quit");
-        assert_eq!(win32_menu_label("A\tB\0C"), "A BC");
-        assert_eq!(win32_menu_label("open_file"), "open_file");
-        assert_eq!(win32_menu_label(""), "");
-
-        assert_eq!(dbusmenu_label("open_file"), "open__file");
-        assert_eq!(dbusmenu_label("Save & Quit"), "Save & Quit");
-        assert_eq!(dbusmenu_label("A\0B"), "AB");
-        assert_eq!(dbusmenu_label(""), "");
-    }
-
-    #[test]
-    fn utf16_truncation_never_splits_a_surrogate_pair() {
-        let tip = format!("{}\u{1F600}", "a".repeat(126));
-        let units = truncate_utf16(&tip, 127);
-        assert_eq!(units.len(), 126);
-        assert_eq!(String::from_utf16(&units).unwrap(), "a".repeat(126));
-
-        let fits = format!("{}\u{1F600}", "a".repeat(125));
-        let units = truncate_utf16(&fits, 127);
-        assert_eq!(units.len(), 127);
-        assert_eq!(String::from_utf16(&units).unwrap(), fits);
-    }
-
-    #[test]
-    fn dbusmenu_ids_stay_stable_and_never_switch_kind_across_updates() {
-        let mut menu = DbusMenu::new(vec![
-            TrayItem::action("show", "Show"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit"),
-        ]);
-        assert_eq!(menu.revision(), 1);
-        let initial_ids: Vec<i32> = menu.ids().collect();
-        assert_eq!(initial_ids.len(), 3);
-        let (show_id, sep_id, quit_id) = (initial_ids[0], initial_ids[1], initial_ids[2]);
-
-        // Inserting an action before the separator must not reuse the separator's id for the new
-        // action or the quit action's id for the separator.
-        let rev = menu.update(vec![
-            TrayItem::action("show", "Show"),
-            TrayItem::action("disconnect", "Disconnect"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit"),
-        ]);
-        assert_eq!(rev, 2);
-        assert_eq!(menu.revision(), 2);
-        let updated_ids: Vec<i32> = menu.ids().collect();
-        assert_eq!(updated_ids.len(), 4);
-        let disconnect_id = updated_ids[1];
-        assert_eq!(updated_ids[0], show_id);
-        assert_eq!(updated_ids[2], sep_id);
-        assert_eq!(updated_ids[3], quit_id);
-        assert!(!initial_ids.contains(&disconnect_id));
-        assert_eq!(menu.action_id(disconnect_id), Some("disconnect"));
-        assert_eq!(menu.action_id(sep_id), None);
-        assert_eq!(menu.action_id(quit_id), Some("quit"));
-
-        // Removing the action keeps the remaining items' ids and retires the removed id.
-        menu.update(vec![
-            TrayItem::action("show", "Show"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit"),
-        ]);
-        assert_eq!(menu.ids().collect::<Vec<_>>(), vec![show_id, sep_id, quit_id]);
-        assert_eq!(menu.action_id(disconnect_id), None);
-        assert!(menu.properties(disconnect_id).is_empty());
-
-        // Replacing a separator with an action at the same slot allocates a fresh id.
-        menu.update(vec![
-            TrayItem::action("show", "Show"),
-            TrayItem::action("about", "About"),
-            TrayItem::action("quit", "Quit"),
-        ]);
-        let replaced_ids: Vec<i32> = menu.ids().collect();
-        assert_eq!(replaced_ids[0], show_id);
-        assert_ne!(replaced_ids[1], sep_id);
-        assert_ne!(replaced_ids[1], disconnect_id);
-        assert_eq!(replaced_ids[2], quit_id);
-    }
-
-    #[test]
-    fn dbusmenu_actions_emit_explicit_type_and_enabled_properties() {
-        let mut menu = DbusMenu::new(vec![
-            TrayItem::action("show", "Show_Now"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit").enabled(false),
-        ]);
-        let ids: Vec<i32> = menu.ids().collect();
-        let (show_id, sep_id, quit_id) = (ids[0], ids[1], ids[2]);
-
-        assert_eq!(menu.properties(DBUSMENU_ROOT), vec![
-            ("children-display", DbusMenuValue::StaticStr("submenu")),
-        ]);
-        assert_eq!(menu.properties(show_id), vec![
-            ("type", DbusMenuValue::StaticStr("standard")),
-            ("label", DbusMenuValue::Str("Show__Now".into())),
-            ("enabled", DbusMenuValue::Bool(true)),
-        ]);
-        assert_eq!(menu.properties(sep_id), vec![
-            ("type", DbusMenuValue::StaticStr("separator")),
-        ]);
-        assert_eq!(menu.properties(quit_id), vec![
-            ("type", DbusMenuValue::StaticStr("standard")),
-            ("label", DbusMenuValue::Str("Quit".into())),
-            ("enabled", DbusMenuValue::Bool(false)),
-        ]);
-        assert_eq!(menu.action_id(quit_id), None);
-
-        // Re-enabling a previously disabled item must explicitly emit enabled = true.
-        menu.update(vec![
-            TrayItem::action("show", "Show_Now"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit").enabled(true),
-        ]);
-        assert_eq!(menu.properties(quit_id), vec![
-            ("type", DbusMenuValue::StaticStr("standard")),
-            ("label", DbusMenuValue::Str("Quit".into())),
-            ("enabled", DbusMenuValue::Bool(true)),
-        ]);
-        assert_eq!(menu.action_id(quit_id), Some("quit"));
-    }
-
-    #[test]
-    fn dbusmenu_duplicate_action_ids_and_multiple_separators_get_distinct_ids() {
-        let mut menu = DbusMenu::new(vec![
-            TrayItem::action("dup", "First"),
-            TrayItem::Separator,
-            TrayItem::action("dup", "Second"),
-            TrayItem::Separator,
-        ]);
-        let ids: Vec<i32> = menu.ids().collect();
-        assert_eq!(ids.len(), 4);
-        assert_ne!(ids[0], ids[2]);
-        assert_ne!(ids[1], ids[3]);
-        assert!(ids.iter().all(|&id| id > DBUSMENU_ROOT));
-
-        // Re-adding a removed action gives it a fresh id instead of reusing a retired one.
-        let removed_sep = ids[3];
-        menu.update(vec![
-            TrayItem::action("dup", "First"),
-            TrayItem::Separator,
-            TrayItem::action("dup", "Second"),
-        ]);
-        assert!(menu.properties(removed_sep).is_empty());
-        menu.update(vec![
-            TrayItem::action("dup", "First"),
-            TrayItem::Separator,
-            TrayItem::action("dup", "Second"),
-            TrayItem::Separator,
-        ]);
-        let ids_after: Vec<i32> = menu.ids().collect();
-        assert_eq!(&ids_after[..3], &ids[..3]);
-        assert_ne!(ids_after[3], removed_sep);
-    }
-
-    #[test]
-    fn dbusmenu_check_items_emit_toggle_properties_keep_ids_and_never_reuse_action_ids() {
-        let mut menu = DbusMenu::new(vec![
-            TrayItem::action("hud", "HUD"),
-            TrayItem::check("mute", "Mute_Audio", false),
-            TrayItem::check("locked", "Locked", true).enabled(false),
-        ]);
-        let ids: Vec<i32> = menu.ids().collect();
-        let (hud_action_id, mute_id, locked_id) = (ids[0], ids[1], ids[2]);
-
-        assert_eq!(menu.properties(mute_id), vec![
-            ("type", DbusMenuValue::StaticStr("standard")),
-            ("label", DbusMenuValue::Str("Mute__Audio".into())),
-            ("enabled", DbusMenuValue::Bool(true)),
-            ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
-            ("toggle-state", DbusMenuValue::Int(0)),
-        ]);
-        assert_eq!(menu.properties(locked_id), vec![
-            ("type", DbusMenuValue::StaticStr("standard")),
-            ("label", DbusMenuValue::Str("Locked".into())),
-            ("enabled", DbusMenuValue::Bool(false)),
-            ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
-            ("toggle-state", DbusMenuValue::Int(1)),
-        ]);
-        assert_eq!(menu.action_id(mute_id), Some("mute"));
-        assert_eq!(menu.action_id(locked_id), None);
-
-        // Flipping checked keeps the Check item's id; replacing Action("hud") with Check("hud")
-        // allocates a fresh id so libdbusmenu-qt never reuses an Action id as a Check id.
-        menu.update(vec![
-            TrayItem::check("hud", "HUD", true),
-            TrayItem::check("mute", "Mute_Audio", true),
-            TrayItem::check("locked", "Locked", true).enabled(false),
-        ]);
-        let updated: Vec<i32> = menu.ids().collect();
-        assert_ne!(updated[0], hud_action_id);
-        assert_eq!(updated[1], mute_id);
-        assert_eq!(updated[2], locked_id);
-        assert_eq!(menu.action_id(updated[0]), Some("hud"));
-        assert_eq!(menu.properties(mute_id), vec![
-            ("type", DbusMenuValue::StaticStr("standard")),
-            ("label", DbusMenuValue::Str("Mute__Audio".into())),
-            ("enabled", DbusMenuValue::Bool(true)),
-            ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
-            ("toggle-state", DbusMenuValue::Int(1)),
-        ]);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_tooltip_truncation_keeps_utf16_surrogate_pairs_intact() {
-        // 126 ASCII chars (126 UTF-16 units) + 1 emoji (2 UTF-16 units = 128 > 127 max).
-        let tip = format!("{}\u{1F600}", "a".repeat(126));
-        let mut d = native::data(std::ptr::null_mut(), 0);
-        native::set_tip(&mut d, &tip);
-        let len = d.szTip.iter().position(|&c| c == 0).unwrap();
-        assert!(String::from_utf16(&d.szTip[..len]).is_ok(), "tooltip split a UTF-16 surrogate pair: {:?}", &d.szTip[len.saturating_sub(2)..len]);
-        assert_eq!(len, 126);
-    }
-}
+mod tests;

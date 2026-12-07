@@ -41,6 +41,8 @@ use crate::el::Tx;
 use crate::tooling::Chrome;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod app_drag;
+#[cfg(not(target_arch = "wasm32"))]
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,6 +50,8 @@ mod chrome;
 mod hdr;
 mod color_scheme;
 mod cpu_first;
+#[cfg(all(any(debug_assertions, test), not(target_arch = "wasm32"), not(target_os = "android")))]
+pub(crate) mod dev_state;
 pub(crate) mod display_queue;
 pub(crate) mod displays;
 #[cfg(not(target_arch = "wasm32"))]
@@ -93,7 +97,7 @@ pub(crate) fn window_scale(window: &winit::window::Window) -> f32 {
 pub use hdr::{HDR_WHITE_SCALE, Hdr, HdrStatus, hdr_status};
 pub(crate) use hdr::{apply_hdr_output, set_hdr_status};
 pub(crate) mod geometry;
-mod handle;
+pub(crate) mod handle;
 mod handler;
 mod helpers;
 #[cfg(not(target_arch = "wasm32"))]
@@ -109,6 +113,8 @@ mod pointer_lock;
 mod resize_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod retire;
+#[cfg(not(target_arch = "wasm32"))]
+mod session_lock;
 pub mod spec;
 mod startup;
 mod state;
@@ -117,6 +123,8 @@ pub(crate) mod titlebar;
 mod wake;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+mod macos;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod warm_frame;
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,8 +138,14 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> { win32::handover::warm_gpu
 
 pub use backdrop::WindowBackdrop;
 pub use color_scheme::ColorScheme;
+pub(crate) use color_scheme::{app_color_scheme, set_app_color_scheme_state};
+#[cfg(target_os = "macos")]
+pub(crate) use color_scheme::{MacSystemDarkCache, parse_macos_interface_style};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use color_scheme::{ThemePlatform, app_color_scheme, set_app_color_scheme_state, sync_window_theme, window_theme_for_platform};
+pub(crate) use color_scheme::{
+    ThemePlatform, resolve_theme_changed_dark, resolve_window_dark, sync_window_theme,
+    window_theme_for_platform,
+};
 pub use cpu_first::CpuFirst;
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
 pub(crate) use cpu_first::WebStart;
@@ -144,13 +158,14 @@ pub(crate) use keyboard_dispatch::step_immediate_input_core;
 pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_imports))]
 pub use event_loop::run;
 #[cfg(test)]
 pub(crate) use event_loop::finish_run;
 pub(crate) use event_loop::run_windows;
-#[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
-pub(crate) use file_drop::FileStep;
-#[cfg(any(test, target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
+#[cfg(any(test, target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 pub(crate) use keys::consumed_from;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use keys::pick_typed_text;
@@ -174,11 +189,11 @@ pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
-    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
+    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core, surface_generation,
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_os = "macos", allow(unused_imports))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;
@@ -188,7 +203,8 @@ pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 #[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(unused_imports))]
 pub(crate) use surface::cpu_takes_atlases_back;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use surface::{configure_then, damage};
+pub(crate) use surface::configure_then;
+pub(crate) use surface::damage;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::native::Prime;
 #[cfg(target_os = "macos")]
@@ -216,7 +232,7 @@ use host::Host;
 use chrome::uses_drag_regions;
 #[cfg(test)]
 use host::setup_waker;
-#[cfg(all(test, feature = "hot"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use host::app::{TypedWindowApp, WindowApp};
 #[cfg(test)]
 use state::{WakeFacts, WakeWork};
@@ -251,9 +267,11 @@ pub(in crate::window) use startup::Factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use startup::{Windows, start_all};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use startup::{Start, start};
+pub(crate) use startup::{Start, start, start_shared};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
 
 #[cfg(test)]

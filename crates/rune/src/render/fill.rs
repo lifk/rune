@@ -25,28 +25,21 @@ pub(super) struct FillBindings<'a> {
 }
 
 impl FillPass {
+    pub(super) fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
+        super::pipelines::fullscreen::fullscreen_pipeline(
+            device,
+            super::pipelines::fullscreen::FullscreenPipeline::new(
+                "atlas fill", layout, &shader.vertex, &shader.fragment, wgpu::TextureFormat::R8Unorm,
+            ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+        )
+    }
+
     pub(super) fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("atlas fill"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader.vertex,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(metallib::uber_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader.fragment,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = Self::build_pipeline(device, layout, shader);
+        Self::from_pipeline(device, pipeline, bindings)
+    }
+
+    pub(super) fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
         let projection = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atlas fill projection"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
@@ -71,6 +64,10 @@ impl FillPass {
             0,
         );
         FillPass { pipeline, projection, projections, bind, instances }
+    }
+
+    pub(super) fn pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.pipeline
     }
 
     fn bind(device: &wgpu::Device, b: &FillBindings<'_>, projection: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -154,7 +151,7 @@ fn instance(q: &QueuedFill) -> Instance {
 
 impl Renderer {
     /// A glyph atlas page; a Windfoil renderer also draws into its pages (`FillPass`).
-    /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): the first starts at
+    /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub(super) fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
         // A page the GPU fills can be read back to compare its fills with the CPU's (`fill_drift`).

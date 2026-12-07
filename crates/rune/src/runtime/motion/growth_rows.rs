@@ -3,6 +3,17 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Top inset (in row `i`'s layout points) where a lifted fold row's top clip starts:
+    /// at its held header's top when `fold_headers` names one inside row `i`, else `0.0`.
+    /// Keeps lifted steps from peeking into the row's own top padding above the header.
+    pub(in crate::runtime) fn fold_lift_clip_top(&self, i: usize) -> f32 {
+        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else { return 0.0 };
+        let Some(&h) = self.tree.path_ids.get(path).and_then(|id| self.tree.node_index.get(id)) else { return 0.0 };
+        let inside = std::iter::successors(self.tree.nodes[h].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i);
+        if !inside { return 0.0; }
+        (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0)
+    }
+
     pub(in crate::runtime) fn growth_feather(&self, i: usize) -> f32 {
         let width = (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0);
         if self.motion.grows.get(&self.tree.nodes[i].id).is_some_and(|g| g.linear_edge) { -width } else { width }
@@ -48,8 +59,21 @@ impl RuntimeCore {
                     let folded = landed && self.holds_exiting(ri);
                     if landed && !folded { emptied.push(*id); }
                     if spec.edge.clip && !overflows && (g.h < g.target - 0.01 || g.mask > 0.01 || withheld > 0.01 || rewrap || g.shutting_fold() || folded) {
-                        self.paint.row_mask[ri] = g.mask.max(withheld.min(spec.edge.floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
+                        let mut want = g.mask.max(withheld.min(spec.edge.floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
+                        if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
+                            if let Some(&top) = self.paint.edge_top.get(id) {
+                                want = want.min((g.h - top).max(0.0));
+                            }
+                            let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
+                            *top = (*top).max(g.h - want);
+                        } else {
+                            self.paint.edge_top.remove(id);
+                        }
+                        self.paint.row_mask[ri] = want;
+                    } else {
+                        self.paint.edge_top.remove(id);
                     }
+
                     let lift = if landed && !folded { 0.0 } else { g.lift() };
                     if lift > 0.0 {
                         self.paint.push_row_lift(ri, lift);
@@ -66,6 +90,10 @@ impl RuntimeCore {
         for id in emptied {
             if let Some(g) = self.motion.grows.get_mut(&id) { g.forget_folded(); }
         }
+        self.scroll.fold_sections.retain(|(row, section), _| {
+            self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
+                && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+        });
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but
         // the header it shuts under.
         for idx in 0..self.paint.row_lifts().len() {

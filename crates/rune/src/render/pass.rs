@@ -44,6 +44,8 @@ pub(super) struct OpenPass<'a, 'p> {
     scissor: Option<[u32; 4]>,
     /// The frame pass's timestamp writes: a re-opened pass writes the end index again.
     timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
+    /// Whether every destination pixel in `view` is guaranteed to have `alpha == 1.0`.
+    opaque: bool,
 }
 
 impl<'a, 'p> ActivePass<'a, 'p> {
@@ -70,7 +72,23 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         view: &'a wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     ) -> Self {
-        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps })
+        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps, opaque: false })
+    }
+
+    /// Marks whether every destination pixel already in the pass's target has `alpha == 1.0`.
+    pub(super) fn with_opaque(mut self, opaque: bool) -> Self {
+        if let ActivePass::Owned(owned) = &mut self { owned.opaque = opaque; }
+        self
+    }
+
+    /// Whether every destination pixel in the target is still guaranteed to have `alpha == 1.0`.
+    pub(super) fn is_opaque(&self) -> bool {
+        matches!(self, ActivePass::Owned(owned) if owned.opaque)
+    }
+
+    /// Clears the opaque guarantee after an external effect hook draws into the target.
+    pub(super) fn mark_translucent(&mut self) {
+        if let ActivePass::Owned(owned) = self { owned.opaque = false; }
     }
 
     /// Sets the scissor to `rect` (`[x, y, width, height]`), or to the whole `size` target.
@@ -90,6 +108,14 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             None => [x, y, w, h],
         };
         self.set_scissor_rect(x, y, w, h);
+    }
+
+    /// The rectangle every scissor stays inside (`borrowed_within`), if any.
+    pub(super) fn bound(&self) -> Option<[u32; 4]> {
+        match self {
+            ActivePass::Borrowed { bound, .. } => *bound,
+            ActivePass::Owned(_) | ActivePass::Parked => None,
+        }
     }
 
     pub(super) fn scissor(&self) -> Option<[u32; 4]> {
@@ -130,6 +156,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
+        scissor: [u32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
         let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
@@ -140,9 +167,11 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 data: instance.uv,
                 scale: instance.params[3],
                 opacity: instance.fill[3],
+                slant: instance.border[2],
                 format,
                 origin,
                 size,
+                scissor,
                 in_layer,
                 srgb_blend: renderer.srgb_blend,
                 backdrop: Some(&bd.view),
@@ -170,7 +199,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     ) -> Option<&'r Backdrop> {
         if !self.splittable() { return None; }
         let bd = renderer.backdrops.iter().find(|b| b.format == format)?;
-        let OpenPass { pass, encoder, view, scissor, timestamps } = self.take()?;
+        let OpenPass { pass, encoder, view, scissor, timestamps, opaque } = self.take()?;
         // The pass ends here: the encoder is free until it re-opens below.
         drop(pass);
         let (vw, vh) = (bd.texture.width(), bd.texture.height());
@@ -256,7 +285,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 None => next.set_scissor_rect(0, 0, vw, vh),
             }
         }
-        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps });
+        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque });
         Some(bd)
     }
 }
@@ -319,9 +348,11 @@ impl Renderer {
                 data: instance.uv,
                 scale: instance.params[3],
                 opacity: instance.fill[3],
+                slant: instance.border[2],
                 format,
                 origin,
                 size,
+                scissor: [x0, y0, x1 - x0, y1 - y0],
                 in_layer: target.is_some(),
                 srgb_blend: self.srgb_blend,
                 backdrop: None,

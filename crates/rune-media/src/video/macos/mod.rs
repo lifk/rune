@@ -3,15 +3,21 @@
 
 mod asset;
 mod park;
+mod playback;
 mod port;
+mod probe;
 
 #[cfg(test)]
 pub(super) use asset::extension;
 #[cfg(test)]
 pub(crate) use asset::test_frames;
 pub(super) use asset::{decode, open_thumbnails, probe};
+pub(super) use self::probe::probe_info;
 #[cfg(test)]
-pub(super) use park::{held_capacity, on_kept, parked_free, parked_with};
+pub(super) use park::{
+    evictable_with, held_capacity, on_kept, parked_free, parked_with, take_other_parked_videos,
+    take_other_parked_videos_keeping_self,
+};
 
 use super::phases::{Effect, Event, step};
 use super::turn::{self, Turn};
@@ -45,6 +51,9 @@ pub(crate) struct Native {
     pub(super) player: Option<Player>,
     pub(super) posters: Arc<Mutex<Posters>>,
     pub(super) decoded: Decoded,
+    /// Consecutive in-place `AVPlayer` recreations carried across the teardown frame so a corrupt
+    /// local video hits `MAX_STALL_RECREATES` instead of looping forever.
+    pub(super) pending_recreates: u8,
 }
 
 /// Audio AVFoundation can't read, decoded once on the load worker (or a headless probe) to a WAV
@@ -52,7 +61,8 @@ pub(crate) struct Native {
 #[cfg(feature = "ogg-audio")]
 pub(super) type Decoded = Arc<std::sync::OnceLock<Result<Option<super::foreign::Wav>, String>>>;
 #[cfg(not(feature = "ogg-audio"))]
-pub(super) type Decoded = ();
+#[derive(Clone, Default)]
+pub(super) struct Decoded;
 // SAFETY: the generator is only used under the Shared mutex. Player objects are created, used and
 // released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
 #[allow(unsafe_code)]
@@ -81,17 +91,59 @@ pub(super) struct Player {
     /// Set during a snap-before-step so any duplicate pixel buffer AVFoundation re-emits for the
     /// already-shown frame is discarded rather than flashing or ending `Settle::Seeking` early.
     pub(super) suppress_cm: Option<CMTime>,
+    /// Whether this player reads from a local file (no network buffering heuristic).
+    pub(super) is_local: bool,
+    /// Monotonic counter fencing `seekToTime:completionHandler:` callbacks.
+    pub(super) seek_seq: u64,
+    /// Active asynchronous seek whose completion handler defers playback start and suppresses
+    /// stale pre-seek pixel buffers.
+    pub(super) pending_seek: Option<playback::PendingSeek>,
+    /// True when the latest seek/restart was started while playing, so pausing off-screen
+    /// remains immediately evictable instead of stranding a live `AVPlayer`.
+    pub(super) last_seek_from_play: bool,
+    /// Last positive playback rate sent to `AVPlayer` (0 when paused), used to retry playback
+    /// without seeking back to 0 if `AVPlayer` unexpectedly drops to `Paused` before clip end.
+    pub(super) desired_rate: f32,
+    /// Timestamp of the last positive rate command, throttling unexpected-pause retries.
+    pub(super) last_resume: Option<Instant>,
+    /// Post-seek/resume lower bound holding `time()` during CoreMedia's future-anchored preroll.
+    pub(super) playback_floor: Option<playback::PlaybackFloor>,
+    /// Latest frame PTS delivered since the last seek/restart/step, used to guard recreation.
+    pub(super) shown_since_seek: Option<f64>,
+    /// Signed numeric `itemTimeForHostTime:` read in the latest `frame()` pull.
+    pub(super) last_raw_item_time: Option<f64>,
+    /// Tracks silent local-video stalls where `currentTime()` stays frozen past startup.
+    pub(super) stalls: playback::StallTracker,
 }
 pub(super) struct Objects {
     pub(super) player: Retained<AVPlayer>,
     pub(super) item: Retained<AVPlayerItem>,
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
+    /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.
+    pub(super) end_observer: Option<Retained<objc2::runtime::AnyObject>>,
+    /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
+    pub(super) ended: Arc<AtomicBool>,
 }
 
 impl Player {
-    pub(super) fn new(objects: Objects) -> Self {
-        Self { objects: Some(objects), orient: Orient::UP, shown_cm: None, suppress_cm: None }
+    pub(super) fn new(objects: Objects, is_local: bool) -> Self {
+        Self {
+            objects: Some(objects),
+            orient: Orient::UP,
+            shown_cm: None,
+            suppress_cm: None,
+            is_local,
+            seek_seq: 0,
+            pending_seek: None,
+            last_seek_from_play: false,
+            desired_rate: 0.0,
+            last_resume: None,
+            playback_floor: None,
+            shown_since_seek: None,
+            last_raw_item_time: None,
+            stalls: playback::StallTracker::default(),
+        }
     }
 }
 
@@ -100,19 +152,18 @@ impl Drop for Player {
     fn drop(&mut self) {
         let Some(objects) = self.objects.take() else { return };
         if MainThreadMarker::new().is_some() {
-            // SAFETY: on the main thread (checked above) and `objects.player` is a live `AVPlayer`.
-            unsafe { objects.player.pause() };
+            port::release_objects(objects);
             return;
         }
         // The last handle went away on another thread: release on the main queue.
         struct Release(Objects);
-        // SAFETY: `Release` only transfers `Objects` into `on_main` so `AVPlayer` is paused and dropped on the main thread.
+        // SAFETY: `Release` only transfers `Objects` into `on_main` so `AVPlayer` is paused,
+        // detached from its item/output/observer, and dropped on the main thread.
         unsafe impl Send for Release {}
         let release = Release(objects);
         on_main(move || {
             let release = release; // Whole, so the closure is Send.
-            // SAFETY: dispatched onto the main queue where `AVPlayer` is owned, and `release.0.player` is live.
-            unsafe { release.0.player.pause() };
+            port::release_objects(release.0);
         });
     }
 }
@@ -176,6 +227,9 @@ pub(crate) fn test_poster(shared: &Shared) -> Option<bool> {
 /// An app warming the page it shows next: decode the clip's first frame now, so the first frame
 /// that draws it already has it. Nothing once a poster or player has started, or for audio.
 pub(super) fn preload(shared: &Arc<Shared>) {
+    if shared.kind == Kind::Video && MainThreadMarker::new().is_some() {
+        park::release_other_videos_keeping_self(shared);
+    }
     let (posters, decoded, effects) = {
         let native = lock(&shared.native);
         let mut c = lock(&shared.ctl);
@@ -429,6 +483,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         on_main(move || {
             if let Some(clip) = clip.upgrade() {
                 apply(&clip);
+                clip.wake_windows();
             }
         });
         return;
@@ -437,20 +492,90 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         drive(shared);
         return;
     }
-    // Already being pulled further up this stack; that pull reconciles.
-    let Ok(mut native) = shared.native.try_lock() else { return };
+    if should_clear_parked_videos(shared) {
+        park::release_other_videos(shared);
+    }
+    // Already being pulled further up this stack (or momentarily locked): schedule a main-queue
+    // pass so a `pause()` issued from a waker after `reconcile` still stops and parks the clip.
+    let Ok(mut native) = shared.native.try_lock() else {
+        let clip = Arc::downgrade(shared);
+        on_main(move || {
+            if let Some(clip) = clip.upgrade() {
+                apply(&clip);
+                clip.wake_windows();
+            }
+        });
+        return;
+    };
     if native.player.is_none() {
         return;
     }
-    let playing = {
+    let now = rune_core::time::now();
+    let (playing, should_park) = {
         let mut c = lock(&shared.ctl);
-        turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), rune_core::time::now());
-        c.playing()
+        if !c.playing() {
+            native.pending_recreates = 0;
+        }
+        turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
+        let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
+        (c.playing(), park::evictable_with(&c, seek_from_play, now))
     };
     drop(native);
-    // A parked player that plays again must not be released.
-    if playing {
+    // Register paused clips immediately so ones scrolled off screen (never pulled again) are
+    // tracked for eviction past `PARKED_PLAYERS` and when another video draws or starts playing.
+    if should_park {
+        park::park(shared);
+    } else if playing {
         park::unpark(shared);
+    }
+}
+
+/// Main thread: completes an asynchronous `AVPlayer` seek, retrying cancelled or drifted exact
+/// seeks and launching any deferred positive playback rate once the target position has landed.
+#[allow(unsafe_code)]
+pub(super) fn seek_done(shared: &Arc<Shared>, seq: u64, finished: bool) {
+    if !playback_enabled() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    let now = rune_core::time::now();
+    let mut wake = false;
+    {
+        let mut native = lock(&shared.native);
+        let Some(p) = native.player.as_mut() else { return };
+        let Some(o) = p.objects.as_ref() else { return };
+        let (ctl_duration, frame_duration, still_playing, failed) = {
+            let c = lock(&shared.ctl);
+            (c.duration, c.meta.and_then(|m| m.frame), c.playing(), c.failed())
+        };
+        if failed {
+            p.pending_seek = None;
+            return;
+        }
+        // SAFETY: `o.player` and `o.item` are live AVFoundation objects accessed on the main thread.
+        let (raw_cur, item_duration) = unsafe { (o.player.currentTime(), asset::seconds(o.item.duration())) };
+        let current = if asset::is_numeric(raw_cur) { asset::seconds(raw_cur) } else { f64::NAN };
+        let duration = ctl_duration.filter(|d| *d > 0.0).unwrap_or(item_duration);
+        match playback::resolve_seek_done(&mut p.pending_seek, seq, finished, current, duration, frame_duration, now) {
+            playback::SeekDecision::Ignore => return,
+            playback::SeekDecision::Retry { seq, target, exact } => port::issue_seek(shared, &o.player, seq, target, exact),
+            playback::SeekDecision::Done { play_after, floor, drifted } => {
+                p.playback_floor = playback::PlaybackFloor::new(floor, drifted);
+                p.last_raw_item_time = None;
+                if play_after.is_some() && still_playing && p.desired_rate > 0.0 {
+                    let (rate, is_local) = (p.desired_rate, p.is_local);
+                    p.last_resume = Some(now);
+                    p.stalls.note_start(floor, now);
+                    port::start_native_playback(&o.player, rate, is_local);
+                }
+                wake = true;
+            }
+        }
+    }
+    if wake {
+        match shared.kind {
+            Kind::Video => shared.wake_windows(),
+            Kind::Audio => drive(shared),
+        }
     }
 }
 
@@ -507,14 +632,53 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
     c.playing().then(|| c.duration.map_or(time, |d| time.clamp(0.0, d)))
 }
 
+/// Whether `shared` is a playing video clip that should drain other parked paused video players
+/// (with no clip locks held). Fast path returns immediately when `PARKED` is empty.
+fn should_clear_parked_videos(shared: &Shared) -> bool {
+    if shared.kind != Kind::Video {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed()
+}
+
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instant) -> bool {
+    if shared.kind == Kind::Video && MainThreadMarker::new().is_some() {
+        if should_clear_parked_videos(shared) {
+            park::release_other_videos(shared);
+        } else {
+            // Releasing off-screen paused video players as soon as a different video draws (e.g.
+            // entering a virtual list during a dwell timer) gives AVFoundation time to finish
+            // async decoder/audio teardown before the incoming clip calls `play()`, while leaving
+            // a single paused clip on screen untouched.
+            park::release_other_videos_keeping_self(shared);
+        }
+    }
     let now = rune_core::time::now();
     let mut native = lock(&shared.native);
     let mut c = lock(&shared.ctl);
-    let mut av = Av::new(shared, &mut native, None, Some((surface, target)));
-    let turn = turn::turn(&mut c, &mut av, now);
-    let asked = av.asked;
-    finish(shared, native, c, turn, asked)
+    let (turn, asked, recreate, resume_at) = {
+        let mut av = Av::new(shared, &mut native, None, Some((surface, target)));
+        let turn = turn::turn(&mut c, &mut av, now);
+        (turn, av.asked, av.recreate, av.resume_at)
+    };
+    if recreate && c.playing() && !c.failed() && MainThreadMarker::new().is_some() {
+        let old = native.player.take();
+        if let Some(p) = &old {
+            native.pending_recreates = p.stalls.recreates();
+        }
+        if c.pending.is_none() && let Some(at) = resume_at {
+            c.time = c.clamp_time(c.time.max(at));
+        }
+        step(&mut c, Event::Parked);
+        drop(c);
+        drop(native);
+        park::release_other_videos(shared);
+        drop(old);
+        shared.wake_windows();
+        return true;
+    }
+    finish(shared, native, c, turn, asked, now)
 }
 
 /// The display link draws a playing clip every refresh.
@@ -524,7 +688,14 @@ pub(super) fn due(_: &Shared) -> Option<Instant> {
 
 /// Poster requests and parking, shared by video pulls and audio drives. Returns whether the
 /// clip is playing, seeking or loading (a seek waits for it).
-fn finish(shared: &Arc<Shared>, native: MutexGuard<'_, Native>, c: MutexGuard<'_, Control>, turn: Turn, asked: Option<(f64, Attempt)>) -> bool {
+fn finish(
+    shared: &Arc<Shared>,
+    native: MutexGuard<'_, Native>,
+    c: MutexGuard<'_, Control>,
+    turn: Turn,
+    asked: Option<(f64, Attempt)>,
+    now: Instant,
+) -> bool {
     match turn {
         Turn::Idle => {
             drop(c);
@@ -537,7 +708,8 @@ fn finish(shared: &Arc<Shared>, native: MutexGuard<'_, Native>, c: MutexGuard<'_
         }
         Turn::Loading => true,
         Turn::Finished => {
-            let (active, should_park) = (c.active(), c.parkable());
+            let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
+            let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, now));
             drop(c);
             drop(native);
             if should_park { park::park(shared) } else { park::unpark(shared) }
@@ -566,7 +738,7 @@ fn step_audio(shared: &Arc<Shared>) -> bool {
     let mut av = Av::new(shared, &mut native, Some(mtm), None);
     let turn = turn::turn(&mut c, &mut av, now);
     let asked = av.asked;
-    finish(shared, native, c, turn, asked)
+    finish(shared, native, c, turn, asked, now)
 }
 
 /// Main thread: drive every audio clip that might be playing.

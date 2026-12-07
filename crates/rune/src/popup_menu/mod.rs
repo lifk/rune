@@ -41,7 +41,7 @@ mod win32;
 #[cfg(target_os = "windows")]
 use win32 as host;
 #[cfg(target_os = "windows")]
-pub(crate) use win32::{enter_menu_loop, layout, turns};
+pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -78,11 +78,12 @@ pub struct PopupItem {
     pub(crate) checked: bool,
     pub(crate) key_equivalent: Option<Shortcut>,
     pub(crate) symbol: Option<String>,
+    pub(crate) access_key: Option<char>,
 }
 
 impl PopupItem {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), enabled: true, checked: false, key_equivalent: None, symbol: None }
+        Self { id: id.into(), title: title.into(), enabled: true, checked: false, key_equivalent: None, symbol: None, access_key: None }
     }
     pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
     /// A checkmark beside the title, as a picker shows its current value.
@@ -92,11 +93,20 @@ impl PopupItem {
     /// An SF Symbol shown before the title on macOS 11 and later, e.g. `"moon"`. Windows shows
     /// no symbol.
     pub fn symbol(mut self, name: impl Into<String>) -> Self { self.symbol = Some(name.into()); self }
+    /// Explicit mnemonic access key for this item on Windows (and in-window fallback menus).
+    /// Keeps literal `&` characters in `title` intact (such as `"Save & Close"`). Control
+    /// characters, whitespace, and `&` are ignored. Ignored on macOS.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = crate::native_menu::normalize_access_key(key);
+        self
+    }
 
     pub fn id(&self) -> &str { &self.id }
     pub fn title(&self) -> &str { &self.title }
     pub fn is_enabled(&self) -> bool { self.enabled }
     pub fn is_checked(&self) -> bool { self.checked }
+    /// The explicit mnemonic access key set with [`PopupItem::access_key`], if any.
+    pub fn access_key_char(&self) -> Option<char> { self.access_key }
 
     /// The shortcut hint shown beside the title, if one was set with [`PopupItem::key_equivalent`].
     ///
@@ -157,6 +167,7 @@ pub struct PopupMenu {
     pub(crate) entries: Vec<PopupEntry>,
     pub(crate) selected: Option<String>,
     pub(crate) style: Option<PopupMenuStyle>,
+    pub(crate) access_key: Option<char>,
 }
 
 impl PopupMenu {
@@ -197,6 +208,17 @@ impl PopupMenu {
     /// menus (macOS, Windows) ignore it. A submenu's own style is unused and left out of
     /// `--tree`.
     pub fn style(mut self, style: PopupMenuStyle) -> Self { self.style = Some(style); self }
+
+    /// Explicit mnemonic access key used when this menu is mounted as a submenu on Windows
+    /// (and in-window fallback menus). Control characters, whitespace, and `&` are ignored.
+    /// Ignored on macOS.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = crate::native_menu::normalize_access_key(key);
+        self
+    }
+
+    /// The explicit submenu mnemonic access key set with [`PopupMenu::access_key`], if any.
+    pub fn access_key_char(&self) -> Option<char> { self.access_key }
 
     /// The style set with [`PopupMenu::style`], if any.
     pub fn menu_style(&self) -> Option<&PopupMenuStyle> { self.style.as_ref() }
@@ -267,11 +289,16 @@ impl PopupMenu {
                 let mut v = json!({ "id": item.id, "title": item.title, "enabled": item.enabled, "checked": item.checked });
                 if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
+                if let Some(key) = item.access_key { v["accessKey"] = key.to_string().into(); }
                 v
             }
             PopupEntry::Separator => json!({ "separator": true }),
-            PopupEntry::Submenu { title, menu, enabled: true } => json!({ "submenu": title, "menu": menu.entries_json() }),
-            PopupEntry::Submenu { title, menu, enabled: false } => json!({ "submenu": title, "enabled": false, "menu": menu.entries_json() }),
+            PopupEntry::Submenu { title, menu, enabled } => {
+                let mut v = json!({ "submenu": title, "menu": menu.entries_json() });
+                if !enabled { v["enabled"] = false.into(); }
+                if let Some(key) = menu.access_key { v["accessKey"] = key.to_string().into(); }
+                v
+            }
         }).collect();
         let mut v = json!({ "items": entries });
         if let Some(selected) = &self.selected { v["selected"] = selected.clone().into(); }
@@ -335,7 +362,8 @@ impl FieldMenuContext {
 }
 
 /// A text field's context-menu request handed to [`App::on_field_menu`](crate::App::on_field_menu)
-/// on platforms where [`popup_menu_supported`] is false (such as Linux).
+/// on platforms where [`popup_menu_supported`] is false (such as Linux), or on macOS and Windows
+/// when [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) is enabled.
 ///
 /// Inspect [`Self::menu`] with [`PopupMenu::entries`] to build an in-window menu at
 /// [`Self::point`], then answer with [`Tx::resolve_field_menu`](crate::Tx::resolve_field_menu).
@@ -459,6 +487,26 @@ impl Tx {
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
+        });
+        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+    }
+
+    /// [`Self::popup_menu`] delivering the active state via [`StateAccess`](crate::StateAccess)
+    /// so non-generic handlers can open native pop-up menus without naming `S`.
+    ///
+    /// Preserves the exact take-once request cell semantics of [`Self::popup_menu`]: `on_pick`
+    /// runs at most once per request, receiving `Some(id)` on pick or `None` on dismissal or when
+    /// the menu cannot open. Call [`StateAccess::cast`](crate::StateAccess::cast) inside
+    /// `on_pick` to skip cleanly if a playground stage has been dropped.
+    pub fn popup_menu_erased(
+        &mut self,
+        menu: PopupMenu,
+        anchor: impl Into<PopupAnchor>,
+        on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
+    ) {
+        let on_pick: PickFn = Box::new(move |s, picked, tx| {
+            on_pick(crate::states::StateAccess::new(s), picked, tx);
         });
         let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
         self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
@@ -624,8 +672,13 @@ impl Presenter {
             eprintln!("rune: {error}");
             rt.resolve_popup(app, None).ok();
         }
-        // In window points; the view's are over its zoom.
-        if let Some((x, y)) = pointer && rt.pointer().is_none() { rt.pointer_move(app, x / rt.zoom(), y / rt.zoom()); }
+        // In window points; mapped through the optional pointer transform or zoom.
+        if let Some((x, y)) = pointer
+            && rt.pointer().is_none()
+            && let Some((vx, vy)) = rt.map_window_point(app, x, y)
+        {
+            rt.pointer_move(app, vx, vy);
+        }
         true
     }
 
@@ -659,8 +712,8 @@ impl Presenter {
             let Some(show) = rt.take_popup() else { return redraw };
             redraw = true;
             if let (Some(show), Some(window)) = (show, window) {
-                // As dark as what the window draws, which may not be the system's appearance.
-                let dark = rt.backdrop_dark().unwrap_or(rt.env.system_dark);
+                // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
+                let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
                 if host::show(window, show, dark, session.clone(), self.wake.clone()) {
                     self.session = Some(session);

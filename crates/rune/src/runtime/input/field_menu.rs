@@ -46,7 +46,7 @@ impl RuntimeCore {
         if self.host.force_field_menu_fallback {
             return true;
         }
-        !crate::popup_menu_supported()
+        self.host.in_window_popup_menus || !crate::popup_menu_supported()
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
@@ -89,6 +89,9 @@ impl RuntimeCore {
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
         let input = self.tree.nodes[i].input.as_deref()?;
+        if input.field_menu_disabled {
+            return None;
+        }
         let access = input.access.clone()?;
         let custom_hook = input.field_menu.clone();
         let secure = input.edit.is_secure();
@@ -164,6 +167,9 @@ impl RuntimeCore {
         } else {
             None
         };
+        if menu.entries().is_empty() {
+            return None;
+        }
         Some((menu, FieldMenu { path, word, suggestions, toggle, languages, custom_pick }))
     }
 
@@ -180,6 +186,7 @@ impl RuntimeCore {
         }
         let selection_change = input.selection_change.clone();
         let Some(access) = input.access.clone() else { return false };
+        let has_custom_menu = !input.field_menu_disabled && input.field_menu.is_some();
         let (single, secure) = (input.single_line, input.edit.is_secure());
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
@@ -187,7 +194,8 @@ impl RuntimeCore {
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
         let select_word = self.host.text_menus;
-        if self.kbd.focus.path() != Some(path.as_str()) {
+        let focus_changed = self.kbd.focus.path() != Some(path.as_str());
+        if focus_changed {
             self.set_focus(app, Some(path.clone()), false);
         }
         let (changed_sel, hit_offset) = {
@@ -225,7 +233,16 @@ impl RuntimeCore {
         if changed_sel && let Some(selection_change) = selection_change {
             selection_change(app.states(), one);
         }
-        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else { return false };
+        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
+            if focus_changed || changed_sel || has_custom_menu {
+                if self.host.text_menus && changed_sel {
+                    self.edit.bump_touch_selection_rev();
+                }
+                one.commit = one.commit.instant();
+                return true;
+            }
+            return false;
+        };
         if self.host.text_menus {
             self.edit.bump_touch_selection_rev();
         }
@@ -288,35 +305,7 @@ impl RuntimeCore {
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
-        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste);
-        let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
-        self.latch_requests(app, &mut post_tx);
-        if wanted_paste && self.edit.clipboard().is_some() {
-            for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::Paste(..)) {
-                    self.frame.queue.push_queued(queued);
-                    continue;
-                }
-                if self.run_action(app, queued.action, &mut post_tx) {
-                    self.commit.dirty = true;
-                }
-            }
-            deferred.extend_from(&mut post_tx);
-            self.latch_requests(app, &mut post_tx);
-        }
-        if let Some(dst) = end_of_frame {
-            dst.extend(deferred);
-        } else {
-            deferred.restore_into(&mut post_tx);
-        }
-        self.schedule_wakes(post_tx.wakes.drain(..));
-        if self.commit.dirty || self.commit.relayout || self.kbd.focus_request.is_some() {
-            self.capture_keeps(&mut post_tx);
-            self.commit.set_state_unchanged(false);
-            self.commit_for(app, &post_tx, CommitWhy::DIRTY);
-            self.apply_keeps(app);
-        }
-        merge(tx, post_tx);
+        self.flush_popup_post_tx(app, post_tx, tx, end_of_frame);
     }
 
     /// Resolves the pending fallback field menu delivered to `App::on_field_menu` when
@@ -345,7 +334,8 @@ impl RuntimeCore {
         if self.kbd.focus.path() != Some(menu.path.as_str()) && self.live(&menu.path).is_some() {
             self.set_focus(app, Some(menu.path.clone()), false);
         }
-        let command = |c| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() } };
+        let mac = cfg!(any(target_os = "macos", target_os = "ios"));
+        let command = |c| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ctrl: !mac, logo: mac, ..Mods::default() } };
         match picked {
             "cut" => {
                 self.copy_or_cut_focused(app, true, one);
@@ -415,6 +405,214 @@ impl RuntimeCore {
     }
 }
 
+/// Standard host responder editing action (for example UIKit `copy:`, `cut:`, `paste:`,
+/// `selectAll:`, `undo:`, `redo:`).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditAction {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Undo,
+    Redo,
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+impl RuntimeCore {
+    fn focused_is_secure(&self) -> bool {
+        self.focused_input().is_some_and(|i| i.edit.is_secure())
+            || self.focused_index().is_some_and(|i| {
+                std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+                    .any(|k| self.tree.nodes[k].is_secure())
+            })
+    }
+
+    /// Inspects the live focused `TextEdit` through its accessor so availability queries stay
+    /// accurate immediately after out-of-frame edits such as `selectAll:`, `cut:`, or `undo:`.
+    fn focused_edit_flags(&self, app: &mut dyn AppDriver) -> Option<(bool, bool, bool)> {
+        if self.focused_input_disabled() {
+            return None;
+        }
+        let access = self.focused_input()?.access.clone()?;
+        let secure_ancestor = self.focused_is_secure();
+        let edit = access(app.states());
+        edit.sync_invariants();
+        Some((secure_ancestor || edit.is_secure(), edit.has_any_selection(), !edit.text.is_empty()))
+    }
+
+    /// Inspects `(can_undo, can_redo)` on the live focused editable `TextEdit`.
+    /// Returns `None` when no editable non-secure field is focused.
+    fn focused_edit_history(&self, app: &mut dyn AppDriver) -> Option<(bool, bool)> {
+        if self.focused_input_disabled() || self.focused_input_read_only() {
+            return None;
+        }
+        let access = self.focused_input()?.access.clone()?;
+        let secure_ancestor = self.focused_is_secure();
+        let edit = access(app.states());
+        edit.sync_invariants();
+        if secure_ancestor || edit.is_secure() {
+            return Some((false, false));
+        }
+        let (undo_len, redo_len) = edit.history_len();
+        Some((undo_len > 0 || edit.preedit().is_some(), redo_len > 0))
+    }
+
+    /// Whether a host responder editing action can run right now without reading the OS clipboard.
+    pub(crate) fn can_perform_edit_action(&self, app: &mut dyn AppDriver, action: EditAction) -> bool {
+        match action {
+            EditAction::Copy => {
+                if self.focused_input().is_some() {
+                    self.focused_edit_flags(app)
+                        .is_some_and(|(secure, has_sel, _)| !secure && has_sel)
+                } else {
+                    self.has_nonempty_selection()
+                }
+            }
+            EditAction::Cut => {
+                !self.focused_input_read_only()
+                    && self
+                        .focused_edit_flags(app)
+                        .is_some_and(|(secure, has_sel, _)| !secure && has_sel)
+            }
+            EditAction::Paste => self.paste_target().is_some() || self.app_paste_handler().is_some(),
+            EditAction::SelectAll => {
+                if self.focused_input().is_some() {
+                    self.focused_edit_flags(app).is_some_and(|(_, _, non_empty)| non_empty)
+                } else {
+                    self.can_select_all_text()
+                }
+            }
+            EditAction::Undo => self.focused_edit_history(app).is_some_and(|(u, _)| u),
+            EditAction::Redo => self.focused_edit_history(app).is_some_and(|(_, r)| r),
+        }
+    }
+
+    /// Executes a host responder editing action directly against the focused field or selection,
+    /// latching any resulting `copy_request` or `paste_request` immediately so the host can flush
+    /// its clipboard client without waiting for the next frame tick.
+    pub(crate) fn perform_edit_action(&mut self, app: &mut dyn AppDriver, action: EditAction) -> bool {
+        match action {
+            EditAction::Copy => {
+                if self.focused_input().is_some() {
+                    if !self.can_perform_edit_action(app, EditAction::Copy) {
+                        return false;
+                    }
+                    let mut tx = self.transaction(app);
+                    let ok = self.copy_or_cut_focused(app, false, &mut tx);
+                    self.latch_focus(&mut tx);
+                    self.latch_requests(app, &mut tx);
+                    if ok {
+                        self.commit.dirty = true;
+                    }
+                    ok
+                } else if let Some((text, html)) = self.copy_content(app) {
+                    let mut tx = self.transaction(app);
+                    tx.copy_text_or_html(text, html);
+                    self.latch_requests(app, &mut tx);
+                    true
+                } else {
+                    false
+                }
+            }
+            EditAction::Cut => {
+                if !self.can_perform_edit_action(app, EditAction::Cut) {
+                    return false;
+                }
+                let mut tx = self.transaction(app);
+                let ok = self.copy_or_cut_focused(app, true, &mut tx);
+                self.latch_focus(&mut tx);
+                self.latch_requests(app, &mut tx);
+                if ok {
+                    self.commit.dirty = true;
+                }
+                ok
+            }
+            EditAction::Paste => {
+                if let Some(target) = self.paste_target() {
+                    self.edit.paste_request = Some(Some(target));
+                    true
+                } else if self.app_paste_handler().is_some() {
+                    self.edit.paste_request = Some(None);
+                    true
+                } else {
+                    false
+                }
+            }
+            EditAction::SelectAll => {
+                if self.focused_input().is_some() {
+                    if !self.can_perform_edit_action(app, EditAction::SelectAll) {
+                        return false;
+                    }
+                    let ev = KeyEvent {
+                        key: Key::Command('a'),
+                        mods: Mods { cmd: true, ..Mods::default() },
+                    };
+                    let layout = self.focused_layout();
+                    let ro = self.focused_input_read_only();
+                    let mut tx = self.transaction(app);
+                    let ok = self.with_focused(
+                        app,
+                        |e| {
+                            if ro {
+                                e.key_in_read_only(&ev, layout.as_ref().map(TextLayout::view))
+                            } else {
+                                e.key_in(&ev, layout.as_ref().map(TextLayout::view))
+                            }
+                        },
+                        &mut tx,
+                    );
+                    self.latch_focus(&mut tx);
+                    self.latch_requests(app, &mut tx);
+                    if ok {
+                        self.commit.dirty = true;
+                    }
+                    ok
+                } else {
+                    let ok = self.select_all_key(app);
+                    if ok {
+                        self.commit.dirty = true;
+                    }
+                    ok
+                }
+            }
+            EditAction::Undo | EditAction::Redo => {
+                if !self.can_perform_edit_action(app, action) {
+                    return false;
+                }
+                let mut tx = self.transaction(app);
+                let mut changed = false;
+                let _ = self.with_focused(
+                    app,
+                    |e| {
+                        let before_hist = e.history_len();
+                        let before_preedit = e.preedit().is_some();
+                        if action == EditAction::Undo {
+                            e.undo();
+                        } else {
+                            e.redo();
+                        }
+                        changed = e.history_len() != before_hist
+                            || (before_preedit && e.preedit().is_none());
+                        crate::edit::EditOutcome::default()
+                    },
+                    &mut tx,
+                );
+                self.latch_focus(&mut tx);
+                self.latch_requests(app, &mut tx);
+                if changed {
+                    self.commit.dirty = true;
+                }
+                changed
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "field_menu_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "field_menu_disable_tests.rs"]
+mod disable_tests;

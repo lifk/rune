@@ -1,11 +1,19 @@
 //! What a web app holds of the page while it runs, and gives back when it ends: the event loop
 //! (winit allows one at a time), a canvas the page passed in, the body's style and the
 //! document title. An app started while the running one is quitting starts once it has gone,
-//! so a route can unmount Rune and mount it again in the same tick.
+//! so a route can unmount Rune and mount it again in the same tick. Additional inline islands
+//! attach onto the running page event loop without restarting it.
 use std::cell::RefCell;
 
 type Quitting = Box<dyn Fn() -> bool>;
 type Start = Box<dyn FnOnce() -> Result<(), String>>;
+type AttachIsland = Box<dyn FnMut(super::islands::PendingIsland) -> Result<(), String>>;
+type CanAttachInline = Box<dyn Fn(Option<&str>, bool, bool) -> Result<bool, String>>;
+
+struct ActiveHost {
+    attach: AttachIsland,
+    can_attach_inline: CanAttachInline,
+}
 
 #[derive(Default)]
 struct Page {
@@ -14,6 +22,7 @@ struct Page {
     /// The app to start once the running one has gone.
     next: Option<(Quitting, Start)>,
     router: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
+    host: Option<ActiveHost>,
 }
 
 thread_local! { static PAGE: RefCell<Page> = RefCell::default(); }
@@ -40,10 +49,53 @@ pub(super) fn occupy(quitting: Quitting, router: Option<Box<dyn Fn(&str) -> bool
     PAGE.with_borrow_mut(|page| { page.live = Some(quitting); page.router = router.map(Into::into); });
 }
 
+/// Registers the active `Browser` host so dynamic `mount_island` calls and sibling inline
+/// `App::canvas_id` runs attach directly onto the shared page event loop.
+pub(super) fn set_host(attach: AttachIsland, can_attach_inline: CanAttachInline) {
+    PAGE.with_borrow_mut(|page| {
+        page.host = Some(ActiveHost { attach, can_attach_inline });
+    });
+}
+
+/// Checks whether an incoming `App::try_run()` can attach as an inline island on the currently
+/// running non-quitting page host.
+pub(super) fn can_attach_inline(canvas_id: Option<&str>, embedded: bool, document: bool) -> Result<bool, String> {
+    PAGE.with_borrow(|page| {
+        if page.live.as_ref().is_none_or(|quitting| quitting()) {
+            return Ok(false);
+        }
+        match page.host.as_ref() {
+            Some(host) => (host.can_attach_inline)(canvas_id, embedded, document),
+            None => Ok(false),
+        }
+    })
+}
+
+/// Attaches `island` onto the active page host when one is running and not quitting.
+/// Returns `Err(island)` when no live host exists so the caller can start a fresh island host.
+pub(super) fn try_attach_island(
+    island: super::islands::PendingIsland,
+) -> Result<Result<(), String>, super::islands::PendingIsland> {
+    PAGE.with_borrow_mut(|page| {
+        if page.live.as_ref().is_none_or(|quitting| quitting()) {
+            return Err(island);
+        }
+        let Some(host) = page.host.as_mut() else {
+            return Err(island);
+        };
+        Ok((host.attach)(island))
+    })
+}
+
 /// The running app's event loop is ending. A queued app starts after this turn, once winit
 /// has let go of its loop.
 pub(super) fn vacate() {
-    let next = PAGE.with_borrow_mut(|page| { page.live = None; page.router = None; page.next.take() });
+    let next = PAGE.with_borrow_mut(|page| {
+        page.live = None;
+        page.router = None;
+        page.host = None;
+        page.next.take()
+    });
     if let Some((_, start)) = next {
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = start() { super::error(&e, None, false, false); }
@@ -60,7 +112,8 @@ pub(super) fn route(href: &str) -> bool {
 /// What Rune changed on the page, to put back when the app ends.
 #[derive(Default)]
 pub(super) struct Borrowed {
-    canvas: Option<(web_sys::HtmlCanvasElement, String, Vec<(&'static str, Option<String>)>)>,
+    canvas_style: Option<(web_sys::HtmlCanvasElement, String)>,
+    canvas_attrs: Option<(web_sys::HtmlCanvasElement, Vec<(&'static str, Option<String>)>)>,
     body: Option<String>,
     title: Option<String>,
 }
@@ -72,7 +125,8 @@ impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.
     pub(super) fn canvas(&mut self, canvas: &web_sys::HtmlCanvasElement) {
         let attributes = CANVAS_ATTRIBUTES.iter().map(|&name| (name, canvas.get_attribute(name))).collect();
-        self.canvas = Some((canvas.clone(), canvas.style().css_text(), attributes));
+        self.canvas_style = Some((canvas.clone(), canvas.style().css_text()));
+        self.canvas_attrs = Some((canvas.clone(), attributes));
     }
 
     /// Remembers the body's inline style and the title, before Rune takes over the viewport.
@@ -81,15 +135,29 @@ impl Borrowed {
         self.title = Some(document.title());
     }
 
-    pub(super) fn give_back(self) {
-        if let Some((canvas, css, attributes)) = self.canvas {
+    /// Restores the borrowed canvas inline style, body style, and document title while keeping
+    /// canvas attributes (such as `data-rune-canvas`) until [`Self::give_back`]. Calling this
+    /// before fatal `runegpufallback` dispatch ensures host fallback styles are never clobbered
+    /// when the event loop exits.
+    pub(super) fn give_back_styles(&mut self) {
+        if let Some((canvas, css)) = self.canvas_style.take() {
             canvas.style().set_css_text(&css);
+        }
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        if let (Some(css), Some(body)) = (self.body.take(), document.body()) {
+            body.style().set_css_text(&css);
+        }
+        if let Some(title) = self.title.take() {
+            document.set_title(&title);
+        }
+    }
+
+    pub(super) fn give_back(mut self) {
+        self.give_back_styles();
+        if let Some((canvas, attributes)) = self.canvas_attrs.take() {
             for (name, value) in attributes {
                 match value { Some(value) => canvas.set_attribute(name, &value).ok(), None => canvas.remove_attribute(name).ok() };
             }
         }
-        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
-        if let (Some(css), Some(body)) = (self.body, document.body()) { body.style().set_css_text(&css); }
-        if let Some(title) = self.title { document.set_title(&title); }
     }
 }

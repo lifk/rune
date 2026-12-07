@@ -14,8 +14,11 @@ pub(crate) mod keycaps;
 pub(crate) mod media_keys;
 pub(crate) mod physical_input;
 pub(crate) mod pointer_input;
-#[cfg(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(any(test, target_os = "windows", x11))]
 pub(crate) mod pointer_observer;
+pub(crate) mod press_activation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod secure_input;
 pub(crate) mod time;
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(crate) mod xkb_mods;

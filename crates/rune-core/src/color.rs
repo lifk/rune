@@ -42,6 +42,17 @@ fn extended_srgb_encode(c: f32) -> f32 {
     if c < 0.0 { -srgb_encode(-c) } else { srgb_encode(c) }
 }
 
+/// CSS Color 4 linear Display P3 to extended-range linear sRGB (D65 white point; shared blue
+/// primary). Out-of-sRGB-gamut P3 colours produce channels outside `[0, 1]`.
+#[inline]
+pub fn linear_p3_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        1.224_940_2 * r - 0.224_940_18 * g,
+        -0.042_056_955 * r + 1.042_057 * g,
+        -0.019_637_555 * r - 0.078_636_05 * g + 1.098_273_6 * b,
+    ]
+}
+
 /// An `f32`'s bits for hashing a type that compares its floats with `==`: `-0.0` hashes as
 /// `0.0`, which it equals, and every NaN alike.
 pub(crate) fn hash_bits(x: f32) -> u32 {
@@ -70,6 +81,24 @@ impl Color {
         Color { r: m(self.r, other.r), g: m(self.g, other.g), b: m(self.b, other.b), a: m(self.a, other.a) }
     }
 
+    /// `t` of the way from `self` to `other`, interpolating premultiplied alpha: a fade to
+    /// [`Color::TRANSPARENT`] never darkens, as CSS's premultiplied colour transitions and Rune's
+    /// gradient shaders do. A fully transparent mix is [`Color::TRANSPARENT`].
+    pub fn mix_premul(self, other: Color, t: f32) -> Color {
+        if t <= 0.0 {
+            return self;
+        }
+        if t >= 1.0 {
+            return other;
+        }
+        let a = self.a + (other.a - self.a) * t;
+        if a <= 1e-6 {
+            return Color::TRANSPARENT;
+        }
+        let mix = |x: f32, y: f32| (x * self.a + (y * other.a - x * self.a) * t) / a;
+        Color { r: mix(self.r, other.r), g: mix(self.g, other.g), b: mix(self.b, other.b), a }
+    }
+
     pub fn to_oklab(self) -> [f32; 4] {
         let [l, a, b] = linear_to_oklab(self.r, self.g, self.b);
         [l, a, b, self.a]
@@ -87,16 +116,12 @@ impl Color {
     /// Display P3 (sRGB transfer curve, D65 white point) with straight alpha to extended-range
     /// linear sRGB.
     pub fn p3a(r: f32, g: f32, b: f32, a: f32) -> Color {
-        let lr = extended_srgb_decode(r);
-        let lg = extended_srgb_decode(g);
-        let lb = extended_srgb_decode(b);
-        // CSS Color 4 linear Display P3 -> linear sRGB (D65; shared blue primary).
-        Color {
-            r: 1.224_940_2 * lr - 0.224_940_18 * lg,
-            g: -0.042_056_955 * lr + 1.042_057 * lg,
-            b: -0.019_637_555 * lr - 0.078_636_05 * lg + 1.098_273_6 * lb,
-            a: a.clamp(0.0, 1.0),
-        }
+        let [sr, sg, sb] = linear_p3_to_srgb([
+            extended_srgb_decode(r),
+            extended_srgb_decode(g),
+            extended_srgb_decode(b),
+        ]);
+        Color { r: sr, g: sg, b: sb, a: a.clamp(0.0, 1.0) }
     }
 
     /// Converts this linear sRGB colour into Display P3 components `[r, g, b, a]` using the sRGB
@@ -131,6 +156,20 @@ impl Color {
     pub fn premul_srgb(self, opacity: f32) -> [f32; 4] {
         let a = self.a * opacity;
         [srgb_encode(self.r) * a, srgb_encode(self.g) * a, srgb_encode(self.b) * a, a]
+    }
+
+    /// Scale sRGB channels by `factor` (clamped to `[0.0, 1.0]`), preserving alpha, matching CSS
+    /// `filter: brightness(factor)`. `1.0` (or non-finite) returns `self` unchanged; `<= 0.0`
+    /// produces black with the original alpha.
+    pub fn brightness(self, factor: f32) -> Color {
+        if !factor.is_finite() || factor == 1.0 {
+            return self;
+        }
+        if factor <= 0.0 {
+            return Color { r: 0.0, g: 0.0, b: 0.0, a: self.a };
+        }
+        let scale = |lin: f32| srgb_decode((srgb_encode(lin) * factor).clamp(0.0, 1.0));
+        Color { r: scale(self.r), g: scale(self.g), b: scale(self.b), a: self.a }
     }
 
     pub fn luminance(self) -> f32 {
@@ -184,3 +223,29 @@ impl rune_motion::Animatable for Color {
 #[cfg(test)]
 #[path = "color_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mix_premul_tests {
+    use super::*;
+
+    #[test]
+    fn a_fade_to_transparent_keeps_its_colour_instead_of_darkening() {
+        let white = Color::WHITE;
+        let half = white.mix_premul(Color::TRANSPARENT, 0.5);
+        assert_eq!(half, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 });
+        assert_eq!(white.mix_premul(Color::TRANSPARENT, 1.0), Color::TRANSPARENT);
+        assert_eq!(white.mix_premul(Color::BLACK, 0.0), white);
+        assert_eq!(white.mix_premul(Color::BLACK, 1.0), Color::BLACK);
+    }
+
+    #[test]
+    fn mixing_between_alphas_weights_the_colour_by_its_alpha() {
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 };
+        let blue = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        let half = red.mix_premul(blue, 0.5);
+        let a = 0.75;
+        assert!((half.a - a).abs() < 1e-6);
+        assert!((half.r - 0.5 * 0.5 / a).abs() < 1e-6 && (half.b - 1.0 * 0.5 / a).abs() < 1e-6);
+        assert_eq!(red.mix_premul(blue, 0.0), Color { a: 0.5, ..red }, "no transparency to collapse");
+    }
+}

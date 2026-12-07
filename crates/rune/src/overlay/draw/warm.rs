@@ -45,6 +45,7 @@ impl OverlayCore {
                 target: &view, format: renderer.format(), size,
                 dt: 0.0, update_ms: 0.0, ui: renderer,
             });
+            renderer.damage_drawn().ok();
             (enc, target)
         };
         // Pre-submit poll so a validation/destroy error inside `render_compositor` aborts before
@@ -84,6 +85,7 @@ pub(super) fn deliver_layer_ime(
     if matches!(ime, crate::Ime::Enabled | crate::Ime::Disabled) {
         ime_sync.invalidate_area();
     }
+    ime_sync.note_ime(&ime);
     crate::input::host_events::ime_core(rt, None, ime);
 }
 
@@ -101,6 +103,7 @@ pub(super) fn sync_layer_ime(
 ) -> bool {
     let step = crate::input::host_events::ime_sync_step(rt, ime_sync, focused);
     if let Some(ime) = apply(step) {
+        ime_sync.note_ime(&ime);
         crate::input::host_events::ime_core(rt, None, ime);
         return true;
     }

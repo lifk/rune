@@ -289,6 +289,8 @@ pub(super) struct Node {
     /// Its subtree presents again in the walk under way. Written for each node before its
     /// children read it, so it is never stale where it's read.
     cascades: bool,
+    /// Already queued in `Scene::to_remove` for end-of-frame unmount (avoids O(E²) `.contains`).
+    retiring: bool,
     /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
     world: Rect,
     origin: Vec2,
@@ -533,6 +535,17 @@ impl Scene {
         let i = self.slot(id)?;
         Some(self.nodes[i].presence.public(self.nodes[i].generation))
     }
+    /// Whether `id`'s active presence looks scale the node (false under Reduce Motion, where
+    /// `sample_fx` clamps scale to `1.0`).
+    pub fn presence_scales(&self, id: NodeId) -> bool {
+        if self.store.reduced_motion() {
+            return false;
+        }
+        self.slot(id).is_some_and(|i| {
+            let (at0, at1) = self.nodes[i].presence.pair();
+            (at0[1] - 1.0).abs() > 1e-5 || (at1[1] - 1.0).abs() > 1e-5
+        })
+    }
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
     pub fn exiting(&self) -> &[NodeId] {
         &self.exiting
@@ -555,6 +568,11 @@ impl Scene {
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
         r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
+    }
+    /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
+    pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
+        let r = &self.rests[self.slot(id)?];
+        r.moving.then_some(r.rect)
     }
     /// Root-space layout rect this frame (without this node's own offset or presence offset),
     /// snapped to the same 1/64 device-px grid as [`Presented::rect`].
@@ -612,7 +630,9 @@ impl Scene {
         {
             self.exiting.swap_remove(k);
         }
-        self.travelling.retain(|&x| x as usize != i);
+        if self.nodes[i].path.is_some() {
+            self.travelling.retain(|&x| x as usize != i);
+        }
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
@@ -620,10 +640,12 @@ impl Scene {
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = Presence::LANDED;
+        n.path = None;
         n.alive = false;
         n.dirty = false;
         n.paint_dirty = false;
         n.cascades = false;
+        n.retiring = false;
         n.first_child = NONE;
         n.last_child = NONE;
         n.next_sibling = NONE;

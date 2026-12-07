@@ -80,9 +80,30 @@ fn init_closures_replace_the_spec_init_and_scenes_apply_on_top() {
     spec.scenes = &[("big", |n| *n += 100)];
     let captured = 7;
     let (_, state, _, _) = App::new(spec).init(move || captured).into_parts(Some("big"));
-    assert_eq!(state, 107);
+    assert_eq!(*state, 107);
     let (_, state, _, _) = App::new(self::spec()).into_parts(None);
-    assert_eq!(state, 0);
+    assert_eq!(*state, 0);
+}
+
+/// The state is boxed when `init` returns it and the runtime is built in its own allocation, so
+/// an unoptimised build's launch frames don't grow with the state (a large one overflowed Windows'
+/// 1 MB main-thread stack). Optimised builds elide the moves, so debug only.
+#[cfg(debug_assertions)]
+#[test]
+fn a_large_state_launches_on_a_1_mb_stack() {
+    struct Big {
+        bytes: [u8; 256 * 1024],
+    }
+    let launch = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let spec = AppSpec::new("big", (100.0, 60.0), || Big { bytes: [1; 256 * 1024] }, |_: &Big, _: &mut Cx<Big>| el());
+            let (spec, state, _, runtime) = App::new(spec).into_parts(None);
+            let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, Env::new(true, 1.0), std::sync::Arc::new(|| {}), Some(runtime));
+            rt.state.bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn the launch thread");
+    assert_eq!(launch.join().expect("the launch finishes"), 256 * 1024);
 }
 
 #[test]
@@ -541,4 +562,46 @@ fn on_quit_request_defaults_to_none_and_keeps_on_close_request_and_on_quit_indep
     rt.update(|s, tx| resp = hook.call(s, crate::QuitReason::User, tx));
     assert_eq!(resp, crate::QuitResponse::Quit);
     assert_eq!(rt.state, 1);
+}
+
+#[test]
+fn task_pool_keep_threads_defaults_to_two_and_updates_pool() {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::task::set_keep_threads(self.0);
+        }
+    }
+
+    let initial = crate::task::keep_threads();
+    let _restore = Restore(initial);
+    assert_eq!(initial, 2);
+
+    let _app = App::new(spec()).task_pool_keep_threads(0);
+    assert_eq!(crate::task::keep_threads(), 0);
+
+    let _app = App::new(spec()).task_pool_keep_threads(4);
+    assert_eq!(crate::task::keep_threads(), 4);
+}
+
+#[test]
+fn clipboard_keep_alive_defaults_to_none_and_updates_worker() {
+    use std::time::Duration;
+
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::clipboard::set_keep_alive(self.0);
+        }
+    }
+
+    let initial = crate::clipboard::keep_alive();
+    let _restore = Restore(initial);
+    assert_eq!(initial, None);
+
+    let _app = App::new(spec()).clipboard_keep_alive(Some(Duration::from_secs(10)));
+    assert_eq!(crate::clipboard::keep_alive(), Some(Duration::from_secs(10)));
+
+    let _app = App::new(spec()).clipboard_keep_alive(None);
+    assert_eq!(crate::clipboard::keep_alive(), None);
 }

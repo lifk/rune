@@ -31,20 +31,28 @@ mod enabled {
         /// Raw thread-CPU units per phase (cycles on Windows, ns on Unix), converted in
         /// [`take`] so phases timed before Windows knows the cycles' rate convert once it does.
         static CPU_RAW: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+        static ALLOCATIONS: Cell<[(u64, u64); PHASES]> = const { Cell::new([(0, 0); PHASES]) };
     }
 
-    pub(crate) struct Scope(Phase, Instant, Option<ThreadCpuMark>, bool);
+    pub(crate) struct Scope(Phase, Instant, Option<ThreadCpuMark>, bool, (u64, u64));
     impl Scope {
         pub(crate) fn new(phase: Phase) -> Self {
             let staged = crate::frame::stage::active();
             if staged {
                 crate::frame::stage::emit_phase(phase, crate::frame::stage::StageBoundary::Begin);
             }
-            Self(phase, crate::time::now(), thread_cpu_mark(), staged)
+            Self(phase, crate::time::now(), thread_cpu_mark(), staged, allocation_mark())
         }
     }
     impl Drop for Scope {
         fn drop(&mut self) {
+            let end = allocation_mark();
+            ALLOCATIONS.with(|allocations| {
+                let mut row = allocations.get();
+                row[self.0 as usize].0 += end.0 - self.4.0;
+                row[self.0 as usize].1 += end.1 - self.4.1;
+                allocations.set(row);
+            });
             let wall_ms = self.1.elapsed().as_secs_f64() * 1000.0;
             if self.3 {
                 crate::frame::stage::emit_phase(self.0, crate::frame::stage::StageBoundary::End);
@@ -74,6 +82,14 @@ mod enabled {
             out[PHASES + i] = raw_cpu_ns(raw[i]).map_or(0.0, |ns| ns / 1e6);
         }
         out
+    }
+
+    fn allocation_mark() -> (u64, u64) {
+        (procwatch::alloc::thread_allocations(), procwatch::alloc::thread_allocated_bytes().unwrap_or(0))
+    }
+
+    pub(super) fn take_allocations() -> [(u64, u64); PHASES] {
+        ALLOCATIONS.replace([(0, 0); PHASES])
     }
 }
 
@@ -203,6 +219,14 @@ pub fn take_frame_phases() -> [f64; 2 * PHASES] {
     take()
 }
 
+/// Allocation calls and requested bytes per phase (view, commit, layout, text, paint, apply)
+/// on this thread since the last call. Requires `procwatch::alloc::Counting` as the global
+/// allocator; otherwise both counts are zero. Nested phases overlap, just like the timings.
+#[cfg(feature = "frame-profile")]
+pub fn take_frame_allocations() -> [(u64, u64); PHASES] {
+    enabled::take_allocations()
+}
+
 /// This thread's CPU clock in milliseconds. On Windows its first call waits (at most 50 ms) for the
 /// cycles' rate, so a bench's first reading is a real one, not 0.
 #[cfg(feature = "frame-profile")]
@@ -309,22 +333,40 @@ thread_local! {
     static TEXT_SCOPES: std::cell::RefCell<Vec<Scope>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const TEXT_TOKEN_PROFILE: crate::text::profile::Token = 1;
+const TEXT_TOKEN_STAGE_ONLY: crate::text::profile::Token = 2;
+
 fn enter_text_phase() -> crate::text::profile::Token {
     #[cfg(not(feature = "frame-profile"))]
-    if !crate::tooling::perf_warn::budget::on()
-        && !crate::tooling::interaction::active()
-        && !crate::frame::stage::active()
     {
-        return 0;
+        let need_profile =
+            crate::tooling::perf_warn::budget::on() || crate::tooling::interaction::active();
+        if !need_profile {
+            if !crate::frame::stage::active() {
+                return 0;
+            }
+            crate::frame::stage::emit(
+                crate::frame::stage::FrameStage::Text,
+                crate::frame::stage::StageBoundary::Begin,
+            );
+            return TEXT_TOKEN_STAGE_ONLY;
+        }
     }
-    TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(Scope::new(Phase::Text)));
-    1
+    let scope = Scope::new(Phase::Text);
+    TEXT_SCOPES.with_borrow_mut(|scopes| scopes.push(scope));
+    TEXT_TOKEN_PROFILE
 }
 
-fn exit_text_phase(_token: crate::text::profile::Token) {
-    TEXT_SCOPES.with_borrow_mut(|scopes| {
-        scopes.pop();
-    });
+fn exit_text_phase(token: crate::text::profile::Token) {
+    if token == TEXT_TOKEN_STAGE_ONLY {
+        crate::frame::stage::emit(
+            crate::frame::stage::FrameStage::Text,
+            crate::frame::stage::StageBoundary::End,
+        );
+        return;
+    }
+    let scope = TEXT_SCOPES.with_borrow_mut(|scopes| scopes.pop());
+    drop(scope);
 }
 
 fn enter_text_stage(stage: crate::text::profile::TextStage) -> crate::text::profile::Token {

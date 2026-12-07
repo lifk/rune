@@ -6,13 +6,35 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["metal-backend", "ogg-audio", "rune-gpu/default"]
+default = ["audio-decode", "metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
+# Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
+# WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
+audio-decode = [
+    "dep:symphonia",
+    "dep:opuscule",
+    "symphonia?/aac",
+    "symphonia?/aiff",
+    "symphonia?/flac",
+    "symphonia?/isomp4",
+    "symphonia?/mkv",
+    "symphonia?/mp3",
+    "symphonia?/ogg",
+    "symphonia?/pcm",
+    "symphonia?/vorbis",
+    "symphonia?/wav",
+]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
 ogg-audio = ["dep:symphonia", "dep:opuscule"]
+# Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
+# and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
+# `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
+# `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
+# `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
+web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -21,11 +43,18 @@ rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+# Pure-Rust audio demuxers and decoders (`audio-decode` / `ogg-audio`).
+symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
+opuscule = { version = "0.2.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Window"] }
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -40,16 +69,12 @@ objc2 = { workspace = true }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMFormatDescription", "CMTime"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVHostTime", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn", "objc2", "objc2-io-surface", "objc2-metal"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSURLConnection", "NSURLRequest", "NSURLResponse", "NSValue"] }
 # Unused by name: `objc2-core-foundation` gives IOSurfaceRef the CF `Type` impl objc2-core-video needs.
 objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
-# Ogg and WebM audio (`ogg-audio`): pure-Rust demuxers and decoders.
-symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
-opuscule = { version = "0.2.2", optional = true }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }
 # The video pass's precompiled DX12 bytecode (`native_surface::dxbc`): the WGSL's hash, and the driver's answer.
@@ -58,6 +83,8 @@ pollster = { workspace = true }
 # D3D12 shared textures (`native_surface::windows`), Media Foundation, D3D11 and WASAPI (`video::windows`):
 # COM interfaces only; their DLLs load on the first clip through `GetProcAddress`, so the import table gains nothing.
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+# `#[windows::core::implement]` (WASAPI `IMMNotificationClient`) names this crate.
+windows-core = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_Performance"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -71,6 +98,10 @@ wgpu = { workspace = true, features = ["vulkan"] }
 
 [[test]]
 name = "step_after_seek_macos"
+harness = false
+
+[[test]]
+name = "two_players_macos"
 harness = false
 
 [lints]

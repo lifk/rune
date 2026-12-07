@@ -47,8 +47,9 @@ impl El {
     /// gesture, as in AppKit. Shift with a mouse wheel scrolls it on Windows, Linux and the web
     /// (macOS does that itself). Left and Right arrows don't scroll it (text fields own them),
     /// nor do Page Up and Page Down. [`El::scroll_edge_fade`] fades its left and right edges,
-    /// and [`Tx::scroll_into_view`] scrolls it to show a row. `El::virtualize` and
-    /// `El::virtual_rows` window vertical lists only.
+    /// and [`Tx::scroll_into_view`] scrolls it to show an item. Use [`El::virtual_cols`] or
+    /// [`El::virtualize`] on a horizontal `row()` inside `scroll_x` / `scroll_xy` to window long
+    /// horizontal strips.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn scroll_x(mut self) -> Self {
@@ -92,9 +93,23 @@ impl El {
         self.handlers.on_at_bottom = Some(Rc::new(move |s, at| f(downcast::<S>(s), at)));
         self
     }
+    /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
+    /// moving and its bottom feather clears to zero (never while climbing).
+    pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_growth_settled_tx(move |s, _| f(s))
+    }
+    /// Like [`Self::on_growth_settled`], with `Tx` to schedule wakes or animations.
+    pub fn on_growth_settled_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut crate::Tx) + 'static) -> Self {
+        self.handlers.on_growth_settled = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        self
+    }
     /// On a scroll viewport, called with whether it stands more than its own height, and at
     /// least `min` points, above its bottom: where a chat shows its "jump to latest" button and
     /// hides it again near the end. Once after its first layout, then only when that changes.
+    ///
+    /// To compare strictly against a fixed point distance without clamping to the viewport's
+    /// height (for example `120.0` points on an `800.0`-point viewport), use
+    /// [`Self::on_scroll_tail_gap`] or [`Self::on_scroll_tail_gap_if`].
     pub fn on_far_from_bottom<S: 'static>(self, min: f32, f: impl Fn(&mut S, bool) + 'static) -> Self {
         self.on_far_from_bottom_if(min, None, move |s, far| { f(s, far); true })
     }
@@ -107,8 +122,57 @@ impl El {
     }
     /// Like [`Self::on_far_from_bottom`] (under `frame` if given), but the callback returns
     /// whether its report changed the view. A stationary viewport still receives its first report.
+    ///
+    /// For a fixed point threshold that is not clamped to the viewport or frame height, use
+    /// [`Self::on_scroll_tail_gap_if`].
     pub fn on_far_from_bottom_if<S: 'static>(mut self, min: f32, frame: Option<&str>, f: impl Fn(&mut S, bool) -> bool + 'static) -> Self {
-        self.handlers.on_far_from_bottom = Some((min, frame.map(Rc::from), Rc::new(move |s, far| f(downcast::<S>(s), far))));
+        let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| FarFromBottomBasis::Frame(Rc::from(k)));
+        self.handlers.on_far_from_bottom = Some((min, basis, Rc::new(move |s, far| f(downcast::<S>(s), far))));
+        self
+    }
+    /// On a scroll viewport, called with whether its scroll offset stands strictly more than
+    /// `margin` points above the bottom (`end - offset > margin.max(0.0)`), without clamping
+    /// `margin` up to the viewport height. Reported once after the first layout, then only when
+    /// that boolean changes, never per frame.
+    ///
+    /// Shares the viewport's bottom-distance observer slot with [`Self::on_far_from_bottom`] and
+    /// its variants (the last call wins). Use [`Self::on_scroll_tail_gap_if`] to suppress view
+    /// rebuilds when the callback reports no change.
+    pub fn on_scroll_tail_gap<S: 'static>(self, margin: f32, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.on_scroll_tail_gap_if(margin, move |s, far| { f(s, far); true })
+    }
+    /// Like [`Self::on_scroll_tail_gap`], but the callback returns whether its report changed the
+    /// view. Returning `false` triggers zero view rebuilds (including on the initial report after
+    /// mount). Negative and `NaN` margins clamp to `0.0`.
+    ///
+    /// Shares the viewport's bottom-distance observer slot with [`Self::on_far_from_bottom_if`]
+    /// (the last call wins).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, ScrollSpec, col, el};
+    /// # #[derive(Default)] struct S { show_jump: bool, reports: Vec<bool> }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// col().key("scroll").size(200.0, 400.0).scroll(ScrollSpec::stick_bottom())
+    ///     .on_scroll_tail_gap_if(120.0, |s: &mut S, far| {
+    ///         s.reports.push(far);
+    ///         let changed = s.show_jump != far;
+    ///         s.show_jump = far;
+    ///         changed
+    ///     })
+    ///     .child(el().w_full().h(1200.0))
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (200.0, 400.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # assert_eq!(rt.state.reports, [false]);
+    /// # assert!(!rt.state.show_jump);
+    /// # rt.update(|_, tx| tx.scroll_to_y("scroll", 650.0)); // 150 pt above bottom (< 400 pt viewport)
+    /// # for _ in 0..3 { rt.frame(1.0 / 60.0); }
+    /// # assert_eq!(rt.state.reports, [false, true]);
+    /// # assert!(rt.state.show_jump);
+    /// ```
+    pub fn on_scroll_tail_gap_if<S: 'static>(mut self, margin: f32, f: impl Fn(&mut S, bool) -> bool + 'static) -> Self {
+        self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, Rc::new(move |s, far| f(downcast::<S>(s), far))));
         self
     }
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),
@@ -138,6 +202,24 @@ impl El {
     /// the edge it scrolls to, like CSS `scroll-padding`. The content's own ends still stop flush.
     pub fn scroll_margin(mut self, pts: f32) -> Self {
         self.cold_mut().scroll_edges.margin = pts.max(0.0);
+        self
+    }
+    /// On a scroll viewport ([`El::scroll`], [`El::scroll_x`], or [`El::scroll_xy`]), configures
+    /// edge auto-scroll during an active in-app drag (see [`DragAutoScroll`]).
+    ///
+    /// By default every scroll viewport auto-scrolls while an in-app payload drag
+    /// ([`El::on_drag_payload`] / [`El::drag_payload`]) holds the pointer near its edges. Pass
+    /// [`DragAutoScroll::new`] to tune the edge zone and speed curve,
+    /// [`DragAutoScroll::on_pointer_drag`] to also auto-scroll during held [`El::on_drag`] presses,
+    /// or [`DragAutoScroll::disabled`] to turn edge auto-scroll off on this viewport.
+    #[inline]
+    pub fn scroll_drag_auto_scroll(mut self, config: DragAutoScroll) -> Self {
+        self.set_scroll_drag_auto_scroll(config);
+        self
+    }
+    /// [`El::scroll_drag_auto_scroll`] in place.
+    pub fn set_scroll_drag_auto_scroll(&mut self, config: DragAutoScroll) -> &mut Self {
+        self.cold_mut().scroll_edges.drag_auto_scroll = Some(config);
         self
     }
     /// On a vertical scroll viewport, keep the row at the top of the view where it is when a
@@ -179,6 +261,35 @@ impl El {
         let edges = &mut self.cold_mut().scroll_edges;
         edges.anchor = false;
         edges.no_anchor = true;
+        self
+    }
+    /// Opts a non-sticky, non-anchored vertical scroll viewport backed by [`El::virtual_rows`] and
+    /// [`El::virtual_row_heights`] into preserving its scroll proportion (`offset / max`) across
+    /// viewport resizes on the very first frame of the resize, mounting the full visible window
+    /// and overscan before painting so there is no blank first frame or idle follow-up commit.
+    ///
+    /// Intended for scaled document, slide-deck, and PDF viewers where every row's height tracks
+    /// the viewport width (via [`Cx::window_size`](crate::Cx::window_size) or
+    /// [`Cx::layout_size`](crate::Cx::layout_size)). Yields to `ScrollSpec::stick_bottom`,
+    /// [`El::scroll_anchor`], [`Tx::keep_on_screen`](crate::Tx::keep_on_screen), same-frame
+    /// programmatic scroll requests targeting this viewport or its rows (`Tx::scroll_to*`,
+    /// `Tx::scroll_into_view*`, `Tx::scroll_center*`, `Tx::scroll_key_to`,
+    /// `Tx::scroll_to_bottom*`, `Tx::scroll_page*`), active glides, and active or coasting touch
+    /// scrolls.
+    ///
+    /// ```
+    /// # use rune::{ScrollSpec, col};
+    /// let deck = col().scroll(ScrollSpec::default()).scroll_resize_proportion(true);
+    /// # let _ = deck;
+    /// ```
+    #[inline]
+    pub fn scroll_resize_proportion(mut self, enabled: bool) -> Self {
+        self.set_scroll_resize_proportion(enabled);
+        self
+    }
+    /// [`El::scroll_resize_proportion`] in place.
+    pub fn set_scroll_resize_proportion(&mut self, enabled: bool) -> &mut Self {
+        self.cold_mut().scroll_edges.resize_proportion = enabled;
         self
     }
     /// A wheel over this element turns the scroll viewport keyed `key` (or the nearest one
@@ -395,8 +506,188 @@ impl ScrollSpec {
     }
 }
 
+/// Configuration for edge auto-scroll of a scroll viewport during an in-app drag
+/// ([`El::scroll_drag_auto_scroll`]).
+///
+/// By default every scroll viewport ([`El::scroll`], [`El::scroll_x`], [`El::scroll_xy`])
+/// auto-scrolls while an active in-app payload drag ([`El::on_drag_payload`] /
+/// [`El::drag_payload`]) holds the pointer inside its edge band:
+///
+/// - **Edge zone**: `min(edge_zone, extent * max_zone_fraction)` points along each scroll axis
+///   (default `48.0` points, capped at `1/3` of the viewport's visible extent so the center stays
+///   stationary).
+/// - **Speed curve**: `min_speed + (max_speed - min_speed) * (depth / zone)^2` points per second
+///   (default `0.0` min speed, `900.0` points/second max speed), reaching full `max_speed` at or
+///   past the edge.
+/// - **Held `on_drag` presses**: off by default so sliders, scrubbers, and custom drag controls
+///   are unaffected; opt in per viewport with [`DragAutoScroll::on_pointer_drag`].
+///
+/// Pass [`DragAutoScroll::disabled`] to [`El::scroll_drag_auto_scroll`] to turn edge auto-scroll
+/// off on a specific viewport, or call [`DragAutoScroll::speed`] directly from custom drag logic
+/// to share the exact same edge-zone and quadratic ramp curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragAutoScroll {
+    edge_zone: f32,
+    max_speed: f32,
+    min_speed: f32,
+    max_zone_fraction: f32,
+    on_pointer_drag: bool,
+}
+
+impl DragAutoScroll {
+    /// Default distance from a viewport's edge where drag auto-scroll engages, in points.
+    pub const DEFAULT_EDGE_ZONE: f32 = 48.0;
+    /// Default maximum auto-scroll speed at or past the viewport edge, in points per second.
+    pub const DEFAULT_MAX_SPEED: f32 = 900.0;
+    /// Default cap on each edge zone as a fraction of the viewport's visible extent (`1/3`).
+    pub const DEFAULT_MAX_ZONE_FRACTION: f32 = 1.0 / 3.0;
+
+    /// Creates a drag auto-scroll configuration with the given `edge_zone` (points) and
+    /// `max_speed` (points per second). Non-finite or negative values clamp to `0.0`.
+    pub fn new(edge_zone: f32, max_speed: f32) -> Self {
+        Self {
+            edge_zone: if edge_zone.is_finite() { edge_zone.max(0.0) } else { 0.0 },
+            max_speed: if max_speed.is_finite() { max_speed.max(0.0) } else { 0.0 },
+            min_speed: 0.0,
+            max_zone_fraction: Self::DEFAULT_MAX_ZONE_FRACTION,
+            on_pointer_drag: false,
+        }
+    }
+
+    /// Disables drag edge auto-scroll on the scroll viewport.
+    pub const fn disabled() -> Self {
+        Self {
+            edge_zone: 0.0,
+            max_speed: 0.0,
+            min_speed: 0.0,
+            max_zone_fraction: 0.0,
+            on_pointer_drag: false,
+        }
+    }
+
+    /// Sets the edge activation zone width in points (non-finite or negative values clamp to `0.0`).
+    pub fn edge_zone(mut self, points: f32) -> Self {
+        self.edge_zone = if points.is_finite() { points.max(0.0) } else { 0.0 };
+        self
+    }
+
+    /// Sets the maximum scroll speed at or past the viewport edge, in points per second.
+    pub fn max_speed(mut self, points_per_sec: f32) -> Self {
+        self.max_speed = if points_per_sec.is_finite() { points_per_sec.max(0.0) } else { 0.0 };
+        if self.min_speed > self.max_speed {
+            self.min_speed = self.max_speed;
+        }
+        self
+    }
+
+    /// Sets the minimum scroll speed right inside the edge zone, in points per second (clamped to
+    /// `[0.0, max_speed]`).
+    pub fn min_speed(mut self, points_per_sec: f32) -> Self {
+        let clamped = if points_per_sec.is_finite() { points_per_sec.max(0.0) } else { 0.0 };
+        self.min_speed = clamped.min(self.max_speed);
+        self
+    }
+
+    /// Caps each edge zone to at most `fraction` of the viewport's visible extent along that axis
+    /// (clamped to `[0.0, 0.5]`; default `1/3`).
+    pub fn max_zone_fraction(mut self, fraction: f32) -> Self {
+        self.max_zone_fraction = if fraction.is_finite() { fraction.clamp(0.0, 0.5) } else { 0.0 };
+        self
+    }
+
+    /// Also auto-scrolls this viewport while any [`El::on_drag`] pointer press is held inside its
+    /// edge zone (off by default).
+    pub const fn on_pointer_drag(mut self, enabled: bool) -> Self {
+        self.on_pointer_drag = enabled;
+        self
+    }
+
+    /// Whether edge auto-scroll is enabled (positive edge zone, speed, and zone fraction).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.edge_zone > 0.0 && self.max_speed > 0.0 && self.max_zone_fraction > 0.0
+    }
+
+    /// Whether held [`El::on_drag`] presses may also drive edge auto-scroll on this viewport.
+    #[inline]
+    pub const fn allows_pointer_drag(&self) -> bool {
+        self.on_pointer_drag
+    }
+
+    /// Configured edge activation zone width in points.
+    #[inline]
+    pub const fn edge_zone_points(&self) -> f32 {
+        self.edge_zone
+    }
+
+    /// Configured maximum scroll speed in points per second.
+    #[inline]
+    pub const fn max_speed_points(&self) -> f32 {
+        self.max_speed
+    }
+
+    /// Configured minimum scroll speed in points per second.
+    #[inline]
+    pub const fn min_speed_points(&self) -> f32 {
+        self.min_speed
+    }
+
+    /// Configured maximum fraction of the viewport extent each edge zone may occupy.
+    #[inline]
+    pub const fn max_zone_fraction_value(&self) -> f32 {
+        self.max_zone_fraction
+    }
+
+    /// Computes the signed auto-scroll speed (points per second) along one axis for a pointer at
+    /// `pointer` relative to visible viewport edges `edge_start..edge_end`.
+    ///
+    /// Negative speeds scroll toward `edge_start` (up / left); positive speeds scroll toward
+    /// `edge_end` (down / right). Returns `0.0` when disabled, invalid, or in the stationary
+    /// center dead zone.
+    pub fn speed(&self, pointer: f32, edge_start: f32, edge_end: f32) -> f32 {
+        if !self.is_enabled()
+            || !pointer.is_finite()
+            || !edge_start.is_finite()
+            || !edge_end.is_finite()
+        {
+            return 0.0;
+        }
+        let extent = edge_end - edge_start;
+        if extent <= 0.0 {
+            return 0.0;
+        }
+        let zone = self.edge_zone.min(extent * self.max_zone_fraction);
+        if zone <= 0.0 {
+            return 0.0;
+        }
+        let min_speed = self.min_speed.clamp(0.0, self.max_speed);
+        let max_speed = self.max_speed;
+        if pointer < edge_start + zone {
+            let t = ((edge_start + zone - pointer) / zone).clamp(0.0, 1.0);
+            -(min_speed + (max_speed - min_speed) * t * t)
+        } else if pointer > edge_end - zone {
+            let t = ((pointer - (edge_end - zone)) / zone).clamp(0.0, 1.0);
+            min_speed + (max_speed - min_speed) * t * t
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Default for DragAutoScroll {
+    fn default() -> Self {
+        Self {
+            edge_zone: Self::DEFAULT_EDGE_ZONE,
+            max_speed: Self::DEFAULT_MAX_SPEED,
+            min_speed: 0.0,
+            max_zone_fraction: Self::DEFAULT_MAX_ZONE_FRACTION,
+            on_pointer_drag: false,
+        }
+    }
+}
+
 /// A scroll viewport's content-aware edges: `El::scroll_edge_fade`, `El::scroll_margin`,
-/// `El::scroll_anchor` and `El::no_scroll_anchor`.
+/// `El::scroll_anchor`, `El::no_scroll_anchor` and `El::scroll_drag_auto_scroll`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ScrollEdges {
     /// Fade width (points) for the top and bottom edges; 0 for none.
@@ -410,6 +701,11 @@ pub(crate) struct ScrollEdges {
     /// Excludes this element and its subtree from anchor selection, or disables automatic scroll
     /// anchoring on a scroll viewport or virtual list (`El::no_scroll_anchor`).
     pub(crate) no_anchor: bool,
+    /// Preserves vertical scroll proportion (`offset / max`) across viewport resizes for
+    /// non-sticky, non-anchored viewports backed by `El::virtual_rows` + `El::virtual_row_heights`.
+    pub(crate) resize_proportion: bool,
+    /// Explicit drag edge auto-scroll configuration (`None` = default for active payload drags).
+    pub(crate) drag_auto_scroll: Option<DragAutoScroll>,
 }
 
 /// The axes a scroll viewport moves on: `El::scroll` (vertical), `El::scroll_x`, `El::scroll_xy`.

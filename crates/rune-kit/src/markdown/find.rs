@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{Block, BlockMap, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached};
+use super::{Block, BlockMap, Dialect, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached_with_meta};
 
 /// Case sensitivity for [`find`] (and [`Markdown::find`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -61,10 +61,18 @@ impl Case {
 /// let view = Markdown::new(src).highlights(markdown::find(src, query, Case::Insensitive)).build(&kit);
 /// ```
 pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
+    find_with(src, query, case, Dialect::new())
+}
+
+/// [`find`] over `src` parsed under `dialect`, sharing the parse cache with [`Markdown`].
+///
+/// Use this when the view enables parse-time options such as [`Markdown::html_as_text`] or
+/// [`Markdown::hard_breaks`] so search matches the text that draws.
+pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
     if src.is_empty() || query.is_empty() {
         return Vec::new();
     }
-    let (blocks, sources, _, _, maps) = doc_cached(src);
+    let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
     let needle = Needle::new(query, case);
     let mut out = Vec::new();
     find_in_blocks(src, &blocks, &sources, &maps, &needle, &mut out);
@@ -75,6 +83,11 @@ impl Markdown {
     /// Finds non-overlapping matches of `query` in the rendered text of `src` (see [`find`]).
     pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
         find(src, query, case)
+    }
+
+    /// Finds non-overlapping matches of `query` in `src` parsed under `dialect` (see [`find_with`]).
+    pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
+        find_with(src, query, case, dialect)
     }
 }
 
@@ -316,7 +329,9 @@ fn each_text<'a>(
 
 fn find_in_blocks(src: &str, blocks: &[Block], sources: &[Source], maps: &[BlockMap], needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
     let mut next_source = 0usize;
-    each_text(blocks, sources, &mut next_source, maps, &mut |text, map| find_in_text(src, text, map, needle, out));
+    // One buffer for every block's lowercased text, reused across a search.
+    let mut lower = String::new();
+    each_text(blocks, sources, &mut next_source, maps, &mut |text, map| find_in_text(src, text, map, needle, &mut lower, out));
 }
 
 #[derive(Clone, Debug)]
@@ -365,9 +380,9 @@ fn visible<'a>(src: &str, text: &'a str, map: &SpanMap) -> Option<(Cow<'a, str>,
     (!vis.is_empty()).then_some((vis, segments))
 }
 
-fn find_in_text(src: &str, text: &str, map: &SpanMap, needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
+fn find_in_text(src: &str, text: &str, map: &SpanMap, needle: &Needle<'_>, lower: &mut String, out: &mut Vec<Vec<Range<usize>>>) {
     if let Some((vis, segments)) = visible(src, text, map) {
-        find_in_visible(src, &vis, &segments, needle, out);
+        find_in_visible(src, &vis, &segments, needle, lower, out);
     }
 }
 
@@ -386,7 +401,12 @@ pub struct Rendered {
 impl Rendered {
     /// `src`'s rendered blocks, from the cached parse.
     pub fn new(src: &str) -> Self {
-        let (blocks, sources, _, _, maps) = doc_cached(src);
+        Self::new_with(src, Dialect::new())
+    }
+
+    /// `src`'s rendered blocks parsed under `dialect`, sharing the parse cache with [`Markdown`].
+    pub fn new_with(src: &str, dialect: Dialect) -> Self {
+        let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
         let mut out = Vec::new();
         let mut next_source = 0usize;
         each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map| {
@@ -419,14 +439,16 @@ impl Rendered {
         }
         let needle = Needle::new(query, case);
         let mut out = Vec::new();
+        // One buffer for every block's lowercased text, reused across a search.
+        let mut lower = String::new();
         for (vis, segments) in &self.blocks {
-            find_in_visible(src, vis, segments, &needle, &mut out);
+            find_in_visible(src, vis, segments, &needle, &mut lower, &mut out);
         }
         out
     }
 }
 
-fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
+fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, lower: &mut String, out: &mut Vec<Vec<Range<usize>>>) {
     let mut seg_idx = 0usize;
     match needle {
         Needle::Sensitive(q) => {
@@ -442,7 +464,9 @@ fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, 
             }
         }
         Needle::Insensitive { folded: q, ascii: true } if vis.is_ascii() => {
-            let lower = vis.to_ascii_lowercase();
+            lower.clear();
+            lower.push_str(vis);
+            lower.make_ascii_lowercase();
             for (v0, _) in lower.match_indices(q.as_str()) {
                 let ranges = map_vis_range(src, segments, &mut seg_idx, v0..v0 + q.len());
                 if !ranges.is_empty() { out.push(ranges); }
@@ -612,6 +636,7 @@ impl SpanMap {
                     if let Some(prev) = mapped.last_mut()
                         && (prev.end >= r.start || is_pad_only(out_text.get(prev.end..r.start)))
                     {
+                        prev.start = prev.start.min(r.start);
                         prev.end = prev.end.max(r.end);
                     } else {
                         mapped.push(r);

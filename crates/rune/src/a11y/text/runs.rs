@@ -7,12 +7,12 @@ use crate::text::TextFlow;
 /// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
 pub(crate) struct Line {
     pub range: std::ops::Range<usize>,
-    /// Substituted spoken text when this run contains labelled replaced inline images (`None`
-    /// means use `&content[self.range]` directly).
+    /// Substituted spoken text when this run contains labelled replaced inline images or omits
+    /// `El::uncopied` bytes (`None` means use `&content[self.range]` directly).
     pub text: Option<String>,
     /// Raw byte offsets in `content` for each character index (`lengths.len() + 1` entries),
     /// populated only when `text.is_some()` so caret/selection mapping stays on char boundaries.
-    raw_offsets: Option<Vec<usize>>,
+    pub(crate) raw_offsets: Option<Vec<usize>>,
     pub rect: [f32; 4],
     pub lengths: Vec<u8>,
     pub positions: Vec<f32>,
@@ -29,7 +29,7 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     let mut out = Vec::new();
     let waiting = match layout {
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
-        TextFlow::Single(_) => None,
+        TextFlow::Single(_) | TextFlow::Columns(_) => None,
     };
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
@@ -48,11 +48,37 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
             }
             if !ok { break; }
         } else {
-            push_piece_runs(p, content, pills, s, origin, &mut out);
+            let blank_dx = layout.blank_line_layout_x(&p) / s;
+            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut out);
             y_acc += f64::from(p.height);
         }
     }
     out
+}
+
+/// The lines of a field the app lays out (`El::text_geometry`), placed from `origin` (points)
+/// at the field's drawn scale `z`.
+pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, origin: [f32; 2], z: f32) -> Vec<Line> {
+    g.iter()
+        .filter_map(|l| {
+            let words = content.get(l.range.clone())?;
+            let n = words.chars().count();
+            let x0 = *l.carets.first()?;
+            let at = |k: usize| l.carets.get(k).or(l.carets.last()).copied().unwrap_or(x0);
+            Some(Line {
+                range: l.range.clone(),
+                text: None,
+                raw_offsets: None,
+                rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
+                lengths: words.chars().map(|c| c.len_utf8() as u8).collect(),
+                positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
+                widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
+                word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
+                rtl: false,
+                continues_line: false,
+            })
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,7 +165,8 @@ pub(super) fn build_visual_line(
     if range.end > content.len() { return None; }
     let mut raw_clusters = Vec::new();
     let line_rtl = p.flow == crate::el::Flow::Rtl;
-    let mut max_right = m.offset;
+    let line_start = m.inline_min_coord + m.offset;
+    let mut max_right = line_start;
     for run in line.runs() {
         let mut cx = m.inline_min_coord
             + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset);
@@ -148,7 +175,7 @@ pub(super) fn build_visual_line(
             let r = cl.text_range();
             let r = p.content(r.start)..p.content(r.end);
             if r.start < range.end && r.end <= range.end && !r.is_empty() {
-                raw_clusters.push((r, (cx - m.offset) / s, adv / s, cl.is_word_boundary()));
+                raw_clusters.push((r, (cx - line_start) / s, adv / s, cl.is_word_boundary()));
             }
             cx += adv;
             max_right = max_right.max(cx);
@@ -179,7 +206,7 @@ pub(super) fn build_visual_line(
         at = r.end;
     }
     if at < range.end {
-        let end_x = (max_right - m.offset).max(0.0) / s;
+        let end_x = (max_right - line_start).max(0.0) / s;
         push_span_chunks(content, at..range.end, end_x, 0.0, &mut lengths, &mut positions, &mut widths);
     }
     word_starts.retain(|&w| (w as usize) < lengths.len());
@@ -188,7 +215,7 @@ pub(super) fn build_visual_line(
     }
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
-    let rect = [origin[0] + m.offset / s, origin[1] + top, (max_right - m.offset).max(0.0) / s, height];
+    let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
     Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false })
 }
 
@@ -251,10 +278,11 @@ fn push_bidi_line_runs(
     if range.end > content.len() { return false; }
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
-    let line_x0 = origin[0] + m.offset / s;
+    let line_start = m.inline_min_coord + m.offset;
+    let line_x0 = origin[0] + line_start / s;
     let line_y0 = origin[1] + top;
 
-    let mut max_right = m.offset;
+    let mut max_right = line_start;
     let has_replaced = piece_pills.iter().any(|pill| pill.bare.as_deref().is_some_and(|b| b.replace.is_some()));
     let mut replaced_boxes: Vec<(std::ops::Range<usize>, f32, f32, Option<&str>)> = Vec::new();
     if has_replaced {
@@ -268,7 +296,7 @@ fn push_bidi_line_runs(
                 let r = p.content(pill.start as usize)..p.content(pill.end as usize);
                 if r.start < range.end && r.end <= range.end && !r.is_empty() {
                     max_right = max_right.max(ib.x + ib.width);
-                    replaced_boxes.push((r, (ib.x - m.offset) / s, ib.width / s, bare.label.as_deref()));
+                    replaced_boxes.push((r, (ib.x - line_start) / s, ib.width / s, bare.label.as_deref()));
                 }
             }
         }
@@ -289,7 +317,7 @@ fn push_bidi_line_runs(
             let in_replaced = !replaced_boxes.is_empty()
                 && replaced_boxes.iter().any(|(rr, _, _, _)| rr.start <= r.start && r.end <= rr.end);
             if !in_replaced && r.start < range.end && r.end <= range.end && !r.is_empty() {
-                raw_clusters.push((r, (cx - m.offset) / s, adv / s, cl.is_word_boundary(), cl.is_rtl(), None));
+                raw_clusters.push((r, (cx - line_start) / s, adv / s, cl.is_word_boundary(), cl.is_rtl(), None));
             }
             cx += adv;
             max_right = max_right.max(cx);
@@ -310,7 +338,7 @@ fn push_bidi_line_runs(
             range,
             text: None,
             raw_offsets: None,
-            rect: [line_x0, line_y0, (max_right - m.offset).max(0.0) / s, height],
+            rect: [line_x0, line_y0, (max_right - line_start).max(0.0) / s, height],
             lengths,
             positions,
             widths,
@@ -488,12 +516,15 @@ fn push_piece_runs(
     pills: &[crate::text::PillChip],
     s: f32,
     origin: [f32; 2],
+    blank_dx: f32,
     out: &mut Vec<Line>,
 ) {
+    let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     let piece_pills = p.pills(pills);
     if !p.is_blank() {
-        for (li, ln) in p.layout.lines().enumerate() {
+        for li in p.line_range() {
+            let Some(ln) = p.layout.get(li) else { break };
             if !push_bidi_line_runs(&p, ln, li, content, &piece_pills, s, origin, out) {
                 break;
             }
@@ -504,7 +535,7 @@ fn push_piece_runs(
             range: p.start..p.start,
             text: None,
             raw_offsets: None,
-            rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+            rect: [origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s],
             lengths: Vec::new(),
             positions: Vec::new(),
             widths: Vec::new(),
@@ -558,7 +589,9 @@ fn finish_piece_newline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_piece_lines_in(
+    layout: TextFlow<'_>,
     p: crate::text::Piece<'_>,
     content: &str,
     s: f32,
@@ -568,6 +601,8 @@ pub(super) fn push_piece_lines_in(
     out: &mut Vec<Line>,
 ) {
     if out.len() >= max_out { return; }
+    let blank_dx = layout.blank_line_layout_x(&p) / s;
+    let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     if p.is_blank() {
         if band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px) {
@@ -575,7 +610,7 @@ pub(super) fn push_piece_lines_in(
                 range: p.start..p.start,
                 text: None,
                 raw_offsets: None,
-                rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+                rect: [origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s],
                 lengths: Vec::new(),
                 positions: Vec::new(),
                 widths: Vec::new(),
@@ -587,10 +622,12 @@ pub(super) fn push_piece_lines_in(
         }
         return;
     }
-    let total = p.layout.len();
+    let range = p.line_range();
+    let total = range.end.min(p.layout.len());
+    let start = range.start.min(total);
     let lo = match band {
         Some((top_px, _)) => {
-            let (mut l, mut h) = (0usize, total);
+            let (mut l, mut h) = (start, total);
             while l < h {
                 let mid = l + (h - l) / 2;
                 if p.layout.get(mid).is_some_and(|ln| p.y + ln.metrics().block_max_coord < top_px) {
@@ -601,7 +638,7 @@ pub(super) fn push_piece_lines_in(
             }
             l
         }
-        None => 0,
+        None => start,
     };
     let mut last_built = None;
     for li in lo..total {
@@ -654,7 +691,8 @@ pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usi
     } else if p.is_blank() || p.layout.is_empty() {
         if p.is_whole() { 0 } else { p.start }
     } else {
-        let last_ln = p.layout.get(p.layout.len() - 1)?;
+        let last_ix = p.line_range().end.min(p.layout.len()).checked_sub(1)?;
+        let last_ln = p.layout.get(last_ix)?;
         p.content(last_ln.text_range().end)
     };
     if end > content.len() { return None; }

@@ -20,6 +20,14 @@ pub struct Args {
     pub frames: Option<usize>,
     pub start: f64,
     pub fps: f64,
+    pub(crate) video_fps: Option<f64>,
+    pub(crate) seekable: bool,
+    pub(crate) until_idle: Option<f64>,
+    pub(crate) max_duration: Option<f64>,
+    pub(crate) clip_out: Option<PathBuf>,
+    pub(crate) stage_only: bool,
+    pub(crate) json: bool,
+    pub(crate) list_stories: Option<Option<PathBuf>>,
     pub out: Option<PathBuf>,
     pub tree: Option<PathBuf>,
     /// `--tree-at T1,T2,...`: additional virtual times (seconds or `mark:NAME±S`) to write
@@ -60,14 +68,15 @@ pub struct Args {
     pub(crate) playground: Option<Option<String>>,
     /// `--variant N|NAME`: the variant `--playground` opens its story on.
     pub(crate) variant: Option<String>,
-    /// `--crop KEY`: crop `--snap` to the element with this key or path; with `--playground`,
+    /// `--crop KEY`: crop pixel outputs to the element with this key or path; with `--playground`,
     /// on the stage unless `whole_window`.
     pub(crate) crop_key: Option<String>,
-    /// `--whole-window`: `--snap` with `--playground` takes the whole window, not just the stage.
+    /// `--whole-window`: snapshots include the playground chrome; keyed crops search the whole window.
     pub(crate) whole_window: bool,
-    /// `--settle`: run up to 3 zero-dt passes at the `--snap`/`--tree` capture frame so layout
-    /// callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`, `on_drawn_layout`,
-    /// `drawn_rect_into`, `on_visible`) deliver and re-commit before capture.
+    /// `--settle`: run up to 3 zero-dt passes (and wait on `App::settle_ready` when installed)
+    /// before each captured `--snap`, `--tree`, `--video`, `--out`, `--strip`, or `--frames`
+    /// frame so layout callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`,
+    /// `on_drawn_layout`, `drawn_rect_into`, `on_visible`) and async updates settle before capture.
     pub(crate) settle: bool,
     /// `--html OUT.html`: write the scene as a static page (`tooling::html`).
     pub(crate) html: Option<PathBuf>,
@@ -86,6 +95,9 @@ pub struct Args {
     /// system's pointer events while it does (`window::host::window_script`). Tooling, like
     /// `--script`: only a command-line argument turns it on.
     pub(crate) window_script: Option<PathBuf>,
+    /// `--inspect-socket PATH`: experimental newline-delimited JSON-RPC 2.0 live inspector/input
+    /// socket for a real window (`tooling::inspect_socket`, Unix v1).
+    pub(crate) inspect_socket: Option<PathBuf>,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
@@ -153,57 +165,68 @@ impl Args {
     }
 
     pub fn parse() -> Args {
-        #[cfg(target_arch = "wasm32")]
-        {
-            EXTRA.set(Vec::new()).ok();
-            Args::defaults()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let argv = process_argv();
-            let (args, extra) = Args::parse_process_argv(argv, dev_tooling_enabled());
-            EXTRA.set(extra).ok();
-            args
-        }
+        let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
+        EXTRA.set(extra).ok();
+        args
     }
 
     /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
     pub fn parse_from(argv: Vec<String>) -> Args {
-        let (args, extra) = Args::parse_split(argv);
+        let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
         EXTRA.set(extra).ok();
         args
+    }
+
+    /// Fallibly parses `argv` (without the program name), leaving `EXTRA` untouched.
+    pub(crate) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
+        Args::try_parse_split(argv)
+    }
+
+    /// Fallibly parses the process command line, leaving `EXTRA` untouched.
+    pub(crate) fn try_parse_process_split() -> Result<(Args, Vec<String>), StartError> {
+        #[cfg(target_arch = "wasm32")]
+        { Ok((Args::defaults(), Vec::new())) }
+        #[cfg(not(target_arch = "wasm32"))]
+        { Args::try_parse_process_argv(process_argv(), dev_tooling_enabled()) }
     }
 
     /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
     /// set it.
     fn parse_process() -> Args {
-        #[cfg(target_arch = "wasm32")]
-        { Args::defaults() }
-        #[cfg(not(target_arch = "wasm32"))]
-        { Args::parse_process_argv(process_argv(), dev_tooling_enabled()).0 }
+        unwrap_parsed(Args::try_parse_process_split()).0
     }
 
     /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
     /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
     /// flags and leaves every argument untouched for the app (`extra_args`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
+        unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError> {
         if dev_tooling {
-            Args::parse_split(argv)
+            Args::try_parse_split(argv)
         } else {
-            (Args::defaults(), argv)
+            Ok((Args::defaults(), argv))
         }
     }
 
-    fn parse_split(argv: Vec<String>) -> (Args, Vec<String>) {
+    fn try_parse_split(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
         #[cfg(feature = "hot")]
         crate::hot::enable_from_env();
         let mut a = Args::defaults();
         let mut extra = Vec::new();
         let mut i = 0;
-        let val = |i: &mut usize| -> String {
+        let val = |i: &mut usize| -> Result<String, StartError> {
             *i += 1;
-            argv.get(*i).cloned().unwrap_or_else(|| die(&format!("{} needs a value", argv[*i - 1])))
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| StartError::Headless(format!("{} needs a value", argv[*i - 1])))
+        };
+        let num_val = |s: &str| -> Result<f64, StartError> {
+            try_num(s).map_err(StartError::Headless)
         };
         use super::flags::{FlagId, lookup_flag};
         while i < argv.len() {
@@ -211,38 +234,46 @@ impl Args {
                 #[cfg(feature = "hot")]
                 Some(FlagId::Hot) => crate::hot::enable(),
                 #[cfg(feature = "hot")]
-                Some(FlagId::SnapOnPatch) => a.snap_on_patch = Some(val(&mut i).into()),
+                Some(FlagId::SnapOnPatch) => a.snap_on_patch = Some(val(&mut i)?.into()),
                 #[cfg(feature = "hot")]
-                Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i).into()),
-                Some(FlagId::Snap) => a.snap = Some(val(&mut i).into()),
-                Some(FlagId::Scene) => a.scene = Some(val(&mut i)),
+                Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i)?.into()),
+                Some(FlagId::Snap) => a.snap = Some(val(&mut i)?.into()),
+                Some(FlagId::Scene) => a.scene = Some(val(&mut i)?),
                 Some(FlagId::Playground) => a.playground = Some(crate::playground::arg(&argv, &mut i)),
-                Some(FlagId::Variant) => a.variant = Some(val(&mut i)),
+                Some(FlagId::Variant) => a.variant = Some(val(&mut i)?),
                 Some(FlagId::WholeWindow) => a.whole_window = true,
                 Some(FlagId::Settle) => a.settle = true,
                 Some(FlagId::At) => {
-                    let v = val(&mut i);
+                    let v = val(&mut i)?;
                     a.at_mark = mark_time(&v);
-                    a.at = a.at_mark.is_none().then(|| num(&v));
+                    a.at = if a.at_mark.is_none() { Some(num_val(&v)?) } else { None };
                 }
-                Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::Theme) => a.theme = Some(val(&mut i)),
-                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::Script) => a.script = Some(val(&mut i).into()),
-                Some(FlagId::Frames) => a.frames = Some(num(&val(&mut i)) as usize),
+                Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
+                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
+                Some(FlagId::Frames) => a.frames = Some(num_val(&val(&mut i)?)? as usize),
                 Some(FlagId::Start) => {
-                    let v = val(&mut i);
+                    let v = val(&mut i)?;
                     a.start_mark = mark_time(&v);
-                    if a.start_mark.is_none() { a.start = num(&v); }
+                    if a.start_mark.is_none() { a.start = num_val(&v)?; }
                 }
-                Some(FlagId::Fps) => a.fps = num(&val(&mut i)),
-                Some(FlagId::Out) => a.out = Some(val(&mut i).into()),
-                Some(FlagId::Video) => a.video = Some(val(&mut i).into()),
+                Some(FlagId::Fps) => a.fps = num_val(&val(&mut i)?)?,
+                Some(FlagId::VideoFps) => a.video_fps = Some(num_val(&val(&mut i)?)?),
+                Some(FlagId::Seekable) => a.seekable = true,
+                Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(&val(&mut i)?)?),
+                Some(FlagId::MaxDuration) => a.max_duration = Some(num_val(&val(&mut i)?)?),
+                Some(FlagId::ClipOut) => a.clip_out = Some(val(&mut i)?.into()),
+                Some(FlagId::StageOnly) => a.stage_only = true,
+                Some(FlagId::Json) => a.json = true,
+                Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
+                Some(FlagId::Out) => a.out = Some(val(&mut i)?.into()),
+                Some(FlagId::Video) => a.video = Some(val(&mut i)?.into()),
                 Some(FlagId::Duration) => {
-                    let v = val(&mut i);
-                    a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num(&v)) });
+                    let v = val(&mut i)?;
+                    a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(&v)?) });
                 }
                 Some(FlagId::Keys) => {
                     let corner = argv.get(i + 1).and_then(|v| crate::input::keycaps::Corner::parse(v));
@@ -250,72 +281,94 @@ impl Args {
                     a.keys = Some(corner.unwrap_or_default());
                 }
                 Some(FlagId::KeysTheme) => {
-                    let v = val(&mut i);
-                    a.keys_theme = crate::input::keycaps::parse_theme(&v).unwrap_or_else(|| die("--keys-theme is auto, light or dark"));
+                    let v = val(&mut i)?;
+                    a.keys_theme = crate::input::keycaps::parse_theme(&v)
+                        .ok_or_else(|| StartError::Headless("--keys-theme is auto, light or dark".into()))?;
                 }
                 Some(FlagId::Pointer) => a.pointer = true,
-                Some(FlagId::Desktop) => a.desktop = Some(val(&mut i).into()),
-                Some(FlagId::Tree) => a.tree = Some(val(&mut i).into()),
-                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)).unwrap_or_else(|e| die(&e)),
-                Some(FlagId::Html) => a.html = Some(val(&mut i).into()),
-                Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i).into()),
+                Some(FlagId::Desktop) => a.desktop = Some(val(&mut i)?.into()),
+                Some(FlagId::Tree) => a.tree = Some(val(&mut i)?.into()),
+                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)?).map_err(StartError::Headless)?,
+                Some(FlagId::Html) => a.html = Some(val(&mut i)?.into()),
+                Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i)?.into()),
                 Some(FlagId::HtmlWidths) => {
-                    let v = val(&mut i);
-                    a.html_widths = v.split(',').map(|w| positive(w).unwrap_or_else(|| die(&format!("--html-widths is a list of widths above 0: {v}")))).collect();
+                    let v = val(&mut i)?;
+                    a.html_widths = v.split(',')
+                        .map(|w| positive(w).ok_or_else(|| StartError::Headless(format!("--html-widths is a list of widths above 0: {v}"))))
+                        .collect::<Result<_, _>>()?;
                 }
-                Some(FlagId::Trace) => a.trace = Some(val(&mut i).into()),
+                Some(FlagId::Trace) => a.trace = Some(val(&mut i)?.into()),
                 Some(FlagId::Native) => a.native = true,
                 Some(FlagId::Realtime) => a.realtime = true,
-                Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i).into()),
+                Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
+                Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
                 Some(FlagId::TraceAll) => a.trace_all = true,
-                Some(FlagId::Strip) => a.strip = Some(val(&mut i).into()),
+                Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
-                    let v = val(&mut i);
+                    let v = val(&mut i)?;
                     match v.split(',').map(|s| s.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>() {
                         Ok(r) if r.len() == 4 => a.crops.push([r[0], r[1], r[2], r[3]]),
-                        _ if v.contains(',') => die("--crop is x,y,w,h in points, or an element's key or path"),
+                        _ if v.contains(',') => return Err(StartError::Headless("--crop is x,y,w,h in points, or an element's key or path".into())),
                         _ => a.crop_key = Some(v),
                     }
                 }
-                Some(FlagId::Cols) => a.cols = (num(&val(&mut i)) as usize).max(1),
-                Some(FlagId::Every) => a.every = (num(&val(&mut i)) as usize).max(1),
+                Some(FlagId::Cols) => a.cols = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::Every) => a.every = (num_val(&val(&mut i)?)? as usize).max(1),
                 Some(FlagId::ListScenes) => a.list_scenes = true,
                 Some(FlagId::FirstPixels) => a.first_pixels = true,
-                Some(FlagId::Window) => a.window = Some(val(&mut i)),
+                Some(FlagId::Window) => a.window = Some(val(&mut i)?),
                 Some(FlagId::ListWindows) => a.list_windows = true,
                 Some(FlagId::Chrome) => a.chrome_overlay = true,
-                Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i).into()),
-                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num(&val(&mut i)) as usize).max(1),
-                Some(FlagId::Help) => {
-                    eprintln!("{HELP}");
-                    std::process::exit(0);
-                }
+                Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i)?.into()),
+                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::Help) => return Err(StartError::Help),
                 None => {
                     #[cfg(not(feature = "hot"))]
                     if matches!(argv[i].as_str(), "--hot" | "--snap-on-patch" | "--hot-control") {
-                        die("live editing requires the rune/hot feature; use scripts/rune-dev");
+                        return Err(StartError::Headless("live editing requires the rune/hot feature; use scripts/rune-dev".into()));
                     }
                     extra.push(argv[i].clone());
                 }
             }
             i += 1;
         }
-        a.validate().unwrap_or_else(|e| die(e));
+        a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
-        if a.window_script.is_some() { super::read_window_script(&a); }
-        (a, extra)
+        if a.window_script.is_some() {
+            super::try_read_window_script(&a).map_err(StartError::Headless)?;
+        }
+        Ok((a, extra))
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
-        if self.crop_key.is_some() && self.snap.is_none() { return Err("--crop KEY needs --snap"); }
-        if self.whole_window && (self.playground.is_none() || self.snap.is_none()) { return Err("--whole-window needs --playground and --snap"); }
-        if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
+        let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
+        let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
+        let crop_target = pixels || frame_range;
+        if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
+        if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
+        if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
+        if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
+        if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
+        if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
+        if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
+        if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
+        if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
+        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
+        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
+        let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
+        if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
+        if self.inspect_socket.is_some() && self.headless() { return Err("--inspect-socket inspects a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
     }
+
+    pub(crate) fn video_rate(&self) -> f64 { self.video_fps.unwrap_or(self.fps) }
+
+    pub(crate) fn capture_crop_requested(&self) -> bool { self.crop_key.is_some() || self.stage_only }
 
     pub fn headless(&self) -> bool {
         #[cfg(feature = "hot")]
@@ -328,6 +381,10 @@ impl Args {
             || self.video.is_some()
             || self.strip.is_some()
             || self.list_scenes
+            || self.list_stories.is_some()
+            || self.until_idle.is_some()
+            || self.max_duration.is_some()
+            || self.clip_out.is_some()
             || self.first_pixels
             || self.list_windows
             || self.desktop.is_some()
@@ -339,7 +396,7 @@ impl Args {
 /// restart) takes the real pointer and keys instead of repeating them. Flags that isolate a run
 /// (`--harness-writes`, `--dirs-root`) or trace it stay. A program that restarts the app itself
 /// strips them with [`without_relaunch_drops`] rather than keeping its own list.
-pub const RELAUNCH_DROPS: &[&str] = &["--window-script"];
+pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
 
 /// `args` without each [`RELAUNCH_DROPS`] flag and its value, given as `--flag VALUE` or
 /// `--flag=VALUE`, wherever it stands (a bare `--` ends nothing, as Rune's parser reads it). Every
@@ -364,91 +421,35 @@ pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::Os
 /// `Args::parse_from(..).headless()` instead.
 pub fn is_headless() -> bool {
     static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HEADLESS.get_or_init(|| Args::parse_process().headless())
+    let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
+    if headless {
+        crate::audio::set_headless_audio(true);
+    }
+    headless
 }
 
-pub(super) const HELP: &str = "usage: <app> [window]
-  --snap out.png        render offscreen (no window) at --at seconds
-  --scene NAME          start from a named scene (--list-scenes)
-  --playground [NAME]   open App::playground at launch, at a story; headless too
-  --variant N|NAME      open --playground's story on a variant (1 is the first)
-                        (--snap with --playground takes only the story's stage by default;
-                        --out, --video and --strip frames are the whole window)
-  --whole-window        --snap with --playground takes the whole window: list, stage and side
-  --crop KEY            crop --snap to the element with that key or path (with --playground,
-                        one on the stage, or anywhere in the window with --whole-window)
-  --at SECONDS          virtual time of the snapshot/tree (default: end of frames or script);
-                        mark:NAME or mark:NAME+0.5 for a script mark's time (also --start)
-  --settle              settle layout callbacks (and App::settle_ready) before --snap/--tree capture
-  --size WxH            viewport in points      --scale N   device scale (default 2)
-  --theme dark|light    system appearance
-  --scroll-bars MODE    scroll bars: when-scrolling (headless default), always, automatic
-  --font-smoothing MODE font smoothing: on, off, windfoil, windfoil-chromium, windfoil-rgb,
-                        slug, hinted-gpu, hinted, direct-write, clear-type
-  --script FILE.json    timestamped input, replayed headless (move/down/up/tap/drag, keys,
-                        {\"focus\":false}); a key with \"repeat\":true is a held key's auto-repeat;
-                        {\"type\":\"mark\",\"name\":N} marks a time;
-                        {\"type\":\"shortcut\",\"chord\":\"cmd+space\"} presses a chord through its
-                        registered global shortcut handler, never on_key;
-                        an object adds \"displays\" and \"pointer\" for place() (rune-placed, --tree)
-                        menu-pick with an \"id\" and menu-cancel answer a pop-up menu;
-                        file-dialog with a \"path\" and file-dialog-cancel a file dialog
-  --frames N --fps 60 --start S --out DIR     dump N frames from S seconds
-  --video out.mp4       stream frames into ffmpeg (.mp4 H.264, .mov ProRes 4444, .webm VP9);
-                        --frames N or --duration SECONDS|auto long (default auto: to the
-                        script's \"end\" mark, or 1 s after its last event)
-  --keys [CORNER]       draw keycaps for script keys and chords on frames (bottom-left default;
-                        bottom, bottom-right, top-left, top, top-right); never in --tree
-  --keys-theme auto|light|dark   cap colours (default auto: match the app's background)
-  --pointer             draw a ripple where the script presses
-  --desktop BACKDROP.png  draw every visible window at its placed frame, with corners and
-                        shadows, over the backdrop (scaled to fill). The output is --size
-                        points, else the script's primary display, else the backdrop's pixels
-                        at --scale; script x/y are output points, keys go to the key window;
-                        --window KEY picks the window --scene and --tree describe
-  --strip out.png --crop x,y,w,h --every K    tile dumped frames into one image
-                        (repeat --crop to stack several regions per frame; --cols N per row)
-  --tree out.json       element tree with animated values
-  --tree-at T1,T2,...   also write the element tree at each time (seconds or mark:NAME[+-S])
-                        to <tree>.<i>.json in one run (needs --tree)
-  --html out.html       the page as static HTML and CSS, at rest, for a web app's first paint
-                        (no GPU); --html-widths 360,640,1000 lays it out at each width and
-                        folds them into @media rules; --html-template FILE fills
-                        <!-- rune:css --> and <!-- rune:body --> in FILE
-  --trace out.jsonl     per-frame rects/opacity in motion-lint JSONL, with the tracks each frame
-                        sampled (tk) and why it was animating (quality.why)
-  --trace-all           trace unkeyed elements too, by path
-  --native             trace native submissions; --frames N stops after N frames
-  --realtime            headless: hold each frame until the wall clock reaches its time, and
-                        print \"rune-mark NAME T\" as the script passes each mark,
-                        and run on_ready after the first frame, as a window does
-  --window-script FILE.json   a real window replays the script's input on the wall clock from its
-                        first drawn frame (the same events --script takes) and ignores the
-                        system's pointer while it does: the --window KEY window, else the first;
-                        prints \"rune-script-window KEY\", \"rune-mark NAME T ELAPSED\", then
-                        \"rune-script-done T ELAPSED\", or \"rune-script-error T ELAPSED WHY\" and
-                        stops replaying (also when no frame is drawn within 10 s); a relaunch
-                        drops it. It cannot show: the system's pointer messages (WM_MOUSEMOVE,
-                        WM_MOUSEWHEEL) and their DPI and delta scaling, the system cursor and the
-                        system's own hover tracking, the custom caption buttons, overlay windows,
-                        the low-level mouse hook and press_point, or an engine's native windows
-                        (its dialogs, DevTools)
-  --first-pixels        report when the first GPU-complete offscreen pixels are readable
-  --window KEY         select a window for headless tools (run_windows, App::window)
-  --list-windows       list window keys using a deterministic virtual display
-  --chrome              draw where macOS puts the traffic lights; list elements overlapping them
-  --cpu-boot DIR        also paint the --snap frame on the CPU, as a window's first frame before
-                        its GPU: DIR gets draw.bin, cpu.png and gpu.png, and the run prints
-                        rune-cpu-boot {json} (stage times, drift); --cpu-boot-threads N (6)
-  other arguments are passed to the app (rune::tooling::extra_args)";
+/// The tooling help, generated from the same flag table the parser reads
+/// ([`super::flags::help_text`]), so help and flags can't drift.
+pub(super) static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(super::flags::help_text);
+
+pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(StartError::Help) => {
+            eprintln!("{}", *HELP);
+            std::process::exit(0);
+        }
+        Err(error) => die(&error.message()),
+    }
+}
 
 pub(crate) fn die(msg: &str) -> ! {
     eprintln!("{msg}");
     std::process::exit(2)
 }
 
-pub(crate) fn num(s: &str) -> f64 {
-    s.trim().parse().unwrap_or_else(|_| die(&format!("not a number: {s}")))
+pub(crate) fn try_num(s: &str) -> Result<f64, String> {
+    s.trim().parse().map_err(|_| format!("not a number: {s}"))
 }
 
 fn positive(s: &str) -> Option<f32> {

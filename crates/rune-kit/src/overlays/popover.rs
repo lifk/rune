@@ -6,6 +6,7 @@
 use rune::{Align, Color, El, ScrollSpec, Side, Transition, col};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
+use crate::headless::FloatingPlacement;
 use crate::{Kit, Placement};
 
 /// Mounts `content` next to the element keyed `anchor_key`, `gap` points away, on the side
@@ -25,7 +26,6 @@ use crate::{Kit, Placement};
 /// layer.push(popover::anchored(&kit, surface, "menu-trigger", Placement::BottomStart, 4.0));
 /// ```
 pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, gap: f32) -> El {
-    let (side, align) = placement.split();
     let fade = Transition {
         insertion: Effect::IDENTITY,
         removal: Effect::opacity(0.0),
@@ -33,7 +33,9 @@ pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, ga
         ..Transition::identity()
     };
     // Land nested rows too, so they're opaque and hit-testable on the first frame.
-    fit(content, anchor_key, side, align, gap)
+    FloatingPlacement::new(placement)
+        .gap(gap)
+        .apply(content, anchor_key)
         .transition(fade)
         .instant_changes()
         .motion_intent(rune::MotionIntent::CUT)
@@ -43,7 +45,7 @@ pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, ga
 /// Anchors `content` with [`El::anchored_fit`](rune::El::anchored_fit) on all four sides so
 /// overflowing dropdowns and side-placed submenus shrink and scroll inside the window.
 pub(crate) fn fit(content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
-    content.anchored_fit(anchor, side, align, gap)
+    FloatingPlacement::new(Placement::from_parts(side, align)).gap(gap).apply(content, anchor)
 }
 
 /// The popover surface style: raised fill (plus any [`Kit::metrics`](crate::Kit::metrics)
@@ -57,17 +59,126 @@ pub(crate) fn fit(content: El, anchor: &str, side: Side, align: Align, gap: f32)
 /// let surface = popover::raised(&kit, col().padding(8.0).child(body), kit.radius.md);
 /// ```
 pub fn raised(k: &Kit, el: El, radius: f32) -> El {
-    raised_with(k, el, radius, None, None)
+    raised_with(k, el, radius, PopupSurface::default())
 }
 
-pub(crate) fn raised_with(
-    k: &Kit,
-    el: El,
-    radius: f32,
-    backdrop_blur: Option<f32>,
-    surface_fill: Option<Color>,
-) -> El {
-    let e = k.apply_popup_surface(el.radius(radius), k.c.surface_raised, backdrop_blur, surface_fill);
+/// Per-instance overrides for a popup, menu, listbox, hover card or overlay surface: an optional
+/// backdrop blur and an optional fill. Unset parts keep the theme's `popup_backdrop` and
+/// `surface_raised`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PopupSurface {
+    pub(crate) backdrop_blur: Option<f32>,
+    pub(crate) surface_fill: Option<Color>,
+}
+
+impl PopupSurface {
+    pub(crate) fn backdrop_blur(mut self, sigma: f32) -> Self {
+        self.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self
+    }
+
+    pub(crate) fn surface_fill(mut self, fill: Color) -> Self {
+        self.surface_fill = Some(fill);
+        self
+    }
+}
+
+/// Optional fixed width, trigger-matching mode, and minimum width floor shared by `Select` and
+/// `Combobox` popups. Explicit `fixed` always takes precedence regardless of call order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MenuWidth {
+    pub(crate) fixed: Option<f32>,
+    pub(crate) min: Option<f32>,
+    pub(crate) match_trigger: bool,
+}
+
+fn trigger_width_bits(r: [f32; 4]) -> u32 {
+    if r[2].is_finite() && r[2] > 0.0 { r[2].to_bits() } else { 0 }
+}
+
+/// Reads the laid-out width (`r[2]`) of `primary_key` (falling back to `fallback_key` only when
+/// `primary_key` is unmounted) via `rune::memo::layout_with`. Returns `None` when unmeasured,
+/// outside a view build, or when width is non-positive/non-finite so popups never collapse to `0`.
+pub(crate) fn measured_trigger_width(primary_key: &str, fallback_key: Option<&str>) -> Option<f32> {
+    let bits = rune::memo::layout_with(primary_key, trigger_width_bits)
+        .or_else(|| fallback_key.and_then(|k| rune::memo::layout_with(k, trigger_width_bits)))?;
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+impl MenuWidth {
+    pub(crate) fn fixed(mut self, w: f32) -> Self {
+        self.fixed = w.is_finite().then_some(w.max(0.0));
+        self
+    }
+
+    pub(crate) fn min(mut self, w: f32) -> Self {
+        self.min = w.is_finite().then_some(w.max(0.0));
+        self
+    }
+
+    pub(crate) fn match_trigger(mut self) -> Self {
+        self.match_trigger = true;
+        self
+    }
+
+    /// Applies width styling to a content-sized listbox (`Select`).
+    pub(crate) fn apply_listbox(self, el: El, anchor_key: &str, default_min: f32, default_max: f32) -> El {
+        if let Some(w) = self.fixed {
+            return el.w(w);
+        }
+        if self.match_trigger
+            && let Some(tw) = measured_trigger_width(anchor_key, None)
+        {
+            return el.w(self.min.map_or(tw, |m| tw.max(m)));
+        }
+        let min_w = if self.match_trigger {
+            self.min.filter(|&m| m > 0.0).unwrap_or(default_min)
+        } else {
+            self.min.unwrap_or(default_min)
+        };
+        el.min_w(min_w).max_w(default_max.max(min_w))
+    }
+
+    /// Resolves the surface width for a fixed-width popup (`Combobox`).
+    pub(crate) fn resolve_fixed(self, keys: Option<(&str, &str)>, fallback: f32, default_width: f32) -> f32 {
+        if let Some(w) = self.fixed {
+            return w;
+        }
+        let base = if self.match_trigger
+            && let Some((primary, secondary)) = keys
+            && let Some(tw) = measured_trigger_width(primary, Some(secondary))
+        {
+            tw
+        } else if self.match_trigger && (!fallback.is_finite() || fallback <= 0.0) {
+            default_width
+        } else {
+            fallback
+        };
+        self.min.map_or(base, |m| base.max(m))
+    }
+}
+
+/// Resolves the final popup surface fill colour matching `Kit::apply_popup_surface` so decorative
+/// attachments (such as [`crate::Popover::arrow`]) match both `Kit::metrics.popup_backdrop` and
+/// per-instance `surface_fill` overrides.
+pub(crate) fn resolve_popup_fill(k: &Kit, base_fill: Color, override_fill: Option<Color>) -> Color {
+    let b = k.popup_backdrop();
+    override_fill.or(b.fill).unwrap_or_else(|| {
+        if b.fill_alpha >= 1.0 {
+            base_fill
+        } else {
+            k.alpha(base_fill, base_fill.a * b.fill_alpha)
+        }
+    })
+}
+
+pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -> El {
+    let e = k.apply_popup_surface(
+        el.radius(radius),
+        k.c.surface_raised,
+        surface.backdrop_blur,
+        surface.surface_fill,
+    );
     k.elevate(e.border(1.0, k.alpha(k.c.std_border, 0.5)), &k.elevation.md)
 }
 
@@ -115,8 +226,7 @@ pub(crate) fn fit_scroll_bar(k: &Kit, key: &str, rows: El) -> El {
 /// assert_eq!(r, [20.0, 166.0, 120.0, 246.0]);
 /// ```
 pub fn anchor_rect(trigger: [f32; 4], size: (f32, f32), placement: Placement, gap: f32, window: (f32, f32)) -> [f32; 4] {
-    let (side, align) = placement.split();
-    rune::anchor_rect(trigger, size, side, align, gap, window)
+    FloatingPlacement::new(placement).gap(gap).compute(trigger, size, window).rect
 }
 
 #[cfg(test)]

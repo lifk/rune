@@ -3,24 +3,112 @@
 use super::*;
 
 impl RuntimeCore {
-    /// Return with no modifiers presses the window's default button (`El::default_button`)
-    /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
-    pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
-        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
-        self.press_default_button(app, tx)
+    /// The active key layer, if any: the last mounted, non-exiting, input-reachable node in tree
+    /// order with `El::key_layer` or `El::key_layer_up`. Layers inside an `El::inert` subtree or
+    /// behind an active modal are inactive.
+    pub(in crate::runtime) fn active_key_layer(&self) -> Option<usize> {
+        (0..self.tree.nodes.len()).rev().find(|&i| {
+            self.tree.nodes[i]
+                .handlers
+                .get()
+                .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())
+                && self.allowed(i)
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+        })
     }
 
-    /// Presses the default button, if one is in reach; a held Return presses it once.
-    pub(in crate::runtime) fn press_default_button(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
-        let Some(i) = (0..self.tree.nodes.len()).rev()
-            .find(|&i| self.tree.nodes[i].focus.default && self.tree.nodes[i].handlers.on_press.is_some() && self.reachable(i))
-        else { return false };
-        if tx.key_repeat { return true; }
+    /// Whether node `i` is `layer` or inside it.
+    #[inline]
+    pub(in crate::runtime) fn node_inside_layer(&self, i: usize, layer: usize) -> bool {
+        path_inside(&self.tree.nodes, i, layer)
+    }
+
+    /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
+    pub(in crate::runtime) fn focus_inside_layer(&self, layer: usize) -> bool {
+        let Some(p) = self.kbd.focus.path() else { return false };
+        let root = self.tree.nodes[layer].path.as_str();
+        p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+    }
+
+    /// Runs `layer`'s `El::key_layer` handler, returning whether it consumed `ev`.
+    pub(in crate::runtime) fn run_key_layer(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer.clone()) else { return false };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let took = Tx::took(f(app.states(), ev, tx), tx);
+        tx.key_rtl = rtl;
+        if took && self.is_node_local_only(layer) { tx.local_only = true; }
+        took
+    }
+
+    /// Runs `layer`'s `El::key_layer_up` handler, logging and returning whether it consumed `ev`.
+    pub(in crate::runtime) fn take_key_layer_up(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx, secure: bool) -> bool {
+        let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer_up.clone()) else { return false };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let took = Tx::took(f(app.states(), ev, tx), tx);
+        tx.key_rtl = rtl;
+        if took {
+            if self.is_node_local_only(layer) { tx.local_only = true; }
+            if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
+        }
+        took
+    }
+
+    /// Return with no modifiers presses the window's default button (`El::default_button`)
+    /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
+    pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        if self.kbd.focus.path().is_none() && self.focus_menu_bar_key(app, ev, tx) { return true; }
+        if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
+        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
+        self.press_default_button_in(app, tx, layer_scope)
+    }
+
+    /// Presses the default button, if one is in reach (and inside `layer_scope`, when set); a
+    /// held Return presses it once.
+    pub(in crate::runtime) fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let Some(i) = (0..self.tree.nodes.len()).rev().find(|&i| {
+            self.tree.nodes[i].focus.default
+                && self.tree.nodes[i].handlers.on_press.is_some()
+                && self.reachable(i)
+                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
+        }) else { return false };
+        if tx.key_repeat { tx.local_only = true; return true; }
         let f = self.tree.nodes[i].handlers.on_press.clone().unwrap();
         log_event!(self, "default {}", self.tree.nodes[i].path);
         f(app.states(), tx);
+        if self.is_node_local_only(i) { tx.local_only = true; }
         true
+    }
+
+    /// Escape for the topmost open surface with `El::on_escape` (a popover) that an open modal
+    /// allows (one inside it; one behind it is left to the modal's own Escape): mounted and not
+    /// leaving, however far its entrance has come. True when one took it (a held Escape's
+    /// repeats included, which do nothing more).
+    pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let Some((i, f)) = (0..self.tree.nodes.len()).rev().find_map(|i| {
+            let f = self.tree.nodes[i].handlers.get()?.on_escape.clone()?;
+            (self.allowed(i)
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)))
+            .then_some((i, f))
+        }) else { return false };
+        if tx.key_repeat { tx.local_only = true; return true; }
+        log_event!(self, "escape {}", self.tree.nodes[i].path);
+        f(app.states(), tx);
+        if self.is_node_local_only(i) { tx.local_only = true; }
+        true
+    }
+
+    /// Focuses element `target`, and scrolls it into view unless it reveals its own caret
+    /// ([`El::reveal_caret_on_focus`]), as Tab, F6 and arrow keys move focus.
+    pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
+        let path = self.tree.nodes[target].path.clone();
+        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+        self.set_focus(app, Some(path.clone()), true);
+        if !reveal_caret {
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+        }
     }
 
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
@@ -28,7 +116,7 @@ impl RuntimeCore {
     /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
     /// cycle panes. Inside a modal it does nothing: the modal is the only pane.
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
-        if self.active_modal().is_some() { return false; }
+        if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
             .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
@@ -46,53 +134,86 @@ impl RuntimeCore {
         let remembered = self.kbd.focus.scope_memory(&self.tree.nodes[mark].path)
             .and_then(|p| order.iter().copied().find(|&j| self.tree.nodes[j].path == p));
         let target = remembered.unwrap_or(first);
-        let path = self.tree.nodes[target].path.clone();
-        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        self.set_focus(app, Some(path.clone()), true);
-        if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-        }
+        self.focus_and_reveal(app, target, tx);
         true
     }
 
     /// `shown`: the focus highlight was visible before this key arrived.
-    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, tx: &mut Tx) -> bool {
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return false; };
             if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() {
-                if tx.key_repeat { return true; }
+                if tx.key_repeat { tx.local_only = true; return true; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                    f(app.states(), tx);
+                    if self.is_node_local_only(i) { tx.local_only = true; }
+                } else {
+                    tx.local_only = true;
+                }
                 return true;
             }
             return false;
         }
-        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo { return false; }
+        // Windows/Linux-style menu bar activation: plain F10 or pure Alt+<char> access keys.
+        if self.focus_menu_bar_key(app, ev, tx) {
+            return true;
+        }
+        // With `Cx::option_tab`, Option-Tab (Shift-Option-Tab back) on macOS moves focus as Tab
+        // does, through every control whatever the system's Keyboard navigation setting, as
+        // Safari's does. Elsewhere Alt+Tab is the system's window switcher.
+        let option_tab = cfg!(target_os = "macos") && self.commit.defaults.option_tab && ev.key == Key::Tab && ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo);
+        if (ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo) && !option_tab { return false; }
         // Activations (dismiss, press, open) fire once per press. Their repeats are consumed so
         // they reach nothing else; navigation below keeps repeating.
         let repeat = tx.key_repeat;
-        if ev.key == Key::Escape && let Some(i) = self.active_modal() {
-            if repeat { return true; }
+        if ev.key == Key::Escape && let Some(i) = self.escape_modal() {
+            if repeat { tx.local_only = true; return true; }
             if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
                 self.set_focus(app, None, self.kbd.focus.keyboard());
                 f(app.states(), tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+            } else {
+                tx.local_only = true;
             }
             return true;
         }
         if ev.key == Key::Function(6) {
-            return self.cycle_landmark(app, ev.mods.shift, tx);
+            if layer_scope.is_none() && self.cycle_landmark(app, ev.mods.shift, tx) {
+                tx.local_only = true;
+                return true;
+            }
+            return false;
         }
         if ev.key == Key::Tab {
-            if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) { return true; }
-            let mut order = self.tab_order();
-            if !self.kbd.tab_visits_all() {
-                // A control that owns its keyboard (`El::on_key`) is a list of its own.
-                order.retain(|&i| self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.key.is_some()
-                    || self.is_caret_browsing_node(&self.tree.nodes[i])
-                    || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role)));
+            if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) {
+                tx.local_only = true;
+                return true;
             }
-            if order.is_empty() { return self.active_modal().is_some(); }
+            let mut order = self.tab_order();
+            let trap_modal = self.modal_tab_scope();
+            if let Some(m) = trap_modal {
+                order.retain(|&i| self.modal_own_member(m, i));
+            }
+            if let Some(layer) = layer_scope {
+                order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+            }
+            if !self.kbd.tab_visits_all() && !option_tab {
+                // A control that owns its keyboard (`El::on_key`) is a list of its own;
+                // `El::tab_always(true)` opts an individual control (or roving focus group) in.
+                order.retain(|&i| self.tree.nodes[i].input.is_some()
+                    || self.tree.nodes[i].focus.key.is_some()
+                    || self.tree.nodes[i].focus.tab_always
+                    || self.is_caret_browsing_node(&self.tree.nodes[i])
+                    || self.focus_group(i).is_some_and(|g| {
+                        LIST_ROLES.contains(&self.tree.nodes[g].role) || self.tree.nodes[g].focus.tab_always
+                    }));
+            }
+            if order.is_empty() {
+                if trap_modal.is_some() { tx.local_only = true; return true; }
+                return false;
+            }
             let current = order.iter().position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
             // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
             // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
@@ -102,19 +223,25 @@ impl RuntimeCore {
             let next = match (current, from) {
                 (Some(i), _) if ev.mods.shift => (i + order.len() - 1) % order.len(),
                 (Some(i), _) => (i + 1) % order.len(),
-                (None, Some(k)) if ev.mods.shift => order.iter().rposition(|&j| j < k).unwrap_or(order.len() - 1),
-                (None, Some(k)) => order.iter().position(|&j| j > k).unwrap_or(0),
+                (None, Some(k)) if ev.mods.shift => {
+                    let key = tab_sort_key(&self.tree.nodes, k);
+                    order.iter().rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key).unwrap_or(order.len() - 1)
+                }
+                (None, Some(k)) => {
+                    let key = tab_sort_key(&self.tree.nodes, k);
+                    order.iter().position(|&j| tab_sort_key(&self.tree.nodes, j) > key).unwrap_or(0)
+                }
                 (None, None) if ev.mods.shift => order.len() - 1,
                 (None, None) => 0,
             };
-            let target = order[next];
-            let path = self.tree.nodes[target].path.clone();
-            let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-            self.set_focus(app, Some(path.clone()), true);
-            if !reveal_caret {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-            }
+            let target = if self.commit.defaults.tab_into_view {
+                self.tab_into_view(&order, next, current.map(|c| order[c]).or(from), ev.mods.shift)
+            } else {
+                order[next]
+            };
+            self.focus_and_reveal(app, target, tx);
             self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+            tx.local_only = true;
             return true;
         }
         let Some(i) = self.focused_index() else { return false; };
@@ -135,10 +262,15 @@ impl RuntimeCore {
                 Key::PageDown => Some(-10), Key::PageUp => Some(10),
                 _ => None,
             };
-            if let Some(delta) = delta { step(app.states(), delta, tx); return true; }
+            if let Some(delta) = delta {
+                step(app.states(), delta, tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+                return true;
+            }
             if matches!(ev.key, Key::Home | Key::End) {
                 let Some(f) = self.tree.nodes[i].focus.step_limit.clone() else { return false };
                 f(app.states(), ev.key == Key::End, tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
                 return true;
             }
         }
@@ -148,6 +280,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
             && let Some(g) = self.focus_group(i).or_else(|| self.tree.nodes[i].focus.group.then_some(i))
+                .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
             if !items.is_empty() {
@@ -182,27 +315,39 @@ impl RuntimeCore {
                     self.kbd.type_select(&self.tree.nodes, &items, pos, t, now)
                 } else { None };
                 if let Some(next) = next {
-                    let n = &self.tree.nodes[items[next]];
+                    let target = items[next];
+                    let n = &self.tree.nodes[target];
                     let follows = n.role == "radio" || n.role == "tab" || self.tree.nodes[g].focus.follows;
                     let action = follows.then(|| n.handlers.on_press.clone()).flatten();
                     let path = n.path.clone();
                     self.set_focus(app, Some(path.clone()), true);
                     tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-                    if let Some(f) = action { f(app.states(), tx); }
+                    if let Some(f) = action {
+                        f(app.states(), tx);
+                        if self.is_node_local_only(target) { tx.local_only = true; }
+                    } else {
+                        tx.local_only = true;
+                    }
                     return true;
                 }
             }
         } else if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
-            if repeat { return true; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+            if repeat { tx.local_only = true; return true; }
+            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                f(app.states(), tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+            } else {
+                tx.local_only = true;
+            }
             return true;
         }
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
             && !(self.pageable(i) && matches!(ev.key, Key::Up | Key::Down))
-            && self.directional_focus_key(app, ev, i, tx)
+            && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
+            tx.local_only = true;
             return true;
         }
         // Space presses the focused control. Return presses only rows and links; for a button
@@ -210,10 +355,18 @@ impl RuntimeCore {
         let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);
         if self.tree.nodes[i].input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
-            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); return true; }
-            if repeat { return true; }
-            if self.link_key(app, i, tx) { return true; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return true; }
+            if repeat { tx.local_only = true; return true; }
+            if self.link_key(app, i, tx) {
+                if self.is_node_local_only(i) { tx.local_only = true; }
+                return true;
+            }
+            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                f(app.states(), tx);
+                if self.is_node_local_only(i) { tx.local_only = true; }
+            } else {
+                tx.local_only = true;
+            }
             return true;
         }
         false
@@ -239,20 +392,37 @@ impl RuntimeCore {
     }
 }
 
+/// Whether `hay` starts with `prefix`, comparing lowercased on the fly: one candidate's
+/// label costs no allocation (Unicode lowercases to any number of chars, as `str::to_lowercase`
+/// and `char::to_lowercase` agree on).
+pub(super) fn lower_starts_with(hay: &str, prefix: &str) -> bool {
+    let mut want = prefix.chars().flat_map(char::to_lowercase);
+    let mut next = want.next();
+    for c in hay.chars().flat_map(char::to_lowercase) {
+        match next {
+            None => return true,
+            Some(w) if c == w => next = want.next(),
+            Some(_) => return false,
+        }
+    }
+    next.is_none()
+}
+
 impl focus_machine::KeyboardState {
     /// Type-select: the typed prefix picks the first item whose label starts with it. A
     /// repeated letter cycles the items starting with it. The prefix resets after a pause.
     /// When `pos` is `None` (focus is on the group container itself), search starts at index 0.
     pub(in crate::runtime::input) fn type_select(&mut self, nodes: &[Node], items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
         let buffer = self.type_select.typed(typed, now).to_owned();
-        let label = |j: usize| nodes[items[j]].label.as_deref().unwrap_or("").to_lowercase();
         let first = buffer.chars().next()?;
         let cycle = buffer.chars().all(|c| c == first);
         let order = (0..items.len()).map(|k| match pos {
             Some(p) if cycle => (p + 1 + k) % items.len(),
             _ => k,
         });
-        let prefix = if cycle { first.to_string() } else { buffer.clone() };
-        order.into_iter().find(|&j| label(j).starts_with(&prefix))
+        let mut one = [0u8; 4];
+        let cycle_prefix: &str = first.encode_utf8(&mut one);
+        let prefix: &str = if cycle { cycle_prefix } else { buffer.as_str() };
+        order.into_iter().find(|&j| lower_starts_with(nodes[items[j]].label.as_deref().unwrap_or(""), prefix))
     }
 }

@@ -29,12 +29,14 @@ pub struct GridRow {
     pub(crate) cells: Vec<GridCell>,
     pub(crate) fills: Vec<GridFill>,
     pub(crate) over: Option<Shape>,
-    /// The row's shaped line and cells at the scale and width they were shaped for.
+    /// The row's shaped line and cells at the scale, width, and text epoch they were shaped for.
     pub(crate) laid: RefCell<Option<LaidRow>>,
     /// What the row drew last, to draw again while nothing it depends on changed.
     pub(crate) drawn: RefCell<Option<DrawnRow>>,
     /// [`GridRow::wraps`].
     pub(crate) wraps: bool,
+    /// [`GridRow::byte_order`].
+    pub(crate) byte_order: bool,
 }
 
 pub(crate) struct GridCell {
@@ -50,19 +52,39 @@ pub(crate) struct GridFill {
     pub(crate) color: Color,
 }
 
-/// A row's instances as it last painted them, with the key of everything they depend on (its
-/// place, clip, opacity and the text system's `emit_key`) and the atlas pages its glyphs
-/// sample, with their texels, for the frame that draws them again to keep resident.
+/// A row's instances as it last painted them, keyed scroll-invariantly (without vertical
+/// origin or vertical clip edges) so unchanged rows translate by integer device-pixel `dy` on
+/// scroll while keeping their sampled atlas pages resident.
 pub(crate) struct DrawnRow {
     pub(crate) key: u64,
+    /// Snapped/exact row top `row_r[1]` (device px) where `instances` were recorded.
+    pub(crate) y: f32,
+    /// Vertical clip `[clip[1], clip[3]]` stored on `instances`.
+    pub(crate) clip_y: [f32; 2],
+    /// Minimum `rect[1] + rect[3]` across glyph instances (`+inf` if none).
+    pub(crate) min_glyph_y1: f32,
+    /// Maximum `rect[1]` across glyph instances (`-inf` if none).
+    pub(crate) max_glyph_y0: f32,
+    /// Minimum/maximum rounded y-coordinate relative to `y`, rejecting shifts that cross `0.0`
+    /// where `f32::round()` flips half-away-from-zero rounding direction.
+    pub(crate) min_rel_y: f32,
+    pub(crate) max_rel_y: f32,
+    /// True when `row.over` emitted instances that may store endpoints beyond `rect[1]`.
+    pub(crate) has_shape: bool,
+    /// True when `row.over` emitted a `KIND_RADIAL` gradient (center relative to `origin[1]`).
+    pub(crate) has_radial: bool,
     pub(crate) instances: Vec<crate::render::Instance>,
     pub(crate) pages: Vec<(u16, u32)>,
     pub(crate) glyphs: usize,
+    #[cfg(test)]
+    pub(crate) hits: std::cell::Cell<u32>,
 }
 
 pub(crate) struct LaidRow {
     pub(crate) scale: u32,
     pub(crate) width: u32,
+    pub(crate) epoch: u64,
+    pub(crate) flow: crate::el::Flow,
     pub(crate) line: Rc<Layout<Ink>>,
     pub(crate) cells: Vec<Rc<Layout<Ink>>>,
 }
@@ -72,13 +94,14 @@ impl GridRow {
     /// `spans` (colour, weight, italic, single underline) over `style`.
     pub fn new(text: impl Into<String>, spans: Vec<Span>, style: TextStyle) -> GridRow {
         let line = super::rich(text, spans).font(style).truncate_fade_width(0.0);
-        GridRow { line: spec_of(line), cells: Vec::new(), fills: Vec::new(), over: None, laid: RefCell::new(None), drawn: RefCell::new(None), wraps: false }
+        GridRow { line: spec_of(line, false), cells: Vec::new(), fills: Vec::new(), over: None, laid: RefCell::new(None), drawn: RefCell::new(None), wraps: false, byte_order: false }
     }
 
     /// A cell drawn on its own at column `col`, `width` columns wide: a wide or fallback glyph
     /// that mustn't move the columns after it. The line holds a space for each of its columns.
     pub fn cell(mut self, col: u16, width: u16, text: impl Into<String>, style: TextStyle, color: Color) -> GridRow {
-        self.cells.push(GridCell { col, width: width.max(1), spec: spec_of(super::text(text).font(style).color(color)) });
+        let bo = self.byte_order;
+        self.cells.push(GridCell { col, width: width.max(1), spec: spec_of(super::text(text).font(style).color(color), bo) });
         self
     }
 
@@ -87,6 +110,19 @@ impl GridRow {
     /// them. Every other row ends its line.
     pub fn wraps(mut self, wraps: bool) -> GridRow {
         self.wraps = wraps;
+        self
+    }
+
+    /// Draws this row's line and pinned cells strictly left-to-right in logical byte order when
+    /// `enabled` is true, bypassing UAX #9 bidirectional reordering so monospace cells stay at
+    /// their logical columns without pinning RTL cells individually. Off by default.
+    pub fn byte_order(mut self, enabled: bool) -> GridRow {
+        self.byte_order = enabled;
+        let dir = if enabled { crate::el::TextDir::ByteOrder } else { crate::el::TextDir::Fixed(crate::el::Flow::Ltr) };
+        self.line.dir = dir;
+        for c in &mut self.cells {
+            c.spec.dir = dir;
+        }
         self
     }
 
@@ -109,14 +145,19 @@ impl GridRow {
     /// trailing spaces dropped, and for each character the column it starts in and how many it
     /// spans.
     pub(crate) fn reading(&self) -> (String, Vec<(u16, u16)>) {
-        let mut cols: Vec<(String, u16)> = self.line.content.chars().map(|c| (c.to_string(), 1)).collect();
+        let mut cols: Vec<(&str, u16)> = self
+            .line
+            .content
+            .char_indices()
+            .map(|(i, c)| (&self.line.content[i..i + c.len_utf8()], 1))
+            .collect();
         for c in &self.cells {
             let (at, w) = (usize::from(c.col), usize::from(c.width));
             if cols.len() < at + w {
-                cols.resize(at + w, (" ".to_owned(), 1));
+                cols.resize(at + w, (" ", 1));
             }
-            cols[at] = (c.spec.content.clone(), c.width);
-            cols[at + 1..at + w].iter_mut().for_each(|s| *s = (String::new(), 0));
+            cols[at] = (c.spec.content.as_str(), c.width);
+            cols[at + 1..at + w].iter_mut().for_each(|s| *s = ("", 0));
         }
         let end = cols.iter().rposition(|(s, _)| !s.trim().is_empty()).map_or(0, |i| i + 1);
         let (mut text, mut places) = (String::new(), Vec::new());
@@ -132,10 +173,14 @@ impl GridRow {
 }
 
 /// `e`'s text, laid out left to right as a terminal's cells are (`paint_grid` lays it out again
-/// in an element whose flow is right to left).
-fn spec_of(e: El) -> TextSpec {
+/// in an element whose flow is right to left unless `byte_order` is enabled).
+fn spec_of(e: El, byte_order: bool) -> TextSpec {
     let mut spec = e.text.map(crate::cold::SharedBox::into_inner).expect("a text element has a spec");
-    spec.dir = crate::el::step_text_dir(spec.dir, crate::el::TextDirEvent::Flatten(Some(crate::el::Flow::Ltr)));
+    spec.dir = if byte_order {
+        crate::el::TextDir::ByteOrder
+    } else {
+        crate::el::step_text_dir(spec.dir, crate::el::TextDirEvent::Flatten(Some(crate::el::Flow::Ltr)))
+    };
     spec
 }
 
@@ -182,5 +227,41 @@ impl GridRow {
     /// starts there or covers it, or the end of the text past it.
     pub(crate) fn char_at(places: &[(u16, u16)], col: u16) -> usize {
         places.iter().position(|&(c, w)| c + w.max(1) > col).unwrap_or(places.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_row_reading_preserves_multibyte_wide_cells_padding_and_combining_marks() {
+        let style = TextStyle::new(13.0, 400.0);
+        let row = GridRow::new("aé  z   ", Vec::new(), style)
+            .cell(2, 2, "漢", style, Color::WHITE)
+            .cell(6, 1, "e\u{0301}", style, Color::WHITE)
+            .cell(9, 2, "🚀", style, Color::WHITE);
+        let (text, places) = row.reading();
+        assert_eq!(text, "aé漢z e\u{0301}  🚀");
+        assert_eq!(
+            places,
+            vec![
+                (0, 1),
+                (1, 1),
+                (2, 2),
+                (4, 1),
+                (5, 1),
+                (6, 1),
+                (6, 0),
+                (7, 1),
+                (8, 1),
+                (9, 2),
+            ],
+        );
+        assert_eq!(GridRow::char_at(&places, 2), 2);
+        assert_eq!(GridRow::char_at(&places, 3), 2);
+        assert_eq!(GridRow::char_at(&places, 6), 5);
+        assert_eq!(GridRow::char_at(&places, 8), 8);
+        assert_eq!(GridRow::char_at(&places, 10), 9);
     }
 }

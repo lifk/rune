@@ -55,6 +55,22 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| popup.cancel_core(rt, app));
     }
 
+    fn has_pointer_map(&mut self) -> bool {
+        self.driver(|_, app| app.has_pointer_map())
+    }
+
+    fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.driver(|rt, app| rt.map_window_point(app, x, y))
+    }
+
+    fn map_physical_point(&mut self, x: f64, y: f64) -> Option<(f32, f32)> {
+        self.driver(|rt, app| rt.map_physical_point(app, x, y))
+    }
+
+    fn release_off_plane(&mut self, button: crate::PointerButton) -> bool {
+        self.driver(|rt, app| rt.release_off_plane(app, button))
+    }
+
     fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
         self.driver(|rt, app| rt.observe_pointer(app, x, y))
     }
@@ -103,9 +119,14 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled, suppress_logical))
     }
 
-    #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(target_os = "macos")]
     fn physical_with_fallback(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>) -> bool {
         self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn physical_with_modifier(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>, logical_modifier: Option<crate::Modifier>) -> bool {
+        self.driver(|rt, app| rt.physical_then_with_modifier(app, event, key, None, None, logical_modifier))
     }
 
     #[cfg(target_os = "macos")]

@@ -28,7 +28,7 @@ pub(crate) enum Outcome {
     /// Rendering could not prepare its target (e.g. a CPU-boot frame needs the GPU or lacked a
     /// buffer, or the web host rejected unsupported native surfaces) and deferred to the host's
     /// recovery path.
-    #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+    #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
     Aborted,
     /// A frame was drawn, submitted/presented, recorded on the clock and interaction tracker, and
     /// settled.
@@ -114,7 +114,7 @@ pub(crate) enum PostStepCheck {
 #[derive(Debug)]
 pub(crate) enum RenderPrep<P> {
     Ready(P),
-    #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+    #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
     Abort,
 }
 
@@ -187,7 +187,7 @@ pub(crate) enum Event {
     ReacquireMissed(Missed),
     Synced,
     Prepared,
-    #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+    #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
     PrepareAborted,
     Rendered,
     Presented,
@@ -322,7 +322,7 @@ pub(crate) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
             *phase = Phase::Rendering;
             Effects::one(Effect::Render)
         }
-        #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+        #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
         (Phase::Preparing, Event::PrepareAborted) => {
             *phase = Phase::Done(Outcome::Aborted);
             Effects::none()
@@ -582,7 +582,7 @@ pub(crate) fn run<H: FrameHost>(host: &mut H) -> Outcome {
             let Effects::One(Effect::Render) = step(&mut phase, Event::Prepared) else { unreachable!() };
             prepared
         }
-        #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+        #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
         RenderPrep::Abort => {
             let Effects::None = step(&mut phase, Event::PrepareAborted) else { unreachable!() };
             return phase.outcome();
@@ -624,6 +624,7 @@ pub(crate) fn prepare_gpu_resources_with(
     }
     before_surfaces(renderer, rt);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+    renderer.set_element_shaders(rt.element_shaders());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
@@ -708,6 +709,7 @@ pub(crate) fn draw_ui(
     clear: [f32; 4],
 ) {
     renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_element_shaders(rt.element_shaders());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     renderer.draw(encoder, target, clear);
 }

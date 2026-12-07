@@ -4,29 +4,17 @@
 use super::*;
 use super::style::{TableBody, TableFrame};
 
-/// Estimated bytes of column widths kept beyond the tables on screen.
-const WIDTHS_BYTES: usize = 1 << 20;
-const ROW_WIDTHS_BYTES: usize = 512 << 10;
+#[cfg(test)]
+mod card_tests;
+mod measure;
+pub(super) use measure::auto_layout;
+#[cfg(test)]
+pub(super) use measure::widest_first_widths;
+use measure::Columns;
 
 /// A setter's points: zero when negative, NaN or infinite, so a width never goes non-finite.
 pub(super) fn pts(x: f32) -> f32 {
     if x.is_finite() { x.max(0.0) } else { 0.0 }
-}
-
-/// Per column: the content's width on one line and its longest word (capped, then whole),
-/// padding included.
-#[derive(Debug)]
-struct Columns {
-    natural: Vec<f32>,
-    min: Vec<f32>,
-    fit: Vec<f32>,
-}
-
-/// One row's unpadded `natural` and `fit` widths per column, cached so adding or editing a row
-/// measures only that row rather than every settled row in the table.
-struct RowWidths {
-    natural: Box<[f32]>,
-    fit: Box<[f32]>,
 }
 
 /// How a Markdown table narrows its columns when they do not all fit on one line.
@@ -46,104 +34,6 @@ pub enum TableShrink {
 /// two (`2^20`, exact in `bf16`) that swamps the `1.0` total growth of the trailing gaps while
 /// any cell can still grow, so gaps receive space only after every cell reaches its natural width.
 const WIDEST_FIRST_CELL_GROW: f32 = 1_048_576.0;
-
-/// Water-filling widths for [`TableShrink::WidestFirst`]: finds the common cap `t` so each column
-/// gets `t.clamp(lo, hi)` summing to `avail` (CSS Flexbox §9.7 freeze loop).
-pub(super) fn widest_first_widths(natural: &[f32], fit: &[f32], avail: f32) -> Vec<f32> {
-    let n = natural.len();
-    let mut out = vec![0.0; n];
-    let mut frozen = vec![false; n];
-    let mut rem_avail = avail;
-    let mut rem_count = n;
-    while rem_count > 0 {
-        let share = rem_avail / rem_count as f32;
-        let (mut min_excess, mut max_excess) = (0.0f32, 0.0f32);
-        for j in 0..n {
-            if frozen[j] { continue; }
-            let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
-            if share < lo {
-                min_excess += lo - share;
-            } else if share > hi {
-                max_excess += share - hi;
-            }
-        }
-        let net = min_excess - max_excess;
-        let mut changed = false;
-        for j in 0..n {
-            if frozen[j] { continue; }
-            let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
-            let freeze = if net > 0.0 {
-                (share < lo).then_some(lo)
-            } else if net < 0.0 {
-                (share > hi).then_some(hi)
-            } else {
-                (share <= lo || share >= hi).then(|| share.clamp(lo, hi))
-            };
-            if let Some(w) = freeze {
-                out[j] = w;
-                frozen[j] = true;
-                rem_avail -= w;
-                rem_count -= 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            for j in 0..n {
-                if !frozen[j] {
-                    out[j] = share.clamp(fit[j].min(natural[j]), natural[j]);
-                }
-            }
-            break;
-        }
-    }
-    out
-}
-
-/// A browser's automatic table layout (`table-layout: auto`) in `avail` points: columns in
-/// proportion to their widest content when it all fits (`full`, a `width: 100%` table) or at
-/// it (an auto-width one); between their narrowest and widest, by `shrink`, when only the
-/// narrowest fits; and at their narrowest otherwise, overflowing.
-pub(super) fn auto_layout(natural: &[f32], fit: &[f32], avail: f32, full: bool, shrink: TableShrink) -> Vec<f32> {
-    let (widest, narrowest): (f32, f32) = (natural.iter().sum(), fit.iter().sum());
-    if widest <= avail {
-        let k = if full && widest > 0.0 { avail / widest } else { 1.0 };
-        return natural.iter().map(|w| w * k).collect();
-    }
-    if narrowest >= avail || widest <= narrowest {
-        return fit.to_vec();
-    }
-    match shrink {
-        TableShrink::Proportional => {
-            let k = (avail - narrowest) / (widest - narrowest);
-            natural.iter().zip(fit).map(|(w, f)| f + (w - f).max(0.0) * k).collect()
-        }
-        TableShrink::WidestFirst => widest_first_widths(natural, fit, avail),
-    }
-}
-
-fn rest_table_caches() {
-    WIDTHS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-    ROW_WIDTHS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-}
-
-thread_local! {
-    static WIDTHS: RefCell<Budget<(u64, u64), Rc<Columns>>> = {
-        rune::register_thread_rest_hook(rest_table_caches);
-        RefCell::new(Budget::new(WIDTHS_BYTES))
-    };
-    static ROW_WIDTHS: RefCell<Budget<(u64, u64), Rc<RowWidths>>> = {
-        rune::register_thread_rest_hook(rest_table_caches);
-        RefCell::new(Budget::new(ROW_WIDTHS_BYTES))
-    };
-}
-
-fn font_key(f: TextStyle) -> (u32, u32, u32, u32, String) {
-    (f.size.to_bits(), f.weight.to_bits(), f.line_height.to_bits(), f.tracking.to_bits(), format!("{:?}{}{}{}", f.family, f.variations, f.features, f.italic))
-}
 
 /// `features` with tabular figures on, interned so the result is `'static` like a
 /// [`TextStyle`]'s features (a style has few distinct feature lists).
@@ -312,9 +202,9 @@ impl MarkdownStyle {
         self
     }
     /// A table that scrolls sideways ([`Markdown::scroll_wide`] with [`Self::text_width`]) gets a
-    /// scroll bar in an 8 point strip under its rows: `@opencode/ui`'s `scrollbar.css` thumb
-    /// ([`ScrollBarStyle::native`](crate::ScrollBarStyle::native)), `thumb` while the pointer is
-    /// over the table and `thumb_hover` while it's over the thumb. None by default.
+    /// floating 4 point overlay pill along its bottom edge (adding no extra height): hidden at
+    /// rest, eased in `thumb` while the pointer is over the table or it scrolls, and `thumb_hover`
+    /// while the pointer is over the thumb or drags it. None by default.
     pub fn table_scroll_bar(mut self, thumb: Color, thumb_hover: Color) -> Self {
         self.table_bar = Some([thumb, thumb_hover]);
         self
@@ -340,26 +230,44 @@ impl MarkdownStyle {
     }
 }
 
-impl Renderer {
-    fn head_font(&self) -> TextStyle {
+impl Renderer<'_> {
+    pub(super) fn head_font(&self) -> TextStyle {
         self.cell_font(TextStyle { weight: self.s.table_head_weight.unwrap_or(self.s.strong_weight), ..self.s.table_font.unwrap_or(self.s.body) })
     }
 
-    fn body_font(&self) -> TextStyle {
+    pub(super) fn body_font(&self) -> TextStyle {
         self.cell_font(self.s.table_font.unwrap_or(self.s.body))
     }
 
     /// Column `j`'s left padding in a row padded `x` on either side.
-    fn pad_left(&self, j: usize, x: f32) -> f32 {
+    pub(super) fn pad_left(&self, j: usize, x: f32) -> f32 {
         if j == 0 && self.s.table_flush_left { 0.0 } else { x }
     }
 
-    fn head_pad(&self) -> [f32; 2] {
+    pub(super) fn head_pad(&self) -> [f32; 2] {
         self.s.table_head_pad.unwrap_or(self.s.table_pad)
     }
 
     fn cell_font(&self, f: TextStyle) -> TextStyle {
         if self.s.table_tabular { TextStyle { features: with_tnum(f.features), ..f } } else { f }
+    }
+
+    /// Builds one table row (header or body) through the settled-row digest, so a build that
+    /// resolves no digest styles and builds directly and one that does reuses the cached element.
+    fn memoized_table_row(
+        &self,
+        settled: bool,
+        digest: impl FnOnce() -> Option<(u64, u64)>,
+        style: impl FnOnce(El) -> El,
+        build: impl FnOnce() -> El,
+    ) -> El {
+        match settled.then(digest).flatten() {
+            Some(digest) => rune::memo::cached(digest, || {
+                super::memo::note_block_build();
+                style(build())
+            }),
+            None => style(build()),
+        }
     }
 
     pub(super) fn table(&self, t: &Table, pre: Option<&super::memo::PreTable>, head_maps: &[SpanMap], row_maps: &[Vec<SpanMap>], top_level: bool) -> El {
@@ -404,8 +312,15 @@ impl Renderer {
             let over = widths.iter().sum::<f32>() > avail + 0.5;
             (widths, over)
         });
-        let mut frame = col().role(if fixed.is_some() { "" } else { "table" }).w_full().padding(inset);
+        let stationary_body = fixed.is_some() && s.table_body.is_some();
+        let mut frame = col().role(if fixed.is_some() { "" } else { "table" }).w_full();
+        if !stationary_body {
+            frame = frame.padding(inset);
+        }
         let mut decor = col().role("table").w_full();
+        if stationary_body {
+            decor = decor.padding(inset);
+        }
         if !s.table_full_width {
             frame = frame.max_w(total + 2.0 * inset);
         }
@@ -413,6 +328,15 @@ impl Renderer {
             match fixed {
                 Some(_) => decor = decor.radius(6.0).fill(fill),
                 None => frame = frame.radius(6.0).fill(fill),
+            }
+        }
+        if self.streaming {
+            match fixed {
+                Some(_) => {
+                    decor = decor.growth_card(0.0, 38.0);
+                    frame = frame.growth_card(0.0, 38.0);
+                }
+                None => frame = frame.growth_card(0.0, 38.0),
             }
         }
         let widths = fixed.as_ref().map(|(w, _)| w.as_slice());
@@ -436,6 +360,8 @@ impl Renderer {
                 None => r,
             }
         };
+        let round = ring.is_some() || fill.is_some();
+        let mut viewport_corners = if round { [6.0; 4] } else { [0.0; 4] };
         if let Some(body) = &s.table_body {
             // The frame doesn't clip, so the card's shadow shows past it; the header row and
             // the card clip their own overflow instead.
@@ -445,19 +371,22 @@ impl Renderer {
                     None => frame = ringed(frame.radius(6.0), ring),
                 }
             }
-            // The header's overflow stops at the frame's rounded top corners.
-            let round = ring.is_some() || fill.is_some();
-            let r = (6.0 - inset).max(0.0);
-            let head_extra = hash_of((1u8, round, r.to_bits()));
-            let style_head = |h: El| if round { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
-            let head = match self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra) {
-                Some(digest) => rune::memo::cached(digest, || {
-                    super::memo::note_block_build();
-                    style_head(build_head())
-                }),
-                None => style_head(build_head()),
-            };
+            // The header's overflow stops at the frame's rounded top corners (handled by the
+            // stationary viewport when `fixed` is set).
+            let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
+            let clip_head = round && !stationary_body;
+            let live_cols = self.streaming && t.open;
+            let head_extra = hash_of((1u8, clip_head, r.to_bits(), live_cols));
+            let style_head = |h: El| if clip_head { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
+            let head = self.memoized_table_row(
+                true,
+                || self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra),
+                style_head,
+                build_head,
+            );
             frame = frame.child(head);
+            let bot_r = if t.rows.is_empty() { r } else { body.radius };
+            viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
                 let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
                 for (i, cells) in t.rows.iter().enumerate() {
@@ -468,19 +397,37 @@ impl Renderer {
                     let rmap = row_maps.get(i).map_or(&[][..], Vec::as_slice);
                     let rpre = pre.and_then(|p| p.rows.get(i));
                     let rkey = format!("r{i}");
-                    let extra = hash_of((2u8, bordered));
+                    let extra = hash_of((2u8, bordered, live_cols));
                     let style_row = |row: El| if bordered { row.border_sides([0.0, 0.0, 0.5, 0.0], s.table_rule).border_layout() } else { row };
-                    let row = match settled.then(|| self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra)).flatten() {
-                        Some(digest) => rune::memo::cached(digest, || {
-                            super::memo::note_block_build();
-                            style_row(row_at(i, cells))
-                        }),
-                        None => style_row(row_at(i, cells)),
-                    };
+                    let row = self.memoized_table_row(
+                        settled,
+                        || self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra),
+                        style_row,
+                        || row_at(i, cells),
+                    );
                     rows = rows.child(row);
                 }
-                let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
-                frame = frame.child(body.shadows.iter().fold(card, |c, sh| c.box_shadow(*sh)).child(rows));
+                let rows = if self.streaming { rows.growth_card(inset, 0.0) } else { rows };
+                if fixed.is_some() {
+                    // Keep the raised `bg_base` body card stationary inside `decor` behind the
+                    // horizontal scroll viewport—spanning `tbc`'s exact laid-out vertical bounds—so
+                    // `scroll_edge_fade` fades only cell ink and row rules while all four inner
+                    // corners, row-hover corner clips and the elevation stay put.
+                    let card_bg = el()
+                        .key("tb")
+                        .pin(Some(inset), Some(0.0), Some(inset), None)
+                        .span_y_of("tbc")
+                        .radius(body.radius)
+                        .fill(body.fill)
+                        .a11y_hidden();
+                    let card_bg = if self.streaming { card_bg.growth_card(inset, 0.0) } else { card_bg };
+                    decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
+                    frame = frame.child(rows.clip_in_scroll());
+                } else {
+                    let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
+                    let card = if self.streaming { card.growth_card(inset, 0.0) } else { card };
+                    frame = frame.child(body.shadows.iter().fold(card, |c, sh| c.box_shadow(*sh)).child(rows));
+                }
             }
         } else {
             match (ring, fixed.is_some()) {
@@ -493,18 +440,18 @@ impl Renderer {
             // frame's corners, so it rounds by the radius left inside the inset.
             let r = (6.0 - inset).max(0.0);
             let b = if t.rows.is_empty() { r } else { 0.0 };
-            let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits()));
+            let live_cols = self.streaming && t.open;
+            let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits(), live_cols));
             let style_head = |h: El| {
                 let h = h.fill(s.table_head_fill);
                 if ring.is_some() { h.clip_corners([r, r, b, b]) } else { h }
             };
-            let head = match self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra) {
-                Some(digest) => rune::memo::cached(digest, || {
-                    super::memo::note_block_build();
-                    style_head(build_head())
-                }),
-                None => style_head(build_head()),
-            };
+            let head = self.memoized_table_row(
+                true,
+                || self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra),
+                style_head,
+                build_head,
+            );
             frame = frame.child(head);
             for (i, cells) in t.rows.iter().enumerate() {
                 let sep = rule(format!("s{i}"));
@@ -514,15 +461,14 @@ impl Renderer {
                 let rpre = pre.and_then(|p| p.rows.get(i));
                 let rkey = format!("r{i}");
                 let round_bottom = ring.is_some() && s.table_row_hover.is_some() && i + 1 == t.rows.len();
-                let extra = if round_bottom { hash_of((4u8, true, r.to_bits())) } else { 4 };
+                let extra = if round_bottom { hash_of((4u8, true, r.to_bits(), live_cols)) } else { hash_of((4u8, false, live_cols)) };
                 let style_row = |row: El| if round_bottom { row.clip_corners([0.0, 0.0, r, r]) } else { row };
-                let row = match settled.then(|| self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra)).flatten() {
-                    Some(digest) => rune::memo::cached(digest, || {
-                        super::memo::note_block_build();
-                        style_row(row_at(i, cells))
-                    }),
-                    None => style_row(row_at(i, cells)),
-                };
+                let row = self.memoized_table_row(
+                    settled,
+                    || self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra),
+                    style_row,
+                    || row_at(i, cells),
+                );
                 frame = frame.child(sep).child(row);
             }
             if ring.is_none() {
@@ -533,10 +479,14 @@ impl Renderer {
         if let Some((widths, over)) = fixed {
             let total: f32 = widths.iter().sum();
             let card = total + 2.0 * inset;
+            let rows_w = if stationary_body { total } else { card };
+            if stationary_body && !s.table_full_width {
+                decor = decor.max_w(card);
+            }
             // Centred, the frame and its scroll viewport are only as wide as the table, so they
             // sit in the middle of the column; wider than the column, the viewport keeps the
             // column's width and the rows scroll inside it.
-            return self.wide_frame(decor, frame.w(card), over, center.then_some(card));
+            return self.wide_frame(decor, frame.w(rows_w), over, center.then_some(card), viewport_corners);
         }
         let card = total + 2.0 * inset;
         let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
@@ -563,21 +513,24 @@ impl Renderer {
     }
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
-    /// the style's scroll bar in room under it, as a web page's `overflow-x: auto` wrapper
-    /// takes a classic scroll bar's height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>) -> El {
+    /// a floating overlay scroll bar over its bottom edge that adds zero layout height.
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, corners: [f32; 4]) -> El {
         let decor = match cap {
             Some(cap) => decor.max_w(cap).self_center(),
             None => decor,
         };
-        let mut viewport = col().key("scroll").w_full().scroll_x().clip_rounded(6.0);
+        let mut viewport = col().key("scroll").w_full().scroll_x();
+        viewport = if corners == [0.0; 4] { viewport.clip_soft(0.0) } else { viewport.clip_corners(corners) };
+        if self.streaming {
+            viewport = viewport.growth_card(0.0, 38.0);
+        }
         if self.s.table_fade > 0.0 {
             viewport = viewport.scroll_edge_fade(self.s.table_fade);
         }
         let viewport = viewport.child(rows);
         let Some([thumb, hover]) = self.s.table_bar.filter(|_| over) else { return decor.child(viewport) };
-        let bar = crate::ScrollBarStyle::native(thumb, hover).horizontal();
-        decor.child(crate::ScrollBar::scroll_bar_styled(viewport, bar).pb(bar.strip()))
+        let bar = crate::ScrollBarStyle::table_overlay(thumb, hover).horizontal();
+        decor.child(crate::ScrollBar::scroll_bar_styled(viewport, bar))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -594,6 +547,7 @@ impl Renderer {
         };
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
+            let resolved = self.resolve_links(inl);
             let col_align = if self.s.table_align { t.align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
@@ -603,7 +557,11 @@ impl Renderer {
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
                 a => a,
             };
-            let mut cell_text = rich(inl.text.clone(), self.spans(inl, font)).font(font).color(color).align(align);
+            let (spans, span_styles) = self.spans_resolved(&resolved, font);
+            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
+            if !span_styles.is_empty() {
+                cell_text = cell_text.span_styles(span_styles);
+            }
             if self.wrap_anywhere {
                 cell_text = cell_text.wrap_anywhere();
             }
@@ -628,11 +586,24 @@ impl Renderer {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
-            let cell = cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0).child(self.select_inline(content, inl, maps.get(j)));
+            let live_cols = self.streaming && t.open;
+            let col_spring = rune::Spring::new(0.20, 0.0);
+            let mut cell = cell
+                .pl(self.pad_left(j, pad_x))
+                .pr(pad_x)
+                .py(pad_y)
+                .clip_soft(0.0);
+            if live_cols {
+                cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
+            }
+            let cell = cell.child(self.select_inline_resolved(content, &resolved, maps.get(j)));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;
-                let gap = |key: String, g: f32| el().key(key).grow(g).a11y_hidden();
+                let gap = |key: String, g: f32| {
+                    let g = el().key(key).grow(g).a11y_hidden();
+                    if live_cols { g.animate_layout().animated_changes().frame_motion(col_spring) } else { g }
+                };
                 match col_align {
                     Align::Start => r = r.child(with_col_rule(cell, col_rule)).child(gap(format!("g{j}"), share)),
                     Align::End => r = r.child(with_col_rule(gap(format!("g{j}"), share), col_rule)).child(cell),
@@ -648,103 +619,5 @@ impl Renderer {
             }
         }
         r
-    }
-
-    /// Column widths from the header and every finished row, cached by content and font. A last
-    /// row without a newline is still arriving only while the text streams; otherwise the
-    /// document is whole and it counts too.
-    fn columns(&self, t: &Table, pre: Option<&super::memo::PreTable>, n: usize) -> Rc<Columns> {
-        let (head, body) = (self.head_font(), self.body_font());
-        let settled = if t.open && self.streaming { t.rows.len().saturating_sub(1) } else { t.rows.len() };
-        let rows = &t.rows[..settled];
-        let cap = self.s.table_min_column;
-        let epoch = rune::text::font_epoch();
-        let inline_code_key = (
-            self.s.inline_code_scale.to_bits(),
-            self.s.inline_code_weight.to_bits(),
-            self.s.inline_code_pad.to_bits(),
-            self.s.strong_weight.to_bits(),
-        );
-        let head_fkey = font_key(head);
-        let body_fkey = font_key(body);
-        let head_rkey = self.table_row_width_key(&t.head, pre.map(|p| &p.head), n, &head_fkey, inline_code_key, epoch);
-        let body_rkeys: Vec<(u64, u64)> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, c)| self.table_row_width_key(c, pre.and_then(|p| p.rows.get(i)), n, &body_fkey, inline_code_key, epoch))
-            .collect();
-        let mut kh = super::memo::PairHasher::new();
-        (
-            n,
-            head_rkey,
-            &body_rkeys,
-            cap.to_bits(),
-            self.s.table_pad.map(f32::to_bits),
-            self.head_pad().map(f32::to_bits),
-            self.s.table_flush_left,
-        )
-            .hash(&mut kh);
-        let key = kh.finish128();
-        if let Some(hit) = WIDTHS.with_borrow_mut(|c| c.get(&key).cloned()).filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
-            return hit;
-        }
-        // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
-        // the cached widths of every unchanged row.
-        let measure_row = |cells: &[Inline], rkey: (u64, u64), font: TextStyle| -> Rc<RowWidths> {
-            if let Some(hit) = ROW_WIDTHS.with_borrow_mut(|c| c.get(&rkey).cloned()).filter(|h| h.natural.len() == n && h.fit.len() == n) {
-                return hit;
-            }
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (j, inl) in cells.iter().take(n).enumerate() {
-                if inl.text.is_empty() {
-                    continue;
-                }
-                let spans = self.spans(inl, font);
-                // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
-                // its column's natural width never wraps its last word.
-                let (min, max) = self.emoji_content_widths(inl, font, rune::text::content_widths(&inl.text, &spans, font));
-                // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
-                // `content_widths` already counts it; only a streaming open code span whose
-                // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_link = |a: usize, b: usize| inl.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = inl.spans.iter().any(|c| c.2 == Style::Code && c.1 >= inl.text.len() && !in_link(c.0, c.1));
-                let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
-                natural[j] = max + pad + 0.01;
-                fit[j] = min + pad + 0.01;
-            }
-            let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            ROW_WIDTHS.with_borrow_mut(|c| c.insert(rkey, rw.clone(), 8 * n + 48));
-            rw
-        };
-        let fold_rows = |lines: &[((u64, u64), &[Inline])], font: TextStyle| {
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for &(rkey, cells) in lines {
-                let rw = measure_row(cells, rkey, font);
-                if rw.natural.len() == n && rw.fit.len() == n {
-                    for j in 0..n {
-                        natural[j] = natural[j].max(rw.natural[j]);
-                        fit[j] = fit[j].max(rw.fit[j]);
-                    }
-                }
-            }
-            let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
-            (natural, min, fit)
-        };
-        let (head_natural, head_min, head_fit) = fold_rows(&[(head_rkey, t.head.as_slice())], head);
-        let body_pairs: Vec<((u64, u64), &[Inline])> = body_rkeys.into_iter().zip(rows.iter().map(Vec::as_slice)).collect();
-        let (body_natural, body_min, body_fit) = fold_rows(&body_pairs, body);
-        let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
-        let has_body = !rows.is_empty();
-        let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
-            (0..n)
-                .map(|j| {
-                    let head = h[j] + self.pad_left(j, head_x) + head_x;
-                    if has_body { head.max(b[j] + self.pad_left(j, body_x) + body_x) } else { head }
-                })
-                .collect()
-        };
-        let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
-        WIDTHS.with_borrow_mut(|c| c.insert(key, cols.clone(), 12 * n + 64));
-        cols
     }
 }

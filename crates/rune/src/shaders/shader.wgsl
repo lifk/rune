@@ -2,7 +2,7 @@
 // Gaussian rounded-rect shadows (kind 1), glyph-atlas text (kind 2), inset shadows (kind 3),
 // vertical-gradient rounded rects or borders (kind 4), stroke segments (kind 5) and filled
 // triangles (kind 6) for vector shapes, RGBA images (kind 7), and premultiplied layer composites
-// (kind 8), dashed borders (kind 10), and radial or angled linear gradients (kind 11).
+// (kind 8), dashed borders (kind 10), and radial, conic or angled linear gradients (kind 11).
 // Scope-end records (kind 9) never reach this shader. Every ordinary instance carries a
 // soft-edge clip. Output is premultiplied linear colour into an sRGB target (or sRGB into a
 // non-sRGB target when `srgb_blend` is enabled).
@@ -248,13 +248,25 @@ fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
 }
 
+// CSS Color 4 linear Display P3 -> extended linear sRGB (D65; shared blue primary).
+fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249402 * c.r - 0.22494018 * c.g,
+        -0.042056955 * c.r + 1.042057 * c.g,
+        -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b,
+    );
+}
+
 /// One image texel, premultiplied (the atlas holds straight alpha) so filtering doesn't darken edges.
-fn image_texel(t: vec2<i32>, premultiplied: bool) -> vec4<f32> {
+/// On `srgb_blend` targets (`g.flags.x > 0.5`), converts linear Display P3 to linear sRGB before
+/// `srgb_encode` so out-of-gamut channels clamp cleanly in linear light before gamma encoding.
+fn image_texel(t: vec2<i32>, premultiplied: bool, display_p3: bool) -> vec4<f32> {
     let c = textureLoad(images, t, 0);
     if (g.flags.x > 0.5) {
         if (c.a <= 0.0) { return vec4<f32>(0.0); }
         let lin = select(c.rgb, c.rgb / c.a, premultiplied);
-        return vec4<f32>(srgb_encode(lin) * c.a, c.a);
+        let srgb_lin = select(lin, p3_to_srgb_linear(lin), display_p3);
+        return vec4<f32>(srgb_encode(srgb_lin) * c.a, c.a);
     }
     if premultiplied { return c; }
     return vec4<f32>(c.rgb * c.a, c.a);
@@ -451,15 +463,21 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let center = i.rect.xy + half;
     var col = vec4<f32>(0.0);
     if (kind < 0.5) {
-        let d = sd_rounded(screen - center, half, i.radii);
+        let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;
+        var d: f32;
+        if (slanted) {
+            d = sd_slanted(screen - center, half, i.radii, i.uv.x);
+        } else {
+            d = sd_rounded(screen - center, half, i.radii);
+        }
         let soft = max(i.params.z, 0.5);
         let bw = i.params.x;
         if (bw > 0.0) {
             // Per-side widths (top, right, bottom, left) in `uv`, as CSS `border-bottom` and the
-            // like; all zero is `bw` all round, and a band window (runtime/bands.rs) has a
-            // negative `uv.z`.
+            // like; all zero is `bw` all round, a band window (runtime/bands.rs) has a negative
+            // `uv.z`, and a slanted rect carries `[tan, 0, 0, -1]`.
             let w = i.uv;
-            let sides = w.z >= 0.0 && any(w != vec4<f32>(0.0));
+            let sides = !slanted && w.z >= 0.0 && any(w != vec4<f32>(0.0));
             var inner_d = d + bw;
             if (sides) {
                 let ih = max(half - vec2<f32>(w.y + w.w, w.x + w.z) * 0.5, vec2<f32>(0.0));
@@ -467,7 +485,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let cut = vec4<f32>(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w));
                 inner_d = sd_rounded(screen - ic, ih, sign(i.radii) * max(abs(i.radii) - cut, vec4<f32>(0.0)));
             }
-            col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && any(i.radii != vec4<f32>(0.0)));
+            col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && (slanted || any(i.radii != vec4<f32>(0.0))));
         } else {
             col = i.fill * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
         }
@@ -484,11 +502,16 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     } else if (kind > 6.5) {
         let d = sd_rounded(screen - center, half, i.radii);
         if (kind > 10.5) {
-            // Radial (`uv.z > 0`) or angled linear (`uv.z == 0`) gradient stop segment from
-            // `fill` at t0 (`params.x`) to `border` at t1 (`params.w`); `+ 2.0` marks an open
-            // interior stop boundary so adjacent segments partition the quad without overlap.
+            // Radial (`uv.z > 0`), conic (`uv.z < 0`) or angled linear (`uv.z == 0`, `uv.w` = slant
+            // tangent) gradient stop segment from `fill` at t0 (`params.x`) to `border` at t1
+            // (`params.w`); `+ 2.0` marks an open interior stop boundary so adjacent segments
+            // partition the quad without overlap.
+            var gd = d;
+            if (i.uv.z == 0.0 && i.uv.w != 0.0) {
+                gd = sd_slanted(screen - center, half, i.radii, i.uv.w);
+            }
             let soft = max(i.params.z, 0.5);
-            let cov = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
+            let cov = clamp(0.5 - gd / (soft * 2.0), 0.0, 1.0);
             let t0_raw = i.params.x;
             let t1_raw = i.params.w;
             let lower_open = t0_raw >= 1.5;
@@ -498,6 +521,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             var t: f32;
             if (i.uv.z > 0.0) {
                 t = length((screen - i.rect.xy - i.uv.xy) / i.uv.zw);
+            } else if (i.uv.z < 0.0) {
+                let q = screen - i.rect.xy - i.uv.xy;
+                // Handle q.y == 0 explicitly so fast-math Metal atan2(q.x, -0.0) never flips sign.
+                let horiz = select(1.57079633, -1.57079633, q.x < 0.0);
+                let raw_a = select(atan2(q.x, -q.y), select(horiz, 0.0, q.x == 0.0), q.y == 0.0);
+                let a = raw_a - i.uv.w;
+                let turn = a * 0.159154943;
+                t = turn - floor(turn);
             } else {
                 t = 0.5 + dot(screen - center, i.uv.xy);
             }
@@ -518,13 +549,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
         } else {
             // Image (kind 7): params.z is a bitmask: bit 0 = premultiplied, bit 1 = alpha tint in
-            // fill, bit 2 = nearest-neighbour sampling. params.w selects wrap mode: <= 1.5 uses
-            // i.rect clamped to [lo, hi] (border unused); 2 = Extend, 3 = Repeat, 4 = Mirror
-            // against the placed rect in i.border.
+            // fill, bit 2 = nearest-neighbour sampling, bit 3 = Display P3 gamut. params.w selects
+            // wrap mode: <= 1.5 uses i.rect clamped to [lo, hi] (border unused); 2 = Extend,
+            // 3 = Repeat, 4 = Mirror against the placed rect in i.border.
             let flags = u32(max(i.params.z, 0.0) + 0.5);
             let premultiplied = (flags & 1u) != 0u;
             let tinted = (flags & 2u) != 0u;
             let nearest = (flags & 4u) != 0u;
+            let display_p3 = (flags & 8u) != 0u;
             let wrap = u32(max(i.params.w, 0.0) + 0.5);
             let lo = vec2<i32>(i.uv.xy);
             let hi = max(lo + vec2<i32>(i.uv.zw) - vec2<i32>(1), lo);
@@ -533,7 +565,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let uv_pos = (screen - i.rect.xy) * i.uv.zw / i.rect.zw;
                 if (nearest) {
                     let t = clamp(lo + vec2<i32>(floor(uv_pos)), lo, hi);
-                    c = image_texel(t, premultiplied);
+                    c = image_texel(t, premultiplied, display_p3);
                 } else {
                     // Bilinear, clamped to the image's own texels so neighbours in the atlas never bleed.
                     let local = uv_pos - vec2<f32>(0.5);
@@ -541,8 +573,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                     let f = local - base;
                     let t0 = clamp(lo + vec2<i32>(base), lo, hi);
                     let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
-                    c = mix(mix(image_texel(t0, premultiplied), image_texel(vec2<i32>(t1.x, t0.y), premultiplied), f.x),
-                            mix(image_texel(vec2<i32>(t0.x, t1.y), premultiplied), image_texel(t1, premultiplied), f.x), f.y);
+                    c = mix(mix(image_texel(t0, premultiplied, display_p3), image_texel(vec2<i32>(t1.x, t0.y), premultiplied, display_p3), f.x),
+                            mix(image_texel(vec2<i32>(t0.x, t1.y), premultiplied, display_p3), image_texel(t1, premultiplied, display_p3), f.x), f.y);
                 }
             } else if (i.border.z > 0.0 && i.border.w > 0.0) {
                 let dim = hi - lo + vec2<i32>(1);
@@ -561,7 +593,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 if (nearest) {
                     let b = vec2<i32>(floor(uv_pos));
                     let t = lo + vec2<i32>(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied);
+                    c = image_texel(t, premultiplied, display_p3);
                 } else {
                     let local = uv_pos - vec2<f32>(0.5);
                     let base = floor(local);
@@ -571,11 +603,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                     let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
                     let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                     let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                    c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied), image_texel(vec2<i32>(tx1, ty0), premultiplied), f.x),
-                            mix(image_texel(vec2<i32>(tx0, ty1), premultiplied), image_texel(vec2<i32>(tx1, ty1), premultiplied), f.x), f.y);
+                    c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty0), premultiplied, display_p3), f.x),
+                            mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, display_p3), image_texel(vec2<i32>(tx1, ty1), premultiplied, display_p3), f.x), f.y);
                 }
             } else {
                 c = vec4<f32>(0.0);
+            }
+            if (display_p3 && !tinted && g.flags.x <= 0.5) {
+                c = vec4<f32>(p3_to_srgb_linear(c.rgb), c.a);
             }
             let cov = clamp(0.5 - d, 0.0, 1.0);
             if (tinted) {

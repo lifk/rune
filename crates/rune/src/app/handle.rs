@@ -12,7 +12,7 @@ pub struct AppHandle<S: 'static> {
     pub(crate) shared: Arc<Shared<S>>,
 }
 
-impl<S> Clone for AppHandle<S> {
+impl<S: 'static> Clone for AppHandle<S> {
     fn clone(&self) -> Self {
         AppHandle {
             shared: self.shared.clone(),
@@ -90,9 +90,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// On web this unmounts the app: its loop stops, its GPU device is destroyed, its listeners
     /// come off the page, the body style and title it changed go back, and the canvas Rune made
-    /// is removed, while one passed in with [`App::canvas_id`] stays, restyled as it was, for
-    /// its owner. Another app may start straight away; it mounts once this one has gone. An
-    /// app quit before it mounts never does.
+    /// is removed, while one passed in with [`App::canvas_id`](crate::App::canvas_id) stays,
+    /// restyled as it was, for its owner. Another app may start straight away; it mounts once this
+    /// one has gone. An app quit before it mounts never does.
     #[inline]
     pub fn quit(&self) { self.shared.core.quit(); }
 
@@ -137,6 +137,18 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn window_error(&self) -> Option<String> { self.shared.core.window_error() }
 
+    /// Dynamically mount an additional web island sharing this app's state `S` into
+    /// `<canvas id="…">` while the app is running (or at startup if called before `App::run`).
+    ///
+    /// Mutating `S` in any island or via [`Self::update`] marks all sibling islands dirty and
+    /// schedules their redraws. Call [`super::IslandHandle::unmount`] on the returned handle to
+    /// tear down only that island. Ignored on native.
+    pub fn mount_web_island(&self, island: super::WebIsland<S>) -> super::IslandHandle {
+        let handle = super::IslandHandle::new(island.canvas_id());
+        self.shared.push_web_island(island, handle.clone());
+        handle
+    }
+
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
     /// window shows, and the next frame commits it with the motion its `Tx` asks for.
     pub fn update(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {
@@ -153,5 +165,73 @@ impl<S: 'static> AppHandle<S> {
     /// next change.
     pub fn update_if(&self, f: impl FnOnce(&mut S, &mut Tx) -> bool + Send + 'static) {
         self.shared.push_update(Box::new(f));
+    }
+
+    /// Requests a Wayland `ext_session_lock_v1` screen lock on this app's display session.
+    ///
+    /// Create one [`WaylandSurface::SessionLock`](crate::WaylandSurface::SessionLock) overlay per
+    /// connected display immediately after calling this method so the compositor receives the first
+    /// locked frame before sending [`SessionLockEvent::Locked`](crate::SessionLockEvent::Locked),
+    /// and watch [`App::on_displays`](crate::App::on_displays) to cover displays hot-plugged while
+    /// locked.
+    ///
+    /// Dropping the returned [`SessionLockHandle`](crate::SessionLockHandle), closing lock
+    /// overlays, panicking, or exiting without calling [`Self::unlock_session`] or
+    /// [`SessionLockHandle::unlock`](crate::SessionLockHandle::unlock) leaves the session locked
+    /// (fail-closed). On platforms without Wayland `ext_session_lock_v1` (Windows, macOS, X11,
+    /// Android, `wasm32`) or compositors without `ext_session_lock_manager_v1`, `on_event`
+    /// receives [`SessionLockEvent::Unsupported`](crate::SessionLockEvent::Unsupported).
+    pub fn lock_session(
+        &self,
+        on_event: impl FnMut(crate::SessionLockEvent) + Send + 'static,
+    ) -> crate::SessionLockHandle {
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        {
+            let mut on_event = on_event;
+            on_event(crate::SessionLockEvent::Unsupported(
+                "session lock requires Wayland (ext_session_lock_v1)".into(),
+            ));
+            crate::SessionLockHandle::disconnected()
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            let handle = crate::session_lock::hub().push_lock(Box::new(on_event));
+            self.shared.core.wake();
+            handle
+        }
+    }
+
+    /// Unlocks the currently held Wayland session lock (`ext_session_lock_v1.unlock_and_destroy`)
+    /// and waits for a `wl_display.sync` roundtrip before delivering
+    /// [`SessionLockEvent::Unlocked`](crate::SessionLockEvent::Unlocked).
+    ///
+    /// Has effect only while the session is confirmed `Locked`; calling it before `Locked` or
+    /// when no lock is active is a no-op.
+    pub fn unlock_session(&self) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            crate::session_lock::hub().push_unlock(None);
+            self.shared.core.wake();
+        }
+    }
+
+    /// Opens a secondary native window sharing this app's state `S` from any thread and returns
+    /// its [`WindowHandle`](crate::WindowHandle) immediately.
+    ///
+    /// The window starts on the UI thread in the next event-loop turn (or at startup if called
+    /// before [`App::run`](crate::App::run)). Requests queued on the returned handle before it
+    /// starts apply once the window opens. Mutating `S` in either window or via
+    /// [`AppHandle::update`] automatically marks all windows sharing `S` dirty and wakes them
+    /// for the next frame. On `wasm32` (single-canvas web), returns a handle without opening a
+    /// window.
+    pub fn open_shared_window(&self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.shared.push_shared_window(spec, handle.clone());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = spec;
+        handle
     }
 }

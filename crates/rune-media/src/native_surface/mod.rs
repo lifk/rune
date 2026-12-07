@@ -34,10 +34,12 @@ pub use pipeline::SurfaceImporter;
 pub use pipeline::SurfaceRenderer;
 #[doc(hidden)]
 pub use pipeline::Building;
+pub use rune_image::ColorGamut;
 #[doc(hidden)]
 pub use rune_image::place;
 pub use rune_image::place::ImageFilter;
 pub use rune_image::place::SurfaceFit;
+pub use rune_image::place::SurfacePlace;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,10 +78,11 @@ pub enum Format {
 pub struct ColorInfo {
     pub matrix: Matrix,
     pub transfer: Transfer,
+    pub gamut: ColorGamut,
 }
 impl Default for ColorInfo {
     fn default() -> Self {
-        Self { matrix: Matrix::Bt709, transfer: Transfer::Srgb }
+        Self { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb }
     }
 }
 
@@ -90,6 +93,18 @@ pub struct ByteFrame {
     pub format: Format,
     pub color: ColorInfo,
     pub planes: [Vec<u8>; 2],
+}
+
+/// A browser `<video>` element whose current decoded frame is copied into a pooled `Rgba8Unorm`
+/// texture by `SurfaceImporter` on `wasm32` when `web-video` is enabled.
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(crate) struct WebVideoFrame(web_sys::HtmlVideoElement);
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+impl WebVideoFrame {
+    pub(crate) fn video(&self) -> &web_sys::HtmlVideoElement {
+        &self.0
+    }
 }
 
 pub(crate) enum Source {
@@ -103,6 +118,9 @@ pub(crate) enum Source {
     Decoded(Arc<windows::DecodedPlanes>, u64),
     #[cfg(target_os = "linux")]
     Dmabuf(linux::Dmabuf),
+    /// A browser `<video>` frame copied via `Queue::copy_external_image_to_texture`.
+    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    WebVideo(WebVideoFrame),
 }
 #[doc(hidden)]
 pub struct Frame {
@@ -393,22 +411,42 @@ impl NativeSurface {
         let size = planes.size;
         self.replace(Frame { id: frame_id, size, format, color, orient, source: Source::Decoded(planes, value) });
     }
+    /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
+    /// a pooled `Rgba8Unorm` GPU texture when imported.
+    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    pub(crate) fn push_web_video(&self, video: web_sys::HtmlVideoElement, size: [u32; 2], frame_id: u64) -> Result<Option<rune_core::Waker>, String> {
+        if size.contains(&0) || size.iter().any(|v| *v > 16384) {
+            return Err("video size must be 1..16384".into());
+        }
+        // The player calls the waker after releasing its locks.
+        Ok(self.publish(Frame {
+            id: frame_id,
+            size,
+            format: Format::Bgra,
+            color: ColorInfo::default(),
+            orient: Orient::UP,
+            source: Source::WebVideo(WebVideoFrame(video)),
+        }))
+    }
     fn replace(&self, frame: Frame) {
+        if let Some(wake) = self.publish(frame) {
+            wake();
+        }
+    }
+    fn publish(&self, frame: Frame) -> Option<rune_core::Waker> {
         let (old, wake) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.revision = next_revision();
             (s.latest.replace(Arc::new(frame)), s.waker.clone())
         };
         drop(old); // CoreVideo release never runs under the mailbox lock.
-        if let Some(wake) = wake {
-            wake();
-        }
+        wake
     }
     #[doc(hidden)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).latest.clone()
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
     fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.latest.clone().map(|f| (f, s.mirrored))
@@ -430,7 +468,7 @@ impl NativeSurface {
     pub fn revision(&self) -> u64 {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).revision
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
     fn report(&self, timing: FrameTiming) {
         let observer = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.
@@ -540,7 +578,7 @@ impl SurfaceDraw {
     }
 }
 
-/// Independent scalar colour oracle: encoded YCbCr -> linear RGB.
+/// Independent scalar colour oracle: encoded YCbCr -> extended-range linear sRGB.
 pub fn nv12_reference(y: u8, cb: u8, cr: u8, format: Format, color: ColorInfo) -> [f32; 3] {
     let (y, u, v) = if format == Format::Nv12Video {
         ((y as f32 - 16.0) / 219.0, (cb as f32 - 128.0) / 224.0, (cr as f32 - 128.0) / 224.0)
@@ -555,7 +593,12 @@ pub fn nv12_reference(y: u8, cb: u8, cr: u8, format: Format, color: ColorInfo) -
     let r = y + 2.0 * (1.0 - kr) * v;
     let b = y + 2.0 * (1.0 - kb) * u;
     let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    [r, g, b].map(|x| linear(x.clamp(0.0, 1.0), color.transfer))
+    let lin = [r, g, b].map(|x| linear(x.clamp(0.0, 1.0), color.transfer));
+    if color.gamut == ColorGamut::DisplayP3 {
+        rune_core::color::linear_p3_to_srgb(lin)
+    } else {
+        lin
+    }
 }
 /// Linear light for an encoded sample. `Srgb`/`Bt709` return display light where 1.0 is an
 /// SDR white; `Pq` returns ST 2084's absolute signal (1.0 = 10,000 cd/m²) and `Hlg` the BT.2100
@@ -635,7 +678,7 @@ pub fn synthetic(width: u32, height: u32, phase: u64) -> ByteFrame {
         width: w as u32,
         height: h as u32,
         format: Format::Nv12Video,
-        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709 },
+        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb },
         planes: [y, uv],
     }
 }
@@ -667,16 +710,36 @@ mod tests {
     }
     #[test]
     fn range_endpoints_and_neutral_chroma() {
-        for matrix in [Matrix::Bt601, Matrix::Bt709] {
-            for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                let c = ColorInfo { matrix, transfer };
-                assert_eq!(nv12_reference(16, 128, 128, Format::Nv12Video, c), [0.0; 3]);
-                for v in nv12_reference(235, 128, 128, Format::Nv12Video, c) {
-                    assert!((v - 1.0).abs() < 1e-6);
+        for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3] {
+            for matrix in [Matrix::Bt601, Matrix::Bt709] {
+                for transfer in [Transfer::Srgb, Transfer::Bt709] {
+                    let c = ColorInfo { matrix, transfer, gamut };
+                    assert_eq!(nv12_reference(16, 128, 128, Format::Nv12Video, c), [0.0; 3]);
+                    for v in nv12_reference(235, 128, 128, Format::Nv12Video, c) {
+                        assert!((v - 1.0).abs() < 1e-6, "{c:?}: white={v}");
+                    }
+                    assert_eq!(nv12_reference(0, 128, 128, Format::Nv12Full, c), [0.0; 3]);
                 }
-                assert_eq!(nv12_reference(0, 128, 128, Format::Nv12Full, c), [0.0; 3]);
             }
         }
+        // Display P3 primary red in NV12 full-range produces extended linear sRGB matching Color::p3.
+        let srgb_red = nv12_reference(
+            54,
+            99,
+            255,
+            Format::Nv12Full,
+            ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb },
+        );
+        let p3_red = nv12_reference(
+            54,
+            99,
+            255,
+            Format::Nv12Full,
+            ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::DisplayP3 },
+        );
+        assert_eq!(p3_red, rune_core::color::linear_p3_to_srgb(srgb_red));
+        assert!(p3_red[0] > 1.2, "Display P3 red must exceed 1.2 linear sRGB: {p3_red:?}");
+        assert!(p3_red[1] < -0.04, "Display P3 red green channel must be negative: {p3_red:?}");
     }
     #[test]
     fn srgb_linear_matches_reference_formula_bit_for_bit() {

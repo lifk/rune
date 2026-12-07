@@ -1,8 +1,112 @@
-//! Input pill builders, and keeping a field's pills and rich marks in step with its text.
+//! Input pill builders, pre-placement press interception, and keeping a field's pills and rich
+//! marks in step with its text.
 
 use super::*;
 
+/// Context handed to [`El::on_input_press`] before a [`text_input`] moves focus, finishes an
+/// active IME composition, updates its caret or selection, or starts a drag-selection gesture.
+///
+/// Inspect [`Self::offset`] (nearest caret boundary, matching
+/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at) and
+/// [`FieldMenuContext::hit_offset`](crate::FieldMenuContext::hit_offset)) or
+/// [`Self::glyph_offset`] (strict glyph-box containment, `None` in blank trailing space or
+/// above/below lines), plus [`Self::mods`], [`Self::clicks`], [`Self::point`],
+/// [`Self::pointer`], and [`Self::touch`], then return `true` to claim the press or `false` to
+/// fall through to default caret placement, multi-click, and drag selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputPress {
+    point: PointerPress,
+    pointer: PointerEvent,
+    offset: Option<usize>,
+    glyph_offset: Option<usize>,
+    mods: crate::Mods,
+    clicks: u32,
+}
+
+impl InputPress {
+    pub(crate) fn new(
+        point: PointerPress,
+        pointer: PointerEvent,
+        offset: Option<usize>,
+        glyph_offset: Option<usize>,
+        mods: crate::Mods,
+        clicks: u32,
+    ) -> Self {
+        Self { point, pointer, offset, glyph_offset, mods, clicks }
+    }
+
+    /// Press position in window points (suitable for anchoring a popover or context menu).
+    pub fn point(&self) -> PointerPress { self.point }
+
+    /// Press position in both element-local layout points (`x`, `y`, `w`, `h`, following
+    /// scroll, scale, and rotation) and window points (`window_x`, `window_y`).
+    pub fn pointer(&self) -> PointerEvent { self.pointer }
+
+    /// Nearest caret UTF-8 byte offset in [`TextEdit::text`](crate::TextEdit::text) under the
+    /// press (matching [`Runtime::text_offset_at`](crate::Runtime::text_offset_at)), following
+    /// view-level display transforms, scale, rotation, scrolling, and single-line horizontal
+    /// scroll. `None` when the field is secure or has no mappable layout.
+    pub fn offset(&self) -> Option<usize> { self.offset }
+
+    /// UTF-8 byte offset in [`TextEdit::text`](crate::TextEdit::text) of the rendered cluster
+    /// whose glyph box strictly contains the press point, or `None` when the press landed in
+    /// blank space (past a line end, above/below text, or in an empty field), when the field is
+    /// secure, or when no layout is available. Unlike [`Self::offset`], clicking the trailing
+    /// half of the last glyph in an inline range returns a byte inside that range instead of its
+    /// exclusive end boundary, and clicking the trailing half of the character before it stays
+    /// outside the range.
+    pub fn glyph_offset(&self) -> Option<usize> { self.glyph_offset }
+
+    /// Modifier keys held when the press began.
+    pub fn mods(&self) -> crate::Mods { self.mods }
+
+    /// Click count in the current multi-click run (`1` single, `2` double, `3` triple).
+    pub fn clicks(&self) -> u32 { self.clicks }
+
+    /// Whether this press originated from a touch tap.
+    pub fn touch(&self) -> bool { self.pointer.touch() }
+}
+
 impl El {
+    /// Intercepts primary pointer presses (left-click or touch tap) on this [`text_input`]
+    /// before it moves focus, updates its caret or selection, or starts a drag-selection gesture.
+    ///
+    /// Return `true` to claim the press (leaving focus, caret, existing selection, and scroll
+    /// offset untouched, cancelling any drag selection, clearing the multi-click run, and
+    /// suppressing pending [`El::on_link`] activation); return `false` to let normal press,
+    /// Shift-extend, double/triple-click, and drag-selection handling proceed unchanged.
+    ///
+    /// Runs after [`El::on_pill_press`] when a pill did not consume the press, and receives the
+    /// full [`Mods`](crate::Mods) state including `Shift` so chords like `Cmd+Shift+click` can
+    /// be intercepted while plain `Shift+click` falls through. Skipped when disabled, inert,
+    /// behind an active modal, on an active IME composition (so the click commits preedit
+    /// normally), or when clicking an outer `role="textbox"` wrapper outside the editor itself.
+    /// No-op when this element is not a [`text_input`].
+    ///
+    /// ```no_run
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # struct App { edit: TextEdit, opened: bool }
+    /// # let s = App { edit: TextEdit::new("Visit https://example.com"), opened: false };
+    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+    ///     .on_edit(|s: &mut App| &mut s.edit)
+    ///     .on_input_press(|s: &mut App, press, _| {
+    ///         if press.mods().cmd && press.glyph_offset().is_some_and(|b| (6..25).contains(&b)) {
+    ///             s.opened = true;
+    ///             return true;
+    ///         }
+    ///         false
+    ///     });
+    /// ```
+    pub fn on_input_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.on_input_press = Some(Rc::new(move |s, press, tx| f(downcast::<S>(s), press, tx)));
+        }
+        self
+    }
+
     /// The chip colour of each [`Mark::Pill`](crate::Mark::Pill) in a [`text_input`], and its
     /// label and icon colour (`None`: the text's). The chip defaults to the rich style's link
     /// colour at 20% opacity.
@@ -96,6 +200,35 @@ impl El {
         self
     }
 
+    /// Primary press (left-click or tap) on a [`Mark::Pill`](crate::Mark::Pill) chip inside
+    /// this [`text_input`], invoked before caret placement. Called with the
+    /// pill's id and the press point in window points; return `true` to consume the press
+    /// without moving the caret or starting a text-selection drag, or `false` to fall through to
+    /// normal caret placement. Skipped while `Shift` is held so `Shift+click` continues to
+    /// extend the selection. While hovering a pill in a field with this handler, the cursor
+    /// shows [`Cursor::Pointer`].
+    ///
+    /// ```no_run
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # struct App { edit: TextEdit, picked: Option<String> }
+    /// # let s = App { edit: TextEdit::new("").rich(), picked: None };
+    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+    ///     .on_edit(|s: &mut App| &mut s.edit)
+    ///     .on_pill_press(|s: &mut App, id, _press, _tx| {
+    ///         s.picked = Some(id.to_owned());
+    ///         true
+    ///     });
+    /// ```
+    pub fn on_pill_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &str, PointerPress, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.on_pill_press = Some(Rc::new(move |s, id, press, tx| f(downcast::<S>(s), id, press, tx)));
+        }
+        self
+    }
+
     /// Secondary press (right-click or macOS control-click) on a [`Mark::Pill`](crate::Mark::Pill)
     /// inside this [`text_input`]. Called with the pill's id and the press point
     /// in window points; return `true` to handle it (opening a pill-specific menu) or `false` to
@@ -119,8 +252,12 @@ impl El {
     /// one of Rune's built-in field items (`"cut"`, `"copy"`, `"paste"`, `"select-all"`,
     /// `"learn-spelling"`, `"spellcheck"`, `"no-guesses"`, `"suggestion-*"`, `"language-*"`).
     ///
-    /// Ignored when the field also sets [`El::on_secondary_press`], which replaces the field menu
-    /// outright.
+    /// Returning an empty [`PopupMenu`](crate::PopupMenu) suppresses the popup while keeping
+    /// secondary-button focus, caret placement (preserving in-selection clicks), and spellcheck
+    /// word selection intact.
+    ///
+    /// Ignored when the field also sets [`El::on_secondary_press`] (which replaces the field menu
+    /// outright) or [`El::without_field_menu`].
     pub fn field_menu<S: 'static>(
         mut self,
         build: impl Fn(&mut S, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu + 'static,
@@ -130,6 +267,26 @@ impl El {
             let build: FieldMenuBuildFn = Rc::new(move |s, ctx, menu| build(downcast::<S>(s), ctx, menu));
             let on_pick: FieldMenuPickFn = Rc::new(move |s, id, ctx, tx| on_pick(downcast::<S>(s), id, ctx, tx));
             inp.field_menu = Some((build, on_pick));
+        }
+        self
+    }
+
+    /// Suppress this [`text_input`]'s built-in context menu across every platform (native
+    /// macOS/Windows menus, [`App::on_field_menu`](crate::App::on_field_menu) /
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) fallbacks, Android/iOS floating text
+    /// menus, and the browser's web context menu) for mouse secondary-click, macOS Control-click,
+    /// the `Menu` key, `Shift+F10`, and touch long-press.
+    ///
+    /// Secondary-button focus, caret placement (preserving an existing selection when the click
+    /// lands inside it), spellcheck word selection on secondary release, [`El::on_pill_secondary`],
+    /// and explicit [`El::on_secondary_press`] remain intact. All other fields and pop-up menus in
+    /// the window are unchanged.
+    ///
+    /// To suppress the menu dynamically, attach [`El::field_menu`] and return an empty
+    /// [`PopupMenu`](crate::PopupMenu).
+    pub fn without_field_menu(mut self) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.field_menu_disabled = true;
         }
         self
     }
@@ -149,6 +306,8 @@ impl El {
                         start,
                         end,
                         icon: None,
+                        icon_anim_rate: None,
+                        icon_playback: None,
                         image: None,
                         bg: None,
                         fg: None,
@@ -166,24 +325,33 @@ impl El {
                 } else {
                     st.icon.or_else(|| inp.pill_icon.as_ref().and_then(|f| f(id)))
                 };
-                crate::text::PillChip { start, end, icon, image, bg: st.bg, fg: st.fg, ring: st.ring, radius: st.radius, pad_x: st.pad_x, margin_x: st.margin_x, bare: None }
+                crate::text::PillChip { start, end, icon, icon_anim_rate: st.icon_anim_rate, icon_playback: st.icon_playback, image, bg: st.bg, fg: st.fg, ring: st.ring, radius: st.radius, pad_x: st.pad_x, margin_x: st.margin_x, bare: None }
             })
             .collect();
     }
     pub(crate) fn sync_input_rich(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
         t.cold.rich_style = Some(inp.rich_style);
+        t.cold.code_block_style = inp.code_block_style;
         if inp.edit.is_plain()
             && inp.decorations.is_empty()
             && inp.decoration_strikes.is_empty()
+            && inp.decoration_double_strikes.is_empty()
+            && inp.decoration_double_underlines.is_empty()
             && inp.decoration_overlines.is_empty()
             && inp.line_fills.is_empty()
+            && inp.line_widgets.is_empty()
+            && inp.line_layouts.is_empty()
         {
             // A plain field lays out and draws exactly as before rich editing existed.
             t.spans.clear();
             t.cold.strikes.clear();
+            t.cold.double_strikes.clear();
+            t.cold.double_underlines.clear();
             t.cold.overlines.clear();
             t.cold.line_fills.clear();
+            t.cold.line_widgets.clear();
+            t.cold.line_layouts.clear();
             t.cold.blocks.clear();
             t.cold.soft_breaks.clear();
             t.cold.pills.clear();
@@ -202,6 +370,18 @@ impl El {
         for &(start, end, color) in &inp.decoration_strikes {
             for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
                 strikes.push((ds, de, color));
+            }
+        }
+        let mut double_strikes = Vec::with_capacity(inp.decoration_double_strikes.len());
+        for &(start, end, color) in &inp.decoration_double_strikes {
+            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
+                double_strikes.push((ds, de, color));
+            }
+        }
+        let mut double_underlines = Vec::with_capacity(inp.decoration_double_underlines.len());
+        for &(start, end, color) in &inp.decoration_double_underlines {
+            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
+                double_underlines.push((ds, de, color));
             }
         }
         let mut overlines = Vec::with_capacity(inp.decoration_overlines.len());
@@ -234,10 +414,35 @@ impl El {
         }
         t.spans = flat;
         t.cold.strikes = strikes;
+        t.cold.double_strikes = double_strikes;
+        t.cold.double_underlines = double_underlines;
         t.cold.overlines = overlines;
+        let mut line_widgets = Vec::with_capacity(inp.line_widgets.len());
+        if !inp.line_widgets.is_empty() && !inp.edit.is_secure() && !inp.single_line {
+            let content_len = t.content.len();
+            let dmap = (inp.edit.has_concealed() || inp.edit.preedit().is_some()).then(|| inp.edit.display_map());
+            for &w in &inp.line_widgets {
+                let model_at = (w.at as usize).min(inp.edit.text.len());
+                let disp = match &dmap {
+                    Some(m) => m.model_to_display(model_at),
+                    None => model_at,
+                };
+                let at = t.content.floor_char_boundary(disp.min(content_len));
+                line_widgets.push(crate::text::LineWidgetRun { at: at as u32, ..w });
+            }
+        }
+        let mut line_layouts = if inp.line_layouts.is_empty() || inp.edit.is_secure() {
+            Vec::new()
+        } else {
+            inp.edit.remap_lines(&inp.line_layouts, crate::text::LineLayout::default())
+        };
+        let ll_len = crate::text::trim_line_layouts(&line_layouts).len();
+        line_layouts.truncate(ll_len);
         t.cold.line_fills = line_fills;
+        t.cold.line_widgets = line_widgets;
+        t.cold.line_layouts = line_layouts;
         t.cold.blocks = blocks;
-        t.cold.soft_breaks = inp.edit.soft_breaks().to_vec();
+        t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
         t.cold.links = rich_links;
     }

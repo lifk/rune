@@ -2,13 +2,18 @@ pub(crate) mod accent;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod activation;
 pub(crate) mod app_icon;
-#[cfg(target_os = "linux")]
+pub(crate) mod caret_blink;
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 pub(crate) mod cpu_frames;
 pub(crate) mod desktop_settings;
 #[cfg(target_os = "macos")]
 pub(crate) mod display_link;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod display_link_machine;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod present_drain;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod promotion;
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]
@@ -19,7 +24,12 @@ pub mod embed;
 pub(crate) mod embed_frame;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
+pub(crate) mod idle_inhibit;
 pub(crate) mod ime;
+#[cfg(target_os = "ios")]
+pub mod ios;
+#[cfg(all(test, not(target_os = "ios")))]
+pub(crate) mod ios;
 pub(crate) mod languages;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod layer_shell;
@@ -29,7 +39,10 @@ pub(crate) mod layer_shell_machine;
 pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/launch_policy.rs"]
+pub(crate) mod macos_launch_policy;
+#[cfg(target_vendor = "apple")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 pub(crate) mod portal;
@@ -40,6 +53,10 @@ pub(crate) mod preferences;
 pub(crate) mod ready_signal;
 pub(crate) mod reopen;
 pub(crate) mod scroll_bars;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) mod session_lock;
+pub(crate) mod session_lock_machine;
+pub(crate) mod text_offsets;
 pub(crate) mod text_scale;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) mod wayland;
@@ -64,5 +81,8 @@ pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
-#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/winrt.rs"]
+pub(crate) mod win32_winrt;
+#[cfg(any(test, x11))]
 pub(crate) mod x11;

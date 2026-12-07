@@ -24,9 +24,12 @@ pub(super) struct Layer {
     pub(super) opacity: f32,
     pub(super) blend: Blend,
     pub(super) blur: f32,
+    pub(super) shader: Option<usize>,
     pub(super) support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub(super) cache: Option<(u64, u64)>,
+    /// Whether `cache` matched a retained texture at the start of `prepare_layers`.
+    pub(super) cached_hit: bool,
     pub(super) planned: Planned,
     /// `Instance::turned`: the composite turns `angle` radians about `pivot`.
     pub(super) turn: Option<(f32, [f32; 2])>,
@@ -119,6 +122,8 @@ pub(super) enum Move {
     /// Drops a slot target's blur scratch: the layer draws unblurred from now on, and the scratch
     /// must go before a later layer makes a texture of its own (dev dropped it in the same place).
     Unblur(usize),
+    /// Drops a slot target's element-shader scratch when reused by an unshaded layer.
+    Unshader(usize),
     /// Drops a kept target.
     Drop(Kept),
 }
@@ -174,9 +179,11 @@ pub(crate) fn isolated_surfaces(
                 let additive = inst.params[0] == 1.0;
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
+                let shader = inst.params[3] == LAYER_SHADER_PARAM;
                 let turn = inst.border[1] != 0.0;
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
+                    || shader
                     || opacity != 1.0
                     || additive
                     || parent_additive
@@ -223,18 +230,24 @@ pub(super) fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances
     open.clear();
 }
 
+/// Layer target dimensions are rounded up to whole 64-pixel buckets.
+const BUCKET: u32 = 64;
+
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
     let (width, height) = (bounds[2] as u32, bounds[3] as u32);
-    ([width.div_ceil(64) * 64, height.div_ceil(64) * 64], width, height)
+    ([width.div_ceil(BUCKET) * BUCKET, height.div_ceil(BUCKET) * BUCKET], width, height)
 }
 
-/// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`).
-/// The minimum bucket is unavoidable for tiny controls: do not recreate that same bucket
-/// every frame when rounding alone exceeds the 2x area limit.
+/// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`), used alike
+/// when keeping a slot's target, handing one to a later layer, and claiming a parked spare.
+/// Exact-bucket targets always fit even when bucket rounding alone exceeds twice the layer's area,
+/// and the 2x area cap floors each axis to one bucket so tiny or thin layers keep a spare they
+/// claimed and do not thrash on every step.
 fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
     size[0] >= width && size[1] >= height && (size == bucket
-        || u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width) * u64::from(height))
+        || u64::from(size[0]) * u64::from(size[1])
+            <= 2 * u64::from(width.max(BUCKET)) * u64::from(height.max(BUCKET)))
 }
 
 /// What a texel of a layer target costs.
@@ -474,7 +487,7 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
-            if cache.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
+            if cache.is_none() && layer.shader.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
                 && layer.blur == 0.0 && layer.fade[3] == 0 && scissor_clip
                 && layer.turn.is_none() && layer.hole[3] == 0.0 {
                 self.dispositions[index] = Disposition::Inline;
@@ -518,6 +531,7 @@ impl Planner {
                     self.slots.swap(index, later);
                     self.moves.push(Move::Swap(index, later));
                     if plan[later].blur == 0.0 { self.moves.push(Move::Unblur(later)); }
+                    if plan[later].shader.is_none() { self.moves.push(Move::Unshader(later)); }
                 } else {
                     self.slots[index] = None;
                     self.moves.push(Move::DropSlot(index));
@@ -525,11 +539,7 @@ impl Planner {
                 }
             }
             if self.slots[index].is_none() {
-                let spare = self.parked.position(pools, |t| {
-                    let size = t.size;
-                    size[0] >= width && size[1] >= height
-                        && u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width.max(64)) * u64::from(height.max(64))
-                });
+                let spare = self.parked.position(pools, |t| size_fits(t.size, width, height, bucket));
                 match spare {
                     Some(at) => {
                         self.slots[index] = Some(self.parked.swap_remove(at));
@@ -541,8 +551,9 @@ impl Planner {
                     }
                 }
             }
-            // The scratch a blur left behind goes before the next layer makes its own texture.
+            // The scratch a blur or element shader left behind goes before the next layer makes its own texture.
             if layer.blur == 0.0 { self.moves.push(Move::Unblur(index)); }
+            if layer.shader.is_none() { self.moves.push(Move::Unshader(index)); }
         }
     }
 
@@ -590,10 +601,15 @@ impl Planner {
             self.kept.order.capacity(), self.parked.order.capacity()]
     }
 
-    /// Parks slot `index`'s target for a later layer of its size: what `spare` stops holding once
-    /// it passes `SPARE_BYTES`, least recently used first, goes.
+    /// Parks slot `index`'s target for a later layer of its size: targets larger than `SPARE_BYTES`
+    /// drop directly without evicting smaller warm spares; otherwise, what pushes `spare` past
+    /// `SPARE_BYTES` drops least recently used first.
     fn park_slot<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) {
         let Some(source) = self.slots[index].take() else { return };
+        if pools.held(source).bytes > SPARE_BYTES {
+            self.moves.push(Move::DropSlot(index));
+            return;
+        }
         self.moves.push(Move::Park(index));
         self.parked.push(source);
         let mut bytes = self.parked.bytes(pools);

@@ -11,9 +11,11 @@ members = [
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-ref",
+    "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-i18n",
     "crates/rune-staging",
+    "crates/rune-headless",
     "crates/rune-kit",
     "crates/rune-highlights",
     "crates/rune-fx",
@@ -25,13 +27,15 @@ members = [
     "crates/rune-notify",
     "crates/rune-mermaid",
     "crates/rune-perf",
-    "crates/rune-luau",
+    "crates/rune-perf-monitor",
+    "crates/rune-psychoscript",
     "crates/rune-taffy",
     "themes/opencode",
     "examples/android-gallery",
     "examples/android-hello",
     "examples/hello",
     "examples/hello-floor",
+    "examples/ios-hello",
     "examples/launch-floor",
     "examples/web-hello",
     "examples/web-showcase",
@@ -52,6 +56,7 @@ members = [
     "examples/video-player",
     "examples/video-tiles",
     "examples/cursed-settings",
+    "examples/gpu-compute",
     "examples/drag-out",
     "examples/sketch",
     "examples/drop-files",
@@ -65,10 +70,10 @@ members = [
     "examples/motion-bento",
     "examples/motion-bento/chaos",
     "examples/site-scenes",
-    "examples/luau-panel",
+    "examples/psychoscript-panel",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
-# Excludes examples/*, www/app, rune-luau (C++ Luau build via cc/mlua), rune-notify/rune-mac
+# Excludes examples/*, www/app, rune-psychoscript (optional pure-Rust JS scripting crate), rune-notify/rune-mac
 # (WinRT features on `windows`), rune-ref (`libm/force-soft-floats` and `serde/derive`), and
 # rune-i18n (`icu_provider/sync`, `writeable/default`, `smallvec/const_generics`); pass
 # `--workspace` to check everything.
@@ -82,8 +87,10 @@ default-members = [
     "crates/rune-media",
     "crates/rune-spell",
     "crates/rune-text",
+    "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
+    "crates/rune-headless",
     "crates/rune-kit",
     "crates/rune-highlights",
     "crates/rune-fx",
@@ -93,23 +100,24 @@ default-members = [
     "crates/rune-knobs",
     "crates/rune-mermaid",
     "crates/rune-perf",
+    "crates/rune-perf-monitor",
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), FXC loaded on
 # the first compile rather than with the instance (Rune's uber shader is precompiled), partial presents
-# (`Surface::set_present_rects`: `Present1` dirty rectangles on a sequential flip-model swap chain, for
-# `render::damaged`), Windows system DLLs (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`,
+# (`Surface::set_present_rects`: `Present1` dirty rectangles on a sequential flip-model swap chain, reusing
+# `SwapChain::dirty` across frames, for `render::damaged`), Windows system DLLs (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`,
 # `opengl32.dll`) loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`, a removed D3D12 device's work left
 # pending rather than read as finished (`Device::reached`; Rune sees the removal through
 # `rune_gpu::health::removed`), and GPU-written drain markers (`WriteBufferImmediate`) on software
 # adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`, WARP) so releasing a removed WARP device or unconfiguring
 # its surface waits until queued command lists finish executing instead of freeing resources under
 # its worker threads (`DrainTracker`; hardware adapters pay zero marker cost, while skipping
-# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
+# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, DX12 `ID3D12CommandAllocator` spike-cooldown recreation in `CommandEncoder::reset_all` (recreating the allocator after 32 consecutive cooled-down resets once every spiked dimension drops below threshold so drivers release peak slabs, falling back to `Reset()` on transient error and preserving removed-device safety), DX12 `Queue::submit` immediate `temp_lists` clearing right after `ExecuteCommandLists` (with 64-slot 4x/2x hysteresis shrink so cloned `ID3D12CommandList` COM refs do not pin recreated allocators across idle pauses), Vulkan command pool trimming in `CommandEncoder::reset_all` (allocating one command buffer at a time and destroying/recreating the `TRANSIENT` pool when a submission uses fewer buffers or discards any so drivers like NVIDIA release peak host memory, falling back to freeing unused buffers and `vkTrimCommandPool` via `VK_KHR_maintenance1` or core Vulkan 1.1, gfx-rs/wgpu#10880), Metal MSL version capping to 3.1 on non-`Metal3` GPUs with monotonic runtime downgrade down to 2.3 in `load_shader` on compiler version rejection, and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
@@ -160,7 +168,8 @@ parley_engine = { path = "vendor/parley_engine" }
 # items in a flat tree report their own level's set size without leaking container sizes onto
 # containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
 # `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
-# disconnects all cached UIA COM providers on window teardown. Re-made by
+# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
+# UIA's GridItem and Grid patterns (a merged cell's span). Re-made by
 # `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
 # patch it too.
 accesskit_windows = { path = "vendor/accesskit_windows" }
@@ -169,9 +178,16 @@ accesskit_windows = { path = "vendor/accesskit_windows" }
 # a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
 # containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
 # and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
-# interface. Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
+# interface; and a table cell with its row and column has the TableCell interface's place, span
+# and table (`accesskit_unix` serves it). Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
 # bumped; apps that build Rune patch it too.
 accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
+# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
+# reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
+# published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
+# AccessKit is bumped; apps that build Rune patch it with accesskit_atspi_common (that one lists the
+# TableCell interface this one serves: without it, Linux readers are told of an interface nobody answers).
+accesskit_unix = { path = "vendor/accesskit_unix" }
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
 # AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
 # knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach
@@ -186,7 +202,9 @@ accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
 # `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
 # views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
-# limit keeps its line, string and selection ranges, answered from its value when a reader asks. Re-made by
+# limit keeps its line, string and selection ranges, answered from its value when a reader asks;
+# and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
+# a merged cell. Re-made by
 # `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
 accesskit_macos = { path = "vendor/accesskit_macos" }
 
@@ -198,20 +216,24 @@ license = "MIT"
 # Internal workspace crates.
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
-rune-core = { path = "crates/rune-core" }
+rune-core = { path = "crates/rune-core", default-features = false }
 rune-edit = { path = "crates/rune-edit" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
+rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-knobs = { path = "crates/rune-knobs" }
 rune-light = { path = "crates/rune-light" }
-rune-luau = { path = "crates/rune-luau" }
+rune-psychoscript = { path = "crates/rune-psychoscript" }
 rune-media = { path = "crates/rune-media", default-features = false }
 rune-mermaid = { path = "crates/rune-mermaid" }
+rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
+rune-perf = { path = "crates/rune-perf" }
+rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-ref = { path = "crates/rune-ref" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
@@ -225,6 +247,7 @@ block2 = "0.6"
 bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
 image = { version = "0.25", default-features = false }
+jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
 libc = "0.2"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
@@ -240,14 +263,14 @@ parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
 pollster = "1"
-resvg = { version = "0.45", default-features = false }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "9586ffb408eb21b8a6181c5296aa4acb6b5ec8f7", default-features = false }
+resvg = { version = "0.50", default-features = false }
 rustc-hash = "2"
 serde = "1"
 serde_json = "1"
 skrifa = "0.44"
-swash = "0.2.10"
 taffy = { version = "0.15", default-features = false }
-tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -259,6 +282,7 @@ windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
 winit = { version = "0.30.13", default-features = false }
+zeno = "0.3.3"
 zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;

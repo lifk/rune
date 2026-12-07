@@ -1,3 +1,5 @@
+pub(crate) mod after_presented;
+pub(crate) mod capture;
 pub(crate) mod clock;
 pub(crate) mod compositor;
 pub(crate) mod encoded;

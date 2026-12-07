@@ -1,6 +1,6 @@
 //! Text shaping, layout, font discovery, glyph rasterization, outline filling and icon rendering
 //! for Rune: Parley layout (wrapping, rich spans, registered families) over embedded and system
-//! fonts, with swash and platform pipelines rasterising glyphs and SVG icons into one greyscale
+//! fonts, with skrifa, zeno and platform pipelines rasterising glyphs and SVG icons into one greyscale
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
@@ -15,9 +15,7 @@ use std::rc::Rc;
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
 use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext, PositionedLayoutItem};
-use swash::FontRef;
-use swash::scale::image::Content;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use skrifa::FontRef;
 
 use rune_core::color::Color;
 use rune_core::{HashMap as FxHashMap, HashSet as FxHashSet};
@@ -55,7 +53,16 @@ pub use atlas::fill_bench;
 pub use atlas::glyph_emit::GLIDE_PHASES;
 pub use atlas::mask_cache;
 pub use block::Block;
+#[doc(hidden)]
+pub use block::CodeBlockLayout;
+#[doc(hidden)]
+pub use block::CodeLineGeometry;
+pub use block::MAX_HEADING_LEVEL;
 pub use block::MAX_LIST_LEVEL;
+#[doc(hidden)]
+pub use block::code_digits_for_count;
+#[doc(hidden)]
+pub use block::code_run_digits;
 pub use direction::Direction;
 #[doc(hidden)]
 pub use direction::Flow;
@@ -83,6 +90,19 @@ pub use fonts::families::resolved_family_of;
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::language::set_language;
+#[doc(hidden)]
+pub use fonts::script_fonts::ScriptFallbackMap;
+pub use fonts::script_fonts::ScriptTag;
+#[doc(hidden)]
+pub use fonts::script_fonts::build_script_map;
+#[doc(hidden)]
+pub use fonts::script_fonts::choose_script_fallback;
+#[doc(hidden)]
+pub use fonts::script_fonts::choose_script_fallbacks;
+pub use fonts::script_fonts::clear_script_fonts;
+#[doc(hidden)]
+pub use fonts::script_fonts::parse_script_families;
+pub use fonts::script_fonts::set_script_fonts;
 pub use fonts::system_fonts::InstalledFamily;
 pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
@@ -92,7 +112,11 @@ pub use fonts::system_fonts::system_fonts_enabled;
 pub use icon::Facing;
 pub use icon::Icon;
 #[doc(hidden)]
-pub use icon::anim::{AnimState, AnimatedQuad};
+pub use icon::anim::AnimState;
+#[doc(hidden)]
+pub use icon::anim::AnimatedQuad;
+#[doc(hidden)]
+pub use icon::anim::PlaybackInput;
 #[doc(hidden)]
 pub use icon::color::IconKind;
 pub use icon::icon_coverage;
@@ -103,12 +127,18 @@ pub use icon::set_icon_swap_size;
 #[doc(hidden)]
 pub use layout::box_decos::span_box_decorations;
 #[doc(hidden)]
+pub use layout::box_decos::span_box_decorations_in_lines;
+#[doc(hidden)]
 pub use layout::cache::CachedElision;
 #[doc(hidden)]
 pub use layout::cache::Keep;
 #[doc(hidden)]
 pub use layout::case::Source as CaseSource;
 pub use layout::case::TextCase;
+pub use layout::columns::ColumnLayout;
+pub use layout::columns::ColumnPolicy;
+pub use layout::columns::ColumnSlice;
+pub use layout::columns::TextColumns;
 #[doc(hidden)]
 pub use layout::cursor::cursor_from_point;
 #[doc(hidden)]
@@ -128,22 +158,46 @@ pub use layout::decorations::Deco;
 pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::SPAN_RADIUS;
 #[doc(hidden)]
+pub use layout::hash::byte_ordered;
+#[doc(hidden)]
 pub use layout::hash::directed;
 #[doc(hidden)]
 pub use layout::hash::elide_key;
 #[doc(hidden)]
+pub use layout::hash::mix_element_features;
+#[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
+pub use layout::hash::mix_line_height_mode;
+#[doc(hidden)]
+pub use layout::hash::mix_line_layouts;
+#[doc(hidden)]
+pub use layout::hash::mix_line_widgets;
+#[doc(hidden)]
+pub use layout::hash::mix_mono_tab_columns;
+#[doc(hidden)]
+pub use layout::hash::mix_no_wrap_ranges;
+#[doc(hidden)]
 pub use layout::hash::mix_span_boxes;
+#[doc(hidden)]
+pub use layout::hash::mix_span_styles;
 #[doc(hidden)]
 pub use layout::hash::shape_key;
 pub use layout::hash::text_hash;
 #[doc(hidden)]
 pub use layout::id::LayoutId;
+#[doc(hidden)]
+pub use layout::indent::HangingIndent;
+pub use layout::indent::LineLayout;
+#[doc(hidden)]
+pub use layout::indent::trim_line_layouts;
 pub use layout::line_metrics::last_line_fill;
 pub use layout::line_metrics::layout_height;
+pub use layout::line_metrics::layout_height_with_mode;
 #[doc(hidden)]
 pub use layout::line_metrics::spec_height;
+#[doc(hidden)]
+pub use layout::line_metrics::spec_height_with_mode;
 pub use layout::line_metrics::stream_height_lag;
 #[doc(hidden)]
 pub use layout::line_metrics::text_width;
@@ -151,12 +205,18 @@ pub use layout::ltr_units::ltr_units;
 #[doc(hidden)]
 pub use layout::pill_chips::bare_icons;
 #[doc(hidden)]
+pub use layout::pill_chips::bare_icons_in_lines;
+#[doc(hidden)]
 pub use layout::pill_chips::pill_chips;
 #[doc(hidden)]
+pub use layout::pill_chips::PillIcon;
 pub use layout::pill_chips::pill_chips_with_images;
+#[doc(hidden)]
+pub use layout::pill_chips::pill_chips_with_images_in_lines;
 #[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
 pub use layout::pretty::set_pretty_wrap;
+pub use layout::rich::DEFAULT_MONO_TAB_COLUMNS;
 pub use layout::rich::RichLayoutOptions;
 #[doc(hidden)]
 pub use layout::rich::TextInput;
@@ -171,6 +231,9 @@ pub use layout::span::InlineAlign;
 pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
+pub use layout::span::LineHeightMode;
+#[doc(hidden)]
+pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
 pub use layout::span::LinkPaint;
 #[doc(hidden)]
@@ -183,9 +246,15 @@ pub use layout::span::Span;
 pub use layout::span::SpanBox;
 #[doc(hidden)]
 pub use layout::span::SpanBoxRun;
+pub use layout::span::SpanFamily;
+pub use layout::span::SpanStyle;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
+#[doc(hidden)]
+pub use layout::span::parse_css_features;
+#[doc(hidden)]
+pub use layout::span::push_feature;
 #[doc(hidden)]
 pub use layout::span::is_hidden_size;
 #[doc(hidden)]
@@ -200,11 +269,16 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
+pub use measure::MiddleFit;
+pub use measure::MiddleTruncate;
 pub use measure::TextInk;
 pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
 pub use measure::content_widths;
+pub use measure::content_widths_styled;
+pub use measure::content_widths_with;
+pub use measure::fit_middle;
 pub use measure::font_epoch;
 pub use measure::ink;
 #[doc(hidden)]
@@ -217,6 +291,9 @@ pub use measure::measure_inline;
 pub use measure::measure_inline_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
+#[doc(hidden)]
+pub use measure::measure_lines_with;
+pub use measure::measure_styled;
 pub use measure::measure_with;
 #[doc(hidden)]
 pub use measure::primary_extents;
@@ -237,6 +314,8 @@ pub use paragraphs::ParagraphLayout;
 pub use paragraphs::Piece;
 #[doc(hidden)]
 pub use paragraphs::Pieces;
+#[doc(hidden)]
+pub use paragraphs::PlacedLineWidget;
 pub use paragraphs::TextFlow;
 #[doc(hidden)]
 pub use paragraphs::TextLayout;
@@ -251,10 +330,17 @@ pub use positioned::PositionedText;
 #[doc(hidden)]
 pub use raster::coretext_match;
 pub use raster::coretext_match::FontSmoothing;
+#[doc(hidden)]
+pub use raster::effects::GlyphEffect;
 pub use raster::macos::smoothing::ApplePipeline;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
+pub use rune_motion::AnimLoop;
+pub use rune_motion::AnimPlayback;
+pub use rune_motion::AnimRate;
+pub use rune_motion::PlaybackClock;
+pub use rune_motion::PlaybackSample;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
@@ -271,7 +357,7 @@ use fonts::platform_face;
 use fonts::fallback::Route;
 #[cfg(test)]
 use fonts::system_fonts::{CJK_FONT_FILES, system_font_files};
-use fonts::system_fonts::{LoadedFiles, family_list, named_list, names_system_mono};
+use fonts::system_fonts::{LoadedFiles, family_list, named_list, named_list_uses_system_mono, names_system_mono};
 use fonts::trak::{Trak, Traks, font_trak};
 use fonts::{fallback, families, system_fonts, system_weight};
 use icon::anim::AnimatedIcons;
@@ -290,28 +376,11 @@ use raster::{macos, support, windfoil, windows};
 /// Lean of a synthetic oblique, in degrees, for faces with no italic.
 const SYNTHETIC_OBLIQUE: u8 = 12;
 
-/// The colour image of `glyph` (COLR layers or an embedded bitmap scaled to size), or None
-/// when the font draws it as an outline.
-fn rasterize_color(scaler: &mut swash::scale::Scaler<'_>, glyph: u16) -> Option<(rune_image::pixels::Pixels, swash::zeno::Placement)> {
-    if !scaler.has_color_bitmaps() && !scaler.has_color_outlines() {
-        return None;
-    }
-    let image = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit)]).render(scaler, glyph)?;
-    let (w, h) = (image.placement.width, image.placement.height);
-    if image.content != Content::Color || w == 0 || h == 0 || image.data.len() != (w * h * 4) as usize {
-        return None;
-    }
-    let pixels = rune_image::pixels::Pixels::new();
-    pixels.set(w, h, image.data);
-    Some((pixels, image.placement))
-}
-
 // ---------------------------------------------------------------------------------------------
 
 pub struct TextSystem {
     font_cx: FontContext,
     layout_cx: LayoutContext<Ink>,
-    scale_cx: ScaleContext,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again.
@@ -337,6 +406,10 @@ pub struct TextSystem {
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
     /// [`ParagraphLayout`]s are not reused.
     shaped_epoch: u64,
+    /// Whether any layout shaped in the current `shaped_epoch` produced a `.notdef` glyph or
+    /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
+    /// earlier shaped caches and advances `shaped_epoch` when this is set.
+    has_unresolved_fallback: bool,
     /// The id of the layout at each address one was built or re-broken at (`layout::id`).
     layout_ids: LayoutIds,
     /// The slots' families as named; `sans` and `mono` are the lists text asks for.
@@ -356,6 +429,11 @@ pub struct TextSystem {
     /// Opt-in app-preferred emoji family (`Self::set_emoji_family`), tried ahead of selected
     /// active-stack colour fonts and the lazily loaded system `emoji` family on `Route::Emoji`.
     preferred_emoji: Option<String>,
+    /// Opt-in per-script fallback families (`Self::set_script_fallback`, `set_script_fonts`),
+    /// tried after a run's own families and before mono-script, symbol, math, and system fallbacks.
+    script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+    /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
+    script_fonts_epoch: u64,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
@@ -368,6 +446,8 @@ pub struct TextSystem {
     /// Bit `i` is set once `fallback::SCRIPT_FONTS[i]` has been looked up.
     scripts: u64,
     font_files: LoadedFiles,
+    /// Shared mutation coordinator when this text system shares the default font collection.
+    shared_fonts: Option<std::sync::Arc<system::shared_fonts::SharedCollectionState>>,
     /// The system fonts looked up so far, and the app's own (`load_fallbacks`).
     fallbacks: system_fonts::Fallbacks,
     /// The loaded system faces' families, for the face DirectWrite picks (`system_weight`).
@@ -376,8 +456,14 @@ pub struct TextSystem {
     family_aliases: fonts::aliases::FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
+    /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
+    installed_lists: rune_core::HashSet<String>,
+    #[cfg(test)]
+    installed_list_parses: u32,
     pub atlas: Atlas,
     color_glyphs: GlyphMap<ColorGlyph>,
+    /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.
+    color_faces: raster::color_glyph::ColorFaces,
     color_pixels: Vec<rune_image::pixels::Pixels>,
     color_bytes: usize,
     /// Colour glyphs placed so far, painted or from the mask cache: with the atlas's count, a
@@ -418,6 +504,8 @@ pub struct TextSystem {
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
     emit: outline::Emit,
+    /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
+    glyph_effect: Option<GlyphEffect>,
     /// Each painted text's raster path (`outline::RasterPath`), by node.
     paths: outline::Paths,
     /// What each face (font, index) is, for drawing it from outlines.

@@ -1,0 +1,194 @@
+# iOS
+
+Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) that hosts a `CAMetalLayer`-backed `RuneView` over `rune::embed::LayerHost` and paces frames with `CADisplayLink`.
+
+## Architecture
+
+- **`RuneView` (`crates/rune/src/platform/ios/view.rs`)**:
+  - Dynamically registered `UIView` subclass whose `+layerClass` returns `CAMetalLayer`.
+  - Paced by a main-run-loop `CADisplayLink` (requesting 120 Hz on ProMotion via `CAFrameRateRange` on iOS 15+), converting `CADisplayLink.targetTimestamp` onto Rune's frame clock via `crates/rune/src/platform/ios/pacing.rs` and `LayerHost::frame_at`.
+  - Forwards multi-touch `UITouch` streams (`touchesBegan` / `Moved` / `Ended` / `Cancelled`) into `Runtime::touch`.
+  - Forwards `safeAreaInsetsDidChange` (`UIEdgeInsets` `top, left, bottom, right` mapped to Rune's `[top, right, bottom, left]`) into `Cx::safe_area()`.
+  - Exposes `Cx::display_features()` (empty slice by default on current iOS devices) and `rune::ios::set_display_features` / `Runtime::set_display_features` for tests or future foldable hardware APIs.
+  - Follows `traitCollectionDidChange:` (`UIUserInterfaceStyle` and `preferredContentSizeCategory`) and `tintColorDidChange` (`UIView.tintColor`) into `Cx::system_dark()`, `Cx::system_text_scale()`, and `Cx::accent()`.
+  - Observes `UIApplication` foreground/background/active/terminate/memory-warning notifications plus `UIAccessibilityReduceMotionStatusDidChangeNotification` and `UIContentSizeCategoryDidChangeNotification`, wiring `App::on_visibility`, `App::on_focus`, `App::on_rest`, `App::on_memory_warning`, `App::on_close`, and `App::on_quit`, trimming caches/atlases on background and memory warnings, and pausing `CADisplayLink` before Metal forbids drawables.
+  - Hosts a transparent `scrollsToTop` sentinel `UIScrollView` so tapping the status bar glides the focused or primary vertical scrollable list back to the top (`Runtime::scroll_to_top`).
+- **Text input & editing**:
+  - `RuneTextInput` (`crates/rune/src/platform/ios/text/`) conforms to `UITextInput`, `UIKeyInput`, and `UITextInputTraits`, backed by a synchronous shadow document (`doc.rs`) supporting `insertText:`, `deleteBackward`, `setMarkedText:`, `unmarkText`, and `replaceRange:withText:` for autocorrect, predictive bar, dictation, floating cursor (`input/navigation.rs`), and shake / three-finger undo (`undo.rs`).
+  - Native selection handle overlays (`SelectionHandlesOverlay` in `crates/rune/src/platform/ios/field_touch.rs`) and `UIEditMenuInteraction` / `UIMenuController` (`edit_menu.rs`, coordinated in `view/selection.rs`).
+- **Clipboard & haptics**:
+  - `UIPasteboard` clipboard backend (`crates/rune/src/clipboard/ios.rs`) handling plain text, HTML, RTF, PNG, custom MIME offers, metadata-only iOS 16+ change-count/type checks, and local-only expiring secrets.
+  - `UIFeedbackGenerator` haptics dispatch (`crates/rune/src/platform/ios/haptics.rs`, flushed in `view/step.rs`) mapping semantic `Haptic` variants onto `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, and `UINotificationFeedbackGenerator`.
+- Exposes Rune's AccessKit tree to VoiceOver, Switch Control, and Voice Control via `UIAccessibilityElement`s (`crates/rune/src/a11y/ios.rs` + `crates/rune/src/platform/ios/accessibility.rs`) with 100 ms scroll-throttled updates, custom actions, adjustable increment/decrement, three-finger page scrolling, escape dismissal, and `UIAccessibilityPostNotification` announcements.
+- **State machine (`crates/rune/src/platform/ios/machine.rs`)**:
+  - Pure `rune::machine` state machine covering surface attachment, zero-size layout guards, rotation/resize, foreground/background trips, idle `CADisplayLink` pausing (0% CPU at rest), `Attempt`-checked timed wakes over `main_queue::on_main_after`, safe-area/keyboard insets, appearance changes, and touch cancellation.
+  - Compiles and runs unit tests on every host target (Windows, Linux, macOS).
+- **Entry points**:
+  - **Standalone (`rune::run` / `App::run`)**: `crates/rune/src/platform/ios/host.rs` registers `RuneIosAppDelegate` and `RuneIosSceneDelegate` and launches `UIApplicationMain` with a full-screen `UIWindow` hosting `RuneView`.
+  - **Embedded UIKit / SwiftUI (`rune::ios::view` / `rune::ios::view_app`)**: returns an owned `UIView *` (`RuneView *`) plus C FFI helpers (`rune_ios_view_wake`, `rune_ios_view_pause`, `rune_ios_view_resume`, `rune_ios_view_set_keyboard_inset`, `rune_ios_view_destroy`, `rune_ios_open_url`), wrapped by the Swift package at `ios/RuneView/`.
+- **Links, URL schemes, and document pickers**:
+  - **Outgoing links**: `Tx::open_url` / `Tx::open_url_then` validate `http:`, `https:`, and `mailto:` URLs and open them via `UIApplication.sharedApplication.openURL:options:completionHandler:`.
+  - **Incoming URL schemes & universal links**: `RuneIosAppDelegate` (`application:openURL:options:`, `application:continueUserActivity:restorationHandler:`), `RuneIosSceneDelegate` (`scene:willConnectToSession:options:`, `scene:openURLContexts:`, `scene:continueUserActivity:`), `[RuneView handleOpenURL:]`, `rune::ios::handle_open_url`, `rune_ios_open_url`, and `RuneViewHandle.openURL(_:)` all deliver into `App::on_open_url`.
+  - **Document pickers**: `Tx::open_file`, `Tx::open_files`, `Tx::open_folder`, `Tx::save_file`, `Tx::pick_file`, `Tx::pick_files`, and `Tx::pick_save_file` present `UIDocumentPickerViewController` with `UTType` filter mapping and security-scoped URL access (`startAccessingSecurityScopedResource` / `stopAccessingSecurityScopedResource`).
+- **Shared Apple infrastructure**:
+  - `rune-core::main_queue` provides `on_main_after` (`dispatch_after_f`) for timed main-queue wakes on Apple targets.
+  - `rune-text` shares CoreFoundation name collation (`CFStringCompareWithOptionsAndLocale`), Apple system font fallback tables, CoreText UI font resolution (`System Font`, `.SF UI`, `.SF UI Mono`), non-PingFang CJK fallback via CoreText's cascade list, and Core Text colour emoji rasterization for iOS `emjc` `sbix` strikes.
+  - `rune-gpu` exposes `with_layer` and `native` on both macOS and iOS.
+
+## Prerequisites
+
+- macOS with Xcode and the iOS SDK (`xcodebuild`, `codesign`, `xcrun simctl`).
+- Rust iOS targets:
+  ```sh
+  rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+  # Optional Intel simulator target for --universal-sim:
+  rustup target add x86_64-apple-ios-sim
+  ```
+
+## Bundling a standalone app (`scripts/ios-app`)
+
+`scripts/ios-app` builds a Rune binary for iOS, assembles an `.app` bundle with `Info.plist` (including `CADisableMinimumFrameDurationOnPhone` for 120 Hz ProMotion and `UIApplicationSceneManifest` referencing `RuneIosSceneDelegate` for the UIKit scene lifecycle) and `PrivacyInfo.xcprivacy`, optionally compiles or scales an app icon (`--icon`), signs the bundle (`--sign`), and optionally packages a `.ipa` (`--ipa`).
+
+Build and launch `examples/ios-hello` on the booted iOS Simulator:
+
+```sh
+scripts/ios-app examples/ios-hello --target sim --install
+```
+
+Build a release simulator bundle and `.ipa` with a PNG icon:
+
+```sh
+scripts/ios-app examples/ios-hello \
+  --target sim \
+  --release \
+  --name RuneHello \
+  --bundle-id dev.rune.hello \
+  --icon path/to/AppIcon-1024.png \
+  --ipa
+```
+
+Build and sign for a physical iOS device:
+
+```sh
+scripts/ios-app examples/ios-hello \
+  --target device \
+  --release \
+  --bundle-id com.example.runehello \
+  --sign "Apple Development: Your Name (TEAMID)" \
+  --provisioning-profile path/to/dev.mobileprovision \
+  --entitlements path/to/entitlements.plist \
+  --ipa
+```
+
+Run `scripts/ios-app --help` for the full flag list (including `--binary`, `--info-plist`, `--privacy-manifest`, `--no-sign`, and `--deployment-target`).
+
+## Building an XCFramework (`scripts/ios-lib`)
+
+`scripts/ios-lib` compiles a `staticlib` Rune crate for iOS device and/or Simulator, stages public C headers plus a `module.modulemap`, and packages them with `xcodebuild -create-xcframework`.
+
+Build both device (`aarch64-apple-ios`) and Apple Silicon Simulator (`aarch64-apple-ios-sim`) slices in release mode:
+
+```sh
+scripts/ios-lib examples/ios-hello
+# Output: target/ios/RuneView.xcframework
+```
+
+Build directly into the local Swift package directory for Simulator development (add `--universal-sim` to include `x86_64-apple-ios-sim` via `lipo`):
+
+```sh
+scripts/ios-lib examples/ios-hello --target sim --debug --out ios/RuneView
+# Output: ios/RuneView/RuneView.xcframework
+```
+
+Run `scripts/ios-lib --help` for all options (`--target all|sim|device|sim-x86_64`, `--headers`, `--name`, `--features`, `--deployment-target`).
+
+## Embedding with the `ios/RuneView` Swift package
+
+`ios/RuneView/Package.swift` provides a ready-to-use Swift package (`RuneView`, iOS 15+) wrapping `CRuneView` (`Sources/CRuneView/include/RuneView.h`) and the Apple frameworks required by Rune (`UIKit`, `QuartzCore`, `Metal`, `CoreText`, `CoreGraphics`, `CoreFoundation`).
+
+When `ios/RuneView/RuneView.xcframework` is present (generated by `scripts/ios-lib --out ios/RuneView`), `Package.swift` automatically attaches it as a `binaryTarget` for iOS builds. If your Xcode project links its own Rust static library or XCFramework directly, `ios/RuneView` still compiles against `CRuneView` with no binary artifact required inside `ios/RuneView/`.
+
+### 1. Export a C view factory from Rust
+
+Compile your crate with `crate-type = ["staticlib", "rlib"]` and export a `#[unsafe(no_mangle)]` constructor returning `rune::ios::view` or `rune::ios::view_app`:
+
+```rust,ignore
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn my_app_create_view() -> *mut std::ffi::c_void {
+    rune::ios::view_app(app())
+}
+```
+
+### 2. Add `ios/RuneView` to your Xcode project or `Package.swift`
+
+Add the local package at `ios/RuneView` (in Xcode: **File -> Add Package Dependencies -> Add Local...**), then build the XCFramework into it:
+
+```sh
+scripts/ios-lib path/to/your-crate --out ios/RuneView
+```
+
+Declare your app's factory function in your bridging header (or include it in `--headers` when running `scripts/ios-lib`):
+
+```c
+void *my_app_create_view(void);
+```
+
+### 3. Embed in SwiftUI (`RuneHostView`)
+
+`RuneHostView` automatically observes `scenePhase` (pausing Metal rendering in `.background` and resuming on `.active`) and forwards UIKit keyboard frame notifications into `Cx::keyboard_inset()`:
+
+```swift
+import RuneView
+import SwiftUI
+
+struct ContentView: View {
+    private let handle = RuneViewHandle()
+
+    var body: some View {
+        RuneHostView(factory: { my_app_create_view() }, handle: handle)
+            .ignoresSafeArea()
+    }
+}
+```
+
+Call `handle.wake()` from any thread whenever Swift updates state shared with Rust.
+
+### 4. Embed in UIKit (`RuneViewController`)
+
+```swift
+import RuneView
+import UIKit
+
+let controller = RuneViewController(factory: { my_app_create_view() })
+```
+
+`RuneViewController` pauses rendering on `viewDidDisappear`, resumes on `viewWillAppear`, and forwards keyboard overlap in screen coordinates into `Cx::keyboard_inset()`.
+
+### Ownership notes
+
+- `rune::ios::view` / `view_app` returns a `+1` retained `RuneView *` (`UIView *`).
+- `RuneHostView` and `RuneViewController` transfer that `+1` reference to ARC via `Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()`. When ARC deallocates the view, `RuneView`'s Objective-C `dealloc` automatically invalidates the `CADisplayLink` and tears down the `LayerHost`.
+- Only call `rune_ios_view_destroy` from raw unmanaged C/Objective-C callers that did not hand ownership to ARC.
+
+## Staying mobile-ready
+
+- Pad full-screen roots with `Cx::safe_area()` and reserve `bottom.max(cx.keyboard_inset())` for soft keyboards.
+- Keep touch targets at least 44 pt and provide touch paths for every keyboard shortcut.
+- Gate desktop-only APIs (system tray, global shortcuts, native desktop file dialogs) behind `cfg`.
+
+## Continuous integration
+
+`.github/workflows/ios.yml` runs on `macos-15` for pull requests and `dev` pushes touching core crates (`rune`, `rune-core`, `rune-gpu`, `rune-image`, `rune-text`), `examples/ios-hello`, `ios/`, `scripts/ios-*`, or `Cargo.*` (plus `workflow_dispatch`):
+
+- Checks `aarch64-apple-ios` across the core crates and `examples/ios-hello`.
+- Runs `swift test` in `ios/RuneView`.
+- Builds `RuneView.xcframework` for `aarch64-apple-ios-sim` via `scripts/ios-lib` and builds `ios/RuneView` for `generic/platform=iOS Simulator` with `xcodebuild`.
+- Bundles `ios-hello.app` and `ios-hello.ipa` for `aarch64-apple-ios-sim` via `scripts/ios-app`.
+
+## Follow-up slices
+
+- Rendered magnifying loupe view during selection-handle drags (`FieldTouchState` tracks the focal point; `SelectionHandlesOverlay` currently renders start/end handles only).
+- Apple Intelligence Writing Tools / `UITextInteraction`.
+- Split-process iPhone dev mode (Mac hot-patching driving an iOS `LayerHost` player over USB).

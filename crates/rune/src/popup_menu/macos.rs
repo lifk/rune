@@ -6,9 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc, sync::Arc};
-
-use block2::{Block, RcBlock};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel, rc::Retained,
     runtime::{AnyClass, AnyObject}};
 use objc2_app_kit::{NSMenu, NSMenuItem};
@@ -76,7 +74,7 @@ pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Se
         (true, None) => show.at.0 as f64 - owned.menu.size().width,
     };
     let at = NSPoint::new(x, show.at.1 as f64);
-    run_later(move || {
+    crate::platform::macos::run_later("pop-up menu", move || {
         run_menu(owned, &session, wake, |menu, positioned, target| {
             // A close or hide in the same turn as the request, after the host handed it over.
             if !view.window().is_some_and(|w| w.isVisible()) { return None; }
@@ -175,56 +173,37 @@ fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isi
     ns_menu
 }
 
+/// `NSMenuItemImageVisibilityVisible` from macOS 27's `NSMenuItem.h` (`NS_ENUM(NSInteger, ...)`).
+const IMAGE_VISIBILITY_VISIBLE: isize = 1;
+
 /// An SF Symbol image, on macOS 11 and later.
 fn set_symbol(item: &NSMenuItem, name: &str) {
     let Some(class) = AnyClass::get(c"NSImage") else { return };
     let selector = sel!(imageWithSystemSymbolName:accessibilityDescription:);
     if class.class_method(selector).is_none() { return; }
     // SAFETY: the class responds to this selector, which takes (NSString*, NSString* nullable)
-    // and returns an autoreleased NSImage* or nil; setImage: retains it.
+    // and returns an autoreleased NSImage* or nil; `setImage:` retains it. On macOS 27+,
+    // `respondsToSelector:` guards `setPreferredImageVisibility:`, which takes an `NSInteger`.
     unsafe {
         let image: Option<Retained<AnyObject>> = msg_send![class, imageWithSystemSymbolName: &*NSString::from_str(name),
             accessibilityDescription: std::ptr::null::<NSString>()];
-        if let Some(image) = image { let _: () = msg_send![item, setImage: &*image]; }
+        let Some(image) = image else { return };
+        let _: () = msg_send![item, setImage: &*image];
+        // From macOS 27, AppKit hides menu item images under the default `.automatic` visibility.
+        let set_visibility = sel!(setPreferredImageVisibility:);
+        let supports_visibility: bool = msg_send![item, respondsToSelector: set_visibility];
+        if supports_visibility {
+            let _: () = msg_send![item, setPreferredImageVisibility: IMAGE_VISIBILITY_VISIBLE];
+        }
     }
 }
 
 /// AppKit may keep a closed menu's items alive (autoreleased) after the target is gone.
 fn clear_targets(menu: &NSMenu) {
-    // SAFETY: main-thread items, indices bounded by the item count.
-    unsafe {
-        for i in 0..menu.numberOfItems() {
-            let Some(item) = menu.itemAtIndex(i) else { continue };
-            item.setTarget(None);
-            item.setAction(None);
-            if let Some(submenu) = item.submenu() { clear_targets(&submenu); }
-        }
-    }
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    static kCFRunLoopDefaultMode: *const c_void;
-    fn CFRunLoopGetMain() -> *mut c_void;
-    fn CFRunLoopPerformBlock(run_loop: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
-    fn CFRunLoopWakeUp(run_loop: *mut c_void);
-}
-
-/// Runs `f` on the main run loop after the current callout returns, in the default mode, as
-/// winit queues its own deferred work.
-fn run_later(f: impl FnOnce() + 'static) {
-    let f = Cell::new(Some(f));
-    let block = RcBlock::new(move || {
-        if let Some(f) = f.take() && std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-            eprintln!("rune: pop-up menu panicked");
-        }
-    });
-    // SAFETY: the main run loop is valid for the process, the mode is a CFStringRef, and
-    // CFRunLoopPerformBlock copies the block.
-    unsafe {
-        let run_loop = CFRunLoopGetMain();
-        CFRunLoopPerformBlock(run_loop, kCFRunLoopDefaultMode, &block);
-        CFRunLoopWakeUp(run_loop);
+    for i in 0..menu.numberOfItems() {
+        let Some(item) = menu.itemAtIndex(i) else { continue };
+        // SAFETY: main-thread items of a menu this module built; shared with `native_menu::macos`.
+        unsafe { crate::native_menu::macos::clear_item_targets(&item) };
     }
 }
 

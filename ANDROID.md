@@ -2,27 +2,44 @@
 
 Rune runs natively on Android without `winit`'s event loop at runtime: a small Kotlin host (`dev.rune.RuneActivity` and `dev.rune.RuneView`) owns an Android `SurfaceView` and `Choreographer`, and drives Rune's `LayerHost` directly over an `ANativeWindow` via JNI.
 
-## Architecture (S1)
+## Architecture
 
 - **Rust host (`crates/rune/src/platform/android/`)**:
   - `machine.rs`: pure lifecycle state machine covering surface creation, resize/rotation, `surfaceDestroyed`/`surfaceCreated` trips, `onPause`/`onResume`, Choreographer scheduling deduplication, insets, dark mode, and Back navigation.
-  - `host.rs`: JNI bridge bound in `JNI_OnLoad` via `RegisterNatives`, type-erasing `App<S>` into `LayerHost<S>` when `App::try_run` runs.
+  - `host/` (`mod.rs`, `jni.rs`, `emit.rs`, `selection.rs`): JNI bridge bound in `JNI_OnLoad` via `RegisterNatives`, connecting `dev.rune.RuneView` to `AndroidSurface` and the in-activity `PageStack` when `App::try_run` runs.
+  - `stack.rs`, `page.rs` (`page/`): in-activity full-screen page stack supporting `open_window`, `App::window`, `WindowHandle` routing, Escape-first Back navigation, `on_close_request`, and `on_close`.
+  - `input.rs`, `ime_window.rs`, `editor.rs`: `InputConnection` key/IME translation, UTF-16 paragraph-window cache, and `EditorInfo` (`inputType` / `imeOptions`) mapping.
+  - `selection.rs`, `selection_jni.rs`: pure state machine and JNI bridge for native selection handles, floating `ActionMode` toolbar, `Magnifier`, and 4-second caret-handle timeout.
+  - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via `accesskit_android`.
+  - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
+  - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
   - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
   - Supports `LayerHost::detach_surface` and `LayerHost::attach_native_window` so the `Runtime<S>`, app state, and GPU device survive across Home/return surface destruction.
   - Uses `wgpu::Limits::downlevel_defaults()` automatically on adapters with 16 KiB uniform buffer limits (Android GLES) while supporting Vulkan and GLES.
 - **Kotlin host (`crates/rune/android/src/main/java/dev/rune/`)**:
-  - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
-  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, `Intent.ACTION_VIEW` link launches, and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
+  - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, forwarding `Intent.ACTION_VIEW` deep links from `onCreate` (when `savedInstanceState == null`) and `onNewIntent` (skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) into `App::on_open_url`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
+  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, TalkBack `AccessibilityNodeProvider` / hover delegation, haptic feedback, outgoing `Intent.ACTION_VIEW` link launches (`openUrl`), incoming deep-link dispatch (`handleViewIntent`, `handleOpenUrl`), and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
+  - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
+  - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
   - Picked `content://` URIs are wrapped in `FileHandle::from_provider` backed by `ContentResolver.openFileDescriptor(..).detachFd()`, streaming directly through `std::fs::File` without copying into app cache.
   - Path-based dialogs (`open_file`, `open_files`, `save_file`, `open_folder`) are refused with a `FileDialogError`. Embedding hosts with their own `Activity` set `RuneView.onDocumentPick` and hand the result back via `onDocumentPickActivityResult` or `deliverDocumentPick`.
+- **User-presence / biometric prompt (`Tx::request_user_presence`)**:
+  - AndroidX-free host helper (`RuneUserPresence`) wired automatically by `RuneActivity`:
+    - **API 30+**: `BiometricPrompt` with `setAllowedAuthenticators(BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` when `allow_device_credential` is `true` (omitting `setNegativeButton`, which Android rejects alongside device credentials), or `BIOMETRIC_STRONG` plus `setNegativeButton` otherwise.
+    - **API 29**: `BiometricPrompt` with `setDeviceCredentialAllowed(true)` (omitting `setNegativeButton`) when allowed, or biometric plus `setNegativeButton` otherwise.
+    - **API 28**: `BiometricPrompt` (with `setNegativeButton`) for biometric-only requests, and `KeyguardManager.createConfirmDeviceCredentialIntent` via `onActivityResult` when `allow_device_credential` is `true`.
+    - **API 26–27**: `KeyguardManager.createConfirmDeviceCredentialIntent` when `allow_device_credential` is `true`; biometric-only requests return `UserPresenceError::Unavailable` instead of silently downgrading.
+  - Active `BiometricPrompt` requests cancel on `onPause()` and `onDestroy()` (pending API 26–28 `KeyguardManager` activity results survive the pause caused by launching the system credential screen and cancel on `onDestroy()`). Results are request-id fenced on both sides.
+  - Embedding hosts with their own `Activity` set `RuneView.onUserPresence` and deliver answers via `deliverUserPresenceSuccess`, `deliverUserPresenceCancelled`, `deliverUserPresenceUnavailable`, `deliverUserPresenceNotEnrolled`, `deliverUserPresenceLockedOut`, `deliverUserPresenceFailed`, or `onUserPresenceActivityResult`.
 - **Insets and Back**:
   - Hardware system bars and display cutouts map to `Cx::safe_area()` (`[top, right, bottom, left]` in dp).
   - Soft keyboard overlap maps separately to `Cx::keyboard_inset()` (dp from bottom) so `El::on_edge_drag` bands stay bound to hardware chrome while views can pad by `cx.safe_area()[2].max(cx.keyboard_inset())` and focused text fields auto-scroll above the keyboard.
+  - Foldable display features (`WindowLayoutInfo` / `FoldingFeature`) map to `Cx::display_features()` in logical dp via an AndroidX-free reflection helper (`RuneDisplayFeatures`, started/stopped by `RuneActivity` in `onStart`/`onStop`, supporting Vendor API 1 and 2+). Declare `<uses-library android:name="androidx.window.extensions" android:required="false" />` inside `<application>` in `AndroidManifest.xml` so foldable devices expose window extensions while non-foldables stay unaffected (empty list). Embedded hosts can also call `RuneView.onDisplayFeaturesChanged(packed, density)`. On desktop, preview layouts without hardware via `RUNE_DISPLAY_FEATURES="fold,vertical,half-opened,400,0,0,800"` or `Runtime::set_display_features`.
   - System Back always routes `Key::Escape` through a synchronous zero-dt frame and asks the runtime whether the key was consumed (`take_key_consumed`). Consumed (closing a modal/panel, blurring a focused text field, cancelling a drag, or an app `on_key` returning `true`) keeps the Activity open and schedules a redraw; unconsumed (including when a non-text control such as a button keeps focus) delegates to Android to leave the Activity.
 
 ## Prerequisites
@@ -73,6 +90,39 @@ rune::android_main!(start);
 
 Include `crates/rune/android/src/main/java` in your Android project and declare `dev.rune.RuneActivity` with `android:theme="@android:style/Theme.DeviceDefault.NoActionBar"` (avoiding a title bar on the starting window; `RuneActivity` also requests `Window.FEATURE_NO_TITLE`), `<meta-data android:name="dev.rune.lib_name" android:value="your_crate" />`, and `android:windowSoftInputMode="adjustNothing"`.
 
+### Incoming links (`App::on_open_url` and `intent-filter`)
+
+Register `App::on_open_url` in Rust and add an `ACTION_VIEW` `<intent-filter>` to `dev.rune.RuneActivity` in `AndroidManifest.xml` (with `android:exported="true"` and `android:launchMode="singleTask"` or `"singleTop"` so links delivered while the app is running route to `onNewIntent` instead of spawning a duplicate activity):
+
+```xml
+<activity
+    android:name="dev.rune.RuneActivity"
+    android:exported="true"
+    android:launchMode="singleTask"
+    android:windowSoftInputMode="adjustNothing">
+    <meta-data
+        android:name="dev.rune.lib_name"
+        android:value="your_crate" />
+    <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+    </intent-filter>
+    <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="myapp" />
+    </intent-filter>
+</activity>
+```
+
+- **Cold launch & rotation**: `RuneActivity.onCreate` forwards the launch intent only when `savedInstanceState == null` and delivers it before the first frame, so rotating or recreating the activity does not replay the link.
+- **Recents**: intents carrying `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` are ignored so reopening the app from Recents does not replay a stale deep link.
+- **Warm launch**: `RuneActivity.onNewIntent` calls `setIntent(intent)`, delivers the URI immediately (including repeated opens of the same URL), and wakes the next frame.
+- **App Links**: for verified `https://` links, add `android:autoVerify="true"` on `<intent-filter>` with `<data android:scheme="https" android:host="example.com" />`.
+- **Embedded hosts**: activities that host `RuneView` directly can call `runeView.handleViewIntent(intent)` (in `onCreate` when `savedInstanceState == null` and in `onNewIntent`) or `runeView.handleOpenUrl(url)`.
+- **Testing**: `adb shell am start -a android.intent.action.VIEW -d "myapp://callback?code=1"`.
+
 ### Clipboard image copy (`RuneClipboardProvider`)
 
 Plain text, HTML, sensitive secret copy, and image paste work out of the box. To also allow `Tx::copy_image` and rich image copies on Android, declare `dev.rune.RuneClipboardProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary URI grants enabled so only the pasting app can read the image):
@@ -86,3 +136,22 @@ Plain text, HTML, sensitive secret copy, and image paste work out of the box. To
 ```
 
 When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.clipboard`). Apps that omit the `<provider>` entry receive `CopyImageError::Failed` on image copy without crashing or modifying the existing clipboard.
+
+### Biometric authentication (`USE_BIOMETRIC`)
+
+Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMETRIC` permission in `AndroidManifest.xml` (required by `BiometricPrompt` on API 28+):
+
+```xml
+<uses-permission android:name="android.permission.USE_BIOMETRIC" />
+```
+
+Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
+
+### Translucent surfaces
+
+Pass `WindowOptions { transparent: true, ..Default::default() }` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:
+
+- `RuneView` automatically switches its `SurfaceHolder` format to `PixelFormat.TRANSLUCENT` (`setSurfaceTranslucent(true)`).
+- Rune clears the surface to transparent black (`[0, 0, 0, 0]`) and configures a translucent swapchain composite alpha mode (`PreMultiplied`, `PostMultiplied` with straight-alpha conversion, or `Inherit` on Vulkan; premultiplied EGL buffer compositing on GLES).
+- The hosting Android `Window` must also allow translucency for content behind it to show through: for an overlay window (such as `TYPE_ACCESSIBILITY_OVERLAY`) set `WindowManager.LayoutParams.format = PixelFormat.TRANSLUCENT` and a transparent window background; for an `Activity`, use a translucent theme (`android:windowIsTranslucent="true"`, `android:windowBackground="@android:color/transparent"`). When compositing `RuneView` over sibling Android `View`s inside the same window, call `setZOrderOnTop(true)` (or `setZOrderMediaOverlay(true)` over another `SurfaceView`) on `RuneView`.
+- `View.alpha` multiplies the whole surface layer uniformly and does not enable per-pixel surface transparency; leave `View.alpha` at `1.0` and use `WindowOptions::transparent` instead.

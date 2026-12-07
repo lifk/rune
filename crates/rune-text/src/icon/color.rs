@@ -16,9 +16,9 @@ use super::anim;
 use crate::{Icon, TextSystem};
 
 /// CPU bytes of colour icon images kept before images unused last frame are dropped.
-const BUDGET: usize = 4 * 1024 * 1024;
+const BUDGET: usize = 2 * 1024 * 1024;
 /// Images kept, those that failed to rasterize included, before those unused last frame are dropped.
-const MAX_IMAGES: usize = 1024;
+const MAX_IMAGES: usize = 512;
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
@@ -90,6 +90,19 @@ impl ColorIcons {
         self.images.len()
     }
 
+    pub(crate) fn trim(&mut self) {
+        let cap = self.images.len().saturating_mul(2).max(16);
+        if self.images.capacity() > cap {
+            self.images.shrink_to(cap);
+        }
+    }
+
+    /// Frees rasterized colour icon images while keeping icon classifications (`kinds`).
+    pub(crate) fn release_images(&mut self) {
+        self.images = FxMap::default();
+        self.bytes = 0;
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         if self.bytes > BUDGET || self.images.len() > MAX_IMAGES {
             self.images.retain(|_, e| e.used);
@@ -100,12 +113,7 @@ impl ColorIcons {
 }
 
 impl TextSystem {
-    /// Classifies `icon` (after applying any active icon swap) in a single cached FxHashMap
-    /// lookup. On first encounter of a monochrome animated icon, compiles and caches its bounded
-    /// AST. Multi-colour icons stay static even if they contain SMIL tags (logged once in debug
-    /// builds).
-    #[doc(hidden)]
-    pub fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
+    fn kind_cached(&mut self, icon: &'static Icon) -> (&'static Icon, usize, Kind) {
         let icon = super::swapped(icon);
         let at = icon as *const Icon as usize;
         let k = if let Some(&k) = self.color_icons.kinds.get(&at) {
@@ -115,6 +123,16 @@ impl TextSystem {
             self.color_icons.kinds.insert(at, classified);
             classified
         };
+        (icon, at, k)
+    }
+
+    /// Classifies `icon` (after applying any active icon swap) in a single cached FxHashMap
+    /// lookup. On first encounter of a monochrome animated icon, compiles and caches its bounded
+    /// AST. Multi-colour icons stay static even if they contain SMIL tags (logged once in debug
+    /// builds).
+    #[doc(hidden)]
+    pub fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
+        let (_, _, k) = self.kind_cached(icon);
         match k {
             Kind::Mono => IconKind::Mono,
             Kind::AnimatedMono => IconKind::AnimatedMono,
@@ -143,15 +161,7 @@ impl TextSystem {
         one: bool,
         stroke_scale: f32,
     ) -> Option<&Pixels> {
-        let icon = super::swapped(icon);
-        let at = icon as *const Icon as usize;
-        let k = if let Some(&k) = self.color_icons.kinds.get(&at) {
-            k
-        } else {
-            let classified = classify(icon, &mut self.animated_icons);
-            self.color_icons.kinds.insert(at, classified);
-            classified
-        };
+        let (icon, at, k) = self.kind_cached(icon);
         let ColorIcons { images, bytes, .. } = &mut self.color_icons;
         let paint = match k {
             Kind::Mono | Kind::AnimatedMono => return None,

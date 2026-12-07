@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
-usage="usage: web-build.sh PACKAGE [--example NAME] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
 package=${1:?$usage}
 shift
 example=
@@ -11,9 +11,14 @@ dev=false
 watch=false
 html=true
 names=false
+# Cargo feature flags for the app's build, as cargo takes them: an app turns off for the web what
+# a browser can't do.
+features=()
 while (($#)); do
     case "$1" in
         --example) example=${2:?--example needs a name}; shift 2 ;;
+        --features) features+=(--features "${2:?--features needs a list}"); shift 2 ;;
+        --no-default-features) features+=(--no-default-features); shift ;;
         --out) out=${2:?--out needs a directory}; shift 2 ;;
         --opt) opt=true; shift ;;
         --dev) dev=true; shift ;;
@@ -31,19 +36,6 @@ cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
 # rustc it runs too: build scripts compile outside the repo, where rust-toolchain.toml can't reach.
 if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>/dev/null); then
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
-fi
-# C and C++ dependencies (rune-luau's Luau) build for the web with WASI SDK's clang against WASI
-# libc, using WebAssembly exception handling. Set WASI_SDK_PATH to an unpacked WASI SDK 33 or
-# newer; rune-luau's build script links the SDK's libc and C++ runtime from it.
-if [[ -n ${WASI_SDK_PATH:-} ]]; then
-    exe=
-    [[ -f $WASI_SDK_PATH/bin/clang.exe ]] && exe=.exe
-    export CC_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang$exe" \
-        CXX_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang++$exe" \
-        AR_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/llvm-ar$exe" \
-        CXXSTDLIB_wasm32_unknown_unknown=c++ \
-        CFLAGS_wasm32_unknown_unknown=--target=wasm32-wasip1 \
-        LUAU_CXXFLAGS="--target=wasm32-wasip1 -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false"
 fi
 meta=$("$cargo" metadata --format-version 1 --no-deps)
 selection=$(python3 -c '
@@ -244,7 +236,7 @@ sys.stdout.write(next(iter(dirs)))
 
 build_once() {
     local start=$SECONDS
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" "${args[@]}" || return 1
+    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
@@ -262,7 +254,7 @@ build_once() {
     if $opt; then
         local keep=()
         $names && keep=(-g)
-        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-exception-handling \
+        wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
             "$next/app_bg.wasm" -o "$next/app_bg.opt.wasm" || return 1
         mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
     fi
@@ -288,10 +280,15 @@ build_once() {
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
     let last;
-    setInterval(async () => {
+    const timer = setInterval(async () => {
         try {
             const stamp = await (await fetch(url, { cache: 'no-store' })).text();
-            if (last !== undefined && stamp !== last) location.reload();
+            if (last !== undefined && stamp !== last) {
+                clearInterval(timer);
+                try { window.__runeDevSave?.(); } catch {}
+                location.reload();
+                return;
+            }
             last = stamp;
         } catch {}
     }, 500);

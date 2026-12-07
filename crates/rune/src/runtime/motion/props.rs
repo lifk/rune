@@ -57,6 +57,11 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         95 => "trim",
         96 => "press-offset-x",
         97 => "press-offset-y",
+        98 => "group-lit",
+        99 => "icon-progress",
+        100 => "brightness",
+        101 => "w-frac",
+        102 => "h-frac",
         _ => "custom",
     }
 }
@@ -72,6 +77,14 @@ pub(in crate::runtime) const P_GROUP_REST: Prop<f32> = Prop::custom(94, PropClas
 pub(in crate::runtime) const P_GROUP_LIT: Prop<f32> = Prop::custom(98, PropClass::Opacity);
 /// `El::live_trim`'s presented span of a shape's strokes, start and end as 0…1 fractions.
 pub(in crate::runtime) const P_TRIM: Prop<rune_motion::Vec2> = Prop::custom(95, PropClass::Other);
+/// `El::live_icon_progress`'s presented normalized clip progress (0…1).
+pub(in crate::runtime) const P_ICON_PROGRESS: Prop<f32> = Prop::custom(99, PropClass::Other);
+/// `El::brightness`'s presented sRGB brightness multiplier (default `1.0`).
+pub(in crate::runtime) const P_BRIGHTNESS: Prop<f32> = Prop::custom(100, PropClass::Opacity);
+/// `El::live_w_frac`'s presented width fraction (clamped `>= 0.0`, default `1.0`).
+pub(in crate::runtime) const P_W_FRAC: Prop<f32> = Prop::custom(101, PropClass::Scale);
+/// `El::live_h_frac`'s presented height fraction (clamped `>= 0.0`, default `1.0`).
+pub(in crate::runtime) const P_H_FRAC: Prop<f32> = Prop::custom(102, PropClass::Scale);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -82,6 +95,8 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
 /// Whether a shadow colour or geometry spring, or an icon's turn, is moving node `id`.
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
+        || store.is_animating(id, P_ICON_PROGRESS)
+        || store.is_animating(id, P_BRIGHTNESS)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }
@@ -165,6 +180,27 @@ pub(in crate::runtime) fn group_factor(
 #[inline]
 pub(in crate::runtime) fn group_lit(scene: &Scene, n: &Node, group: f32) -> f32 {
     if n.vis.group_motion.is_some() { scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
+}
+
+/// Effective group-lit weight (0 to 1) for `El::group_fill` and `El::group_border`: uses the
+/// node's own `P_GROUP_LIT` track when `El::group_motion` is set (which already incorporates
+/// `group_focused`), `1.0` while keyboard focus triggers `group_focused`, else the nearest
+/// ancestor hover group's `group`.
+#[inline]
+pub(in crate::runtime) fn group_paint_lit(
+    scene: &Scene,
+    focus_keyboard: bool,
+    focus_path: Option<&str>,
+    n: &Node,
+    group: f32,
+) -> f32 {
+    if n.vis.group_motion.is_some() {
+        scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
+    } else if group_focused(focus_keyboard, focus_path, n) {
+        1.0
+    } else {
+        group
+    }
 }
 
 /// Whether keyboard focus shows node `n`'s group styles: focus on it or inside it, or on or

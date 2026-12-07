@@ -6,8 +6,117 @@ use rune_core::HashMap;
 
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
 
-/// Shaped text by hash.
-pub(crate) type Cache<T> = HashMap<u64, Entry<T>>;
+/// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
+/// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
+pub(crate) struct Cache<T> {
+    map: HashMap<u64, Entry<T>>,
+    bytes: u64,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self { map: HashMap::default(), bytes: 0 }
+    }
+}
+
+impl<T> Cache<T> {
+    #[inline]
+    pub(crate) fn total_bytes(&self) -> u64 { self.bytes }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize { self.map.len() }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize { self.map.capacity() }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, k: &u64) -> bool { self.map.contains_key(k) }
+
+    #[inline]
+    pub(crate) fn get(&self, k: &u64) -> Option<&Entry<T>> { self.map.get(k) }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, k: &u64) -> Option<&mut Entry<T>> { self.map.get_mut(k) }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: u64, v: Entry<T>) -> Option<Entry<T>> {
+        let added = v.cost as u64;
+        let prev = self.map.insert(k, v);
+        if let Some(old) = &prev {
+            self.bytes -= old.cost as u64;
+        }
+        self.bytes += added;
+        prev
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &u64) -> Option<Entry<T>> {
+        let prev = self.map.remove(k)?;
+        self.bytes -= prev.cost as u64;
+        Some(prev)
+    }
+
+    #[inline]
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&u64, &mut Entry<T>) -> bool) {
+        let bytes = &mut self.bytes;
+        self.map.retain(|k, e| {
+            if f(k, e) {
+                true
+            } else {
+                *bytes -= e.cost as u64;
+                false
+            }
+        });
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    #[inline]
+    pub(crate) fn shrink_to(&mut self, min_capacity: usize) {
+        self.map.shrink_to(min_capacity);
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> std::collections::hash_map::Keys<'_, u64, Entry<T>> {
+        self.map.keys()
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> std::collections::hash_map::Values<'_, u64, Entry<T>> {
+        self.map.values()
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, u64, Entry<T>> {
+        self.map.iter()
+    }
+
+    #[inline]
+    pub(crate) fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, u64, Entry<T>> {
+        self.map.iter_mut()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHAPES_RETAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_shapes_retains() -> usize {
+    SHAPES_RETAINS.with(|c| c.replace(0))
+}
+
+#[inline]
+fn retain_shapes<S>(shapes: &mut std::collections::HashMap<u64, u64, S>, layouts: &Cache<Rc<Layout<Ink>>>) {
+    #[cfg(test)]
+    SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
+    shapes.retain(|_, key| layouts.contains_key(key));
+}
 
 /// Where a layout [`TextSystem::layout_keyed`] makes is kept.
 #[doc(hidden)]
@@ -56,20 +165,26 @@ impl<T> Entry<T> {
 const LAYOUT_PER_BYTE: usize = 64;
 const LAYOUT_BASE: usize = 2048;
 
-/// Heap bytes of layouts kept after the commits that used them, so a view shown again after a
-/// while (a list returned to from a grid someone browsed) doesn't reshape: about 1,100 short
-/// labels or 48 KB of paragraphs.
-pub(crate) const STALE_BYTES: usize = 3 << 20;
+/// Heap bytes of `layouts` kept after the commits that used them, so a view shown again after a
+/// while (an inactive tab or a list returned to from a grid someone browsed) doesn't reshape:
+/// about 3,000 short labels or 128 KB of paragraphs. `TextSystem::rest` trims stale layouts when
+/// the window idles.
+pub(crate) const STALE_BYTES: usize = 8 << 20;
+/// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 4 << 20;
+/// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
+pub(crate) const STALE_ELISION_BYTES: usize = 2 << 20;
+/// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
+pub(crate) const STALE_RUN_BYTES: usize = 2 << 20;
 
-/// Drops what `cache` hasn't used in the last two commits once it outgrows [`STALE_BYTES`],
+/// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
 /// that commit's are kept while the budget lasts rather than all dropped together.
-fn evict<T>(cache: &mut Cache<T>, g: u32) {
-    evict_to(cache, g, STALE_BYTES);
-}
-
-/// [`evict`] to `budget` bytes of stale layouts.
 fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
+    // Stale bytes are a subset of all cached bytes; skip the bucket scan when the whole cache fits.
+    if cache.total_bytes() <= budget as u64 {
+        return;
+    }
     let stale = |used: u32| g.wrapping_sub(used) >= 2;
     let total: usize = cache.values().filter(|e| stale(e.used)).map(|e| e.cost as usize).sum();
     if total <= budget {
@@ -111,9 +226,11 @@ impl TextSystem {
         self.line_scan = None;
     }
 
-    /// commits, and older ones, most recently used first, while they fit in `STALE_BYTES`.
+    /// commits, and older ones, most recently used first, within each cache's stale byte budget
+    /// (`STALE_BYTES`, `STALE_PARAGRAPH_BYTES`, `STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
     pub fn end_commit(&mut self) {
         let g = self.generation;
+        let layouts_before = self.layouts.len();
         if !self.superseded.is_empty() {
             let gone = &self.superseded;
             self.layouts.retain(|_, e| e.used == g || !gone.contains(&e.shape));
@@ -121,15 +238,19 @@ impl TextSystem {
             self.paragraphs.retain(|_, e| e.used == g || !gone.contains(&e.shape));
             self.superseded.clear();
         }
-        evict(&mut self.layouts, g);
-        evict(&mut self.paragraphs, g);
+        evict_to(&mut self.layouts, g, STALE_BYTES);
+        evict_to(&mut self.paragraphs, g, STALE_PARAGRAPH_BYTES);
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
-        let layouts = &self.layouts;
-        self.shapes.retain(|_, key| layouts.contains_key(key));
-        evict(&mut self.elisions, g);
-        evict(&mut self.runs, g);
+        // `superseded` and `evict_to` only remove entries; every mid-commit removal keeps `shapes`
+        // consistent (`layout_live` checks `prev` still exists, and in-place re-break updates
+        // `shape_key` to its new `key`), so skip scanning `shapes` when no layout left.
+        if self.layouts.len() < layouts_before {
+            retain_shapes(&mut self.shapes, &self.layouts);
+        }
+        evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
+        evict_to(&mut self.runs, g, STALE_RUN_BYTES);
         self.generation = g.wrapping_add(1);
     }
 
@@ -139,6 +260,19 @@ impl TextSystem {
     /// redraws the current screen stays cached.
     #[doc(hidden)]
     pub fn rest(&mut self) {
+        self.trim_caches(false);
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): drops
+    /// stale entries outside the last commit unless a mounted node still holds a strong `Rc`
+    /// reference to them, shrinks sparse cache tables and scratch buffers, resets peak Parley
+    /// layout scratch, drops orphaned glyph runs, and trims this thread's fallback measurer.
+    #[doc(hidden)]
+    pub fn trim_unused(&mut self) {
+        self.trim_caches(true);
+    }
+
+    fn trim_caches(&mut self, keep_held: bool) {
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap {
@@ -154,22 +288,39 @@ impl TextSystem {
         if self.generation > 0 {
             // `end_commit` moved the generation on after the last commit.
             let g = self.generation.wrapping_sub(1);
-            self.layouts.retain(|_, e| e.used == g);
-            self.paragraphs.retain(|_, e| e.used == g);
-            self.elisions.retain(|_, e| e.used == g);
-            self.runs.retain(|_, e| e.used == g);
+            self.layouts.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
+            self.paragraphs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
+            self.elisions.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value.layout) > 1));
+            self.runs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
         }
-        let layouts = &self.layouts;
-        self.shapes.retain(|_, key| layouts.contains_key(key));
+        fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
+            let cap = (c.len().saturating_mul(2)).max(floor);
+            if c.capacity() > cap {
+                c.shrink_to(cap);
+            }
+        }
+        retain_shapes(&mut self.shapes, &self.layouts);
         self.superseded.clear();
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
-        shrink_map(&mut self.layouts, 64);
-        shrink_map(&mut self.paragraphs, 32);
-        shrink_map(&mut self.elisions, 32);
-        shrink_map(&mut self.runs, 32);
+        shrink_cache(&mut self.layouts, 64);
+        shrink_cache(&mut self.paragraphs, 32);
+        shrink_cache(&mut self.elisions, 32);
+        shrink_cache(&mut self.runs, 32);
         shrink_map(&mut self.shapes, 64);
+        if self.ascii.len() > 64 {
+            self.ascii.clear();
+        }
+        shrink_map(&mut self.ascii, 32);
+        if self.primary_traks.len() > 64 {
+            self.primary_traks.clear();
+        }
+        shrink_map(&mut self.primary_traks, 32);
+        if self.primary_axes.len() > 64 {
+            self.primary_axes.clear();
+        }
+        shrink_map(&mut self.primary_axes, 32);
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }
@@ -180,6 +331,13 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
+        self.atlas.trim_unused();
+        self.paths.trim();
+        self.windows.trim();
+        self.apple.trim();
+        shrink_map(&mut self.color_glyphs, 16);
+        shrink_vec(&mut self.color_pixels, 16);
+        self.color_icons.trim();
         self.glyph_cache.drop_orphans();
         crate::measure::rest();
     }
@@ -206,13 +364,15 @@ impl TextSystem {
         let mut total: usize = loose.iter().map(|l| l.2).sum();
         // Oldest pass first: the largest age.
         loose.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
+        let layouts_before = self.layouts.len();
         for (_, k, cost) in loose {
             if total <= budget { break; }
             self.layouts.remove(&k);
             total -= cost;
         }
-        let layouts = &self.layouts;
-        self.shapes.retain(|_, key| layouts.contains_key(key));
+        if self.layouts.len() < layouts_before {
+            retain_shapes(&mut self.shapes, &self.layouts);
+        }
         added
     }
 
@@ -242,8 +402,9 @@ impl TextSystem {
         if !cached {
             self.layouts.remove(&key);
             match prev_shape {
-                Some(prev) => { self.shapes.insert(key, prev); }
-                None => { self.shapes.remove(&key); }
+                // `layout_rich` can move an unheld stale layout out of `prev` during in-place re-break.
+                Some(prev) if self.layouts.contains_key(&prev) => { self.shapes.insert(key, prev); }
+                _ => { self.shapes.remove(&key); }
             }
         }
         layout

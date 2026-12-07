@@ -135,7 +135,38 @@ struct Pyramid {
     up_binds: Vec<(wgpu::BindGroup, Option<wgpu::BindGroup>)>,
     /// Up level 0, what the composite samples.
     result: wgpu::BindGroup,
+    /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
+    /// `vec4(cov)` when attenuating translucent destinations before adding the blurred sample.
+    mask: wgpu::BindGroup,
 }
+
+/// Scales destination RGBA by `1 - src.a` (`1 - cov` when sampling the 1x1 white mask).
+const ERASE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Adds premultiplied `col * cov` onto a destination already scaled by `1 - cov`.
+const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
 
 /// The down and up passes' shader (`backdrop_blur.wgsl`).
 pub(crate) const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
@@ -150,6 +181,7 @@ fn composite_from_wgsl(device: &wgpu::Device, wgsl: &str) -> super::dxbc::Shader
 /// Pre-compiled pipelines, layouts, shaders and sampler for [`BackdropBlur`], built off-thread
 /// without allocating any GPU textures, buffers or bind groups until the first blurred frame.
 pub(super) struct WarmedBackdropBlur {
+    uber_key: super::pipelines::cache::UberKey,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
     level_layout: wgpu::BindGroupLayout,
@@ -158,135 +190,168 @@ pub(super) struct WarmedBackdropBlur {
     /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL.
     composite: super::dxbc::Shaders,
     composite_precompiled: bool,
-    composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    composites: Vec<(wgpu::TextureFormat, super::pipelines::cache::BackdropCompositePipelines)>,
     sampler: wgpu::Sampler,
 }
 
 impl WarmedBackdropBlur {
-    pub(super) fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout) -> Self {
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let levels_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Level>() as u64),
-            },
-            count: None,
-        };
-        let level_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("backdrop blur level"),
-            entries: &[texture(0), texture(1), sampler_entry(2), levels_entry(3, wgpu::ShaderStages::FRAGMENT)],
-        });
-        let result_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("backdrop blur result"),
-            entries: &[texture(0), sampler_entry(1), levels_entry(2, wgpu::ShaderStages::FRAGMENT)],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("backdrop blur"),
-            bind_group_layouts: &[Some(&level_layout)],
-            immediate_size: 0,
-        });
-        let pass = |vertex: &wgpu::ShaderModule, fragment: &wgpu::ShaderModule, entry| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("backdrop blur"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: vertex, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: fragment,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: layers::FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when it's stale or
-        // refused, the WGSL compiles here.
-        #[cfg(target_os = "windows")]
-        let precompiled = super::dxbc::backdrop_blur(device, BLUR_WGSL, |m| (pass(&m[0], &m[1], "fs_down"), pass(&m[0], &m[2], "fs_up")));
-        #[cfg(not(target_os = "windows"))]
-        let precompiled = None;
-        #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
-        let (down, up) = precompiled.unwrap_or_else(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop blur"), source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()) });
-            (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
-        });
-        let composite_wgsl = composite_wgsl();
-        #[cfg(target_os = "windows")]
-        let composite = super::dxbc::backdrop_composite(device, &composite_wgsl);
-        #[cfg(not(target_os = "windows"))]
-        let composite = None;
-        let composite_precompiled = composite.is_some();
-        #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
-        let composite = composite.unwrap_or_else(|| composite_from_wgsl(device, &composite_wgsl));
-        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("backdrop blur composite"),
-            bind_group_layouts: &[Some(uber), Some(&result_layout)],
-            immediate_size: 0,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("backdrop blur"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+    pub(super) fn new(
+        device: &wgpu::Device,
+        uber: &wgpu::BindGroupLayout,
+        uber_key: super::pipelines::cache::UberKey,
+    ) -> Self {
+        use super::pipelines::cache;
+        let device_cache = cache::for_device(device);
+        let precompiled_flag = cache::pass_precompiled();
+        let base = device_cache
+            .as_ref()
+            .and_then(|c| c.get_backdrop_blur_base(precompiled_flag))
+            .unwrap_or_else(|| {
+                let texture = |binding| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                };
+                let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                };
+                let levels_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Level>() as u64),
+                    },
+                    count: None,
+                };
+                let level_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("backdrop blur level"),
+                    entries: &[texture(0), texture(1), sampler_entry(2), levels_entry(3, wgpu::ShaderStages::FRAGMENT)],
+                });
+                let result_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("backdrop blur result"),
+                    entries: &[texture(0), sampler_entry(1), levels_entry(2, wgpu::ShaderStages::FRAGMENT)],
+                });
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("backdrop blur"),
+                    bind_group_layouts: &[Some(&level_layout)],
+                    immediate_size: 0,
+                });
+                let pass = |vertex: &wgpu::ShaderModule, fragment: &wgpu::ShaderModule, entry: &str| {
+                    super::pipelines::fullscreen::fullscreen_pipeline(
+                        device,
+                        super::pipelines::fullscreen::FullscreenPipeline::new(
+                            "backdrop blur", &layout, vertex, fragment, layers::FORMAT,
+                        ).fragment_entry(entry),
+                    )
+                };
+                // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when it's stale or
+                // refused, the WGSL compiles here.
+                #[cfg(target_os = "windows")]
+                let precompiled = super::dxbc::backdrop_blur(device, BLUR_WGSL, |m| (pass(&m[0], &m[1], "fs_down"), pass(&m[0], &m[2], "fs_up")));
+                #[cfg(not(target_os = "windows"))]
+                let precompiled = None;
+                #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
+                let (down, up) = precompiled.unwrap_or_else(|| {
+                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop blur"), source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()) });
+                    (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
+                });
+                let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("backdrop blur"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                });
+                let base = cache::BackdropBlurBase { down, up, level_layout, result_layout, sampler };
+                if let Some(c) = &device_cache {
+                    c.put_backdrop_blur_base(precompiled_flag, base.clone());
+                }
+                base
+            });
+        let comp_base = device_cache
+            .as_ref()
+            .and_then(|c| c.get_backdrop_composite_base(uber_key, precompiled_flag))
+            .unwrap_or_else(|| {
+                let composite_wgsl = composite_wgsl();
+                #[cfg(target_os = "windows")]
+                let composite = super::dxbc::backdrop_composite(device, &composite_wgsl);
+                #[cfg(not(target_os = "windows"))]
+                let composite = None;
+                let composite_precompiled = composite.is_some();
+                #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
+                let composite = composite.unwrap_or_else(|| composite_from_wgsl(device, &composite_wgsl));
+                let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("backdrop blur composite"),
+                    bind_group_layouts: &[Some(uber), Some(&base.result_layout)],
+                    immediate_size: 0,
+                });
+                let comp_base = cache::BackdropCompositeBase {
+                    composite_layout,
+                    composite,
+                    composite_precompiled,
+                };
+                if let Some(c) = &device_cache {
+                    c.put_backdrop_composite_base(uber_key, precompiled_flag, comp_base.clone());
+                }
+                comp_base
+            });
         Self {
-            down, up, level_layout, result_layout, composite_layout, composite, composite_precompiled,
-            composites: Vec::new(), sampler,
+            uber_key,
+            down: base.down,
+            up: base.up,
+            level_layout: base.level_layout,
+            result_layout: base.result_layout,
+            composite_layout: comp_base.composite_layout,
+            composite: comp_base.composite,
+            composite_precompiled: comp_base.composite_precompiled,
+            composites: Vec::new(),
+            sampler: base.sampler,
         }
     }
 
     pub(super) fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.composites.iter().any(|(f, _)| *f == format) { return; }
+        let device_cache = super::pipelines::cache::for_device(device);
+        let precompiled_flag = super::pipelines::cache::pass_precompiled();
+        if let Some(cached) = device_cache
+            .as_ref()
+            .and_then(|c| c.get_backdrop_composite_pipeline(self.uber_key, format, precompiled_flag))
+        {
+            self.composites.push((format, cached));
+            return;
+        }
         let composite_layout = &self.composite_layout;
-        let make = |shaders: &super::dxbc::Shaders| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("backdrop blur composite"),
-            layout: Some(composite_layout),
-            vertex: wgpu::VertexState {
-                module: &shaders.vertex,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(metallib::uber_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shaders.fragment,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(super::blend_state(Blend::SourceOver)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_one = |shaders: &super::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
+            super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::pipelines::fullscreen::FullscreenPipeline::new(
+                    label, composite_layout, &shaders.vertex, &shaders.fragment, format,
+                )
+                .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+                .blend(blend),
+            )
+        };
+        let make = |shaders: &super::dxbc::Shaders| super::pipelines::cache::BackdropCompositePipelines {
+            source_over: make_one(shaders, "backdrop blur composite", super::blend_state(Blend::SourceOver)),
+            erase: make_one(shaders, "backdrop blur composite erase", ERASE_BLEND),
+            add: make_one(shaders, "backdrop blur composite add", ADD_BLEND),
+        };
         #[cfg(target_os = "windows")]
         if self.composite_precompiled {
-            if let Some(pipeline) = super::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || make(&self.composite)) {
-                self.composites.push((format, pipeline));
+            if let Some(pipelines) = super::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || make(&self.composite)) {
+                if let Some(c) = &device_cache {
+                    c.put_backdrop_composite_pipeline(self.uber_key, format, precompiled_flag, pipelines.clone());
+                }
+                self.composites.push((format, pipelines));
                 return;
             }
             self.composite = composite_from_wgsl(device, &composite_wgsl());
@@ -294,20 +359,30 @@ impl WarmedBackdropBlur {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = self.composite_precompiled;
-        let pipeline = make(&self.composite);
-        self.composites.push((format, pipeline));
+        let pipelines = make(&self.composite);
+        if let Some(c) = &device_cache {
+            c.put_backdrop_composite_pipeline(self.uber_key, format, precompiled_flag, pipelines.clone());
+        }
+        self.composites.push((format, pipelines));
     }
 }
+
+type PlacedBlur = (u32, usize, f32, [f32; 4], [f32; 2]);
 
 pub(super) struct BackdropBlur {
     warmed: WarmedBackdropBlur,
     dummy: wgpu::TextureView,
+    white: wgpu::Texture,
+    white_view: wgpu::TextureView,
+    white_uploaded: bool,
     uniforms: wgpu::Buffer,
     capacity: usize,
     pyramid: Option<Pyramid>,
     /// The down pass into level 0, reading the pooled backdrop of each format.
     first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     records: Vec<Record>,
+    placed: Vec<PlacedBlur>,
+    levels: Vec<u8>,
 }
 
 /// The up chain's start level `n` (1..=top) and the share of level `n` that gives `sigma`.
@@ -331,6 +406,17 @@ impl BackdropBlur {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }).create_view(&Default::default());
+        let white = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop blur mask white"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let white_view = white.create_view(&Default::default());
         let capacity = MAX_BACKDROP_BLURS;
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
@@ -339,12 +425,16 @@ impl BackdropBlur {
             mapped_at_creation: false,
         });
         BackdropBlur {
-            warmed, dummy, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(),
+            warmed, dummy, white, white_view, white_uploaded: false, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(), placed: Vec::new(), levels: Vec::new(),
         }
     }
 
-    pub(super) fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout) -> Self {
-        Self::from_warmed(device, WarmedBackdropBlur::new(device, uber))
+    pub(super) fn new(
+        device: &wgpu::Device,
+        uber: &wgpu::BindGroupLayout,
+        uber_key: super::pipelines::cache::UberKey,
+    ) -> Self {
+        Self::from_warmed(device, WarmedBackdropBlur::new(device, uber, uber_key))
     }
 
     fn levels_binding(&self) -> wgpu::BindingResource<'_> {
@@ -375,6 +465,8 @@ impl BackdropBlur {
     pub(super) fn give_back(&mut self) {
         self.pyramid = None;
         self.first.clear();
+        self.placed = Vec::new();
+        self.levels = Vec::new();
     }
 
     pub(super) fn bind_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, view: &wgpu::TextureView) {
@@ -438,16 +530,18 @@ impl BackdropBlur {
         let up_binds = (0..m.saturating_sub(1))
             .map(|k| (self.level_bind(device, &down[k + 1], &down[k]), (k + 2 < m).then(|| self.level_bind(device, &up[k + 1], &down[k]))))
             .collect();
-        let result = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("backdrop blur result"),
+        let result_bind = |label, view| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
             layout: &self.warmed.result_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&up[0]) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.warmed.sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: self.levels_binding() },
             ],
         });
-        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result });
+        let result = result_bind("backdrop blur result", &up[0]);
+        let mask = result_bind("backdrop blur mask", &self.white_view);
+        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result, mask });
     }
 
     /// Records the pyramid passes for `record`, reading the backdrop of `format`.
@@ -503,12 +597,16 @@ impl Renderer {
         if self.backdrop_blur.is_none() {
             let mut blur = match self.harvest_warmed_backdrop_blur() {
                 Some(warmed) => BackdropBlur::from_warmed(device, warmed),
-                None => BackdropBlur::new(device, &self.bind_layout),
+                None => BackdropBlur::new(device, &self.bind_layout, self.uber_key),
             };
             for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
             self.backdrop_blur = Some(blur);
         }
         let Some(blur) = &mut self.backdrop_blur else { return };
+        if !blur.white_uploaded {
+            staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
+            blur.white_uploaded = true;
+        }
         blur.ensure_composite(device, self.format);
         for (format, _) in &self.extra { blur.ensure_composite(device, *format); }
         if self.layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layers::FORMAT); }
@@ -517,25 +615,26 @@ impl Renderer {
         let (corner, held) = self.backdrops.iter().find(|b| b.format == self.format).map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
             ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
         });
-        let mut placed = Vec::new();
+        blur.placed.clear();
         let mut need = [STEP; 2];
         let records = self.effects.iter().filter(|(_, i)| i.kind() == Some(Kind::BackdropBlur));
         for (at, i) in records {
             let Some(plan) = plan_region(i, (vw, vh)) else { continue };
             for (n, size) in need.iter_mut().zip(plan.size) { *n = (*n).max(size); }
-            placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
+            blur.placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
         }
-        if placed.is_empty() { return; }
-        let slots = blur.ensure_capacity(device, placed.len(), &self.backdrops);
-        placed.truncate(slots);
-        if placed.is_empty() { return; }
+        if blur.placed.is_empty() { return; }
+        let slots = blur.ensure_capacity(device, blur.placed.len(), &self.backdrops);
+        blur.placed.truncate(slots);
+        if blur.placed.is_empty() { return; }
         // The window plus the most an aligned origin can sit before it.
         let cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
         blur.ensure_pyramid(device, need, cap);
-        let Some(pyramid) = &blur.pyramid else { return };
-        let extent = [pyramid.size[0] as f32 * 2.0, pyramid.size[1] as f32 * 2.0];
-        let mut levels_data = vec![0u8; placed.len() * SLOTS * SLOT as usize];
-        for (slot, (at, n, share, region, origin)) in placed.into_iter().enumerate() {
+        let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else { return };
+        let extent = [pyramid_size[0] as f32 * 2.0, pyramid_size[1] as f32 * 2.0];
+        blur.levels.clear();
+        blur.levels.resize(blur.placed.len() * SLOTS * SLOT as usize, 0);
+        for (slot, &(at, n, share, region, origin)) in blur.placed.iter().enumerate() {
             let inside = [(region[0] - origin[0]) / extent[0], (region[1] - origin[1]) / extent[1],
                 (region[2] - origin[0]) / extent[0], (region[3] - origin[1]) / extent[1]];
             let place = [origin[0], origin[1], extent[0], extent[1]];
@@ -543,18 +642,27 @@ impl Renderer {
                 // The first down pass reads the pooled backdrop, which holds the window from
                 // `corner` for `held` pixels; the rest read the pyramid.
                 let (region, map) = if m == MIPS as usize {
-                    ([(region[0] - corner[0]) / held[0], (region[1] - corner[1]) / held[1], (region[2] - corner[0]) / held[0], (region[3] - corner[1]) / held[1]],
+                    // Inset by half a texel to the centers of the copied pixels so bilinear taps
+                    // never blend with uncopied padding texels beyond `region` in the pooled copy.
+                    let inset = |lo: f32, hi: f32, c: f32, h: f32| {
+                        let a = (lo.floor() - c + 0.5).max(0.5);
+                        let b = (hi.ceil() - c - 0.5).min(h - 0.5);
+                        if a <= b { (a / h, b / h) } else { let mid = (a + b) * 0.5 / h; (mid, mid) }
+                    };
+                    let (rx0, rx1) = inset(region[0], region[2], corner[0], held[0]);
+                    let (ry0, ry1) = inset(region[1], region[3], corner[1], held[1]);
+                    ([rx0, ry0, rx1, ry1],
                         [extent[0] / held[0], extent[1] / held[1], (origin[0] - corner[0]) / held[0], (origin[1] - corner[1]) / held[1]])
                 } else {
                     (inside, [1.0, 1.0, 0.0, 0.0])
                 };
                 let level = Level { w: [if m + 1 == n { share } else { 1.0 }, 0.0, 0.0, 0.0], region, map, place };
                 let at = (slot * SLOTS + m) * SLOT as usize;
-                levels_data[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
+                blur.levels[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
             }
             blur.records.push(Record { at, slot, levels: n, region, origin });
         }
-        staging.write_buffer(&blur.uniforms, 0, &levels_data);
+        staging.write_buffer(&blur.uniforms, 0, &blur.levels);
     }
 
     /// Draws the backdrop blur record at `at`: splits the pass to copy and blur what is below,
@@ -583,12 +691,26 @@ impl Renderer {
                 Some(index) => &self.layers.targets[index].as_ref().unwrap().base,
                 None => &self.bind_group,
             };
+            let offset = [((record.slot * SLOTS) as u64 * SLOT) as u32];
             pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-            pass.set_pipeline(composite);
             pass.set_bind_group(0, bind, &[]);
-            pass.set_bind_group(1, &pyramid.result, &[((record.slot * SLOTS) as u64 * SLOT) as u32]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
-            pass.draw(0..4, at..at + 1);
+            if target.is_none() && pass.is_opaque() {
+                pass.set_pipeline(&composite.source_over);
+                pass.set_bind_group(1, &pyramid.result, &offset);
+                pass.draw(0..4, at..at + 1);
+            } else {
+                // Translucent targets (transparent windows, isolated layers, loaded surfaces):
+                // SourceOver leaves `(1 - col.a * cov) * dst`, leaking sharp underlying pixels
+                // and inflating alpha when `dst.a < 1`. Attenuate destination RGBA by `1 - cov`
+                // first, then add premultiplied `col * cov` for exact `mix(dst, col, cov)`.
+                pass.set_pipeline(&composite.erase);
+                pass.set_bind_group(1, &pyramid.mask, &offset);
+                pass.draw(0..4, at..at + 1);
+                pass.set_pipeline(&composite.add);
+                pass.set_bind_group(1, &pyramid.result, &offset);
+                pass.draw(0..4, at..at + 1);
+            }
         }
         pass.set_scissor(scope, size);
     }

@@ -1,8 +1,9 @@
-//! Field (`@opencode/ui` forms/field): label (with optional info icon), prefix, control, suffix.
+//! Field (`@opencode/ui` forms/field): label (with optional info icon), prefix, control, and suffix
+//! or assertive validation error.
 
 use rune::{El, Icon, col, icon, row, text};
 
-use crate::Kit;
+use crate::{Kit, headless};
 
 pub static INFO: Icon = Icon {
     name: "kit-field-info",
@@ -11,8 +12,9 @@ pub static INFO: Icon = Icon {
 };
 
 /// A labelled form field (`@opencode/ui` `forms/field`): draws a visible label, an optional
-/// [`Self::info`] icon, wrapped [`Self::prefix`] and [`Self::suffix`] help lines, and sets the
-/// outer `group`'s accessible name and description.
+/// [`Self::info`] icon, wrapped [`Self::prefix`] and [`Self::suffix`] help lines (or an assertive
+/// [`Self::error`] message in `c.danger.fg` in place of the suffix), and sets the outer `group`'s
+/// accessible name and description.
 ///
 /// Wrap [`crate::TextInput`], [`crate::TextArea`] or [`crate::Select`] in `Field` for new forms
 /// instead of the older [`crate::TextField`]:
@@ -22,7 +24,9 @@ pub static INFO: Icon = Icon {
 ///   on the inner control so assistive technology names the editor itself.
 /// - [`crate::TextInput`] and [`crate::TextArea`] default to a 280 pt width; pass `.width(None)`
 ///   to fill the `Field`.
-/// - Mark validation errors with `.invalid(true)` on the inner control alongside error text.
+/// - Mark validation errors with `.invalid(true)` on the inner control and [`Self::error`] (or
+///   [`Self::error_opt`]) on `Field` so the message renders in `c.danger.fg` in place of the
+///   suffix, announces assertively, and attaches to the control's accessible description.
 ///
 /// ```
 /// # use rune::{TextEdit, Tx};
@@ -61,7 +65,8 @@ pub static INFO: Icon = Icon {
 ///             .on_submit(|s: &mut App, tx: &mut Tx| s.connect(tx))
 ///             .build(k),
 ///     )
-///     .suffix(s.error.as_deref().unwrap_or("Stored in your system keychain."))
+///     .suffix("Stored in your system keychain.")
+///     .error_opt(s.error.as_deref())
 ///     .build(k);
 /// # let _ = (host, password);
 /// ```
@@ -70,12 +75,13 @@ pub struct Field {
     info: bool,
     prefix: Option<String>,
     suffix: Option<String>,
+    error: Option<String>,
     control: Option<El>,
 }
 
 impl Field {
     pub fn new() -> Field {
-        Field { label: None, info: false, prefix: None, suffix: None, control: None }
+        Field { label: None, info: false, prefix: None, suffix: None, error: None, control: None }
     }
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.label = Some(l.into());
@@ -94,6 +100,23 @@ impl Field {
         self.suffix = Some(s.into());
         self
     }
+    /// Validation error drawn in `c.danger.fg` (`small_medium`, same 11 pt line height as
+    /// [`Self::suffix`]) in place of the suffix, announced via an assertive live region
+    /// (`key("error")`), and appended to the control's accessible description (matching
+    /// [`crate::TextField::error`]).
+    ///
+    /// Empty or whitespace-only strings clear the error so [`Self::suffix`] remains visible.
+    /// Does not implicitly toggle `aria-invalid`; pass `.invalid(true)` on the inner control for
+    /// invalid chrome and state.
+    pub fn error(mut self, e: impl Into<String>) -> Self {
+        self.error = headless::nonblank(e);
+        self
+    }
+    /// Sets or clears [`Self::error`] from an optional validation message (last call wins).
+    pub fn error_opt(mut self, e: Option<impl Into<String>>) -> Self {
+        self.error = e.and_then(headless::nonblank);
+        self
+    }
     /// The field's control (a `TextInput`, `TextArea`, …), built with `invalid` set as needed.
     pub fn control(mut self, c: El) -> Self {
         self.control = Some(c);
@@ -103,29 +126,50 @@ impl Field {
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         // A group named by the label and described by the help text around the control, which
-        // a reader hears on entering it.
-        let mut root = col().role("group").gap(8.0).w_full().items_start();
-        let help: Vec<&str> = [self.prefix.as_deref(), self.suffix.as_deref()].into_iter().flatten().collect();
-        root = root.description(help.join(". "));
+        // a reader hears on entering it. When an error replaces the suffix, the error attaches
+        // directly to the control (falling back to the group only when no control is mounted).
+        let trailing_desc = match (&self.error, &self.control) {
+            (Some(err), None) => Some(err.as_str()),
+            (Some(_), Some(_)) => None,
+            (None, _) => self.suffix.as_deref(),
+        };
+        let mut root = headless::FieldGroup::new(col().gap(8.0).w_full().items_start())
+            .label_opt(self.label.clone())
+            .description_opt(self.prefix.as_deref())
+            .description_opt(trailing_desc)
+            .build();
         if let Some(l) = self.label {
-            root = root.label(l.clone());
-            let mut lab = row().key("label").w_full().min_h(16.0).gap(4.0).center_y().child(
-                text(l).key("text").font(rune::TextStyle { line_height: 16.0, ..k.ty.ui_medium }).color(c.text_base),
+            let mut lab = row().key("label").w_full().min_h(k.text_size(16.0)).gap(4.0).center_y().child(
+                text(l).key("text").font(rune::TextStyle { line_height: k.text_size(16.0), ..k.ty.ui_medium }).color(c.text_base),
             );
             if self.info {
-                lab = lab.child(icon(&INFO, 16.0).key("info").color(c.icon_muted).a11y_hidden());
+                lab = lab.child(icon(&INFO, k.text_size(16.0)).key("info").color(c.icon_muted).a11y_hidden());
             }
             root = root.child(lab.a11y_hidden());
         }
         let aside =
-            |key: &str, s: String| text(s).key(key).w_full().min_h(11.0).font(k.ty.small.lh(11.0)).color(c.text_muted).wrap().a11y_hidden();
+            |key: &str, s: String| text(s).key(key).w_full().min_h(k.text_size(11.0)).font(k.ty.small.lh(k.text_size(11.0))).color(c.text_muted).wrap().a11y_hidden();
         if let Some(p) = self.prefix {
             root = root.child(aside("prefix", p));
         }
-        if let Some(control) = self.control {
+        if let Some(mut control) = self.control {
+            if let Some(err) = self.error.as_deref() {
+                control = headless::FieldGroup::attach_error(control, err);
+            }
             root = root.child(control);
         }
-        if let Some(s) = self.suffix {
+        if let Some(err) = self.error {
+            // Announced as it appears, and read again as the control's description.
+            root = root.child(headless::TextField::error_live_region(
+                text(err)
+                    .key("error")
+                    .w_full()
+                    .min_h(k.text_size(11.0))
+                    .font(k.ty.small_medium.lh(k.text_size(11.0)))
+                    .color(c.danger.fg)
+                    .wrap(),
+            ));
+        } else if let Some(s) = self.suffix {
             root = root.child(aside("suffix", s));
         }
         root
@@ -137,3 +181,7 @@ impl Default for Field {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "field_tests.rs"]
+mod tests;

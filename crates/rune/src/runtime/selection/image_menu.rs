@@ -181,8 +181,8 @@ impl crate::El {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-const KNOWN_IMAGE_EXTS: [&str; 11] = [
-    "png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "svgz", "bmp", "ico", "icns",
+const KNOWN_IMAGE_EXTS: [&str; 12] = [
+    "png", "jpg", "jpeg", "webp", "gif", "avif", "jxl", "svg", "svgz", "bmp", "ico", "icns",
 ];
 
 /// Sanitizes a single filename component: drops directory prefixes, strips path separators,
@@ -228,6 +228,11 @@ pub(crate) fn infer_image_ext(bytes: &[u8]) -> &'static str {
         if head.windows(4).any(|w| w == b"avif" || w == b"avis") {
             return "avif";
         }
+    }
+    if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+    {
+        return "jxl";
     }
     if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
         return "svgz";
@@ -311,6 +316,7 @@ pub(crate) fn save_filter(ext: &'static str) -> (&'static str, &'static [&'stati
         "webp" => ("WebP Image", &["webp"]),
         "gif" => ("GIF Image", &["gif"]),
         "avif" => ("AVIF Image", &["avif"]),
+        "jxl" => ("JPEG XL Image", &["jxl"]),
         "svg" => ("SVG Image", &["svg"]),
         "svgz" => ("Compressed SVG Image", &["svgz"]),
         "bmp" => ("BMP Image", &["bmp"]),
@@ -452,8 +458,7 @@ impl RuntimeCore {
         };
         let link = self.enclosing_href_link(i);
         let selectable = self.is_selectable(i);
-        let text = selectable.then(|| self.copy_text(app)).flatten();
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = selectable.then(|| self.copy_content(app)).flatten().map_or((None, None), |(t, h)| (Some(t), h));
         let can_save = !cfg!(target_arch = "wasm32");
         let img_target = img_menu.target(can_save);
         let Some(menu) = build_context_menu(ContextMenuTarget {
@@ -523,10 +528,7 @@ impl RuntimeCore {
                 }
                 Some("copy") => {
                     if let Some(text) = text {
-                        match html {
-                            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                            None => tx.copy(text),
-                        }
+                        tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}

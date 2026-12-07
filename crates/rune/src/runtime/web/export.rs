@@ -192,6 +192,11 @@ impl RuntimeCore {
         if !n.a11y.hidden && let Some(cur) = n.a11y.more.as_deref().and_then(|m| m.current) {
             write!(attrs, " aria-current=\"{}\"", cur.as_aria()).ok();
         }
+        if !n.a11y.hidden
+            && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+        {
+            write!(attrs, " {}=\"{}\"", self.test_id_attribute(), escape(ti)).ok();
+        }
         if n.a11y.hidden || n.role == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
         let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), i == 0);
         let [x0, y0, x1, y1] = n.target;
@@ -199,7 +204,7 @@ impl RuntimeCore {
         if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);
             inner = css::text_html(spec);
-        } else if let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale) {
+        } else if let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek) {
             inner = css::svg(&shape, (x1 - x0, y1 - y0));
         }
         if tag == "img" {

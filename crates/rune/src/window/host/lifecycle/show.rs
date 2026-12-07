@@ -3,6 +3,19 @@
 use super::*;
 use crate::window::DriverBridge;
 
+/// Whether a live native window in `life` should receive a `flash(on)` OS attention call.
+///
+/// Starting attention (`on == true`) requires `Life::Shown` (including minimized and occluded
+/// windows). Clearing (`on == false`) also runs on `Life::Hidden` while the native window is
+/// still alive so stale OS urgency hints (e.g. X11 `WM_HINTS.urgent`) can be cleared.
+pub(in crate::window) const fn flash_applies_in_life(life: Life, on: bool) -> bool {
+    match life {
+        Life::Shown { .. } => true,
+        Life::Hidden { .. } => !on,
+        Life::Unopened | Life::Finished => false,
+    }
+}
+
 /// Resolves the activation token for an open with precedence:
 /// explicit token > process startup environment token > handed-on single-instance token.
 pub(in crate::window) fn resolve_open_token(
@@ -68,12 +81,16 @@ impl Host {
     pub(in crate::window) fn reveal(&mut self, event_loop: &ActiveEventLoop, reveal: Reveal, mut token: Option<String>) {
         if self.life.finished() || self.poll_gpu_loss() { return; }
         let mut built = false;
+        #[cfg(target_os = "windows")]
+        let mut restore_maximized = false;
+        #[cfg(not(target_os = "windows"))]
+        let restore_maximized = false;
         for effect in reveal.effects(self.found()) {
             match effect {
                 RevealEffect::ReadSystem => {
                     let rt = self.app.rt_mut();
-                    rt.set_system_accent(crate::system_accent());
-                    rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current().with_override(self.args.scroll_bars));
+                    rt.set_system_accent(crate::platform::accent::reread());
+                    rt.set_system_scroll_bars_state(crate::platform::scroll_bars::reread().with_override(self.args.scroll_bars));
                     crate::input::host_events::refresh_accessibility_preferences(rt);
                 }
                 RevealEffect::Build => built = self.build_for_show(),
@@ -93,19 +110,31 @@ impl Host {
                 }
                 RevealEffect::OrderIn { focus } => {
                     let focus = focus && !self.no_activate();
+                    #[cfg(target_os = "windows")]
+                    if reveal == Reveal::Open && let Some(w) = &self.win {
+                        restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
+                    }
                     if let Some(w) = &mut self.win { w.show(focus); }
+                    #[cfg(target_os = "windows")]
+                    if let Some(w) = &self.win {
+                        crate::platform::win32::apply_window_skip_taskbar(&w.window, &self.windows_window);
+                    }
                     #[cfg(target_os = "windows")]
                     self.sync_window_backdrop(true);
                 }
-                RevealEffect::Unminimize => if let Some(w) = &self.win && !w.is_panel() { w.window.set_minimized(false) },
+                RevealEffect::Unminimize => if let Some(w) = &self.win {
+                    unminimize_window(w, true, restore_maximized);
+                },
                 RevealEffect::Settle => {
                     if !built { self.app.rt_mut().settle_reveal(); }
                     self.idle = true;
                 }
                 RevealEffect::Shown { live } => {
                     self.life.show();
+                    self.sync_recover_wake();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
+                    self.sync_keep_awake();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
                 RevealEffect::Number => if let Some(w) = &self.win {
@@ -143,7 +172,9 @@ impl Host {
         if is_wayland(event_loop) {
             self.wayland_activate(token);
             return;
-        } else if let Some(token) = token.as_deref()
+        }
+        #[cfg(x11)]
+        if let Some(token) = token.as_deref()
             && let Some(w) = self.win.as_ref()
             && crate::platform::x11::activation::activate(&w.window, token)
         {
@@ -168,7 +199,7 @@ impl Host {
 
     pub(in crate::window) fn focus(&mut self, event_loop: &ActiveEventLoop) {
         let Some(w) = self.shown_win() else { return };
-        if w.is_minimized_native() { w.window.set_minimized(false); }
+        unminimize_window(w, w.is_minimized_native(), false);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if is_wayland(event_loop) {
             self.wayland_activate(None);
@@ -179,6 +210,14 @@ impl Host {
         if let Some(w) = self.shown_win() {
             w.focus();
         }
+    }
+
+    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising,
+    /// unminimizing, requesting focus, or scheduling a redraw.
+    pub(in crate::window) fn flash(&self, on: bool) {
+        if !flash_applies_in_life(self.life, on) { return; }
+        let Some(w) = self.win.as_ref() else { return };
+        w.flash(on);
     }
 
     /// Wayland: activates this window with an explicit token, or requests an `xdg_activation_v1`
@@ -208,21 +247,153 @@ impl Host {
         }
     }
 
-    /// Wayland: dispatches any queued `xdg_activation_token_v1.done` event without blocking and
-    /// applies the token or timeout fallback.
+    /// Wayland: drains any deferred `Tx::open_url` links queued on the runtime and starts
+    /// non-blocking `xdg_activation_v1` token requests when the window is live, or falls back to
+    /// launching `xdg-open` immediately without a token.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(in crate::window) fn poll_wayland_activation(&mut self, now: crate::time::Instant) {
+    pub(in crate::window) fn flush_deferred_open_urls(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let links = self.app.rt_mut().host.take_pending_open_urls();
+        if links.is_empty() {
+            return;
+        }
+        let allow_async = self.wayland
+            && self.life.shown()
+            && !self.life.finished()
+            && !self.gpu_loss_failed()
+            && self.win.is_some();
+        if !allow_async {
+            let ready = links.into_iter().map(|link| (link, None)).collect();
+            self.launch_external_links(ready, event_loop);
+            return;
+        }
+        let now = crate::time::now();
+        let input = self
+            .win
+            .as_ref()
+            .and_then(|w| crate::platform::wayland::serial::wire::latest_activation_input(&w.window));
+        let mut ready = Vec::new();
+        if let Some(w) = self.win.as_mut() {
+            for link in links {
+                ready.extend(w.native.activator.request_external_link(
+                    &w.window,
+                    link,
+                    input.clone(),
+                    true,
+                    now,
+                ));
+            }
+        } else {
+            ready.extend(links.into_iter().map(|link| (link, None)));
+        }
+        self.launch_external_links(ready, event_loop);
+    }
+
+    /// Wayland: flushes all in-flight and deferred external-link requests immediately (destroying
+    /// any unanswered `xdg_activation_token_v1` proxies and launching `xdg-open` without a token)
+    /// so hide, close, release, drop, or terminal GPU loss never leaks proxies or drops a click.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn flush_wayland_external_links(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let mut ready = Vec::new();
+        if let Some(w) = self.win.as_mut() {
+            ready.extend(w.native.activator.flush_external_links());
+        }
+        for link in self.app.rt_mut().host.take_pending_open_urls() {
+            ready.push((link, None));
+        }
+        self.launch_external_links(ready, event_loop);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn launch_external_links(
+        &mut self,
+        links: Vec<(crate::open_url::Link, Option<String>)>,
+        event_loop: Option<&ActiveEventLoop>,
+    ) {
+        if links.is_empty() {
+            return;
+        }
+        let mut queued_callbacks = false;
+        for (link, token) in links {
+            let result = self.app.rt_mut().host.open_link_with_token(&link, token.as_deref());
+            if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
+                self.app.rt_mut().url_opened(f, result);
+                queued_callbacks = true;
+            }
+        }
+        if queued_callbacks {
+            self.deliver_url_opened_callbacks(event_loop);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn deliver_url_opened_callbacks(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let now = crate::time::now();
+        let minimized = self.win.as_ref().is_some_and(Win::minimized);
+        let backing_off = self.win.as_ref().is_some_and(|w| w.backing_off(now));
+        match decide_url_callback_delivery(
+            self.life.finished(),
+            self.gpu_loss_failed(),
+            self.life.shown(),
+            self.life.covered(),
+            minimized,
+            backing_off,
+        ) {
+            UrlCallbackDelivery::Skip => {}
+            UrlCallbackDelivery::Hidden => {
+                if let Some(el) = event_loop {
+                    self.hidden_input(el);
+                }
+            }
+            UrlCallbackDelivery::CoveredFrame => {
+                std::thread_local! {
+                    static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+                }
+                let depth = DEPTH.get();
+                if depth >= 4 {
+                    return;
+                }
+                DEPTH.set(depth + 1);
+                self.covered_frame();
+                if let Some(el) = event_loop {
+                    self.shell(el);
+                }
+                DEPTH.set(depth);
+            }
+            UrlCallbackDelivery::RedrawWithStallFallback => {
+                self.reset_frame_hold();
+                self.app.rt_mut().wake_now();
+                if let Some(w) = self.win.as_mut() {
+                    w.timer_frame.asked_quiet(now);
+                    w.timer_frame.no_longer_quiet();
+                    w.loop_frame.touched();
+                    w.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// Wayland: dispatches any queued `xdg_activation_token_v1.done` event without blocking and
+    /// applies self-activation or external-link launches (and timeout fallbacks).
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn poll_wayland_activation(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: crate::time::Instant,
+    ) {
         if !self.wayland {
             return;
         }
         if !self.life.shown() || self.life.finished() || self.gpu_loss_failed() {
             self.cancel_wayland_activation();
+            self.flush_wayland_external_links(Some(event_loop));
             return;
         }
         let Some(w) = self.win.as_mut() else { return };
         if w.native.activator.poll(now) == crate::platform::activation::Outcome::RequestAttention {
             w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
+        let ready = w.native.activator.poll_external_links(now);
+        self.launch_external_links(ready, Some(event_loop));
     }
 
     /// Wayland: cancels any in-flight self-activation token request when the window hides, closes,
@@ -232,6 +403,97 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             w.native.activator.cancel();
         }
+    }
+}
+
+/// How an asynchronously completed `Tx::open_url_then` callback is delivered to the runtime.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum UrlCallbackDelivery {
+    /// Window finished or permanently latched on GPU loss: do not redraw.
+    Skip,
+    /// Window is hidden: deliver via `hidden_input` without drawing.
+    Hidden,
+    /// Window is shown but covered, minimized, or backing off: run `covered_frame` now so the
+    /// callback never stalls behind a missing `RedrawRequested`.
+    CoveredFrame,
+    /// Window is shown and drawable: request a redraw and arm a stall-bounded wake so a Wayland
+    /// surface that became physically covered without an occlusion event still runs `covered_wake`.
+    RedrawWithStallFallback,
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(in crate::window) const fn decide_url_callback_delivery(
+    finished: bool,
+    gpu_loss_failed: bool,
+    shown: bool,
+    covered: bool,
+    minimized: bool,
+    backing_off: bool,
+) -> UrlCallbackDelivery {
+    if finished || gpu_loss_failed {
+        UrlCallbackDelivery::Skip
+    } else if !shown {
+        UrlCallbackDelivery::Hidden
+    } else if covered || minimized || backing_off {
+        UrlCallbackDelivery::CoveredFrame
+    } else {
+        UrlCallbackDelivery::RedrawWithStallFallback
+    }
+}
+
+/// How `Host::focus` and `Host::reveal` (`RevealEffect::Unminimize`) restore a minimized window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum UnminimizeMethod {
+    /// Window is not minimized (or is an adopted macOS panel) and needs no restore command.
+    None,
+    /// Non-Windows platforms: delegate to `winit::window::Window::set_minimized(false)`.
+    WinitSetMinimizedFalse,
+    /// Windows: issue a single Win32 `ShowWindow(hwnd, SW_RESTORE)` (or `SW_MAXIMIZE` when a
+    /// hidden `OrderIn` already unminimized a `WPF_RESTORETOMAXIMIZED` window) instead of
+    /// `winit`'s multi-`ShowWindow` `set_minimized(false)` sequence.
+    Win32ShowWindow {
+        #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+        restore_maximized: bool,
+    },
+}
+
+pub(in crate::window) const fn decide_unminimize(
+    is_windows: bool,
+    is_panel: bool,
+    minimized: bool,
+    was_minimized_from_maximized: bool,
+) -> UnminimizeMethod {
+    if is_panel || !(minimized || (is_windows && was_minimized_from_maximized)) {
+        UnminimizeMethod::None
+    } else if is_windows {
+        UnminimizeMethod::Win32ShowWindow { restore_maximized: was_minimized_from_maximized }
+    } else {
+        UnminimizeMethod::WinitSetMinimizedFalse
+    }
+}
+
+fn unminimize_window(w: &Win, minimized: bool, was_minimized_from_maximized: bool) {
+    match decide_unminimize(
+        cfg!(target_os = "windows"),
+        w.is_panel(),
+        minimized,
+        was_minimized_from_maximized,
+    ) {
+        UnminimizeMethod::None => {}
+        UnminimizeMethod::WinitSetMinimizedFalse => w.window.set_minimized(false),
+        #[cfg(target_os = "windows")]
+        UnminimizeMethod::Win32ShowWindow { restore_maximized } => {
+            crate::platform::win32::restore_minimized(&w.window, restore_maximized);
+        }
+        #[cfg(not(target_os = "windows"))]
+        UnminimizeMethod::Win32ShowWindow { .. } => unreachable!(),
     }
 }
 

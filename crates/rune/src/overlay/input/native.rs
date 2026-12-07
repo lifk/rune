@@ -1,8 +1,22 @@
 //! An overlay's native pointer, cursor, window-drag and surface input: what a press, move or
 //! layer-shell event does to the native window and its input regions.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::window::DriverBridge;
+
+/// Maps `rt.hit_regions()` from logical view points into logical window points via
+/// [`RuntimeCore::to_window`], borrowing directly when empty or unzoomed (`zoom == 1.0`).
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(in crate::overlay) fn window_hit_regions(rt: &RuntimeCore) -> Cow<'_, [[f32; 4]]> {
+    let regions = rt.hit_regions();
+    if regions.is_empty() || rt.zoom() == 1.0 {
+        Cow::Borrowed(regions)
+    } else {
+        Cow::Owned(regions.iter().map(|&r| rt.to_window(r)).collect())
+    }
+}
 
 impl OverlayCore {
     /// The runtime's cursor while the pointer is over a hit area of a shown overlay that takes
@@ -32,7 +46,7 @@ impl OverlayCore {
         if let Some(panel) = &self.panel { panel.set_cursor(active.then_some(want)); }
     }
 
-    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android", wayland_only), allow(dead_code))]
     pub(in crate::overlay) fn observe_pointer(&mut self, app: &mut dyn OverlayApp, x: f32, y: f32) {
         if self.pointer_owner.step(pointer_inject::OwnershipEvent::Move(pointer_inject::InputSource::Native)).is_empty() {
             return;
@@ -54,27 +68,89 @@ impl OverlayCore {
     pub(in crate::overlay) fn begin_drag_out(&mut self, rt: &mut RuntimeCore) {
         let Some(start) = rt.take_drag_out() else { return };
         self.dirty = true;
-        let Some(window) = self.live_window().cloned() else {
-            rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
-            return;
-        };
         let source = match (self.surface.live(), &self.gpu, &self.renderer) {
             (Some(live), Some(gpu), Some(renderer)) => Some(crate::drag_out::SnapshotSource {
                 gpu, renderer, size: (live.config.width, live.config.height), scale: live.scale,
             }),
             _ => None,
         };
-        let wake = self.shared.wake.lock().unwrap().clone();
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_))) {
+            let image = crate::drag_out::capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+            let (sink, path) = (rt.drag_end_sink(), start.path.clone());
+            let done: Box<dyn FnOnce(crate::DragOutcome)> = Box::new(move |outcome| {
+                sink.borrow_mut().push((path, outcome));
+                if let Some(wake) = &wake { wake(); }
+            });
+            if let Some(Live { backing: Backing::Layer(layer), scale, .. }) = self.surface.live_mut() {
+                layer.begin_drag(start, image, *scale, done);
+            } else {
+                done(crate::DragOutcome::Cancelled);
+            }
+            let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Up {
+                source: pointer_inject::InputSource::Native,
+                button: crate::PointerButton::Primary,
+            });
+            self.apply_input(rt);
+            self.apply_cursor(rt);
+            return;
+        }
+        let Some(window) = self.live_window().cloned() else {
+            rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
+            return;
+        };
         crate::drag_out::begin_from(&window, rt, start, source, move || {
-            if let Some(wake) = wake { wake(); }
+            if let Some(wake) = &wake { wake(); }
         });
-        // The system drag swallows the button release, so let go of the panel's capture now
-        // rather than after its missed-release grace: the panel turns click-through outside
-        // its regions (so drops land on the windows below) and deferred input changes apply.
+        // The system drag swallows the button release, so let go of capture now rather than after
+        // a missed-release grace: the overlay turns click-through outside its regions (so drops
+        // land on windows below), pointer ownership releases, and deferred input changes apply.
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel { panel.pointer_released(); }
+        let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Up {
+            source: pointer_inject::InputSource::Native,
+            button: crate::PointerButton::Primary,
+        });
         self.apply_input(rt);
         self.apply_cursor(rt);
+    }
+
+    /// Dispatches file-drop steps gathered from winit `HoveredFile` / `DroppedFile` events on a
+    /// window-backed overlay, sampling the system pointer while a drag hovers over it.
+    pub(in crate::overlay) fn flush_files(&mut self, app: &mut dyn OverlayApp) {
+        let Some(window) = self.live_window().cloned() else {
+            self.files = Default::default();
+            return;
+        };
+        let rt = app.rt_mut();
+        let zoom = rt.zoom();
+        let steps = std::mem::take(&mut self.files.steps);
+        let mut queued = self.files.dispatch_steps(
+            rt,
+            steps,
+            |f| {
+                let pointer = crate::input::drop_pointer::DropPointer::new();
+                f.at = pointer.sample(&window, zoom);
+                f.pointer = Some(pointer);
+                f.at
+            },
+            |f| {
+                let pointer = f.pointer.take().unwrap_or_else(crate::input::drop_pointer::DropPointer::new);
+                pointer.sample(&window, zoom).or(f.at.take())
+            },
+        );
+        if !queued && let Some(at) = self.files.pointer.as_ref().and_then(|p| p.sample(&window, zoom)) {
+            self.files.at = Some(at);
+            let now = crate::time::now();
+            let _input = crate::input::time::scope(Some(now));
+            queued = rt.drag_files_to(Some(at));
+            if queued { crate::input::time::record_last(now); }
+        }
+        if queued {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
     }
 
     /// Consumes a window-drag or titlebar double-click request from the press or touch just
@@ -228,26 +304,42 @@ impl OverlayCore {
         if self.options.input.resolved(self.interactive) != OverlayInput::None { self.left_button(app, pressed, point); }
     }
 
+    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
+    pub(in crate::overlay) fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+            layer.set_drop_feedback(rt.drop_feedback());
+            for (_, op) in rt.take_drop_finishes() {
+                layer.finish_drop(op);
+            }
+            return;
+        }
+        let _ = rt.take_drop_finishes();
+    }
+
     /// True when a layer surface's input region changed and waits for a commit.
     pub(in crate::overlay) fn publish_regions(&mut self, rt: &RuntimeCore) -> bool {
         // An X11 window's input shape applies at once, with no commit to wait for.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
-            surface.regions(rt.hit_regions());
+            let regions = window_hit_regions(rt);
+            surface.regions(&regions);
             return false;
         }
         let Some(scale) = self.live_scale() else { return false };
         #[cfg(not(target_os = "windows"))]
         let _ = scale;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let regions = window_hit_regions(rt);
         #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.panel { panel.set_regions(rt.hit_regions()); }
+        if let Some(panel) = &self.panel { panel.set_regions(&regions); }
         #[cfg(target_os = "windows")]
-        if let Some(native) = &self.native { native.set_regions(rt.hit_regions(), scale); }
+        if let Some(native) = &self.native { native.set_regions(&regions, scale); }
         let Some(live) = self.surface.live() else { return false };
+        #[cfg(x11)]
+        if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(&regions, live.scale); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(rt.hit_regions(), live.scale); }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Backing::Layer(layer) = &live.backing { return layer.input_regions(rt.hit_regions(), self.interactive); }
+        if let Backing::Layer(layer) = &live.backing { return layer.input_regions(&regions, self.interactive); }
         let _ = (live, rt);
         false
     }
@@ -267,20 +359,23 @@ impl OverlayCore {
         if let Some(native) = &mut self.native { native.set_input(resolved); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            #[cfg(x11)]
             if let Some(x11) = &mut self.x11 { x11.set_input(resolved); }
             match self.surface.live_mut() {
                 Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_input(resolved),
+                #[cfg(x11)]
                 Some(Live { backing: Backing::Xwayland(surface), .. }) => surface.set_input(resolved),
                 // A Wayland toplevel's input region is all or nothing.
                 Some(Live { backing: Backing::Window(window), .. }) if super::toplevel::is_toplevel(window) => {
                     window.set_cursor_hittest(resolved != OverlayInput::None).ok();
                     let caps = super::toplevel::toplevel_capabilities(resolved);
-                    self.shared.native.lock().unwrap().1 = caps;
+                    crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
                 }
                 _ => {
                     if let Some(layer) = self.pending_layer.layer_mut() {
                         layer.set_input(resolved);
-                        layer.input_regions(rt.hit_regions(), self.interactive);
+                        let regions = window_hit_regions(rt);
+                        layer.input_regions(&regions, self.interactive);
                         layer.commit();
                     }
                 }
@@ -288,7 +383,7 @@ impl OverlayCore {
         }
         self.publish_regions(rt);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() { layer.commit(); }
+        self.commit_live_layer();
     }
 
     #[cfg(target_os = "macos")]
@@ -322,3 +417,7 @@ impl OverlayCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod tests;

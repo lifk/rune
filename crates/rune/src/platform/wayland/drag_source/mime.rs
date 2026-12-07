@@ -3,16 +3,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Standard MIME types emitted for built-in `DragItem` payloads.
-pub(crate) const MIME_URI_LIST: &str = "text/uri-list";
-pub(crate) const MIME_PNG: &str = "image/png";
-pub(crate) const MIME_TEXT_UTF8: &str = "text/plain;charset=utf-8";
-pub(crate) const MIME_TEXT_PLAIN: &str = "text/plain";
+/// Standard MIME types emitted for built-in `DragItem` payloads, shared with the clipboard.
+pub(crate) use crate::clipboard::mime::{MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST};
 
 /// `wl_data_device_manager::dnd_action` bit constants (from `wayland.xml`).
 pub(crate) const DND_ACTION_NONE: u32 = 0;
 pub(crate) const DND_ACTION_COPY: u32 = 1;
 pub(crate) const DND_ACTION_MOVE: u32 = 2;
+pub(crate) const DND_ACTION_ASK: u32 = 4;
 
 /// One offered MIME type and its shared immutable byte payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,60 +19,27 @@ pub(crate) struct OfferedMime {
     pub bytes: Arc<[u8]>,
 }
 
-/// Maps `DragItem` Copy/Move flags to the Wayland `wl_data_device_manager::dnd_action`
-/// bitmask. Wayland's `wl_data_device` protocol has no Link action.
+/// Maps [`crate::drag_out::DragOperations`] to the Wayland `wl_data_device_manager::dnd_action`
+/// bitmask (`copy`, `move`, and `ask`). Wayland's `wl_data_device` protocol has no Link action.
 #[inline]
-pub(crate) const fn dnd_action_mask(offers_copy: bool, offers_move: bool) -> u32 {
+pub(crate) const fn dnd_action_mask(ops: crate::drag_out::DragOperations) -> u32 {
     let mut mask = DND_ACTION_NONE;
-    if offers_copy {
+    if ops.contains(crate::drag_out::DragOperation::Copy) {
         mask |= DND_ACTION_COPY;
     }
-    if offers_move {
+    if ops.contains(crate::drag_out::DragOperation::Move) {
         mask |= DND_ACTION_MOVE;
+    }
+    if ops.contains(crate::drag_out::DragOperation::Ask) {
+        mask |= DND_ACTION_ASK;
     }
     mask
 }
 
 /// Encodes local absolute paths as an RFC 2483 `text/uri-list` payload (`file://...\r\n`),
 /// percent-encoding raw path bytes on Unix (UTF-8 bytes elsewhere). Skips empty, non-absolute,
-/// or NUL-containing paths.
-pub(crate) fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for path in paths {
-        let raw = path_bytes(path);
-        if raw.is_empty() || raw[0] != b'/' || raw.contains(&0) {
-            continue;
-        }
-        out.extend_from_slice(b"file://");
-        percent_encode_path(raw, &mut out);
-        out.extend_from_slice(b"\r\n");
-    }
-    out
-}
-
-#[cfg(unix)]
-fn path_bytes(path: &std::path::Path) -> &[u8] {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes()
-}
-
-#[cfg(not(unix))]
-fn path_bytes(path: &std::path::Path) -> &[u8] {
-    path.to_str().map(str::as_bytes).unwrap_or(&[])
-}
-
-fn percent_encode_path(bytes: &[u8], out: &mut Vec<u8>) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
-            out.push(b);
-        } else {
-            out.push(b'%');
-            out.push(HEX[(b >> 4) as usize]);
-            out.push(HEX[(b & 0x0f) as usize]);
-        }
-    }
-}
+/// or NUL-containing paths. Shared with the clipboard and X11 drag sources (`clipboard::uri_list`).
+pub(crate) use crate::clipboard::uri_list::encode as encode_uri_list;
 
 /// Assembles the ordered, deduplicated list of offered MIME entries for a Wayland drag source.
 ///

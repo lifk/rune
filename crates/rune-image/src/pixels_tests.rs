@@ -772,7 +772,8 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
 
     let before_bytes: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
     assert_eq!(atlas.pages.len(), 3);
-    assert_eq!(before_bytes, 4 * 1024 * 1024 + 4 * 1024 * 1024 + 1024 * 128 * 4);
+    let start_bytes = 1024 * crate::atlas::IMAGE_PAGE_START_ROWS as usize * 4;
+    assert_eq!(before_bytes, 4 * 1024 * 1024 + 4 * 1024 * 1024 + start_bytes);
 
     // Draw only page 2: page 1 loses all its slots while page 2 keeps the pages vec at length 3.
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));
@@ -785,7 +786,7 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
         "empty middle shelf page must free its 4 MiB buffer, still holds {} bytes",
         atlas.pages[1].data.len(),
     );
-    assert_eq!(atlas.pages[2].data.len(), 1024 * 128 * 4);
+    assert_eq!(atlas.pages[2].data.len(), start_bytes);
     let after_bytes: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
     assert_eq!(after_bytes, before_bytes - 4 * 1024 * 1024);
 
@@ -795,14 +796,14 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     assert_eq!(atlas.pages[0].dirty, Some((0, atlas.pages[0].height)));
     assert_eq!(atlas.pages[2].dirty, Some((0, atlas.pages[2].height)));
 
-    // A new 64x64 image reuses the freed middle page at its initial 128-row height, while page 0
+    // A new 64x64 image reuses the freed middle page at its initial start-row height, while page 0
     // and page 2 keep their placed slots and pixels intact.
     let reused = Pixels::new();
     reused.set(64, 64, [77, 88, 99, 255].repeat(64 * 64));
     let reused_placed = atlas.place(&reused, [64.0; 2]).unwrap();
     assert_eq!(reused_placed.page, 1);
     assert_eq!(reused_placed.rect, [0, 0, 64, 64]);
-    assert_eq!(atlas.pages[1].height, 128);
+    assert_eq!(atlas.pages[1].height, crate::atlas::IMAGE_PAGE_START_ROWS);
     assert_eq!(&atlas.pages[1].data[..4], &[77, 88, 99, 255]);
     assert_eq!(atlas.place(&p0[0], [512.0; 2]), Some(p0_placed[0]));
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));
@@ -834,4 +835,119 @@ fn pixels_replace_drops_a_mismatched_frame_without_panicking() {
     assert_eq!(px.rgba(), vec![1, 2, 3, 255]);
     assert_eq!(px.replace(0, 0, Vec::new()), vec![1, 2, 3, 255], "clearing hands the frame back");
     assert_eq!(px.size(), (0, 0));
+}
+
+#[test]
+fn pixels_from_rgba_moves_buffer_zero_copy_and_rejects_mismatched_lengths() {
+    let raw = vec![11u8, 22, 33, 255, 44, 55, 66, 128];
+    let orig_ptr = raw.as_ptr();
+    let orig_cap = raw.capacity();
+    let px = Pixels::from_rgba(2, 1, raw);
+    assert_eq!(px.size(), (2, 1));
+    assert_eq!(px.with_rgba(|w, h, b| (w, h, b.as_ptr(), b.to_vec())), Some((2, 1, orig_ptr, vec![11, 22, 33, 255, 44, 55, 66, 128])));
+
+    // Initial generation is non-zero so first ImageAtlas::place stages it immediately.
+    let mut atlas = ImageAtlas::default();
+    let placed = atlas.place(&px, [2.0, 1.0]).expect("from_rgba must place on first frame");
+    assert_eq!(placed.rect, [0, 0, 2, 1]);
+    assert_eq!(&atlas.pages[placed.page].data[..8], &[11, 22, 33, 255, 44, 55, 66, 128]);
+
+    // Replacing returns the exact original Vec allocation.
+    let returned = px.replace(0, 0, Vec::new());
+    assert_eq!((returned.as_ptr(), returned.capacity()), (orig_ptr, orig_cap));
+
+    // Mismatched or zero-sized inputs return an empty handle without panicking.
+    assert_eq!(Pixels::from_rgba(2, 2, vec![0; 4]).size(), (0, 0));
+    assert_eq!(Pixels::from_rgba(0, 0, Vec::new()).size(), (0, 0));
+    assert_eq!(Pixels::from_rgba(u32::MAX, u32::MAX, vec![0; 4]).size(), (0, 0));
+}
+
+#[test]
+fn pixels_shared_arc_zero_copy_from_caller_through_gpu_atlas_upload() {
+    let (w, h) = (4u32, 2u32);
+    let bytes_a: Vec<u8> = (0..(w * h * 4) as u8).collect();
+    let shared_a: Arc<[u8]> = Arc::from(bytes_a.clone());
+    let ptr_a = shared_a.as_ptr();
+
+    let px = Pixels::from_shared(w, h, Arc::clone(&shared_a));
+    assert_eq!(Arc::strong_count(&shared_a), 2, "caller + Pixels share one Arc<[u8]>");
+    assert_eq!(px.size(), (w, h));
+    assert_eq!(px.to_rgba(), Some((w, h, bytes_a.clone())));
+    assert_eq!(px.rgba(), bytes_a);
+
+    // with_rgba and with_copy_pixels borrow the exact caller pointer without locking across callback.
+    px.with_rgba(|bw, bh, slice| {
+        assert_eq!((bw, bh), (w, h));
+        assert_eq!(slice.as_ptr(), ptr_a, "with_rgba must borrow shared Arc<[u8]> zero-copy");
+        drop(px.inner.frame.try_lock().expect("with_rgba must drop frame lock before callback"));
+    }).expect("shared frame present");
+    px.with_copy_pixels(|cp| match cp {
+        crate::CopyPixels::Straight { width, height, bytes } => {
+            assert_eq!((width, height), (w, h));
+            assert_eq!(bytes.as_ptr(), ptr_a, "with_copy_pixels must borrow shared Arc<[u8]> zero-copy");
+        }
+        _ => panic!("expected straight RGBA"),
+    }).expect("copy pixels present");
+
+    // GPU-backed ImageAtlas stages and uploads directly from shared_a with zero CPU shadow copy.
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(&px, [w as f32, h as f32]).expect("shared frame places in GPU atlas");
+    assert_eq!(atlas.cpu_bytes(), 0, "GPU-backed atlas retains zero CPU shadow bytes");
+    let mut uploaded = Vec::new();
+    atlas.drain_page_uploads(placed.page, false, |x, y, uw, uh, bytes| {
+        uploaded.push((x, y, uw, uh, bytes.as_ptr(), bytes.to_vec()));
+    });
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(uploaded[0].4, ptr_a, "GPU upload must read directly from caller's Arc<[u8]> pointer");
+    assert_eq!(uploaded[0].5, bytes_a);
+    assert_eq!(Arc::strong_count(&shared_a), 2, "drain_page_uploads drops temporary PendingWrite ref");
+
+    // Force-full re-upload (texture resize / device loss) also reads zero-copy from shared_a.
+    let mut reupload_ptr = None;
+    atlas.drain_page_uploads(placed.page, true, |_, _, _, _, bytes| { reupload_ptr = Some(bytes.as_ptr()); });
+    assert_eq!(reupload_ptr, Some(ptr_a));
+    let reconstructed = atlas.read_page_rgba(placed.page);
+    assert_eq!(&reconstructed[..(w as usize * 4)], &bytes_a[..(w as usize * 4)]);
+
+    // set_shared swaps in a new Arc<[u8]>, releases shared_a, and wakes subscribers.
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w_cnt = wakes.clone();
+    let wake = rune_core::live::Wake::new(Arc::new(move || { w_cnt.fetch_add(1, Ordering::SeqCst); }));
+    let _sub = px.source.subscribe(&wake);
+
+    let shared_b: Arc<[u8]> = Arc::from(vec![77u8; (w * h * 4) as usize]);
+    let ptr_b = shared_b.as_ptr();
+    px.set_shared(w, h, Arc::clone(&shared_b));
+    assert_eq!(Arc::strong_count(&shared_a), 1, "replaced shared_a is dropped immediately");
+    assert_eq!(Arc::strong_count(&shared_b), 2);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(px.with_rgba(|_, _, b| b.as_ptr()), Some(ptr_b));
+
+    // Mismatched set_shared leaves current frame, signature, and latest-wins ticket untouched.
+    let sig = px.signature();
+    let ticket = px.advance_ticket();
+    px.set_shared(w, h, Arc::from(vec![0u8; 4]));
+    assert_eq!(px.signature(), sig);
+    assert_eq!(px.with_rgba(|_, _, b| b.as_ptr()), Some(ptr_b));
+    assert!(px.store_mips_if_current(ticket, Arc::new(crate::mip_chain(1, 1, &[1, 2, 3, 255]).unwrap())));
+    assert_eq!(Arc::strong_count(&shared_b), 1);
+
+    // Clearing with empty Arc and transitioning back to Vec::replace ping-pong both work cleanly.
+    px.set_shared(w, h, Arc::clone(&shared_b));
+    px.set_shared(0, 0, Arc::from([]));
+    assert_eq!(Arc::strong_count(&shared_b), 1);
+    assert_eq!(px.size(), (0, 0));
+    assert_eq!(px.with_rgba(|_, _, _| ()), None);
+    px.set_shared(w, h, Arc::clone(&shared_b));
+    let vec_buf = vec![9u8; (w * h * 4) as usize];
+    let vec_ptr = vec_buf.as_ptr();
+    assert!(px.replace(w, h, vec_buf).is_empty(), "replacing SharedRgba returns empty Vec");
+    assert_eq!(Arc::strong_count(&shared_b), 1);
+    let recycled = px.replace(w, h, vec![8u8; (w * h * 4) as usize]);
+    assert_eq!(recycled.as_ptr(), vec_ptr);
+
+    // from_shared rejects malformed or empty buffers without panicking.
+    assert_eq!(Pixels::from_shared(2, 2, Arc::from(vec![0u8; 4])).size(), (0, 0));
+    assert_eq!(Pixels::from_shared(0, 0, Arc::from([])).size(), (0, 0));
 }

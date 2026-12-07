@@ -1,7 +1,7 @@
 //! Scene walk and semantic DOM item construction for the web accessibility mirror.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use super::text::{Inline, inset_rect, join_inline, merge_flow, text_runs};
+use super::text::{Inline, inset_rect, join_inline, merge_flow, positioned_runs, text_runs};
 use super::{
     A11yFont, A11yItem, CheckedAttr, MirrorAria, align_name, anchor_id, checked_attr, checked_str,
     clean_slice, effective_live, family_name, finite_range, flow_name, patch, round1, takes_pointer,
@@ -94,7 +94,7 @@ impl RuntimeCore {
                 continue;
             }
             if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && n.input.is_none()) {
-                let s = clean_slice(spec, 0, spec.content.len());
+                let s = clean_slice(spec, 0, spec.content_str().len());
                 if !s.trim().is_empty() { parts.push(s.trim().to_owned()); }
             }
             j += 1;
@@ -186,6 +186,7 @@ impl RuntimeCore {
                 continue;
             }
             let busy = n.a11y.more.as_deref().is_some_and(|m| m.busy);
+            let test_id = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned);
             // A page hands every horizontal viewport to the DOM: iOS scrolls it natively, at the
             // compositor's rate, with axis locking, momentum and text selection.
             let parent_flow = parent.map_or(root_flow, |p| item_flows[p]);
@@ -197,6 +198,7 @@ impl RuntimeCore {
                 let mut item = A11yItem::new("scroll_x", &n.path, rect);
                 item.tag = Some("div");
                 item.busy = busy;
+                item.test_id = test_id;
                 item.parent = parent;
                 item.dir = item_dir;
                 out.push(item);
@@ -221,15 +223,17 @@ impl RuntimeCore {
             let in_control = i < control_end;
             if let Some(inp) = n.input.as_deref() {
                 let secure = n.is_secure();
+                let automation = self.host.web_automation;
                 // Mirror editable comboboxes (`text_input(...).role("combobox")`) alongside
                 // non-editable comboboxes so `aria-autocomplete`, `aria-expanded`, `aria-haspopup`,
                 // and `aria-controls` stay readable both closed and while a popup is open.
                 if !in_control && !secure && n.role == "combobox" && rect[2] > 0.0 && rect[3] > 0.0 {
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
-                    let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone());
-                    if !label.is_empty() || !value.is_empty() {
-                        let mut item = A11yItem::new("button", &n.path, rect);
+                    let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain());
+                    if automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
+                        let mut item = A11yItem::new(if automation { "textbox" } else { "button" }, &n.path, rect);
+                        if automation { item.tag = Some("input"); }
                         item.role = Some("combobox");
                         item.level = n.a11y.level;
                         item.expanded = n.a11y.expanded;
@@ -239,32 +243,45 @@ impl RuntimeCore {
                         item.busy = busy;
                         item.value = value;
                         item.aria = self.mirror_aria(i);
+                        item.test_id = test_id;
                         push(&mut out, item);
                     }
-                } else if !in_control && self.focused_index() != Some(i) && rect[2] > 0.0 && rect[3] > 0.0 {
+                } else if !in_control && (automation || self.focused_index() != Some(i)) && rect[2] > 0.0 && rect[3] > 0.0 {
                     // Mirror unfocused text_input, text_area, and password fields so touch
                     // exploration, screen-reader form navigation, and getByRole('textbox') find
-                    // them before focus. Omit while focused so the bridge's active <textarea> or
-                    // <input type="password"> is the sole textbox in the tree. Secure fields
-                    // never place their value into the DOM mirror.
+                    // them before focus. In default mode omit while focused so the bridge's
+                    // active <textarea> or <input type="password"> is the sole textbox in the
+                    // tree; in opt-in automation mode keep the mirror <input>/<textarea> mounted
+                    // while focused so fill()/inputValue()/toHaveValue() stay stable. Secure
+                    // fields never place their value into the DOM mirror.
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = if secure {
                         String::new()
                     } else {
-                        self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone())
+                        self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain())
                     };
+                    let aria = self.mirror_aria(i);
                     let mut item = A11yItem::new("textbox", &n.path, rect);
+                    if automation {
+                        item.tag = Some(if aria.multiline { "textarea" } else { "input" });
+                        item.secure = secure;
+                    }
                     item.role = Some(if !secure && n.role == "searchbox" { "searchbox" } else { "textbox" });
                     item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
                     item.disabled = self.node_disabled(i);
                     item.busy = busy;
                     item.value = value;
-                    item.aria = self.mirror_aria(i);
+                    item.aria = aria;
+                    item.test_id = test_id;
                     push(&mut out, item);
                 }
-                i = end;
+                if n.text.as_deref().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                    i += 1;
+                } else {
+                    i = end;
+                }
                 last_flow_parent = None;
                 continue;
             }
@@ -291,6 +308,15 @@ impl RuntimeCore {
             if presentational
                 && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
             {
+                if !in_control && let Some(ti) = test_id {
+                    let mut item = A11yItem::new("group", &n.path, rect);
+                    item.tag = Some("div");
+                    item.busy = busy;
+                    item.test_id = Some(ti);
+                    push(&mut out, item);
+                    open.push((end, out.len() - 1));
+                    inline = None;
+                }
                 last_flow_parent = None;
                 i += 1;
                 continue;
@@ -319,13 +345,14 @@ impl RuntimeCore {
                 item.busy = busy;
                 item.id = anchor_id(n.key.as_deref());
                 let pres_text = keep_pres_group
-                    .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content.len())))
+                    .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                     .flatten();
                 let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
                 item.text = named.unwrap_or_default();
                 item.description = self.mirror_description(i, (!item.text.is_empty()).then_some(item.text.as_str()), help_as_name);
                 item.set = self.mirror_set_pos(i);
                 item.aria = self.mirror_aria(i);
+                item.test_id = test_id;
                 if app_scroll {
                     let [sx, sy] = self.scroll.scrolls.get(&n.id).map_or([0.0, 0.0], |st| {
                         self.content_to_window(i, [st.drawn_x, st.drawn.y()])
@@ -347,15 +374,17 @@ impl RuntimeCore {
             if !presentational && let Some(href) = raw_href.and_then(|u| crate::open_url::check_href(u).ok()) {
                 let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
                 let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
-                if let Some(label) = named && rect[2] > 0.0 && rect[3] > 0.0 {
+                if (named.is_some() || test_id.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
+                    let label = named.unwrap_or_default();
                     let mut item = A11yItem::new("link", &n.path, rect);
-                    item.description = self.mirror_description(i, Some(&label), help_as_name);
+                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
                     item.href = Some(href);
                     item.id = anchor_id(n.key.as_deref());
                     item.disabled = n.a11y.disabled;
                     item.busy = busy;
                     item.aria = self.mirror_aria(i);
+                    item.test_id = test_id;
                     push(&mut out, item);
                 }
                 i = end;
@@ -368,26 +397,32 @@ impl RuntimeCore {
                 item.text = label;
                 item.busy = busy;
                 item.aria = self.mirror_aria(i);
+                item.test_id = test_id;
                 push(&mut out, item);
                 i = end;
                 last_flow_parent = None;
                 continue;
             }
-            if !in_control && n.role == "progressbar" && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
-                let mut item = A11yItem::new("progressbar", &n.path, rect);
-                item.role = Some("progressbar");
-                item.live = live;
-                item.description = self.mirror_description(i, Some(&label), help_as_name);
-                item.text = label;
-                item.range = finite_range(n);
-                item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
-                item.disabled = n.a11y.disabled;
-                item.busy = busy;
-                item.aria = self.mirror_aria(i);
-                push(&mut out, item);
-                i = end;
-                last_flow_parent = None;
-                continue;
+            if !in_control && n.role == "progressbar" {
+                let (named, help_as_name) = self.mirror_name_with_help(i, None);
+                if named.is_some() || test_id.is_some() {
+                    let label = named.unwrap_or_default();
+                    let mut item = A11yItem::new("progressbar", &n.path, rect);
+                    item.role = Some("progressbar");
+                    item.live = live;
+                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
+                    item.text = label;
+                    item.range = finite_range(n);
+                    item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
+                    item.disabled = n.a11y.disabled;
+                    item.busy = busy;
+                    item.aria = self.mirror_aria(i);
+                    item.test_id = test_id;
+                    push(&mut out, item);
+                    i = end;
+                    last_flow_parent = None;
+                    continue;
+                }
             }
             let control_role = roles::web_control_role(n.role);
             let delegated_control = control_role.is_some()
@@ -423,7 +458,7 @@ impl RuntimeCore {
                 let value = self.mirror_value(i).unwrap_or_default().to_owned();
                 let is_range = matches!(control_role, Some("slider" | "spinbutton" | "scrollbar"));
                 let range = is_range.then(|| finite_range(n)).flatten();
-                if !label.is_empty() || !value.is_empty() || (control_role == Some("scrollbar") && range.is_some()) {
+                if !label.is_empty() || !value.is_empty() || (control_role == Some("scrollbar") && range.is_some()) || test_id.is_some() {
                     let mut item = A11yItem::new("button", &n.path, rect);
                     item.level = n.a11y.level;
                     item.expanded = n.a11y.expanded;
@@ -438,6 +473,7 @@ impl RuntimeCore {
                         item.value = value;
                     }
                     item.aria = self.mirror_aria(i);
+                    item.test_id = test_id;
                     if let Some(role) = control_role {
                         item.role = Some(role);
                         if self.a11y_role(i).is_some_and(roles::selectable_item) { item.selected = Some(n.focus.selected); }
@@ -467,13 +503,24 @@ impl RuntimeCore {
             }
             let is_live_text = live_role.is_some() || live.is_some();
             if !in_control && let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
-                let runs = text_runs(&n.path, spec);
+                let positioned = spec.positioned();
+                let (mut text_rect, runs) = if let Some(pt) = positioned {
+                    let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+                    let tr = inset_rect(rect, n.inset.map(|v| v * z * zoom));
+                    let scale = match pt.view_box_size() {
+                        Some(_) => pt.scale_for(tr[2], tr[3]),
+                        None => [z * zoom, z * zoom],
+                    };
+                    (tr, positioned_runs(&n.path, spec, pt, scale))
+                } else {
+                    (inset_rect(rect, n.inset.map(|v| v * zoom)), text_runs(&n.path, spec))
+                };
                 let selectable = spec.selectable || selects.get(i).copied().unwrap_or(false);
-                if !runs.is_empty() || is_live_text {
+                if !runs.is_empty() || is_live_text || test_id.is_some() {
                     let is_heading = n.role == "heading";
                     let text_disabled = self.node_disabled(i);
                     let item_aria = self.mirror_aria(i);
-                    let plain_text = !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none();
+                    let plain_text = positioned.is_none() && !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none() && test_id.is_none();
                     // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
                     // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
                     // sharing that flow container so screen readers and Find-in-page see whole sentences.
@@ -497,6 +544,7 @@ impl RuntimeCore {
                                 && it.live.is_none()
                                 && !it.busy
                                 && it.aria.current.is_none()
+                                && it.test_id.is_none()
                                 && it.font.as_ref().and_then(|f| f.text_transform) == text_transform
                         })
                     {
@@ -504,8 +552,7 @@ impl RuntimeCore {
                         i += 1;
                         continue;
                     }
-                    let mut text_rect = inset_rect(rect, n.inset.map(|v| v * zoom));
-                    if spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout.as_ref() {
+                    if positioned.is_none() && spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout.as_ref() {
                         let th = text_height(spec, laid.view(), self.env.scale) * zoom / self.env.scale;
                         let ty = text_y(spec, text_rect[1], text_rect[1] + text_rect[3], th);
                         text_rect[1] = round1(ty);
@@ -515,7 +562,7 @@ impl RuntimeCore {
                     if plain_text && !caret_browsable && flow_group.is_none()
                         && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent)
                         && let Some(gap) = prev.gap(n.target, spec.style, spec.case, selectable, node_flow)
-                        && let Some(item) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none())
+                        && let Some(item) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none())
                     {
                         join_inline(item, text_rect, runs, gap > spec.style.size * 0.15);
                         inline = Some(Inline { right: n.target[2], ..prev });
@@ -537,6 +584,7 @@ impl RuntimeCore {
                     item.disabled = text_disabled;
                     item.busy = busy;
                     item.aria = item_aria;
+                    item.test_id = test_id;
                     item.text = plain;
                     item.runs = rich_runs;
                     item.id = if is_heading { anchor_id(n.key.as_deref()) } else { None };
@@ -569,6 +617,8 @@ impl RuntimeCore {
                         selectable,
                         flow: node_flow,
                     });
+                    i += 1;
+                    continue;
                 }
             } else if !in_control && n.role == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("heading", &n.path, rect);
@@ -577,10 +627,27 @@ impl RuntimeCore {
                 item.live = live;
                 item.busy = busy;
                 item.aria = self.mirror_aria(i);
+                item.test_id = test_id;
                 item.text = lbl;
                 item.id = anchor_id(n.key.as_deref());
                 push(&mut out, item);
                 last_flow_parent = None;
+                inline = None;
+                i += 1;
+                continue;
+            }
+            // Plain unmirrored container (or zero-size leaf) carrying `El::test_id`: emit a
+            // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
+            // without altering the accessibility tree.
+            if !in_control && let Some(ti) = test_id {
+                let mut item = A11yItem::new("group", &n.path, rect);
+                item.tag = Some("div");
+                item.busy = busy;
+                item.test_id = Some(ti);
+                push(&mut out, item);
+                open.push((end, out.len() - 1));
+                last_flow_parent = None;
+                inline = None;
             }
             i += 1;
         }
@@ -647,9 +714,10 @@ impl RuntimeCore {
         anchor_id(self.tree.nodes[j].key.as_deref())
     }
 
-    /// 1-based `(position, size)` for a mirrored ordered-set item or focus proxy: explicit
-    /// `El::position_in_set` wins over the enclosing `virtual_rows` list's index and total.
-    pub(super) fn mirror_set_pos(&self, i: usize) -> Option<(usize, usize)> {
+    /// 1-based `(position, optional_size)` for a mirrored ordered-set item or focus proxy:
+    /// explicit `El::position_in_set` wins over the enclosing virtual list's position.
+    /// `None` size maps to `aria-setsize="-1"` in `bridge.js`.
+    pub(super) fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
         let n = &self.tree.nodes[i];
         let role = self.a11y_role(i)?;
         let parent_role = std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
@@ -658,10 +726,12 @@ impl RuntimeCore {
         if !roles::ordered_set_item_in(role, parent_role) {
             return None;
         }
-        n.a11y.more.as_ref().and_then(|m| m.set).or_else(|| {
-            let (index, total) = self.a11y_virtual_list_pos(i)?;
-            Some((index + 1, total))
-        })
+        n.a11y.more.as_ref().and_then(|m| m.set)
+            .map(|(pos, size)| (pos, Some(size)))
+            .or_else(|| {
+                let (pos, size, _) = self.a11y_virtual_set_pos(i, parent_role)?;
+                Some((pos, size))
+            })
     }
 
     pub(super) fn mirror_aria(&self, i: usize) -> MirrorAria {

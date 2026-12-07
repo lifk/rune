@@ -285,10 +285,14 @@ impl ItemContainer {
 impl VirtualItemsState {
     #[inline]
     pub(in crate::runtime) fn rest(&mut self) {
-        let cap = (self.containers.len().saturating_mul(2)).max(16);
-        if self.containers.capacity() > cap {
-            self.containers.shrink_to(cap);
+        use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
+        for c in self.containers.values_mut() {
+            shrink_vec(&mut c.desired_keys, 16);
+            shrink_set(&mut c.desired_set, 16);
+            shrink_set(&mut c.mounted_set, 16);
+            shrink_vec(&mut c.pending, 8);
         }
+        shrink_map(&mut self.containers, 16);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -338,7 +342,16 @@ impl VirtualItemsState {
             .collect()
     }
 
-    /// Builds remount plans for every live `virtual_items` container (used by `remount_virtuals`).
+    /// Mounted item keys currently live in the container at `path`.
+    pub(in crate::runtime) fn mounted_keys(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.containers
+            .get(path)
+            .into_iter()
+            .flat_map(|c| c.mounted_set.iter().map(String::as_str))
+    }
+
+    /// Builds remount plans for eligible live `virtual_items` containers (used by `remount_virtuals`).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn plan_remounts(
         &mut self,
         nodes: &[Node],
@@ -347,9 +360,13 @@ impl VirtualItemsState {
         focused_path: Option<&str>,
         key_warnings: &mut Option<Vec<String>>,
         virtual_culled: &mut HashSet<String>,
+        mut include: impl FnMut(&str) -> bool,
     ) -> Vec<ItemsPlan> {
         let mut plans = Vec::with_capacity(self.containers.len());
         for (path, entry) in self.containers.iter_mut() {
+            if !include(path) {
+                continue;
+            }
             let container_id = path_ids[path];
             let old_idx = node_index[&container_id];
             let mut subtree_end = old_idx + 1;

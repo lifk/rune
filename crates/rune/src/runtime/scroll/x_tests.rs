@@ -2,6 +2,160 @@ use super::*;
 use winit::dpi::PhysicalPosition;
 use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
 
+fn wide_strip(s: &(f32, crate::Direction), _: &mut Cx<(f32, crate::Direction)>) -> El {
+    crate::col().key("page").size(300.0, 300.0).scroll(crate::ScrollSpec { stick_bottom: false })
+        .child(crate::col().w_full().h(1000.0)
+            .child(crate::col().key("strip").w_full().h(100.0).dir(s.1).scroll_x()
+                .child(crate::el().w(s.0).h(100.0))))
+}
+
+#[test]
+fn first_diagonal_packet_needs_horizontal_intent_and_directional_room() {
+    use crate::{Direction, GesturePhase, WheelEvent};
+    for synth in [false, true] {
+        for (width, offset, dx, dy, rtl, horizontal) in [
+            (900.0, 0.0, 0.4, 0.2, false, false), // tiny outward jitter while scrolling up
+            (900.0, 0.0, -0.4, 0.2, false, false), // tiny inward jitter stays undecided
+            (900.0, 0.0, 4.0, 2.0, false, false), // left edge, no room that way
+            (900.0, 600.0, -4.0, 2.0, false, false), // right edge
+            (900.0, 0.25, 4.0, 2.0, false, false), // within edge tolerance
+            (900.0, 599.75, -4.0, 2.0, false, false),
+            (100.0, 0.0, -4.0, 2.0, false, false), // no overflow
+            (900.0, 0.0, -4.0, 2.0, false, true), // deliberate inward pan
+            (900.0, 600.0, 4.0, 2.0, false, true),
+            (900.0, 100.0, 4.0, 2.0, false, true), // both directions have room
+            (900.0, 100.0, -4.0, 2.0, false, true),
+            (900.0, 0.0, -0.25, 0.0, false, true), // pure fine horizontal scroll
+            (900.0, 0.0, -4.0, 2.0, true, false), // RTL reverses offset direction
+            (900.0, 0.0, 4.0, 2.0, true, true),
+        ] {
+            let mut rt = Runtime::new((width, if rtl { Direction::Rtl } else { Direction::Ltr }), wide_strip, (300.0, 300.0), Env::default());
+            rt.frame(0.0);
+            let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+            rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = offset;
+            rt.core_mut().set_trackpad_momentum(synth);
+            rt.wheel_event(WheelEvent::new(dx, dy).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+            assert_eq!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Horizontal(_)), horizontal,
+                "synth={synth} width={width} offset={offset} delta=({dx},{dy}) rtl={rtl}");
+            // Later, strongly vertical packets must not be trapped by an initial jitter packet.
+            rt.wheel_event(WheelEvent::new(0.0, 20.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Moved));
+            assert_eq!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Horizontal(_)), horizontal);
+        }
+    }
+}
+
+#[test]
+fn slow_diagonal_pan_accumulates_before_latching_either_axis() {
+    use crate::{Direction, GesturePhase, WheelEvent};
+    for synth in [false, true] {
+        for horizontal in [false, true] {
+            let mut rt = Runtime::new((900.0, Direction::Ltr), wide_strip, (300.0, 300.0), Env::default());
+            rt.frame(0.0);
+            rt.core_mut().set_trackpad_momentum(synth);
+            let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+            let page = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("page")).unwrap().id;
+            let (dx, dy) = if horizontal { (-0.4, -0.1) } else { (-0.1, -0.4) };
+            for phase in [GesturePhase::Began, GesturePhase::Moved] {
+                rt.wheel_event(WheelEvent::new(dx, dy).at(50.0, 50.0).precise(true).phase(phase));
+                assert!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Unpicked { .. }));
+                assert_eq!((rt.scroll.scrolls[&strip].x.offset, rt.scroll.scrolls[&page].offset), (0.0, 0.0));
+            }
+            rt.wheel_event(WheelEvent::new(dx, dy).at(50.0, 50.0).precise(true).phase(GesturePhase::Moved));
+            assert_eq!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Horizontal(_)), horizontal);
+            if !horizontal { assert_eq!(rt.scroll.wheel_lock.owner(), &WheelOwner::Vertical); }
+            let (sx, sy) = (rt.scroll.scrolls[&strip].x.offset, rt.scroll.scrolls[&page].offset);
+            let moved = if horizontal { sx } else { sy };
+            assert!((moved - 1.2).abs() < 0.001, "synth={synth}: retain all opening motion, got {moved}");
+            assert_eq!(if horizontal { sy } else { sx }, 0.0);
+            rt.wheel_event(WheelEvent::new(-20.0, -20.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Moved));
+            assert_eq!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Horizontal(_)), horizontal);
+        }
+    }
+}
+
+#[test]
+fn undecided_edge_push_can_reverse_without_lifting() {
+    use crate::{Direction, GesturePhase, WheelEvent};
+    for synth in [false, true] {
+        for rtl in [false, true] {
+            let mut rt = Runtime::new((900.0, if rtl { Direction::Rtl } else { Direction::Ltr }), wide_strip, (300.0, 300.0), Env::default());
+            rt.frame(0.0);
+            rt.core_mut().set_trackpad_momentum(synth);
+            let out = if rtl { -0.8 } else { 0.8 };
+            for phase in [GesturePhase::Began, GesturePhase::Moved] {
+                rt.wheel_event(WheelEvent::new(out, 0.2).at(50.0, 50.0).precise(true).phase(phase));
+                assert!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Unpicked { .. }));
+            }
+            for _ in 0..2 {
+                rt.wheel_event(WheelEvent::new(-out, 0.2).at(50.0, 50.0).precise(true).phase(GesturePhase::Moved));
+            }
+            let WheelOwner::Horizontal(strip) = rt.scroll.wheel_lock.owner() else { panic!("synth={synth} rtl={rtl}: reversal should pan"); };
+            assert!((rt.scroll.scrolls[strip].x.offset - 1.6).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn horizontal_edge_chains_before_synthesized_rubber_band() {
+    use crate::{GesturePhase, WheelEvent};
+    fn nested(_: &(), _: &mut Cx<()>) -> El {
+        crate::row().key("outer").size(300.0, 100.0).scroll_x().child(
+            crate::row().key("inner").size(900.0, 100.0).scroll_x()
+                .child(crate::el().w(1200.0).h(100.0)),
+        )
+    }
+    let mut rt = Runtime::new((), nested, (300.0, 100.0), Env::default());
+    rt.frame(0.0);
+    let id = |rt: &Runtime<()>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let (outer, inner) = (id(&rt, "outer"), id(&rt, "inner"));
+    rt.core_mut().set_trackpad_momentum(true);
+
+    // Inner at left edge, outer has room: chains horizontally to outer instead of rubber-banding inner.
+    rt.scroll.scrolls.get_mut(&outer).unwrap().x.offset = 100.0;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(40.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    assert_eq!(rt.scroll.wheel_lock.owner(), &WheelOwner::Horizontal(outer));
+    assert_eq!(rt.scroll.scrolls[&inner].x.offset, 0.0);
+    assert!((rt.scroll.scrolls[&outer].x.offset - 60.0).abs() < 0.01);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Ended));
+
+    // Both at right edge with no vertical scroller: falls back to inner for rubber-banding.
+    let (omax, imax) = (rt.scroll.scrolls[&outer].x.max, rt.scroll.scrolls[&inner].x.max);
+    rt.scroll.scrolls.get_mut(&outer).unwrap().x.offset = omax;
+    rt.scroll.scrolls.get_mut(&inner).unwrap().x.offset = imax;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(-50.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    assert_eq!(rt.scroll.wheel_lock.owner(), &WheelOwner::Horizontal(inner));
+    assert!(rt.scroll.scrolls[&inner].x.offset > imax);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Ended));
+
+    // Without synthesized trackpad momentum, an outward push at the edge stays undecided.
+    rt.core_mut().set_trackpad_momentum(false);
+    rt.scroll.scrolls.get_mut(&outer).unwrap().x.offset = 0.0;
+    rt.scroll.scrolls.get_mut(&inner).unwrap().x.offset = 0.0;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(50.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    assert!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Unpicked { .. }));
+    assert_eq!(rt.scroll.scrolls[&inner].x.offset, 0.0);
+}
+
+#[test]
+fn opening_slop_belongs_to_its_gesture_even_while_queued() {
+    let mut lock = WheelLock::default();
+    let first = lock.gesture;
+    lock.set_owner(first, WheelOwner::Unpicked { dx: -0.8, dy: 0.2 });
+    lock.restart(Some(first));
+    let next = lock.gesture;
+    assert_eq!(lock.owner(), &WheelOwner::default());
+    lock.set_owner(next, WheelOwner::Unpicked { dx: 0.1, dy: -0.4 });
+    lock.sync_gesture(first);
+    assert_eq!(lock.owner_of(first), Some(&WheelOwner::Unpicked { dx: -0.8, dy: 0.2 }));
+    assert_eq!(lock.owner_of(next), Some(&WheelOwner::Unpicked { dx: 0.1, dy: -0.4 }));
+    lock.lost(None);
+    assert_eq!(lock.owner(), &WheelOwner::default());
+    assert_eq!(lock.owner_of(first), None);
+}
+
 #[test]
 fn a_gesture_begun_as_one_ends_is_its_momentum_once() {
     use crate::{GesturePhase, WheelEvent};
@@ -27,7 +181,7 @@ fn a_gesture_begun_as_one_ends_is_its_momentum_once() {
 
     rt.wheel_lost();
     assert_ne!(rt.scroll.wheel_lock.gesture, second);
-    assert_eq!((rt.scroll.wheel_lock.owner().clone(), rt.scroll.wheel_lock.momentum()), (WheelOwner::Unpicked, false));
+    assert_eq!((rt.scroll.wheel_lock.owner().clone(), rt.scroll.wheel_lock.momentum()), (WheelOwner::default(), false));
     rt.wheel_xy(100.0, 100.0, 0.0, -10.0);
     let wheel_gesture = rt.scroll.wheel_lock.gesture;
     rt.wheel_xy(100.0, 100.0, -10.0, 0.0);
@@ -87,13 +241,13 @@ fn an_ended_gestures_momentum_has_the_gap_its_end_time_measures() {
     lock.ended_at(1.0);
     let gesture = lock.gesture;
     let soon = 1.0 + MOMENTUM_GAP * 0.5;
-    lock.began(soon, true, false, None);
+    lock.began(soon, true, false, None, true);
     assert_eq!(lock.phase, WheelPhase::Momentum { at: soon }, "within the gap: its momentum");
     assert_eq!(lock.gesture, gesture, "keeping the gesture");
     assert!(lock.momentum());
     lock.ended_at(2.0);
     assert_eq!(lock.phase, WheelPhase::Ended { at: 2.0, from: GestureKind::Momentum });
-    lock.began(2.0 + MOMENTUM_GAP * 0.5, true, false, None);
+    lock.began(2.0 + MOMENTUM_GAP * 0.5, true, false, None, true);
     assert!(matches!(lock.phase, WheelPhase::Phased { .. }), "one that ended as momentum is a new touch");
     assert!(!lock.momentum());
 
@@ -102,7 +256,7 @@ fn an_ended_gestures_momentum_has_the_gap_its_end_time_measures() {
     lock.set_owner(lock.gesture, WheelOwner::Vertical);
     lock.ended_at(1.0);
     let gesture = lock.gesture;
-    lock.began(1.0 + MOMENTUM_GAP + 0.01, true, false, None);
+    lock.began(1.0 + MOMENTUM_GAP + 0.01, true, false, None, true);
     assert_ne!(lock.gesture, gesture, "after the gap it is its own gesture");
 }
 
@@ -249,7 +403,7 @@ fn running_owner(lock: &WheelLock) -> &WheelOwner {
 
 fn owner_kind(owner: &WheelOwner) -> Option<DevOwner> {
     match owner {
-        WheelOwner::Unpicked => Some(DevOwner::Unpicked),
+        WheelOwner::Unpicked { .. } => Some(DevOwner::Unpicked),
         WheelOwner::Vertical => Some(DevOwner::Vertical),
         WheelOwner::Horizontal(_) => Some(DevOwner::Horizontal),
         // A handler owns the gesture only after `run_wheel` took a delta, which this walk
@@ -283,9 +437,9 @@ fn wheel_walk(acts: &[WAct]) {
             }
             WAct::Began { gap, queued } => {
                 now += gap;
-                let active = lock.owner() != &WheelOwner::Unpicked;
+                let active = !matches!(lock.owner(), WheelOwner::Unpicked { .. });
                 let pending = (*queued).then_some(running(&lock));
-                lock.began(now, active, *queued, pending);
+                lock.began(now, active, *queued, pending, true);
                 let dev_active = dev.run_gesture == dev.gesture && dev.owner != DevOwner::Unpicked;
                 dev.began(now, dev_active, *queued, *queued);
             }
@@ -370,4 +524,9 @@ fn shift_turns_only_a_purely_vertical_wheel() {
     let trackpad = PixelDelta(PhysicalPosition::new(-8.0, 20.0));
     assert_eq!(wheel_delta(trackpad, 2.0, true), (-4.0, 10.0), "a delta with a horizontal part stays as it is");
     assert!(SHIFT_TURNS_WHEEL != cfg!(target_os = "macos"));
+    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, false, LINE_POINTS), (0.0, -LINE_POINTS, None));
+    assert_eq!(wheel_delta_routed(LineDelta(0.0, -1.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, Some(-LINE_POINTS)));
+    assert_eq!(wheel_delta_routed(LineDelta(-1.0, 0.0), 2.0, true, LINE_POINTS), (-LINE_POINTS, 0.0, None));
+    assert_eq!(wheel_delta_routed(LineDelta(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
+    assert_eq!(wheel_delta_routed(trackpad, 2.0, true, LINE_POINTS), (-4.0, 10.0, None));
 }

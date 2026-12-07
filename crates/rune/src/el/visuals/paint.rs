@@ -109,7 +109,7 @@ impl El {
         self
     }
 
-    /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`](crate::icon)
+    /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`]
     /// by `scale` (default `1.0`), keeping strokes optically balanced across small and large
     /// sizes. Applies to monochrome, animated monochrome, and multi-colour SVG icons; non-finite
     /// or non-positive values fall back to `1.0`.
@@ -119,6 +119,48 @@ impl El {
             self.vis.cold_mut().icon_stroke_scale = s;
         }
         self
+    }
+
+    /// Sets the animation sampling frequency in Hz for a monochrome animated SVG [`icon`] on this
+    /// element (default `30.0` Hz; [`Cycle::DISPLAY_RATE`](crate::Cycle::DISPLAY_RATE) / `0.0`
+    /// follows the display refresh rate while motion is active, still respecting
+    /// [`App::ambient_fps`](crate::App::ambient_fps) when unsteered and skipping atlas writes when
+    /// quantized pixels are unchanged).
+    ///
+    /// Positive finite values clamp to at least `1.0` Hz and keep timer-paced wakes with forward
+    /// pixel-change probing; zero, non-positive, and non-finite values select display-rate
+    /// sampling. On a text element with pills or inline icons, this also sets the fallback rate
+    /// for any pill or inline icon that does not set its own.
+    pub fn icon_anim_fps(mut self, fps: f32) -> Self {
+        let rate = crate::AnimRate::from_fps(fps);
+        if rate != crate::AnimRate::ICON_DEFAULT || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_anim_rate = rate;
+        }
+        self
+    }
+
+    /// Configures application-controlled playback for a monochrome animated SVG [`icon`] on this
+    /// element: play, pause, speed (including reverse `< 0.0`), loop mode (`Once`, `Loop`,
+    /// `PingPong`), restart tokens, and explicit progress or timestamp seeks.
+    ///
+    /// Composes cleanly with [`El::icon_anim_fps`] and [`El::live_icon_progress`] (which takes
+    /// precedence while bound). Under reduced motion, automatic playback pauses at rest (or snaps
+    /// to its target endpoint when [`AnimPlayback::snap_on_reduced_motion`](crate::AnimPlayback::snap_on_reduced_motion) is set), while
+    /// explicit progress and seconds seeks are always honored. On a text element with pills or
+    /// inline icons, this also sets the fallback playback for any pill or inline icon that does
+    /// not set its own.
+    pub fn icon_playback(mut self, playback: crate::AnimPlayback) -> Self {
+        if playback != crate::AnimPlayback::AUTO || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_playback = playback;
+        }
+        self
+    }
+
+    /// Holds a monochrome animated SVG [`icon`] at normalized `progress` in `0.0..=1.0` of its
+    /// clip duration (shorthand for `self.icon_playback(AnimPlayback::progress(progress))`).
+    /// For 120 Hz zero-rebuild scrubbing from a handler, see [`El::live_icon_progress`].
+    pub fn icon_progress(self, progress: f32) -> Self {
+        self.icon_playback(crate::AnimPlayback::progress(progress))
     }
 
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
@@ -228,6 +270,40 @@ impl El {
         self
     }
 
+    /// A conic (sweep) gradient painted over the fill and clipped to the element's rounded
+    /// corners, matching CSS `conic-gradient(from <from_angle>rad at <cx>% <cy>%, ...)`.
+    ///
+    /// `center` is in normalized element coordinates (`[0.5, 0.5]` is the centre, `[0.0, 0.0]`
+    /// top-left). `from_angle` is in radians following CSS convention: `0.0` starts at 12 o'clock
+    /// and sweeps clockwise (`FRAC_PI_2` at 3 o'clock, `PI` at 6 o'clock, `3 * FRAC_PI_2` at 9
+    /// o'clock), matching [`El::linear_gradient`]. `from_angle` is applied directly every frame
+    /// without springing (like [`El::border_dash_phase`]), so wrapping past `TAU` never springs
+    /// backwards. `stops` are up to 16 `(position, color)` pairs along `0.0..=1.0` around one
+    /// full turn. The first 8 stops' colours spring in Oklab when changed; all interpolate in
+    /// premultiplied colour across the quad, matching [`El::radial_gradient`] and
+    /// [`El::linear_gradient`].
+    pub fn conic_gradient(
+        mut self,
+        center: [f32; 2],
+        from_angle: f32,
+        stops: impl AsRef<[(f32, Color)]>,
+    ) -> Self {
+        let valid = center[0].is_finite() && center[1].is_finite() && from_angle.is_finite();
+        let r = valid
+            .then(|| {
+                normalize_gradient_stops(
+                    GradientGeometry::Conic { center, from_angle },
+                    stops.as_ref(),
+                )
+            })
+            .flatten()
+            .map(Box::new);
+        if r.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().radial = r;
+        }
+        self
+    }
+
     /// Paints `shape` (strokes and fills in this element's points, origin top-left) over the
     /// fill and under any text. It does not affect layout or hit testing.
     pub fn shape(mut self, shape: Shape) -> Self {
@@ -254,6 +330,66 @@ impl El {
         let cold = self.vis.cold_mut();
         cold.shape = None;
         cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new(build)));
+        self
+    }
+
+    /// Like [`Self::shape_with`], re-building whenever `(size, scale)` **or** the passive `rev`
+    /// counter changes, and handing back the previously cached, cleared [`Shape`] buffer so
+    /// steady-state updates reuse its operation storage without allocating.
+    ///
+    /// Mutating `rev` is strictly passive: it carries no waker, never schedules a frame, never
+    /// sets `animating`, never dirties the view, and never triggers layout. Quiet/speculative
+    /// idle frame comparisons hold the last painted revision so a pending `rev` bump alone never
+    /// turns an `Unchanged` frame into `Drawn`. On the next real drawn frame, only this leaf
+    /// (its ancestor path and any enclosing [`El::cache`] layer) repaints while sibling subtrees
+    /// stay reused.
+    ///
+    /// Callers must advance `rev` monotonically whenever the underlying data changes (never reuse
+    /// an earlier revision number for different geometry) and must not mutate `rev` from inside
+    /// `build`.
+    pub fn shape_with_rev(
+        mut self,
+        rev: Rc<std::cell::Cell<u64>>,
+        build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+    ) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new_rev(rev, build)));
+        self
+    }
+
+    /// Paints a live, thread-safe [`LiveShape`](crate::LiveShape) over the element's fill and
+    /// under any text, updating without rebuilding or laying out the view.
+    ///
+    /// Calling [`LiveShape::set`](crate::LiveShape::set) or
+    /// [`LiveShape::update`](crate::LiveShape::update) (from a
+    /// [`Tx::live_only`](crate::Tx::live_only) handler or any background thread) wakes idle
+    /// windows and overlays, invalidates only this leaf (its ancestor path and any enclosing
+    /// [`El::cache`] layer), and leaves sibling subtrees reused.
+    pub fn live_shape(mut self, shape: &crate::LiveShape) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new_live_shape(shape.clone())));
+        self
+    }
+
+    /// Like [`Self::shape_with_rev`], re-building whenever `(size, scale)` **or** `rev` changes
+    /// with a cleared, capacity-recycled [`Shape`] buffer, except **active**: calling
+    /// [`LiveRev::bump`](crate::LiveRev::bump) (from a [`Tx::live_only`](crate::Tx::live_only)
+    /// handler or any background thread) wakes idle windows and overlays instead of holding
+    /// across quiet frames.
+    ///
+    /// Only this leaf (its ancestor path and any enclosing [`El::cache`] layer) repaints while
+    /// sibling subtrees stay reused. Do not call [`LiveRev::bump`](crate::LiveRev::bump) from
+    /// inside `build`.
+    pub fn shape_with_live(
+        mut self,
+        rev: &crate::LiveRev,
+        build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+    ) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new_live_rev(rev.clone(), build)));
         self
     }
 
@@ -290,6 +426,37 @@ impl El {
     /// Override the blur target's curve. Ordinary changes use the element's motion spring.
     pub fn blur_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().blur_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Brightness filter multiplier for this element and its subtree, matching CSS
+    /// `filter: brightness(factor)` in sRGB space: `1.0` leaves colours unchanged, `0.0` turns
+    /// painted RGB black while preserving alpha, and values above `1.0` brighten and clamp each
+    /// channel to `1.0`. Negative values clamp to `0.0`; non-finite values reset to `1.0`.
+    /// Nested brightness multipliers compose multiplicatively. Changes animate on the element's
+    /// colour spring (override with [`Self::brightness_motion`]).
+    ///
+    /// Applies to painted colours across fills, borders, gradients, shadows, text, monochrome
+    /// icons, vector shapes, outlines and tinted images with zero offscreen layer overhead;
+    /// untinted raster images and native video surfaces pass through unchanged.
+    ///
+    /// ```
+    /// use rune::{el, oklch};
+    /// let bright = el().fill(oklch(0.6, 0.15, 240.0)).brightness(1.25);
+    /// # let _ = bright;
+    /// ```
+    pub fn brightness(mut self, factor: f32) -> Self {
+        let b = if factor.is_finite() { factor.max(0.0) } else { 1.0 };
+        if b != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().brightness = b;
+        }
+        self
+    }
+
+    /// Override the curve [`Self::brightness`] changes on. Ordinary changes use the element's
+    /// colour motion spring.
+    pub fn brightness_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().brightness_motion = Some(Box::new(anim.into()));
         self
     }
 
@@ -409,6 +576,15 @@ impl El {
         let cold = self.vis.cold_mut();
         cold.clip_corners = Some(clamped);
         cold.clip_radius = Some(clamped.into_iter().fold(0.0, f32::max));
+        self
+    }
+
+    /// Clamps this element's rounded clip mask ([`Self::clip_rounded`], [`Self::clip_corners`])
+    /// along the scrolling axes of its nearest scroll viewport ancestor, so an inner card's
+    /// rounded corners stay aligned with the stationary viewport edges while its rows scroll.
+    #[doc(hidden)]
+    pub fn clip_in_scroll(mut self) -> Self {
+        self.vis.cold_mut().clip_in_scroll = true;
         self
     }
 

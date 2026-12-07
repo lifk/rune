@@ -58,6 +58,41 @@ impl GpuFallback {
     }
 }
 
+/// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
+pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
+
+/// Validates and normalizes an HTML attribute name for [`App::test_id_attribute`].
+/// Returns `None` (falling back to [`DEFAULT_TEST_ID_ATTRIBUTE`]) for empty strings, non-ASCII or
+/// unsafe characters, HTML `on*` event handlers, `aria-*`, `data-rune-*`, or attributes managed
+/// by Rune's web mirror, focus proxies, and `--html` export.
+pub(crate) fn normalize_test_id_attribute(attr: &str) -> Option<String> {
+    let bytes = attr.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return None;
+    }
+    let lower = attr.to_ascii_lowercase();
+    if (lower.starts_with("on") && !lower.contains('-'))
+        || lower.starts_with("aria-")
+        || lower.starts_with("data-rune-")
+        || matches!(
+            lower.as_str(),
+            "id" | "class" | "style" | "role" | "href" | "src" | "srcset" | "sizes"
+                | "alt" | "title" | "type" | "name" | "value" | "tabindex" | "inert"
+                | "hidden" | "disabled" | "readonly" | "required" | "placeholder"
+                | "autocomplete" | "autocorrect" | "autocapitalize" | "inputmode"
+                | "spellcheck" | "dir" | "lang" | "start" | "target" | "rel"
+                | "width" | "height" | "loading" | "decoding" | "wrap" | "novalidate"
+                | "slot" | "is" | "contenteditable" | "draggable" | "popover"
+        )
+    {
+        return None;
+    }
+    Some(lower)
+}
+
 /// `App::on_gpu_fallback`'s hook, run on the browser's main thread when a web app permanently
 /// falls back off the GPU or exhausts GPU recovery.
 pub(crate) type OnGpuFallback = Box<dyn FnMut(&GpuFallback)>;
@@ -78,6 +113,30 @@ fn load_font_url(fonts: &mut &'static [&'static [u8]], url: &str) {
 }
 
 impl<S: 'static> App<S> {
+    /// Mount an additional inline web island into `<canvas id="canvas_id">` that shares state
+    /// `S` with this app.
+    ///
+    /// Mutating `S` in any island (or through [`AppHandle::update`]) automatically marks every
+    /// sibling island sharing `S` dirty and schedules its redraw. Returns an [`IslandHandle`]
+    /// whose [`IslandHandle::unmount`] tears down only this island without affecting siblings.
+    /// Use [`Self::web_island_with`] to configure size, `fit_content_height`, transparency, or
+    /// per-island key/focus/ready hooks. Ignored on native.
+    pub fn web_island(
+        &mut self,
+        canvas_id: impl Into<String>,
+        view: fn(&S, &mut crate::Cx<S>) -> crate::El,
+    ) -> IslandHandle {
+        self.web_island_with(WebIsland::new(canvas_id, view))
+    }
+
+    /// Mount an additional configured web island ([`WebIsland`]) sharing state `S` with this app.
+    /// Ignored on native.
+    pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
+        let handle = IslandHandle::new(island.canvas_id());
+        self.web_islands.push((island, handle.clone()));
+        handle
+    }
+
     /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
     /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
     /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a
@@ -109,6 +168,20 @@ impl<S: 'static> App<S> {
     pub fn web_document(mut self) -> Self {
         self.web_document = true;
         self.fit_content_height = true;
+        self
+    }
+
+    /// On web, opts into Playwright-compatible automation mode on the accessibility mirror:
+    /// mirrored controls become pointer-actionable (`pointer-events: auto`) with pointer and
+    /// secondary-button forwarding into the canvas pipeline without double-firing, and mirrored
+    /// text fields render as `<input>` / `<textarea>` controls with synced values (keeping
+    /// password fields empty in the DOM mirror) and direct value replacement for `fill()`,
+    /// `inputValue()` and `toHaveValue()`. Ignored on native.
+    ///
+    /// `globalThis.RUNE_AUTOMATION` read at mount overrides this setting without a rebuild
+    /// (truthy values other than `"0"`, `"false"` and `"off"` enable it). Defaults to `false`.
+    pub fn web_automation(mut self, enabled: bool) -> Self {
+        self.web_automation = enabled;
         self
     }
 
@@ -156,11 +229,14 @@ impl<S: 'static> App<S> {
     /// software/fallback adapter under [`crate::CpuFirst::Auto`], async shader rejection,
     /// hand-over timeout, or exhausted WebGPU device-loss recovery).
     ///
-    /// Rune also dispatches a bubbling `runegpufallback` DOM `CustomEvent` on
+    /// Rune also dispatches a bubbling, cancelable `runegpufallback` DOM `CustomEvent` on
     /// `canvas[data-rune-canvas]` with `detail: { stage, reason }` so split-bundle web hosts can
     /// unmount the WebGPU build (`AppHandle::quit`) and mount a WebGL2 build on a fresh
-    /// `<canvas>` from JS without custom glue. Ignored on native and under
-    /// [`crate::CpuFirst::Only`].
+    /// `<canvas>` from JS without custom glue. Calling `event.preventDefault()` on
+    /// `runegpufallback`, removing or hiding a previously visible canvas (or its container)
+    /// during dispatch, or calling [`AppHandle::quit`] / [`IslandHandle::unmount`] suppresses
+    /// Rune's default `<pre data-rune-error>` overlay on fatal GPU failures while keeping
+    /// `console.error`. Ignored on native and under [`crate::CpuFirst::Only`].
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, GpuFallback, el};
@@ -175,6 +251,28 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn on_gpu_fallback(mut self, f: impl FnMut(&GpuFallback) + 'static) -> Self {
         self.on_gpu_fallback = Some(Box::new(f));
+        self
+    }
+
+    /// HTML attribute name emitted for [`El::test_id`](crate::El::test_id) on web accessibility
+    /// mirror nodes, active focused text-input proxies, and `--html` static exports (default
+    /// `"data-testid"`).
+    ///
+    /// ASCII letters are lowercased. Invalid or reserved names (empty, starting with a
+    /// non-letter, containing characters outside ASCII letters, digits, `-` and `_`, `on*`
+    /// event handlers, `aria-*`, `data-rune-*`, or attributes managed by Rune's mirror and
+    /// export) fall back to `"data-testid"`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("App", (640.0, 480.0), || (), |_, _| el().test_id("root")))
+    ///     .test_id_attribute("data-qa")
+    ///     .run();
+    /// ```
+    pub fn test_id_attribute(mut self, attr: impl Into<String>) -> Self {
+        let attr = attr.into();
+        self.runtime.test_id_attribute = normalize_test_id_attribute(&attr);
         self
     }
 }

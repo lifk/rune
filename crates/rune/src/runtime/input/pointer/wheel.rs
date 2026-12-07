@@ -46,7 +46,7 @@ impl RuntimeCore {
     /// keyed alike elsewhere (two panes, or every wide markdown table, can key their viewport
     /// `scroll`). The first scope that holds one decides: a match on its way out or inert hands
     /// the wheel nowhere rather than to another pane's. Named as `Tx::scroll_into_view` names one.
-    fn wheel_scroll_viewport(&self, from: usize, key: &str) -> Option<usize> {
+    pub(in crate::runtime) fn wheel_scroll_viewport(&self, from: usize, key: &str) -> Option<usize> {
         let mut at = Some(from);
         while let Some(a) = at {
             let scope = &self.tree.nodes[a].path;
@@ -76,6 +76,16 @@ impl RuntimeCore {
     pub(in crate::runtime) fn scroll_at_axis_from(&self, x: f32, y: f32, horizontal: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<NodeId> {
         let at = match start { crate::runtime::gesture_dispatch::WheelStart::At(s) => s, crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y) };
         self.scroll_in_chain(at, horizontal, |st| if horizontal { st.x.max } else { st.max } > 0.0)
+    }
+
+    /// Horizontal intent needs room in its direction; the caller resolves opening slop.
+    pub(in crate::runtime) fn wheel_x_target(&self, x: f32, y: f32, dx: f32, dy: f32, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<NodeId> {
+        if dx.abs() <= dy.abs() { return None; }
+        let at = match start { crate::runtime::gesture_dispatch::WheelStart::At(s) => s, crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y) };
+        self.scroll_in_chain(at, true, |st| {
+            let cur = match st.x.motion { XMotion::Wheel(c) => c.target(), _ => st.x.offset };
+            st.x.max > 0.0 && if st.x.toward(f64::from(dx)) > 0.0 { cur + 0.5 < st.x.max } else { cur > 0.5 }
+        })
     }
 
     /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
@@ -113,7 +123,11 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll_input_begins();
-        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
+        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
+            return;
+        };
+        self.interrupt_scroll_coast(Some((id, false)));
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
         let before = st.offset;
@@ -129,9 +143,27 @@ impl RuntimeCore {
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
 
-    /// A wheel, a notch or a fling lets go of the hover hold and scroll holds, and closes help.
+    /// When a downward wheel delta finds no viewport with room left to scroll (preserving outer
+    /// scroll chaining), re-arms `stick_bottom` follow on the innermost detached viewport sitting
+    /// at its bottom under `(x, y)`.
+    fn rearm_stick_bottom_on_wheel_down(&mut self, x: f32, y: f32, start: crate::runtime::gesture_dispatch::WheelStart) {
+        let at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let Some(id) = self.scroll_in_chain(at, false, |st| {
+            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
+        }) else { return };
+        if self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom)
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        {
+            st.pin();
+        }
+    }
+
+    /// A wheel, a notch, a hand glide or a fling lets go of the hover hold and scroll holds, and closes help.
     #[inline]
-    fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.drop_scroll_holds(); self.dismiss_help(); }
+    pub(in crate::runtime) fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.drop_scroll_holds(); self.dismiss_help(); }
 
     /// The vertical viewport a delta `dy` at (x, y) scrolls now, and whether it continues the run
     /// (`WheelLock::vertical_run`) rather than starting one (`Self::wheel_target`). None ends the
@@ -159,41 +191,69 @@ impl RuntimeCore {
     pub(crate) fn set_wheel_glide(&mut self, on: bool) { self.scroll.set_wheel_glide(on); }
 
     #[inline]
+    pub(crate) fn trackpad_momentum(&self) -> bool { self.scroll.trackpad_momentum() }
+
+    #[inline]
+    pub(crate) fn set_trackpad_momentum(&mut self, on: bool) {
+        let was = self.scroll.trackpad_momentum();
+        self.scroll.set_trackpad_momentum(on);
+        if !on && was { self.cancel_trackpad_pan_clamped(); }
+    }
+
+    #[inline]
+    pub(crate) fn wheel_curve(&self) -> crate::WheelCurve { self.scroll.wheel_curve() }
+
+    #[inline]
+    pub(crate) fn set_wheel_curve(&mut self, curve: crate::WheelCurve) { self.scroll.set_wheel_curve(curve); }
+
+    #[inline]
     pub(crate) fn wheel_line(&self) -> Option<f32> { self.scroll.wheel_line() }
 
     #[inline]
     pub(crate) fn set_wheel_line(&mut self, points: Option<f32>) { self.scroll.set_wheel_line(points); }
 
     /// Whole notches of a mouse wheel, `dy` points (positive moves content down): the offset
-    /// eases to where they send it as Chromium's does (`runtime/scroll/wheel.rs`), a notch that
-    /// comes while it moves sending it on from where it is. A run of notches keeps to the viewport
-    /// it began on, as `Self::wheel`'s deltas do. With reduced motion, it jumps.
+    /// eases to where they send it on the configured `WheelCurve` (`runtime/scroll/wheel.rs`),
+    /// a notch that comes while it moves sending it on from where it is. A run of notches keeps
+    /// to the viewport it began on, as `Self::wheel`'s deltas do. With reduced motion, it jumps.
     pub(in crate::runtime) fn wheel_notch(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         if !self.wheel_glides() {
             self.wheel_from(x, y, dy, mods, phased, false, start);
             return;
         }
-        self.scroll_input_begins();
-        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
+        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
+            self.scroll_input_begins();
+            return;
+        };
+        self.interrupt_scroll_coast(Some((id, false)));
         // The ease's time follows the distance in device pixels, as Chromium measures it.
         let scale = f64::from(self.env.scale * self.zoom());
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+        let curve_cfg = self.scroll.wheel_curve();
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+            self.scroll_input_begins();
+            return;
+        };
         st.fold_slack();
         let easing = st.mode.wheel().is_some();
-        let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelCurve::still(st.offset));
+        let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
         curve.follow(st.offset);
         let to = (curve.target() - f64::from(dy)).clamp(0.0, st.max);
-        let moved = curve.retarget(to, scale);
+        let moved = curve.retarget_with(to, scale, curve_cfg);
         curve.aimed_at_end(to >= st.max);
         if moved {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
-            log_event!(self, "wheel-notch {dy:.1}");
-            self.pointer.scroll_cancels_press(&self.tree, id);
         } else if easing {
             // Sent back to where it is (a flick back before the next frame): it stays put, as
             // Chromium's does, rather than finishing the ease the notch before started.
             st.land(stick);
+        }
+        // Run after entering ScrollMode::Wheel so release_hover_hold sees layout_moving() == true.
+        self.scroll_input_begins();
+        if moved {
+            log_event!(self, "wheel-notch {dy:.1}");
+            self.pointer.scroll_cancels_press(&self.tree, id);
         }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }

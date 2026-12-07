@@ -161,7 +161,9 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .srgb_blend(false)
         .font_smoothing(crate::FontSmoothing::Off)
         .wheel_glide(false)
+        .wheel_curve(crate::WheelCurve::FastStart)
         .wheel_line(60.0)
+        .trackpad_momentum(false)
         .max_native_materials(8)
         .fit_content_height()
         .float_on_open()
@@ -176,10 +178,12 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_focus(|_, _, _| {})
         .on_modifiers(|_, _, _| {})
         .on_visibility(|_, _, _| {})
+        .on_file_drag(|_, _, _| {})
         .on_rest(|_, _| false)
         .on_ime(|_, _, _| false)
         .on_field_menu(|_, _, _| {})
         .on_popup_menu(|_, _, _| {})
+        .in_window_popup_menus(true)
         .on_close_request(|_, _| crate::CloseResponse::Close)
         .on_quit_request(|_, _| crate::QuitResponse::Quit)
         .on_close(|_, _| {})
@@ -189,6 +193,8 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_power(|_, _, _| {})
         .on_open_url(|_, _, _| {})
         .on_open_files(|_, _, _| {})
+        .on_open_args(|_, _, _| {})
+        .on_spotlight_open(|_, _, _| {})
         .on_window(|_| {})
         .on_window_released(|_| {})
         .on_ready(|_| {})
@@ -205,18 +211,20 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert!(!window.app.runtime.srgb_blend);
     assert_eq!(window.app.runtime.font_smoothing, crate::FontSmoothing::Off);
     assert!(!window.app.runtime.wheel_glide);
+    assert_eq!(window.app.runtime.wheel_curve, crate::WheelCurve::FastStart);
     assert_eq!(window.app.runtime.wheel_line, Some(60.0));
+    assert_eq!(window.app.runtime.trackpad_momentum, Some(false));
     assert_eq!(window.app.runtime.max_native_materials, 8);
     assert!(window.app.runtime.modifier_keys && window.app.runtime.media_keys && window.app.runtime.tab_visits_controls);
     assert!(window.app.runtime.on_focus.is_some() && window.app.runtime.on_mods.is_some());
-    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some());
+    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_file_drag.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some() && window.app.runtime.in_window_popup_menus);
     assert_eq!(window.app.runtime.dev_stats.map(|f| f()).as_deref(), Some("stats"));
     assert!(window.app.fit_content_height && window.app.float_on_open && window.app.open_inactive);
     assert_eq!(window.app.app_id.as_deref(), Some("io.example.Main.Secondary"));
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some());
+    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some());
     assert!(window.app.on_window.is_some() && window.app.on_window_released.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
     assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
@@ -225,8 +233,10 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     let with_reason = WindowSpec::new("reason", AppSpec::new("reason", (100.0, 100.0), || (), |_, _| crate::el()))
         .on_quit_request_with_reason(|_, reason, _| {
             if reason.is_session_end() { crate::QuitResponse::Quit } else { crate::QuitResponse::Defer }
-        });
+        })
+        .turn_scope_with_key(|_, _| {}, |_, _| {});
     assert!(with_reason.app.on_quit_request.is_some());
+    assert!(with_reason.app.runtime.turn_scope.is_some());
 
     let clamped = WindowSpec::new("clamped", AppSpec::new("clamped", (100.0, 100.0), || (), |_, _| crate::el()))
         .max_native_materials(usize::MAX);
@@ -356,26 +366,35 @@ fn windows_window_options_defaults_and_builders() {
     assert_eq!(defaults.exclude_from_capture, None);
     assert!(!defaults.no_activate);
     assert!(!defaults.tool_window);
+    assert!(!defaults.skip_taskbar);
     assert_eq!(defaults.undecorated_shadow, None);
+
+    let skip_only = WindowsWindowOptions::default().skip_taskbar(true);
+    assert!(skip_only.skip_taskbar);
+    assert!(!skip_only.tool_window, "skip_taskbar must not implicitly enable tool_window");
 
     let configured = WindowsWindowOptions::default()
         .exclude_from_capture(true)
         .no_activate(true)
         .tool_window(true)
+        .skip_taskbar(true)
         .undecorated_shadow(true);
     assert_eq!(configured.exclude_from_capture, Some(true));
     assert!(configured.no_activate);
     assert!(configured.tool_window);
+    assert!(configured.skip_taskbar);
     assert_eq!(configured.undecorated_shadow, Some(true));
 
     let cleared = configured
         .exclude_from_capture(false)
         .no_activate(false)
         .tool_window(false)
+        .skip_taskbar(false)
         .undecorated_shadow(false);
     assert_eq!(cleared.exclude_from_capture, Some(false));
     assert!(!cleared.no_activate);
     assert!(!cleared.tool_window);
+    assert!(!cleared.skip_taskbar);
     assert_eq!(cleared.undecorated_shadow, Some(false));
 }
 
@@ -391,9 +410,10 @@ fn configured_options_chains_windows_and_macos_without_clobbering() {
     assert_eq!(from_windows.native.exclude_from_capture, Some(true));
 
     let from_launcher = WindowOptions::launcher_panel()
-        .windows(|win| win.no_activate(true).exclude_from_capture(true));
+        .windows(|win| win.no_activate(true).skip_taskbar(true).exclude_from_capture(true));
     assert!(from_launcher.native.launcher && from_launcher.native.nonactivating_panel);
     assert!(from_launcher.windows.no_activate);
+    assert!(from_launcher.windows.skip_taskbar && !from_launcher.windows.tool_window);
     assert_eq!(from_launcher.windows.exclude_from_capture, Some(true));
 
     let plain: ConfiguredWindowOptions = WindowOptions::default().into();
@@ -406,6 +426,7 @@ fn app_and_window_spec_forward_windows_window_and_exclude_from_capture() {
     let win_opts = WindowsWindowOptions::default()
         .no_activate(true)
         .tool_window(true)
+        .skip_taskbar(true)
         .undecorated_shadow(true);
 
     let app = App::new(spec())

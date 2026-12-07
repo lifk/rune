@@ -73,7 +73,7 @@ impl RuntimeCore {
             let now = self.now_clock();
             let pending = self.wheel_pending();
             let (dx, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
-            self.scroll.wheel_delta(now, dx, dy, ev.mods, pending);
+            if self.scroll.wheel_delta(now, dx, dy, ev.mods, pending) { self.trackpad_lost(); }
         }
         // A notch or not is the run's to decide, not each delta's.
         let ev = if moved { WheelEvent { notch: self.scroll.wheel_notched(self.now_clock(), ev.notch), ..ev } } else { ev };
@@ -95,11 +95,10 @@ impl RuntimeCore {
     /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
     pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
         if ev.momentum { return false; }
-        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked)
+        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
-        let target = if let Some(i) = self.active_modal()
-            && !self.point_in_modal(i, ev.x, ev.y)
+        let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
             && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
         {
             action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.clone(), outer: self.outer_modal_path(i) }
@@ -113,8 +112,8 @@ impl RuntimeCore {
         } else {
             return false;
         };
-        if self.scroll.wheel_owner() != &WheelOwner::Unpicked {
-            self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
+        if !matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. }) {
+            self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             self.scroll.end_wheel_vertical();
         }
         match &target {
@@ -161,7 +160,7 @@ impl RuntimeCore {
         let (scrolls, handled) = match self.scroll.wheel_owner() {
             WheelOwner::Vertical | WheelOwner::Horizontal(_) => (true, false),
             WheelOwner::Handler(_) => (false, true),
-            WheelOwner::Unpicked => (false, false),
+            WheelOwner::Unpicked { .. } => (false, false),
         };
         if scrolls && !pending { return Some(WheelStart::Unknown); }
         let start = if handled { WheelStart::Unknown } else { WheelStart::At(self.chain_start(ev.x, ev.y)) };
@@ -185,7 +184,7 @@ impl RuntimeCore {
                 match self.call_wheel(app, &path, ev, tx) {
                     Some(true) => taken = true,
                     result => {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
+                        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
                         let rest = if result.is_some() {
                             let parent = self.live_index(&path).and_then(|i| self.tree.nodes[i].parent);
                             self.gesture_chain_from(parent, |g| g.wheel.is_some())
@@ -202,7 +201,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            Some(WheelOwner::Unpicked) => {
+            Some(WheelOwner::Unpicked { .. }) => {
                 let chain = chain.unwrap_or_else(|| self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some()));
                 for path in chain {
                     if self.call_wheel(app, &path, ev, tx) == Some(true) {
@@ -215,9 +214,12 @@ impl RuntimeCore {
             _ => {}
         }
         if !taken {
+            if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
+            if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
+            if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
             // Queued from an earlier frame: what lies under the pointer may have moved since.
             self.wheel_scroll_for(gesture, ev, phased, WheelStart::Unknown);
-        }
+        } else if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() { self.trackpad_ended(self.now_clock()); }
         taken
     }
 
@@ -225,7 +227,9 @@ impl RuntimeCore {
     fn call_wheel(&mut self, app: &mut dyn AppDriver, path: &str, ev: WheelEvent, tx: &mut Tx) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.wheel.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        Some(Tx::took(f(app.states(), WheelEvent { x, y, ..ev }, tx), tx))
+        let took = Tx::took(f(app.states(), WheelEvent { x, y, ..ev }, tx), tx);
+        if took && self.is_node_local_only(i) { tx.local_only = true; }
+        Some(took)
     }
 
     /// Handler-only two-finger touchscreen pan (`WheelEvent::touch == true`): locked to its
@@ -408,13 +412,17 @@ impl RuntimeCore {
     fn call_magnify(&mut self, app: &mut dyn AppDriver, path: &str, ev: MagnifyEvent, tx: &mut Tx) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.magnify.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        Some(Tx::took(f(app.states(), MagnifyEvent { x, y, ..ev }, tx), tx))
+        let took = Tx::took(f(app.states(), MagnifyEvent { x, y, ..ev }, tx), tx);
+        if took && self.is_node_local_only(i) { tx.local_only = true; }
+        Some(took)
     }
 
     fn call_rotate(&mut self, app: &mut dyn AppDriver, path: &str, ev: RotateEvent, tx: &mut Tx) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.rotate.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        Some(Tx::took(f(app.states(), RotateEvent { x, y, ..ev }, tx), tx))
+        let took = Tx::took(f(app.states(), RotateEvent { x, y, ..ev }, tx), tx);
+        if took && self.is_node_local_only(i) { tx.local_only = true; }
+        Some(took)
     }
 
     fn dispatch_phased_chain(
@@ -498,8 +506,10 @@ impl RuntimeCore {
         if let Gesture::Button { button, x, y, released } = gesture {
             tx.button = button;
             for path in chain {
-                let taken = self.gesture_handler(&path, |g| g.button.clone()).map(|(_, f)| {
-                    Tx::took(f(app.states(), button, tx), tx)
+                let taken = self.gesture_handler(&path, |g| g.button.clone()).map(|(i, f)| {
+                    let took = Tx::took(f(app.states(), button, tx), tx);
+                    if took && self.is_node_local_only(i) { tx.local_only = true; }
+                    took
                 });
                 if taken == Some(true) { return true; }
             }
@@ -517,7 +527,9 @@ impl RuntimeCore {
             let taken = match gesture {
                 Gesture::SmartMagnify(x, y) => self.gesture_handler(&path, |g| g.smart_magnify.clone()).map(|(i, f)| {
                     let [x, y] = self.to_local(i, x, y);
-                    Tx::took(f(app.states(), x, y, tx), tx)
+                    let took = Tx::took(f(app.states(), x, y, tx), tx);
+                    if took && self.is_node_local_only(i) { tx.local_only = true; }
+                    took
                 }),
                 Gesture::TouchWheel(_) | Gesture::Magnify(_) | Gesture::Rotate(_) | Gesture::Button { .. } => unreachable!(),
             };
@@ -570,6 +582,7 @@ impl RuntimeCore {
     /// Chromium chains a scroll through: a viewport that only lies beneath (the timeline under an
     /// open menu, a popover or a raised panel) is never one of them.
     pub(in crate::runtime) fn chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.hit.find_wheel_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -597,7 +610,14 @@ impl RuntimeCore {
     /// gesture, in reverse tree order (topmost live, allowed, non-exiting observer first), ahead
     /// of that press's normal target actions. Windows without an observer pay one cached boolean
     /// check.
-    pub(in crate::runtime) fn queue_any_press(&mut self, button: PointerButton, x: f32, y: f32) {
+    pub(in crate::runtime) fn queue_any_press(
+        &mut self,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        touch: bool,
+        activation: Option<crate::PressActivation>,
+    ) {
         if !self.tree.has_any_press { return; }
         for i in (0..self.tree.nodes.len()).rev() {
             if self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_any_press.is_some())
@@ -605,9 +625,9 @@ impl RuntimeCore {
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
             {
-                let point = self.pointer_event(i, x, y);
+                let point = self.pointer_event(i, x, y).with_touch(touch);
                 let path = self.tree.nodes[i].path.clone();
-                self.frame.queue.push(Action::AnyPress(path, button, point));
+                self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
             }
         }
     }
@@ -625,19 +645,23 @@ impl RuntimeCore {
             return;
         }
         let (x, y) = self.locked_point(x, y);
+        self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
-        if self.pointer.autoscroll_press(button) { self.pointer.pos = Some((x, y)); return; }
-        if self.pointer.press.is_held() { return; }
+        if self.pointer.autoscroll_press(button) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
+        if self.pointer.press.is_held() { self.pointer.clear_press_clicks(); return; }
+        let activation = Some(self.classify_mouse_press());
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
-        if starts_gesture { self.queue_any_press(button, x, y); }
+        if starts_gesture { self.queue_any_press(button, x, y, false, activation); }
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", test))]
-        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { return; }
+        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { self.pointer.clear_press_clicks(); return; }
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary_paste;
         self.dismiss_help();
+        if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
         let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y)).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
@@ -650,24 +674,25 @@ impl RuntimeCore {
                 h.on_middle_press.is_some().then_some((i, None))
             });
         let Some((i, link)) = target else {
+            self.pointer.clear_press_clicks();
             let chain = self.gesture_chain(x, y, |g| g.button.is_some());
             if !chain.is_empty() {
-                self.frame.queue.push(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }));
+                self.frame.queue.push_press(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }), activation);
             } else if middle {
                 self.autoscroll_down(x, y);
             }
             return;
         };
-        let n = &self.tree.nodes[i];
-        let r = n.target;
-        let [lx, ly] = self.to_local(i, x, y);
-        let d = Drag { phase: Phase::Down, x: lx, y: ly, w: r[2] - r[0], h: r[3] - r[1], start_x: lx, start_y: ly, dx: 0.0, dy: 0.0, data: 0.0, clicks: 1, cancelled: false, rtl: n.flow == crate::el::Flow::Rtl, window: [x, y], screen: self.screen_at(x, y), edge: None };
-        let path = n.path.clone();
-        let drag_handler = self.drags_with(i, button).then(|| n.handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push(Action::Drag(path.clone(), d, button)); }
-        self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
+        let path = self.tree.nodes[i].path.clone();
+        let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval);
+        let d = self.down_drag(i, x, y, clicks, false);
+        let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
+        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }
+        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation));
+        if prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the
@@ -708,87 +733,9 @@ impl RuntimeCore {
         }
     }
 
-    /// A key came up, for the [`El::on_key_up`] handlers: true when one is there to hear it,
-    /// and a frame is needed. A host with physical keys passes the release's logical key to
-    /// `physical_then` instead, so the focused `on_physical_input` hears it first.
-    pub(crate) fn key_up(&mut self, app: &mut dyn AppDriver, ev: KeyEvent) -> bool {
-        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
-        if !self.wants_key_up() { return false; }
-        if self.frame.queue.is_empty() && !self.commit.dirty && self.eat_ime_key_up(app) { return false; }
-        self.frame.queue.push(Action::KeyUp(ev));
-        true
-    }
-
     /// Some reachable element has an `on_wheel` handler.
     pub(crate) fn hears_wheel(&self) -> bool {
         self.tree.nodes.iter().enumerate().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.allowed(i))
-    }
-
-    /// Some element hears key releases, so a host maps them to logical keys.
-    pub(crate) fn wants_key_up(&self) -> bool {
-        self.tree.has_key_up || !self.frame.queue.is_empty() || self.commit.dirty
-    }
-
-    /// Records a key press for [`Self::route_key_up`]: whether it belongs to an open IME
-    /// composition, or which focused element should still hear its release if focus moves.
-    pub(in crate::runtime) fn note_key_down(&mut self, app: &mut dyn AppDriver, repeat: bool) {
-        let composing = self.composing(app);
-        let kbd = &mut self.kbd;
-        let focus = &kbd.focus;
-        kbd.key_releases.down(composing, repeat, || focus.owned());
-    }
-
-    /// Suppresses key releases that belong to an IME composition (while preedit is open, or
-    /// the release of the key that confirmed or cancelled it).
-    pub(in crate::runtime) fn eat_ime_key_up(&mut self, app: &mut dyn AppDriver) -> bool {
-        let composing = self.composing(app);
-        self.kbd.key_releases.eat(composing)
-    }
-
-    /// A key release goes to the focused element and up through its ancestors, else to every
-    /// element with a handler (deepest first), inside the open modal if there is one. If focus moved since the key went down, the element that had
-    /// focus on the press (and its ancestors) hears the release first.
-    pub(in crate::runtime) fn route_key_up(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
-        if self.eat_ime_key_up(app) { return false; }
-        tx.focused = self.focused_key();
-        let pressed = self.kbd.key_releases.route().and_then(|p| self.live_index(&p));
-        let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
-        let secure = [pressed, focused].into_iter().flatten()
-            .any(|i| self.tree.nodes[i].input.as_ref().is_some_and(|input| input.edit.is_secure()));
-        let mut chain = Vec::new();
-        for start in [pressed, focused].into_iter().flatten() {
-            let mut at = Some(start);
-            while let Some(i) = at {
-                if !self.allowed(i) { break; }
-                if !chain.contains(&i) { chain.push(i); }
-                at = self.tree.nodes[i].parent;
-            }
-        }
-        // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
-        // every element that hears releases is offered this one, the deepest first, confined to
-        // the modal, not only a handler on the root.
-        let at_rest = chain.is_empty() || (self.active_modal().is_some() && focused == self.active_modal() && pressed.is_none_or(|p| Some(p) == focused));
-        if at_rest {
-            let rest: Vec<usize> = (0..self.tree.nodes.len()).rev().filter(|&i| !chain.contains(&i) && self.allowed(i) && self.tree.nodes[i].focus.key_up.is_some()).collect();
-            chain.extend(rest);
-        } else if pressed.is_some() && focused.is_some() && pressed != focused {
-            // Keep shared ancestors (such as the root) after both focused elements.
-            let mut shared = Vec::new();
-            let mut at = focused;
-            while let Some(i) = at {
-                shared.push(i);
-                at = self.tree.nodes[i].parent;
-            }
-            chain.sort_by_key(|i| shared.iter().position(|s| s == i).map_or(0, |p| p + 1));
-        }
-        for i in chain {
-            if let Some(f) = self.tree.nodes[i].focus.key_up.clone() && Tx::took(f(app.states(), ev, tx), tx) {
-                if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
-                return true;
-            }
-        }
-        false
     }
 }
 

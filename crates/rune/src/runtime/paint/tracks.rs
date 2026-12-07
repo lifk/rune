@@ -4,45 +4,98 @@
 use super::*;
 
 /// Finds new nodes in the last build. Both trees are mostly in the same order, so it walks
-/// them together, and once a node is out of step it walks together no more: it finds every
-/// later one in a map built on that first miss.
-#[derive(Debug)]
-pub(in crate::runtime) enum Finder {
-    /// Both trees agree on every node so far: the next one to compare sits at `next`.
-    InStep { next: usize },
-    /// The first node out of step built `map` of the last build, from `next` on.
-    Mapped { next: usize, map: HashMap<NodeId, usize> },
-}
-
-impl Default for Finder {
-    fn default() -> Self { Finder::InStep { next: 0 } }
+/// them together, and on the first miss populates a reusable `map` of the entire `old` slice.
+/// Call [`Self::rewind`] to start another pass over the same `old` slice without rebuilding `map`,
+/// and [`Self::reset`] between commits when `old` changes (retaining bucket capacity).
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct Finder {
+    next: usize,
+    built: bool,
+    map: HashMap<NodeId, usize>,
+    #[cfg(debug_assertions)]
+    old_ptr: usize,
+    #[cfg(debug_assertions)]
+    old_len: usize,
+    #[cfg(test)]
+    builds: usize,
 }
 
 impl Finder {
+    /// Starts a new in-step pass over the **same** `old` slice, reusing any already-built `map`.
+    #[inline]
+    pub(in crate::runtime) fn rewind(&mut self) {
+        self.next = 0;
+    }
+
+    /// Clears cached entries for a new commit's `old` slice, keeping bucket capacity warm.
+    #[inline]
+    pub(in crate::runtime) fn reset(&mut self) {
+        self.next = 0;
+        if self.built {
+            self.map.clear();
+            self.built = false;
+        }
+    }
+
+    /// Releases sparse map capacity at window rest.
+    pub(in crate::runtime) fn rest(&mut self) {
+        self.reset();
+        crate::runtime::rest::shrink_map(&mut self.map, 64);
+    }
+
+    #[inline]
     pub(in crate::runtime) fn find(&mut self, old: &[Node], id: NodeId) -> Option<usize> {
-        let at = match self {
-            Finder::InStep { next } => match old.get(*next) {
-                Some(n) if n.id == id => *next,
-                _ => {
-                    let (next, map): (usize, HashMap<NodeId, usize>) = (*next, old.iter().enumerate().map(|(i, n)| (n.id, i)).collect());
-                    let at = map.get(&id).copied();
-                    *self = Finder::Mapped { next, map };
-                    at?
+        #[cfg(debug_assertions)]
+        if self.built {
+            debug_assert!(
+                old.len() == self.old_len && (old.is_empty() || old.as_ptr() as usize == self.old_ptr),
+                "Finder reused across distinct old_nodes slices without reset()",
+            );
+        }
+        let at = match old.get(self.next) {
+            Some(n) if n.id == id => self.next,
+            _ => {
+                if !self.built {
+                    self.map.clear();
+                    let sparse = old.len().saturating_mul(4).max(128);
+                    if self.map.capacity() > sparse {
+                        self.map.shrink_to(old.len().max(64));
+                    }
+                    self.map.reserve(old.len());
+                    for (i, n) in old.iter().enumerate() {
+                        self.map.insert(n.id, i);
+                    }
+                    self.built = true;
+                    #[cfg(debug_assertions)]
+                    {
+                        self.old_ptr = old.as_ptr() as usize;
+                        self.old_len = old.len();
+                    }
+                    #[cfg(test)]
+                    {
+                        self.builds += 1;
+                    }
                 }
-            },
-            Finder::Mapped { next, map } => match old.get(*next) {
-                Some(n) if n.id == id => *next,
-                _ => map.get(&id).copied()?,
-            },
+                self.map.get(&id).copied()?
+            }
         };
-        self.advance(at + 1);
+        self.next = at + 1;
         Some(at)
     }
 
+    #[inline]
     pub(in crate::runtime) fn advance(&mut self, next: usize) {
-        match self {
-            Finder::InStep { next: at } | Finder::Mapped { next: at, .. } => *at = next,
-        }
+        self.next = next;
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn map_builds(&self) -> usize {
+        self.builds
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn map_capacity(&self) -> usize {
+        self.map.capacity()
     }
 }
 
@@ -76,43 +129,29 @@ pub(in crate::runtime) fn press_tint(c: Color, to: Option<Color>, pressed: f32) 
     }
 }
 
-/// Premultiplied linear interpolation between `a` and `b`, matching CSS transitions so
-/// `Color::TRANSPARENT` fades cleanly without dark fringing.
-fn lerp_premul(a: Color, b: Color, t: f32) -> Color {
-    if t <= 0.0 { return a; }
-    if t >= 1.0 { return b; }
-    let pa = a.premul(1.0);
-    let pb = b.premul(1.0);
-    let r = pa[0] + (pb[0] - pa[0]) * t;
-    let g = pa[1] + (pb[1] - pa[1]) * t;
-    let bl = pa[2] + (pb[2] - pa[2]) * t;
-    let al = pa[3] + (pb[3] - pa[3]) * t;
-    if al <= 1e-6 {
-        Color::TRANSPARENT
-    } else {
-        Color { r: r / al, g: g / al, b: bl / al, a: al }
-    }
-}
-
-/// Resolves a rest fill or border colour through optional declarative hover and press
-/// replacements (hover first, then press so press wins). Returns `(color, replacement_weight)`
-/// where `replacement_weight` is in `0.0..=1.0` for suppressing active fill gradients.
+/// Resolves a rest fill or border colour through optional declarative group-hover, own hover,
+/// and press replacements (group first, then own hover, then press so more specific state wins).
+/// Returns `(color, replacement_weight)` where `replacement_weight` is in `0.0..=1.0` for
+/// suppressing active fill gradients and gradient borders.
 #[inline]
 pub(in crate::runtime) fn replace_color(
     rest: Color,
-    hover: Option<Color>,
-    hov_v: f32,
-    press: Option<Color>,
-    prs_v: f32,
+    (group, grp_v): (Option<Color>, f32),
+    (hover, hov_v): (Option<Color>, f32),
+    (press, prs_v): (Option<Color>, f32),
 ) -> (Color, f32) {
     let mut c = rest;
     let mut w = 0.0f32;
+    if let Some(g) = group && grp_v > 0.0 {
+        c = c.mix_premul(g, grp_v);
+        w = grp_v;
+    }
     if let Some(h) = hover && hov_v > 0.0 {
-        c = lerp_premul(c, h, hov_v);
-        w = hov_v;
+        c = c.mix_premul(h, hov_v);
+        w = w + (1.0 - w) * hov_v;
     }
     if let Some(p) = press && prs_v > 0.0 {
-        c = lerp_premul(c, p, prs_v);
+        c = c.mix_premul(p, prs_v);
         w = w + (1.0 - w) * prs_v;
     }
     (c, w)
@@ -274,6 +313,23 @@ pub(in crate::runtime) fn commit_cold_paint(
     if let Some(ol) = vis.outline {
         let was = prev_vis(old_nodes, vis, old).and_then(|o| o.outline.map(|w| w.color));
         commit_paint(scene, id, P_OUTLINE, was, ol.color, spring_c, instant);
+    }
+    let was_b = prev_vis(old_nodes, vis, old).map(|o| o.brightness);
+    let to_b = vis.brightness;
+    if was_b != Some(to_b) || (instant && scene.store().has(id, P_BRIGHTNESS)) {
+        let anim = vis.brightness_motion.as_deref().copied().unwrap_or(spring_c.into());
+        let quiet = instant || matches!(anim.curve, rune_motion::Curve::Instant);
+        let tracked = scene.store().has(id, P_BRIGHTNESS);
+        if tracked || (was_b.is_some() && !quiet) {
+            if !tracked {
+                scene.set(id, P_BRIGHTNESS, was_b.unwrap_or(1.0));
+            }
+            if quiet {
+                scene.set(id, P_BRIGHTNESS, to_b);
+            } else if scene.store().target(id, P_BRIGHTNESS) != Some(to_b) {
+                scene.animate(id, P_BRIGHTNESS, to_b, anim);
+            }
+        }
     }
 }
 

@@ -262,6 +262,19 @@ fn a_declined_handler_takes_back_only_live_only() {
     tx.live_only();
     assert!(Tx::took(true, &mut tx));
     assert!(tx.live_only);
+
+    // `Tx::local_only` follows the same decline rule.
+    let mut tx = Tx::default();
+    tx.local_only();
+    assert!(!Tx::took(false, &mut tx));
+    assert!(!tx.local_only);
+    assert!(!tx.stays_local());
+
+    let mut tx = Tx::default();
+    tx.local_only();
+    assert!(Tx::took(true, &mut tx));
+    assert!(tx.local_only);
+    assert!(tx.stays_local());
 }
 
 /// `Tx::scale` defaults to 1.0 when unset or non-positive/non-finite, and returns positive scales.
@@ -284,4 +297,5 @@ fn default_tx_window_flags() {
     let tx = Tx::default();
     assert!(tx.window_visible());
     assert!(!tx.window_maximized());
+    assert_eq!(tx.window_key(), None);
 }

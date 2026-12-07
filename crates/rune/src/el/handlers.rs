@@ -1,5 +1,24 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod drag_drop;
+mod handles;
+mod setters;
+mod text;
+#[cfg(test)]
+mod handles_tests;
+#[cfg(test)]
+mod erased_tests;
+#[cfg(test)]
+mod erased_extra_tests;
+
+pub use handles::{
+    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
+    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
+    WheelHandler,
+};
+pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
+pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler, PasteHandler, PillPressHandler};
+
 use super::*;
 
 impl El {
@@ -15,6 +34,31 @@ impl El {
     pub fn set_on_press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> &mut Self {
         self.handlers.on_press = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         if self.role == RoleTag::GROUP {
+            self.role = RoleTag::BUTTON;
+        }
+        self
+    }
+    /// Like [`El::on_press_tx`], but preserves any previously installed press handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no press handler is installed yet, behaves identically to [`El::on_press_tx`] with
+    /// zero extra `Rc` indirection and promotes a default `"group"` role to `"button"`. When a
+    /// handler is already installed, runs the previously installed handler first and `f` second
+    /// (reborrowing state across both layers and leaving the element's current role intact).
+    pub fn chain_on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        let prev = h.on_press.take();
+        let promote = prev.is_none();
+        h.on_press = Some(match prev {
+            Some(prev) => Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = take_chain_flags(tx);
+                f(downcast::<S>(s), tx);
+                merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+        });
+        if promote && self.role == RoleTag::GROUP {
             self.role = RoleTag::BUTTON;
         }
         self
@@ -117,15 +161,6 @@ impl El {
         self.handlers.drag_out = Some(Rc::new(move |s| f(s.cast::<S>().expect("handler registered for a different state type than the app's"))));
         self
     }
-    /// How far (points, straight-line) the pointer travels from the press before this
-    /// element's [`El::drag_out`] starts, instead of [`crate::drag_out::DRAG_THRESHOLD`]. A
-    /// port of a native control that used another distance keeps its feel this way.
-    ///
-    /// ```
-    /// # use rune::{DragItem, el::el};
-    /// # struct App;
-    /// el().drag_out(|_: &App| Some(DragItem::new().text("row"))).drag_threshold(3.0);
-    /// ```
     /// A finger on this [`El::on_drag`] element drags it from where it lands: no 8-point slop,
     /// no long press (a finger held still keeps dragging, as a game's paddle wants), and never a
     /// pan of the page under it. A mouse is unchanged.
@@ -139,6 +174,28 @@ impl El {
     /// hears a cancelled `Phase::Up`. Mouse input is unchanged.
     pub fn touch_drag_axis(mut self, horizontal: bool) -> Self {
         self.handlers.touch_drag_axis = Some(horizontal);
+        self
+    }
+    /// Lets this [`El::on_drag`] element take over a primary press that began on a descendant
+    /// once pointer travel leads along one axis (`true` for horizontal, `false` for vertical)
+    /// — for pagers, carousels, and drag-to-dismiss sheets whose children are pressable.
+    ///
+    /// Under a mouse, the press stays undecided until it travels more than this element's
+    /// [`El::drag_threshold`] (default [`crate::drag_out::DRAG_THRESHOLD`]) along the axis while
+    /// that axis leads (claiming the drag) or across the axis first (staying with the pressed
+    /// descendant for the rest of the press); releasing before either still clicks the descendant.
+    /// On claim, the descendant lets go without firing `on_press` and clears its pressed look
+    /// while keeping focus; this element's `on_drag` hears `Down` at the original press point,
+    /// `Move` with travel from there, then `Up` (or a cancelled `Up` on cancel), and this
+    /// element's own `on_press` does not run. Descendants that drag for themselves (`on_drag`,
+    /// `drag_out`), and under a mouse text inputs and selectable text, keep their press. The
+    /// innermost live, non-inert, non-modal-occluded claiming ancestor for the axis wins.
+    ///
+    /// On touchscreens, the decision happens when the finger leaves the 8-point touch slop: along
+    /// the axis this element claims unless an inner scroll viewport pans along that same axis
+    /// first; across the axis the scroll viewport under the finger pans instead.
+    pub fn claims_drag_axis(mut self, horizontal: bool) -> Self {
+        self.handlers.claims_drag_axis = Some(horizontal);
         self
     }
     /// A finger that lands within `width` points of the window's `edge` (measured across
@@ -190,6 +247,33 @@ impl El {
         self.handlers.press_on_down = true;
         self
     }
+    /// On macOS (native and web), keep `Ctrl` + primary click over this element or anything
+    /// inside it as a primary press with [`Mods::ctrl`](crate::Mods::ctrl) set instead of
+    /// translating it into a secondary (context-menu) press. A real secondary button still
+    /// reaches [`El::on_secondary_press`]; off macOS, `Ctrl` + primary is a primary press
+    /// already, so this changes nothing there.
+    ///
+    /// ```no_run
+    /// # use rune::{Drag, El, el};
+    /// # struct Canvas { panning: bool }
+    /// let _: El = el()
+    ///     .control_click_presses()
+    ///     .on_drag(|c: &mut Canvas, _d: &mut Drag, tx| c.panning = tx.mods().ctrl);
+    /// ```
+    pub fn control_click_presses(mut self) -> Self {
+        self.handlers.control_click_presses = true;
+        self
+    }
+    /// How far (points) the pointer travels from the press before this element's
+    /// [`El::drag_out`] starts (straight-line) or its [`El::claims_drag_axis`] takes over a
+    /// descendant's press under a mouse (along or across the claimed axis), instead of
+    /// [`crate::drag_out::DRAG_THRESHOLD`].
+    ///
+    /// ```
+    /// # use rune::{DragItem, el::el};
+    /// # struct App;
+    /// el().drag_out(|_: &App| Some(DragItem::new().text("row"))).drag_threshold(3.0);
+    /// ```
     pub fn drag_threshold(mut self, points: f32) -> Self {
         self.handlers.drag_threshold = Some(points.max(0.0));
         self
@@ -265,27 +349,51 @@ pub struct Drag {
     pub dy: f32,
     /// Scratch kept across one gesture's phases (e.g. a grab offset).
     pub data: f32,
+    /// Two-component scratch kept across one gesture's phases (e.g. a 2D grab offset).
+    pub(crate) data_xy: [f32; 2],
+    /// Four-component scratch kept across one gesture's phases (e.g. starting size and offset).
+    pub(crate) data_rect: [f32; 4],
     /// Which click of a run the press is, the same on every phase: 1, then 2 and 3 (and on, as
     /// AppKit's `clickCount`) for presses on this element each within the double-click
     /// interval and 4 pt of the one before. A press that drags past 4 pt ends the run. A text
     /// view selects by words on 2 and lines on 3, and extends by them as the drag moves.
     pub clicks: u32,
     pub(crate) cancelled: bool,
+    pub(crate) escaped: bool,
     /// Resolved layout flow of the dragged element (`Flow::Rtl`).
     pub(crate) rtl: bool,
+    /// Whether this gesture originated from touch input.
+    pub(crate) touch: bool,
     /// The pointer in window points.
     pub(crate) window: [f32; 2],
     /// The pointer in desktop pixels, when a native window hosts the view.
     pub(crate) screen: Option<(i32, i32)>,
     /// The window edge an [`El::on_edge_drag`] swipe started from (`None` for [`El::on_drag`]).
     pub(crate) edge: Option<SwipeEdge>,
+    /// The keyboard modifiers held when the press that started this gesture arrived.
+    pub(crate) press_mods: crate::Mods,
 }
 
 impl Drag {
     /// On `Phase::Up`: the gesture ended without a drop (Escape, the window lost focus, or the
-    /// pointer was taken away). Put back whatever the drag moved.
+    /// pointer was taken away). Put back whatever the drag moved. Use [`Drag::escaped`] to
+    /// distinguish an Escape cancellation from one the system or another interaction took away.
     pub fn cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// On `Phase::Up`: Escape cancelled the gesture. [`Drag::cancelled`] is true as well. A
+    /// gesture cancelled any other way (focus loss, a lost or cancelled touch, a modal, a
+    /// second press, a scroll or drag-axis claim, `cancel_pointer`) is not escaped, so a view
+    /// that closes on Escape can tell them apart: the Escape itself never reaches a key handler.
+    pub fn escaped(&self) -> bool {
+        self.escaped
+    }
+
+    /// Whether this gesture originated from touch input (including [`El::on_edge_drag`] swipes
+    /// and touch presses claimed by [`El::claims_drag_axis`]). Returns `false` for mouse drags.
+    pub fn touch(&self) -> bool {
+        self.touch
     }
 
     /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
@@ -339,6 +447,59 @@ impl Drag {
     pub fn screen_point(&self) -> Option<(i32, i32)> {
         self.screen
     }
+
+    /// Two-component scratch kept across one gesture's phases (as [`Drag::data`] keeps one
+    /// `f32`, for a 2D grab offset or starting position). Starts at `[0.0, 0.0]` on
+    /// `Phase::Down`.
+    pub fn data_xy(&self) -> [f32; 2] {
+        self.data_xy
+    }
+
+    /// Stores two-component scratch for the remaining phases of this gesture.
+    pub fn set_data_xy(&mut self, value: [f32; 2]) {
+        self.data_xy = value;
+    }
+
+    /// Four-component scratch kept across one gesture's phases (as [`Drag::data_xy`] keeps two
+    /// `f32`s, for a starting size and offset or rectangle). Starts at `[0.0; 4]` on
+    /// `Phase::Down`.
+    pub fn data_rect(&self) -> [f32; 4] {
+        self.data_rect
+    }
+
+    /// Stores four-component scratch for the remaining phases of this gesture.
+    pub fn set_data_rect(&mut self, value: [f32; 4]) {
+        self.data_rect = value;
+    }
+
+    /// The keyboard modifiers held when the press that started this gesture arrived.
+    ///
+    /// Captured at press time and carried unchanged across `Phase::Down`, `Phase::Move`
+    /// (including [`Tx::drag_repeat_after`] repeats and drag-edge scroll moves), and `Phase::Up`
+    /// (including cancelled/escaped endings and [`El::claims_drag_axis`] handoffs), so a
+    /// `PhysicalInput::Modifiers` change arriving later in the same frame batch or mid-drag does
+    /// not overwrite them. Use [`Tx::mods`] for the live modifiers held as the handler runs.
+    ///
+    /// ```
+    /// # use rune::{Cx, Drag, El, Env, Mods, Phase, PhysicalInput, Runtime, el};
+    /// # fn view(_: &Option<Mods>, _: &mut Cx<Option<Mods>>) -> El {
+    /// #     el().size(100.0, 100.0).on_drag(|s: &mut Option<Mods>, d: &mut Drag, _| {
+    /// #         if d.phase == Phase::Down { *s = Some(d.press_mods()); }
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(None, view, (100.0, 100.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// let shift = Mods { shift: true, ..Mods::default() };
+    /// rt.physical_input(PhysicalInput::Modifiers(shift));
+    /// rt.pointer_down(50.0, 50.0);
+    /// rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, Some(shift));
+    /// ```
+    #[inline]
+    pub fn press_mods(&self) -> crate::Mods {
+        self.press_mods
+    }
 }
 
 /// What a press on an element does to the window (`El::window_drag`, `El::no_window_drag`,
@@ -357,6 +518,24 @@ pub(crate) enum WindowDrag {
 }
 
 const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
+
+/// Save and reset `live_only` / `local_only` between two chained void handlers so each runs
+/// with clean flags; finish with [`merge_chain_flags`].
+#[inline]
+pub(crate) fn take_chain_flags(tx: &mut Tx) -> (bool, bool) {
+    let prev_live = std::mem::take(&mut tx.live_only);
+    let prev_local = prev_live || std::mem::take(&mut tx.local_only);
+    (prev_live, prev_local)
+}
+
+/// Meet the previous handler's saved flags with the second handler's flags: `live_only` holds
+/// only when both stayed live-only, and `local_only` holds only when both stayed local.
+#[inline]
+pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, bool)) {
+    let next_local = tx.stays_local();
+    tx.live_only &= prev_live;
+    tx.local_only = !tx.live_only && prev_local && next_local;
+}
 
 pub(crate) type A11yActionFn = Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
@@ -394,6 +573,8 @@ pub struct PointerEvent {
     /// release and [`crate::Runtime::cancel_pointer`], including when the element under
     /// button-down was removed before release).
     pub pressing: bool,
+    /// Whether this event originated from touch input.
+    pub(crate) touch: bool,
 }
 
 impl PointerEvent {
@@ -401,6 +582,19 @@ impl PointerEvent {
     /// popup or context menu's anchor.
     pub fn window(&self) -> PointerPress {
         PointerPress { x: self.window_x, y: self.window_y }
+    }
+
+    /// Whether this event originated from touch input (a finger tap, drag, or long press).
+    /// Returns `false` for mouse moves and clicks, keyboard or accessibility context menus,
+    /// and OS file drags.
+    pub fn touch(&self) -> bool {
+        self.touch
+    }
+
+    #[inline]
+    pub(crate) fn with_touch(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
     }
 }
 
@@ -579,6 +773,27 @@ impl El {
         self.handlers.pointer_lock = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// Marks this element's handlers and text edits as local to the active window in shared-state
+    /// windows ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`])
+    /// and sibling web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// When `true`, running a handler or edit bound to this element—or to a descendant that does
+    /// not override it with `local_only(false)`—commits this window's own view normally without
+    /// bumping the shared revision or waking peer windows. This lets `Tx`-less handlers such as
+    /// [`El::on_edit`], [`El::on_press`], [`El::on_hover`], and [`El::on_double_press`] (as well
+    /// as typing, caret moves, pastes, and IME edits in a [`text_input`](crate::text_input)) stay
+    /// local to the active window just like calling [`Tx::local_only`].
+    ///
+    /// Pass `false` on a descendant inside a `local_only(true)` subtree to restore shared-window
+    /// invalidation for that control.
+    pub fn local_only(mut self, local_only: bool) -> Self {
+        self.handlers.local_only = Some(local_only);
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.local_only = local_only;
+        }
         self
     }
 }

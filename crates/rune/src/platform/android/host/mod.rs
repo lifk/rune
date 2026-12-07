@@ -39,6 +39,7 @@ pub use self::jni::jni_on_load;
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
+    deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{
@@ -62,8 +63,10 @@ pub(super) struct ViewBridge {
     cancel_a11y_wake: jmethodID,
     api_level: i32,
     pub(super) start_document_pick: jmethodID,
+    pub(super) start_user_presence: jmethodID,
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
+    pub(super) set_surface_translucent: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -77,7 +80,9 @@ pub(super) struct Host {
     selection: super::selection::State,
     started_at: std::time::Instant,
     pub(super) stack: PageStack,
+    pub(super) has_initial: bool,
     surface: Option<AndroidSurface>,
+    surface_translucent: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -98,7 +103,9 @@ impl Host {
             selection: super::selection::State::default(),
             started_at: std::time::Instant::now(),
             stack,
+            has_initial: false,
             surface: None,
+            surface_translucent: false,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -116,6 +123,29 @@ impl Host {
             Surface::Attached { scale, .. } if scale.is_finite() && scale > 0.0 => scale,
             _ => 1.0,
         }
+    }
+
+    /// Returns a pending `RuneView.setSurfaceTranslucent(boolean)` call when the top page's
+    /// transparency differs from what was last pushed to `RuneView`. Call the returned JNI method
+    /// only after releasing the `HOST` borrow, because `SurfaceHolder.setFormat` can invoke
+    /// surface callbacks synchronously on the UI thread.
+    pub(super) fn take_surface_translucent_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
+        let want = self.stack.top_transparent();
+        if want == self.surface_translucent {
+            return None;
+        }
+        self.surface_translucent = want;
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_surface_translucent.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        unsafe { bridge::LocalRef::promote(env, view.obj) }
+            .map(|obj| (obj, view.set_surface_translucent, want))
     }
 
     fn release_native_window(&mut self) {
@@ -169,14 +199,20 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
-    HOST.with(|slot| {
+    let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.stack.set_initial(specs);
-            let _ = host.stack.pump();
+            host.has_initial = true;
+            host.stack.pump();
+            true
         } else {
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
+            false
         }
     });
+    if installed {
+        crate::open_url::incoming::settle();
+    }
 }
 
 /// Installs an `App<S>` (and any secondary windows added via `App::window`) into the Android

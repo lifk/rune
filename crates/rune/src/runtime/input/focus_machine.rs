@@ -37,7 +37,8 @@ pub(crate) enum Focus {
     /// the focus the gesture or commit underway took away: a scrim that blurs on pointer-down
     /// and closes its overlay on pointer-up still returns focus through `El::focus_return`.
     /// `handoff` is whether that focus may go to a neighbour once its element leaves the tree
-    /// (the user's Escape or a press): `Tx::blur` says nothing has focus, so it hands nothing on.
+    /// (the user's Escape or a press): `Tx::blur` and a modal returning focus to nowhere hand
+    /// nothing on.
     None { from: Option<String>, blurred: Option<String>, handoff: bool },
     /// `path` has focus. `hovered`: the pointer lit it as a `focus_highlight` row, so its
     /// highlight shows without a key. `from`: a press on content that takes no focus queued a
@@ -65,8 +66,9 @@ pub(crate) enum FocusEvent {
     Pointed,
     /// A press on content that takes no focus: Tab goes on from there.
     StartAt(String),
-    /// `Tx::blur`: the app dropped focus itself, so nothing hands the keyboard on when the
-    /// element it left goes too, unlike Escape or a press that blurred it.
+    /// `Tx::blur`, `Cx::no_focus_rescue`, or a modal returning focus to nowhere: focus was
+    /// dropped without rescue, so nothing hands the keyboard on when the element it left goes
+    /// too, unlike Escape or a press that blurred a non-modal field under default focus rescue.
     Dropped,
     /// A commit settled with no press held, or `Tx::blur`: a blur it carried is final.
     Settled,
@@ -310,6 +312,9 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) modal_scope: Option<crate::runtime::focus::ModalScope>,
     /// What has focus, how it shows and where Tab starts (`runtime/input/focus_machine.rs`).
     pub(crate) focus: FocusState,
+    /// Monotonic counter bumped on every focus transition (`FocusEffect::Moved`), scoping
+    /// platform soft-keyboard sessions to one focus instance even when the same path re-focuses.
+    pub(in crate::runtime) focus_gen: u64,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
     pub(super) type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
@@ -318,6 +323,8 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) held: crate::runtime::physical_dispatch::Activation,
     /// Modifier keys down, for `Key::Modifier` (off unless the app opts in).
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
+    /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
+    pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
@@ -342,6 +349,8 @@ pub(crate) struct KeyboardState {
     mods_heard: crate::Mods,
     /// Modifier keys held now, as the window last reported them (`Tx::mods`).
     pub(in crate::runtime) held_mods: crate::Mods,
+    /// Extended lock and modifier state as the host last reported it (`Tx::key_modifier_state`).
+    pub(in crate::runtime) key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     pub(in crate::runtime) keys_lost: bool,
     /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
@@ -370,11 +379,14 @@ impl KeyboardState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             focus: Default::default(),
+            focus_gen: 0,
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
+            access_keys: Default::default(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
+            key_modifier_state: Default::default(),
             key_releases: Default::default(),
             keys_lost: false,
             focus_lost_sent: false,

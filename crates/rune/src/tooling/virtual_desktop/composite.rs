@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
-use crate::tooling::die;
 
 /// Shadows of the key window and of the others: blur sigma, downward offset (points), opacity.
 pub(super) const KEY_SHADOW: (f32, f32, f32) = (14.0, 14.0, 0.5);
@@ -160,7 +159,7 @@ pub(super) struct Composite {
 }
 
 impl Composite {
-    pub(super) fn new(gpu: &Gpu, backdrop: &Path, size: (u32, u32)) -> Composite {
+    pub(super) fn try_new(gpu: &Gpu, backdrop: &Path, size: (u32, u32)) -> Result<Composite, String> {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("desktop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -198,7 +197,7 @@ impl Composite {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("desktop shadow"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         });
-        let pixels = fit_backdrop(backdrop, size).unwrap_or_else(|e| die(&e));
+        let pixels = fit_backdrop(backdrop, size)?;
         let (texture, view) = new_texture(device, "desktop backdrop", size, OFFSCREEN_FORMAT_LINEAR, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -208,14 +207,14 @@ impl Composite {
         );
         let uniform = uniform_buffer(device);
         let backdrop = bind(device, &layout, &uniform, &view, &sampler);
-        Composite {
+        Ok(Composite {
             full: pipeline("vs_full", "fs_backdrop", OFFSCREEN_FORMAT_LINEAR, None),
             window: pipeline("vs_window", "fs_window", OFFSCREEN_FORMAT_LINEAR, over),
             shadow: pipeline("vs_shadow", "fs_shadow", OFFSCREEN_FORMAT_LINEAR, over),
             mask: pipeline("vs_full", "fs_mask", MASK_FORMAT, None),
             blur: [pipeline("vs_full", "fs_blur_x", MASK_FORMAT, None), pipeline("vs_full", "fs_blur_y", MASK_FORMAT, None)],
             layout, sampler, backdrop,
-        }
+        })
     }
 
     /// The backdrop, then each window's shadow and pixels, bottom first.
@@ -251,7 +250,7 @@ pub(crate) struct Slot {
     pub(super) px: (u32, u32),
     pub(super) view: wgpu::TextureView,
     pub(super) srgb_blend_view: wgpu::TextureView,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     /// Ping-pong masks: texture, view, and a bind group that reads it.
     masks: [(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup); 2],
     pub(super) mask: (u32, u32),
@@ -262,7 +261,7 @@ pub(crate) struct Slot {
 
 impl Slot {
     pub(super) fn new(device: &wgpu::Device, comp: &Composite, px: (u32, u32), scale: f32) -> Slot {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
         let non_srgb = OFFSCREEN_FORMAT;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("desktop window"),
@@ -285,8 +284,10 @@ impl Slot {
             (t, v, b)
         });
         let window = bind(device, &comp.layout, &uniform, &view, &comp.sampler);
-        Slot { px, view, srgb_blend_view, _texture: texture, masks, mask, pad, uniform, window }
+        Slot { px, view, srgb_blend_view, texture, masks, mask, pad, uniform, window }
     }
+
+    pub(super) fn texture(&self) -> &wgpu::Texture { &self.texture }
 
     pub(super) fn write(&self, queue: &wgpu::Queue, uniform: Uniform) {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));

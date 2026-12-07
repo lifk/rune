@@ -89,7 +89,18 @@ impl RuntimeCore {
         candidates
     }
 
-    fn build_edge_drag(&self, i: usize, edge: SwipeEdge, phase: Phase, origin: (f32, f32), (x, y): (f32, f32), cancelled: bool) -> Drag {
+    #[allow(clippy::too_many_arguments)]
+    fn build_edge_drag(
+        &self,
+        i: usize,
+        edge: SwipeEdge,
+        phase: Phase,
+        origin: (f32, f32),
+        (x, y): (f32, f32),
+        cancelled: bool,
+        escaped: bool,
+        press_mods: crate::Mods,
+    ) -> Drag {
         let n = &self.tree.nodes[i];
         let r = n.target;
         let [lx, ly] = self.to_local(i, x, y);
@@ -105,12 +116,17 @@ impl RuntimeCore {
             dx: x - origin.0,
             dy: y - origin.1,
             data: 0.0,
+            data_xy: [0.0; 2],
+            data_rect: [0.0; 4],
             clicks: 1,
             cancelled,
+            escaped,
             rtl: n.flow == crate::el::Flow::Rtl,
+            touch: true,
             window: [x, y],
             screen: self.screen_at(x, y),
             edge: Some(edge),
+            press_mods,
         }
     }
 
@@ -131,7 +147,8 @@ impl RuntimeCore {
                 let Some((_, handler)) = self.tree.nodes[i].handlers.edge_drags.as_deref().and_then(|e| e.get(edge)) else { return };
                 let handler = handler.clone();
                 let path = self.tree.nodes[i].path.clone();
-                let d = self.build_edge_drag(i, edge, Phase::Down, origin, pos, false);
+                let press_mods = self.pointer.touch.down_mods;
+                let d = self.build_edge_drag(i, edge, Phase::Down, origin, pos, false, false, press_mods);
                 self.pointer.touch.active_edge = Some(ActiveEdge {
                     node: id,
                     path: path.clone(),
@@ -144,7 +161,7 @@ impl RuntimeCore {
                 self.frame.queue.push(Action::EdgeDrag(path, d));
             }
             Phase::Move => {
-                let Some(path) = self.pointer.touch.active_edge.as_ref().map(|a| a.path.clone()) else { return };
+                let Some((path, press_mods)) = self.pointer.touch.active_edge.as_ref().map(|a| (a.path.clone(), a.last_drag.press_mods)) else { return };
                 let live = self.live_index(&path).filter(|&i| {
                     self.allowed(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(edge).is_some())
                 });
@@ -152,7 +169,7 @@ impl RuntimeCore {
                     self.cancel_edge_drag();
                     return;
                 };
-                let d = self.build_edge_drag(i, edge, Phase::Move, origin, pos, false);
+                let d = self.build_edge_drag(i, edge, Phase::Move, origin, pos, false, false, press_mods);
                 if let Some(active) = self.pointer.touch.active_edge.as_mut() {
                     active.pos = pos;
                     active.last_drag = d;
@@ -165,7 +182,7 @@ impl RuntimeCore {
                     self.allowed(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(active.edge).is_some())
                 });
                 let d = match live {
-                    Some(i) => self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, cancelled),
+                    Some(i) => self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, cancelled, false, active.last_drag.press_mods),
                     None => {
                         let (dx, dy) = (pos.0 - active.origin.0, pos.1 - active.origin.1);
                         Drag {
@@ -175,6 +192,7 @@ impl RuntimeCore {
                             dx,
                             dy,
                             cancelled: true,
+                            escaped: false,
                             window: [pos.0, pos.1],
                             screen: self.screen_at(pos.0, pos.1),
                             ..active.last_drag
@@ -196,6 +214,10 @@ impl RuntimeCore {
     /// fallback handler and moving the active touch into `Mode::Cancelled`. Returns `false` when
     /// no edge drag is active.
     pub(in crate::runtime) fn cancel_edge_drag(&mut self) -> bool {
+        self.cancel_edge_drag_with(false)
+    }
+
+    pub(in crate::runtime) fn cancel_edge_drag_with(&mut self, escaped: bool) -> bool {
         let Some(active) = self.pointer.touch.active_edge.take() else { return false };
         let _ = super::touch_machine::step_touch(self.pointer.touch.state_mut(), super::touch_machine::TouchInput::CancelEdge);
         let live = self.live_index(&active.path).filter(|&i| {
@@ -207,7 +229,7 @@ impl RuntimeCore {
         let pos = active.pos;
         let d = match live {
             Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => {
-                self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, true)
+                self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, true, escaped, active.last_drag.press_mods)
             }
             _ => {
                 let (dx, dy) = (pos.0 - active.origin.0, pos.1 - active.origin.1);
@@ -218,6 +240,7 @@ impl RuntimeCore {
                     dx,
                     dy,
                     cancelled: true,
+                    escaped,
                     window: [pos.0, pos.1],
                     screen: self.screen_at(pos.0, pos.1),
                     ..active.last_drag

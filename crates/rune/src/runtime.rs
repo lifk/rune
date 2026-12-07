@@ -59,7 +59,7 @@ pub(crate) fn handler_state_ref<S: 'static>(state: &S) -> &dyn Any {
 }
 
 pub(crate) mod driver;
-pub(crate) use driver::{AppDriver, AppRef, AppRefMut, RuntimeHooks, ViewDriver};
+pub(crate) use driver::{AppDriver, AppRef, AppRefMut, PointerMap, RuntimeHooks, ViewDriver};
 
 pub(crate) mod anchor;
 mod api;
@@ -67,6 +67,7 @@ mod commit;
 mod cx;
 pub(crate) use cx::PrimaryPointer;
 mod drag_out_host;
+mod edge_pump;
 mod elements;
 pub(crate) mod event_log;
 mod font_families;
@@ -75,6 +76,10 @@ mod frame;
 mod hot_state;
 mod init;
 mod input;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use input::field_menu::EditAction;
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -85,13 +90,21 @@ mod node_index;
 mod node_lists;
 use node_index::NodeIndex;
 mod paint;
+pub(crate) use paint::build::drag_preview::PreparedDragPreview;
+pub use paint::ScaledPaint;
+pub(crate) use paint::SubtreeCapture;
 mod paint_probe;
+pub(crate) mod panic_recovery;
 mod pick;
 mod playground;
+mod rect;
 mod rest;
 pub use rest::register_thread_rest_hook;
 mod scroll;
 pub(crate) mod selection;
+pub(crate) mod shared_state;
+pub(crate) use shared_state::{HeadlessLifecycle, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;
 mod turn;
@@ -138,7 +151,7 @@ pub(crate) use input::touch::{TouchHoldCommand, TouchHoldPolicy};
 #[cfg(any(target_os = "linux", test))]
 use input::primary_selection;
 use input::{
-    app_ime, autoscroll, capture, drop as drop_dispatch, focus, focus_machine,
+    app_drag, app_ime, autoscroll, capture, drop as drop_dispatch, focus, focus_machine,
     gesture as gesture_dispatch, help, hit, hover, hover_delay, key_releases, modal_focus,
     modifier_keys, physical as physical_dispatch, popup as popup_dispatch, popup_fallback, press_repeat, press_run,
     titlebar, touch as touch_input,
@@ -146,7 +159,7 @@ use input::{
 use input::action::*;
 use input::pointer::CLICK_SLOP;
 
-pub(crate) use motion::live_check::fold_live;
+pub(crate) use motion::live_check::{fold_live, fold_local};
 pub use motion::motion_elements::MotionElement;
 #[cfg(test)]
 use motion::live_check;
@@ -155,7 +168,7 @@ use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
 use motion::tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets};
 
-pub(crate) use paint::blend::{apron_key, glyph, icon_inst, premul};
+pub(crate) use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
 use paint::{
     border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
     raster_check, shadow as shadow_paint, slots as paint_slots, state as paint_state,
@@ -167,6 +180,7 @@ use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 pub(crate) use scroll::offset::{ScrollAnchor, ScrollRequest};
+pub use scroll::wheel::WheelCurve;
 pub(crate) use scroll::reveal::ScrollReveal;
 #[doc(hidden)]
 pub use commit::path::{child_path, path_segment};
@@ -174,21 +188,37 @@ pub use commit::path::{child_path, path_segment};
 pub use scroll::watch::scroll_watch_state;
 #[cfg(not(target_os = "windows"))]
 pub(crate) use scroll::x::LINE_POINTS;
-pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
+#[cfg(test)]
+pub(crate) use scroll::x::wheel_delta;
+pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
 use scroll::{
     bottom as scroll_bottom, edge as scroll_edge, mode as scroll_mode, nudge as scroll_nudge,
-    offset as scroll_offset, requests, sticky, touch as scroll_touch, watch as scroll_watch,
+    offset as scroll_offset, requests, sticky, touch as scroll_touch,
+    trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
-use scroll::drawn::PixelHold;
+use scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 use scroll::mode::ScrollMode;
 
 #[cfg(test)]
 pub(crate) use selection::links::count_span_box_queries;
 pub(crate) use selection::links::origin as text_origin;
 pub(crate) use selection::selectable;
-pub use selection::selectable::{SelectedText, SelectionChange, TextSelection};
+pub use selection::selectable::{
+    SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+};
+pub use selection::selectable::virtual_selection::incremental_copy::{
+    SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
+    SelectionCopyResult, SelectionCopyStep,
+};
+pub use selection::touch_ui::{
+    TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
+};
 pub use selection::field_lines::TextLine;
+pub(crate) use selection::highlight_reads::HighlightReadRequest;
+pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;
 use selection::{caret, click as input_click, links, select_all, text_marks};
@@ -202,13 +232,22 @@ pub(crate) use web::runtime as web_runtime;
 pub(crate) use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
+pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
+pub use cx::provided::{Provided, provided};
+pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
-pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
+pub use input::focus::access_keys::keyboard_cues_visible;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use frame::scene_setup::downcast_scene_windows;
+pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
+pub use elements::{ClickError, ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
-pub(crate) use turn::intersect;
+pub(crate) use rect::intersect;
 use turn::{Turn, compose_turn, open_turned_layer, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
 pub use types::{FrameStats, TitlebarAction};
@@ -227,6 +266,8 @@ mod timer_wake_tests;
 #[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
+mod grid_tracks_tests;
+#[cfg(test)]
 mod truncate_tests;
 #[cfg(test)]
 mod truncate_fade_tests;
@@ -241,13 +282,19 @@ mod anchor_fit_tests;
 #[cfg(test)]
 mod drop_feedback_tests;
 #[cfg(test)]
+mod drop_handles_tests;
+#[cfg(test)]
 mod drop_tests;
+#[cfg(test)]
+mod drop_text_tests;
 #[cfg(test)]
 mod elements_tests;
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
 mod any_handlers_tests;
+#[cfg(test)]
+mod key_capture_tests;
 #[cfg(test)]
 mod on_key_tests;
 #[cfg(test)]
@@ -263,11 +310,15 @@ mod selection_api_tests;
 #[cfg(test)]
 mod selection_enabled_tests;
 #[cfg(test)]
+mod trailing_space_tests;
+#[cfg(test)]
 mod anchored_grow_tests;
 #[cfg(test)]
 mod languages_tests;
 #[cfg(test)]
 mod layout_seed_tests;
+#[cfg(test)]
+mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
 #[cfg(test)]
@@ -332,8 +383,17 @@ macro_rules! runtime_core_fields {
             /// fields. Generated from the shared field list as an exhaustive struct literal so
             /// adding any field without initializing it is a compile error.
             pub(crate) fn from_core(core: RuntimeCore, state: S, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+                Self::from_parts(core, state, None, None, RuntimeHooks::new(view))
+            }
+
+            pub(crate) fn from_parts(
+                core: RuntimeCore,
+                state: S,
+                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: RuntimeHooks<S>,
+            ) -> Self {
                 assert_prefix_layout::<S>();
-                let hooks = RuntimeHooks::new(view);
                 Self {
                     $(
                         $(#[cfg($($cfg)*)])*
@@ -341,10 +401,97 @@ macro_rules! runtime_core_fields {
                     )*
                     _core_end: core._core_end,
                     state,
-                    poll: None,
-                    on_key: None,
+                    poll,
+                    on_key,
                     hooks,
                 }
+            }
+
+            /// [`Self::from_parts`] built in its heap allocation, the state moved there from its
+            /// own box: neither `S` nor `Runtime<S>` passes through the stack, where an unoptimised
+            /// build gives every by-value move its own slot (a large state overflowed Windows' 1 MB
+            /// main-thread stack at launch).
+            #[allow(unsafe_code)]
+            pub(crate) fn boxed_from_parts(
+                core: RuntimeCore,
+                state: Box<S>,
+                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: RuntimeHooks<S>,
+            ) -> Box<Self> {
+                assert_prefix_layout::<S>();
+                // Every field below is written: a field added to `Runtime<S>` fails this pattern.
+                #[allow(dead_code)]
+                fn every_field_is_written<S: 'static>(rt: Runtime<S>) {
+                    let Runtime {
+                        $(
+                            $(#[cfg($($cfg)*)])*
+                            $name: _,
+                        )*
+                        _core_end: _,
+                        state: _,
+                        poll: _,
+                        on_key: _,
+                        hooks: _,
+                    } = rt;
+                }
+                let mut rt = Box::<Self>::new_uninit();
+                let p = rt.as_mut_ptr();
+                let state = Box::into_raw(state);
+                // SAFETY: `p` is a fresh, aligned allocation for one `Runtime<S>`. Its `#[repr(C)]`
+                // prefix is laid out exactly as `RuntimeCore` up to `size_of::<RuntimeCore>()`, which
+                // every tail field starts at or past (`assert_prefix_layout`), so writing `core`
+                // through the cast initializes every core field and `_core_end`, and the tail
+                // writes initialize the rest without overlap. `state` came from `Box::into_raw`: its
+                // bytes are copied out once and its allocation freed as `MaybeUninit<S>`, without
+                // dropping the `S` now owned by the runtime. Nothing here can panic part-way.
+                unsafe {
+                    p.cast::<RuntimeCore>().write(core);
+                    std::ptr::addr_of_mut!((*p).state).copy_from_nonoverlapping(state, 1);
+                    drop(Box::from_raw(state.cast::<std::mem::MaybeUninit<S>>()));
+                    std::ptr::addr_of_mut!((*p).poll).write(poll);
+                    std::ptr::addr_of_mut!((*p).on_key).write(on_key);
+                    std::ptr::addr_of_mut!((*p).hooks).write(hooks);
+                    rt.assume_init()
+                }
+            }
+
+            #[allow(clippy::type_complexity)]
+            pub(crate) fn into_parts(
+                self,
+            ) -> (
+                RuntimeCore,
+                S,
+                Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                RuntimeHooks<S>,
+            ) {
+                let core = RuntimeCore {
+                    $(
+                        $(#[cfg($($cfg)*)])*
+                        $name: self.$name,
+                    )*
+                    _core_end: self._core_end,
+                };
+                (core, self.state, self.poll, self.on_key, self.hooks)
+            }
+
+            /// Swaps this runtime's non-state parts (`RuntimeCore` prefix, `poll`, `on_key`, and
+            /// `hooks`) with another window's parts while keeping `self.state` in place.
+            pub(crate) fn swap_parts(
+                &mut self,
+                core: &mut RuntimeCore,
+                poll: &mut Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: &mut Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: &mut RuntimeHooks<S>,
+            ) {
+                $(
+                    $(#[cfg($($cfg)*)])*
+                    std::mem::swap(&mut self.$name, &mut core.$name);
+                )*
+                std::mem::swap(&mut self.poll, poll);
+                std::mem::swap(&mut self.on_key, on_key);
+                std::mem::swap(&mut self.hooks, hooks);
             }
         }
 
@@ -483,7 +630,12 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
-        Self::with_text(state, view, viewport, env, TextSystem::default())
+        let mut text = TextSystem::default();
+        // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
+        // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
+        // `CFPreferences` / `CFBundleGetMainBundle` executable-directory scan in test binaries).
+        text.set_respect_user_font_smoothing(false);
+        Self::with_text(state, view, viewport, env, text)
     }
 
     /// Creates a standalone runtime with a caller-supplied [`TextSystem`].
@@ -493,6 +645,13 @@ impl<S: 'static> Runtime<S> {
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
         Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
+    }
+
+    /// [`Self::with_text`] from a boxed state into a boxed runtime (as `from_core`, through
+    /// [`Self::boxed_from_parts`]), which callers then move as a pointer
+    /// (`tooling::runtime_for_configured`).
+    pub(crate) fn boxed(state: Box<S>, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Box<Self> {
+        Self::boxed_from_parts(RuntimeCore::new(viewport, env, text), state, None, None, RuntimeHooks::new(view))
     }
 
     #[inline(always)]
@@ -568,7 +727,7 @@ impl<S: 'static> Runtime<S> {
             let state = &mut *std::ptr::addr_of_mut!((*ptr).state);
             let hooks = &mut *std::ptr::addr_of_mut!((*ptr).hooks);
             let core = &mut *ptr.cast::<RuntimeCore>();
-            (core, AppRefMut { state, poll, on_key, hooks })
+            (core, AppRefMut { state, poll, on_key, hooks, state_mutated: None })
         }
     }
 

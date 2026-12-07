@@ -14,7 +14,7 @@ use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::presentation_time::client::wp_presentation::{
     self, WpPresentation,
 };
@@ -23,7 +23,8 @@ use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::
 };
 
 use super::machine::{SurfacePresentationState, timespec_to_instant};
-use crate::time::Instant;
+use crate::platform::wayland::drain_queue;
+use crate::platform::wayland::drop::watch::destroy_globals;
 
 thread_local! {
     /// One shared Wayland presentation controller per `wl_display` pointer, always touched on the
@@ -114,22 +115,6 @@ impl Dispatch<WpPresentationFeedback, (u64, u64)> for ControllerState {
     }
 }
 
-fn destroy_globals(conn: &Connection, globals: GlobalList) {
-    let registry_id = globals.registry().id();
-    globals.destroy();
-    conn.backend().destroy_object(&registry_id).ok();
-}
-
-fn drain_queue(queue: &mut EventQueue<ControllerState>, state: &mut ControllerState) -> bool {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return true,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => return false,
-        }
-    }
-}
-
 struct DisplayController {
     conn: Connection,
     globals: Option<GlobalList>,
@@ -207,6 +192,10 @@ impl DisplayController {
 
 impl Drop for DisplayController {
     fn drop(&mut self) {
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         if let Some(pres) = self.presentation.take() {
             pres.destroy();
@@ -238,8 +227,10 @@ impl SurfacePresentation {
         Self::from_raw_handles(display, handle)
     }
 
+    /// Attaches to a raw Wayland `(wl_display, wl_surface)` pair (for windows and layer-shell
+    /// surfaces alike), binding the shared per-display `wp_presentation` global if supported.
     #[allow(unsafe_code)]
-    fn from_raw_handles(display: RawDisplayHandle, window: RawWindowHandle) -> Option<Self> {
+    pub(crate) fn from_raw_handles(display: RawDisplayHandle, window: RawWindowHandle) -> Option<Self> {
         let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) =
             (display, window)
         else {
@@ -292,15 +283,15 @@ impl SurfacePresentation {
         })
     }
 
-    /// Dispatches pending presentation events non-blockingly and drains completed timestamps.
-    pub(crate) fn poll(&mut self, out: &mut Vec<(u64, Option<Instant>)>) {
+    /// Dispatches pending presentation events non-blockingly and drains completed outcomes.
+    pub(crate) fn poll_outcomes(&mut self, out: &mut Vec<(u64, crate::PresentedOutcome)>) {
         out.clear();
         CONTROLLERS.with(|map| {
             let mut map = map.borrow_mut();
             let Some(controller) = map.get_mut(&self.display) else { return };
             controller.dispatch();
             if let Some(surface) = controller.state.surfaces.get_mut(&self.surface_id) {
-                surface.drain(out);
+                surface.drain_outcomes(out);
             }
         });
     }

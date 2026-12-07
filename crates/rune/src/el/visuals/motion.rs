@@ -31,8 +31,10 @@ impl El {
     /// text, icons, images, [`Self::effect`] slots, [`Self::native_surface`] and
     /// [`Self::video`] all turn. Layout keeps the upright box, so siblings don't move.
     /// A change springs on the element's layout spring (or [`Self::rotate_motion`]); under
-    /// Reduce Motion, and in an instant transaction, it lands at once. While turned, the
-    /// subtree draws into an isolated layer that composites turned (on Windows DirectComposition,
+    /// Reduce Motion, and in an instant transaction, it lands at once. A leaf element that paints
+    /// only a vector [`Shape`] turns its geometry directly about its [`origin`](Self::origin)
+    /// without allocating an offscreen layer; any other turned subtree draws into an isolated
+    /// layer that composites turned (on Windows DirectComposition,
     /// a playing [`Self::video`] leaves its upright hardware video layer and draws in that
     /// isolated layer). OS-composited views placed outside Rune's layer tree—native
     /// [`Self::system_material`] backdrop views and any external child view (such as a platform
@@ -52,10 +54,36 @@ impl El {
         self
     }
 
+    /// Lean this element's own box horizontally by `radians` inside its layout rect: a positive
+    /// angle moves the top edge to the right (like CSS `skewX(-radians)`), shortening each
+    /// horizontal edge by `|tan(radians)| * height` so the parallelogram stays inside its box.
+    ///
+    /// Leans the element's fill, uniform border, outline, focus ring, angled linear gradient,
+    /// hover/press/focus overlays, and direct [`Self::effect`] slot (`EffectSite::slant` /
+    /// `EffectSlot::slant`). Children, text, shadows, clips, vertical/radial/conic gradients,
+    /// per-side borders, and dashed borders stay upright. Pointer hit testing follows the
+    /// slanted parallelogram while upright children keep their own upright hit rects.
+    ///
+    /// Narrow boxes (`|tan(radians)| * height >= width`) clamp the lean to the box's width so
+    /// the shape stays inside its rect. `0.0`, non-finite angles, and `|radians| >= FRAC_PI_2`
+    /// draw upright and emit the same instances as no slant.
+    pub fn slant(mut self, radians: f32) -> Self {
+        let t = if radians.is_finite() && radians.abs() < std::f32::consts::FRAC_PI_2 {
+            let t = radians.tan();
+            if t.is_finite() && t != 0.0 { t } else { 0.0 }
+        } else {
+            0.0
+        };
+        if t != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().slant = t;
+        }
+        self
+    }
+
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// `live_scale`, `live_rotation`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {
@@ -172,7 +200,8 @@ impl El {
         self.vis.hover_within.as_deref().copied()
     }
 
-    /// Curves of this element's own for its [`Self::group_opacity`] and [`Self::group_color`]:
+    /// Curves of this element's own for its [`Self::group_opacity`], [`Self::group_color`],
+    /// [`Self::group_fill`], and [`Self::group_border`]:
     /// `enter` when its hover group lights or keyboard focus shows it, `exit` when neither
     /// does any more. Without it the element follows its group's hover track, so everything
     /// the group reveals moves on the group's curves ([`Self::hover_motion`]); with it, one

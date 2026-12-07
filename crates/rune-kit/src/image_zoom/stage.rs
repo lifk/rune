@@ -244,7 +244,10 @@ impl StageZoom {
 
     fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
         let pinch = e.mods.ctrl || e.mods.cmd;
-        if !pinch && self.zoom <= 1.0 { return false; }
+        if !pinch && self.zoom <= 1.0 {
+            if e.touch { tx.live_only(); }
+            return e.touch;
+        }
         if pinch {
             // A browser's delta runs the other way.
             self.zoom_at(self.zoom * super::math::wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
@@ -281,11 +284,8 @@ impl<S: 'static> StageBind for StageHandlers<S> {
 
     fn stage(&self, e: El) -> El {
         let (wheel_lens, magnify_lens) = (self.0.clone(), self.0.clone());
-        let mut e = e.on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx));
-        if cfg!(target_os = "macos") {
-            e = e.on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx));
-        }
-        e
+        e.on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx))
+            .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx))
     }
 
     fn action(&self, b: IconButton, f: fn(&mut StageZoom, &mut Tx)) -> IconButton {
@@ -340,7 +340,7 @@ impl StageCore {
             "Preview controls".into(),
         ]);
         let glyphs = self.icons.unwrap_or_else(|| default_icons(k));
-        let divider = || el().size(0.5, 20.0).mx(4.0).fill(k.c.border_base).a11y_hidden();
+        let divider = || el().size(0.5, k.text_size(20.0)).mx(4.0).fill(k.c.border_base).a11y_hidden();
         let button = |glyph: &'static Icon, label: String, disabled: bool, f: fn(&mut StageZoom, &mut Tx)| {
             bind.action(
                 IconButton::new(glyph)

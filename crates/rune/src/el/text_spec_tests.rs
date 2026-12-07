@@ -92,3 +92,130 @@ fn a_cased_pill_stays_on_the_characters_it_marks() {
     let pill = &spec.cold.pills[0];
     assert_eq!((pill.start, pill.end), (3, 4), "the pill must follow the cased bytes, not stay at 2..3");
 }
+
+#[test]
+fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolates_and_widgets() {
+    let mut el = crate::rich("secret token", vec![Span::new(0, 6).bold()])
+        .link(Link::new(0..6, "https://example.com"))
+        .uncopied(0..2)
+        .span_ring(0, 6, Color::WHITE, 1.0)
+        .strike(0, 6, Some(Color::WHITE))
+        .double_strike(0, 6, Some(Color::WHITE))
+        .double_underline(0, 6, Some(Color::WHITE))
+        .overline(0, 6, Some(Color::WHITE))
+        .span_box(0..6, crate::SpanBox::new().bg(Color::WHITE))
+        .no_wrap_range(0..6)
+        .text_case_range(0..6, TextCase::Uppercase)
+        .conceal(std::iter::once(6..7))
+        .replace_range(7..12, "alias")
+        .span_family(0..6, "monospace")
+        .text_highlight(crate::TextHighlight::new(0..6, Color::WHITE))
+        .text_help(0..6, "secret range tip")
+        .line_fill(LineFill::new(0, 6).bg(Color::WHITE))
+        .isolate(0..6, crate::Direction::Ltr)
+        .inline(6, crate::InlineBox::new(10.0, 10.0), crate::el())
+        .pill(7..12, PillStyle::default())
+        .secure()
+        .revealed(true);
+    {
+        let cold = &mut el.text.as_mut().unwrap().cold;
+        cold.line_widgets.push(crate::text::LineWidgetRun { at: 0, height: 24.0, child: 0 });
+        cold.blocks.push(crate::edit::Block::Quote);
+        cold.soft_breaks.push(1);
+        cold.source_uncopied.push((0, 2));
+    }
+
+    let mut concealed = spec_of(el.clone());
+    concealed.conceal();
+    assert_eq!(concealed.content, crate::edit::MULTILINE_SECURE_MASK);
+    assert!(concealed.spans.is_empty());
+    let c = concealed.cold.get().unwrap();
+    assert!(!c.secure_revealed);
+    assert!(c.links.is_empty());
+    assert!(c.uncopied.is_empty());
+    assert!(c.rings.is_empty());
+    assert!(c.strikes.is_empty());
+    assert!(c.double_strikes.is_empty());
+    assert!(c.double_underlines.is_empty());
+    assert!(c.overlines.is_empty());
+    assert!(c.span_boxes.is_empty());
+    assert!(c.no_wrap_ranges.is_empty());
+    assert!(c.case_ranges.is_empty());
+    assert!(c.concealed.is_empty());
+    assert!(c.replacements.is_empty());
+    assert!(c.source_uncopied.is_empty());
+    assert!(c.span_styles.is_empty());
+    assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
+    assert!(c.helps.is_empty(), "conceal must clear plaintext text_help ranges");
+    assert!(c.line_fills.is_empty());
+    assert!(c.isolates.is_empty(), "conceal must clear plaintext isolates");
+    assert!(c.inline_boxes.is_empty());
+    assert!(c.inline_anchors.is_empty());
+    assert!(c.line_widgets.is_empty());
+    assert!(c.pills.is_empty());
+    assert!(c.blocks.is_empty());
+    assert!(c.soft_breaks.is_empty());
+
+    el.set_content("replacement");
+    let c2 = el.text.as_ref().unwrap().cold.get().unwrap();
+    assert!(c2.highlights.is_empty());
+    assert!(c2.helps.is_empty());
+    assert!(c2.isolates.is_empty());
+    assert!(c2.double_strikes.is_empty(), "set_content must clear double_strikes");
+    assert!(c2.double_underlines.is_empty(), "set_content must clear double_underlines");
+    assert!(c2.line_widgets.is_empty(), "set_content must clear line_widgets");
+    assert!(c2.case_ranges.is_empty(), "set_content must clear case_ranges");
+    assert!(c2.concealed.is_empty(), "set_content must clear concealed");
+    assert!(c2.replacements.is_empty(), "set_content must clear replacements");
+    assert!(c2.source_uncopied.is_empty(), "set_content must clear source_uncopied");
+}
+
+#[test]
+fn double_decorations_remap_across_text_case_and_bidi_isolates() {
+    // Uppercasing "ß" (2 bytes) expands to "SS" (2 bytes); lowercasing "İ" (2 bytes) expands to "i\u{307}" (3 bytes).
+    let mut cased = spec_of(
+        text("İ total")
+            .double_underline(3, 8, Some(Color::WHITE))
+            .double_strike(0, 2, None)
+            .text_case(TextCase::Lowercase),
+    );
+    cased.apply_case();
+    assert_eq!(cased.content, "i\u{307} total");
+    assert_eq!(cased.cold.double_strikes, vec![(0, 3, None)]);
+    assert_eq!(cased.cold.double_underlines, vec![(4, 9, Some(Color::WHITE))]);
+
+    // Bidi isolate around "npm" (4..7) inserts LRI (3 bytes) and PDI (3 bytes).
+    let mut iso = spec_of(
+        text("run npm now")
+            .isolate(4..7, crate::Direction::Ltr)
+            .double_underline(4, 7, Some(Color::WHITE)) // strictly inside isolate
+            .double_strike(8, 11, None), // after isolate
+    );
+    iso.apply_isolates();
+    assert_eq!(iso.cold.double_underlines, vec![(7, 10, Some(Color::WHITE))]);
+    assert_eq!(iso.cold.double_strikes, vec![(14, 17, None)]);
+}
+
+#[test]
+fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_inline_anchors() {
+    let mut cased = spec_of(
+        text("İx")
+            .inline(2, crate::InlineBox::new(8.0, 8.0), crate::el())
+            .text_help(2..3, "after i-dot")
+            .text_case(TextCase::Lowercase),
+    );
+    cased.cold.line_widgets.push(crate::text::LineWidgetRun { at: 2, height: 20.0, child: 0 });
+    cased.apply_case();
+    assert_eq!(cased.content, "i\u{307}x");
+    assert_eq!(cased.cold.inline_boxes[0].at, 3);
+    assert_eq!(cased.cold.inline_anchors[0].at, 2, "inline_anchors stay in authored bytes");
+    assert_eq!(cased.cold.line_widgets[0].at, 3, "line_widgets follow cased byte offsets");
+    assert_eq!(cased.cold.helps[0].range(), 3..4, "text_help follows cased byte offsets");
+
+    let mut isolated = spec_of(text("run npm now").isolate(4..7, crate::Direction::Ltr).text_help(8..11, "after iso"));
+    isolated.cold.line_widgets.push(crate::text::LineWidgetRun { at: 8, height: 20.0, child: 0 });
+    isolated.apply_isolates();
+    // LRI (3 bytes) + PDI (3 bytes) inserted around 4..7 shift byte 8 -> 14.
+    assert_eq!(isolated.cold.line_widgets[0].at, 14, "line_widgets shift across bidi isolate marks");
+    assert_eq!(isolated.cold.helps[0].range(), 14..17, "text_help shifts across bidi isolate marks");
+}

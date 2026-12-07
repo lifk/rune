@@ -76,7 +76,10 @@ impl Scene {
         let ins = spec.transition.insertion.kit_rules(false);
         // An entrance that changes nothing on screen (an identity insertion) has nothing to play.
         let animate = mount == Mount::Animated && !rides_parent && !ins.shows_nothing();
-        let entrance = Anim { delay: total_delay, ..base_enter };
+        let mut entrance = Anim { delay: total_delay, ..base_enter };
+        if !ins.is_opacity_only() {
+            entrance.preserve_reduced_easing = false;
+        }
         let mut generation = 0;
         let mut presence = Presence::LANDED;
         let acts = phase::step(&mut presence, &mut generation, PhaseEvent::Mount { ins, animate, entrance });
@@ -104,6 +107,7 @@ impl Scene {
             dirty: false,
             paint_dirty: false,
             cascades: false,
+            retiring: false,
             world: Rect::ZERO,
             origin: Vec2::ZERO,
             last: None,
@@ -152,7 +156,11 @@ impl Scene {
     /// Call before [`insert`](Self::insert) / [`insert_delayed`](Self::insert_delayed) so the
     /// initial entrance uses `enter`, or on a present node so its next exit or revive uses them.
     /// An entrance or exit already running is left undisturbed. Reduce Motion continues to apply
-    /// to presence tracks as usual.
+    /// to presence tracks as usual; chain
+    /// [`AnimExt::preserve_reduced_easing`](crate::AnimExt::preserve_reduced_easing) on `enter` to
+    /// keep a monotonic tween easing on an opacity-only entrance (still capped at 0.18 s). Exits
+    /// and non-opacity-only entrances always reduce via
+    /// [`PropClass::reduce`](crate::PropClass::reduce).
     ///
     /// ```
     /// use rune_motion::{Curve, Easing, Mount, NodeId, NodeSpec, Rect, Scene, Transition};
@@ -207,7 +215,8 @@ impl Scene {
         }
         let p = self.presence_now(i);
         let rem = self.nodes[i].transition.removal.kit_rules(true);
-        let exit = self.exit_anim(i);
+        let mut exit = self.exit_anim(i);
+        exit.preserve_reduced_easing = false;
         let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Exit { p, rem, exit });
         self.apply(i, acts);
     }
@@ -254,7 +263,10 @@ impl Scene {
     fn revive(&mut self, i: usize) {
         let p = self.presence_now(i);
         let ins = self.nodes[i].transition.insertion.kit_rules(false);
-        let entrance = self.enter_anim(i);
+        let mut entrance = self.enter_anim(i);
+        if !ins.is_opacity_only() {
+            entrance.preserve_reduced_easing = false;
+        }
         let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Revive { p, ins, entrance });
         self.apply(i, acts);
     }
@@ -287,7 +299,8 @@ impl Scene {
                 Act::Anchor(a) => self.nodes[i].anchor = a,
                 Act::Reveal(r) => self.nodes[i].reveal = r,
                 Act::Retire => {
-                    if !self.to_remove.contains(&(i as u32)) {
+                    if !self.nodes[i].retiring {
+                        self.nodes[i].retiring = true;
                         self.to_remove.push(i as u32);
                     }
                 }

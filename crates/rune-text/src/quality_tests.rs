@@ -57,7 +57,7 @@ fn pill_chips_keep_room_and_never_overlap_at_wraps() {
         .enumerate()
         .map(|(k, label)| {
             let start = content.find(label).unwrap() as u32;
-            PillChip { start, end: start + label.len() as u32, icon: (k == 1).then_some(&DOT), image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }
+            PillChip { start, end: start + label.len() as u32, icon: (k == 1).then_some(&DOT), icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }
         })
         .collect();
     let scale = 2.0;
@@ -141,7 +141,7 @@ fn a_pill_wider_than_its_line_wraps_inside_it() {
     let label = "@Migrate config loader to the new schema";
     let content = format!("as in {label} did");
     let start = content.find(label).unwrap() as u32;
-    let pills = [PillChip { start, end: start + label.len() as u32, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
+    let pills = [PillChip { start, end: start + label.len() as u32, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
     let scale = 2.0;
     for width in (90..=200).step_by(7) {
         let max = width as f32 * scale;
@@ -184,7 +184,9 @@ fn a_view_shown_again_after_a_while_does_not_reshape() {
 fn stale_layouts_stay_within_their_budget_newest_kept() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let labels: Vec<String> = (0..1200).map(|i| format!("label {i:04}")).collect();
+    let pad = "x".repeat(440);
+    // Each 451-byte entry costs 451 * 64 + 2048 = 30,912 B; 600 entries = ~17.69 MiB > 16 MiB.
+    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
@@ -195,7 +197,7 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
     assert!(cost <= STALE_BYTES, "{cost}");
     assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
     let key = |label: &str| text_hash(label, &[], style, 2.0, None);
-    assert!(text.layouts.contains_key(&key(&labels[1199])));
+    assert!(text.layouts.contains_key(&key(&labels[599])));
     assert!(!text.layouts.contains_key(&key(&labels[0])));
 }
 
@@ -204,12 +206,13 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
 fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let labels: Vec<String> = (0..1200).map(|i| format!("label {i:04}")).collect();
+    let pad = "x".repeat(440);
+    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
     let show = |text: &mut TextSystem| for label in &labels { text.layout_rich(label, &[], style, 2.0, None); };
     show(&mut text);
     for _ in 0..2 {
         text.end_commit();
-        assert_eq!(text.layouts.len(), 1200, "the current and previous commits are never evicted");
+        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
     }
     text.end_commit();
     let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
@@ -218,10 +221,10 @@ fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
     let kept = text.layouts.len();
     let shaped = text.shaped;
     show(&mut text);
-    assert_eq!((text.shaped - shaped) as usize, 1200 - kept, "shown again, only what was dropped reshapes");
+    assert_eq!((text.shaped - shaped) as usize, 600 - kept, "shown again, only what was dropped reshapes");
     for _ in 0..2 {
         text.end_commit();
-        assert_eq!(text.layouts.len(), 1200, "the current and previous commits are never evicted");
+        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
     }
 }
 
@@ -392,7 +395,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
         }
         assert!(sum > 0, "fresh glyph {idx} must have nonzero coverage in page {page}");
     }
-    // Whitespace is still cached as `Some(None)` so spaces don't re-enter swash every frame.
+    // Whitespace is still cached as `Some(None)` so spaces don't re-enter the rasterizer every frame.
     assert!(text.atlas.map.values().any(|v| v.mask().is_none()), "empty space glyph is cached as None");
 }
 
@@ -445,10 +448,10 @@ fn pill_chips_apply_custom_radius_clamping_ring_and_leading_images() {
     let (c0, c1) = find("@capsule");
     let (l0, l1) = find("@logo");
     let pills = [
-        PillChip { start: d0, end: d1, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
-        PillChip { start: s0, end: s1, icon: None, image: None, bg: None, fg: None, ring: Some((ring_color, 0.0)), radius: Some(-3.0), pad_x: None, margin_x: None, bare: None },
-        PillChip { start: c0, end: c1, icon: None, image: None, bg: None, fg: None, ring: Some((ring_color, 1.5)), radius: Some(999.0), pad_x: None, margin_x: None, bare: None },
-        PillChip { start: l0, end: l1, icon: Some(&FALLBACK), image: Some(logo.clone()), bg: None, fg: None, ring: Some((ring_color, 1.0)), radius: Some(8.0), pad_x: None, margin_x: None, bare: None },
+        PillChip { start: d0, end: d1, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+        PillChip { start: s0, end: s1, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: Some((ring_color, 0.0)), radius: Some(-3.0), pad_x: None, margin_x: None, bare: None },
+        PillChip { start: c0, end: c1, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: Some((ring_color, 1.5)), radius: Some(999.0), pad_x: None, margin_x: None, bare: None },
+        PillChip { start: l0, end: l1, icon: Some(&FALLBACK), icon_anim_rate: None, icon_playback: None, image: Some(logo.clone()), bg: None, fg: None, ring: Some((ring_color, 1.0)), radius: Some(8.0), pad_x: None, margin_x: None, bare: None },
     ];
     let bare = text.layout_blocks(content, &[], &[], &[], style, scale, None, Alignment::Start);
     let layout = text.layout_blocks(content, &[], &[], &pills, style, scale, None, Alignment::Start);
@@ -482,6 +485,7 @@ fn pill_chips_apply_custom_radius_clamping_ring_and_leading_images() {
         start: ws,
         end: ws + long_label.len() as u32,
         icon: None,
+        icon_anim_rate: None, icon_playback: None,
         image: Some(logo.clone()),
         bg: None,
         fg: None,
@@ -509,6 +513,7 @@ fn pill_chips_apply_custom_radius_clamping_ring_and_leading_images() {
         start: rs,
         end: rs + "דוד".len() as u32,
         icon: None,
+        icon_anim_rate: None, icon_playback: None,
         image: Some(logo),
         bg: None,
         fg: None,
@@ -556,14 +561,20 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         content: doc,
         spans: &[],
         blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        line_widgets: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,
         pretty: false,
+        total_fit: false,
         redacted: false,
         by_line: false,
         by_paragraph: true,
@@ -607,6 +618,7 @@ fn inline_icon_stays_on_url_line_with_prefix_and_never_creates_empty_line() {
             start: pill_start as u32,
             end: pill_end as u32,
             icon: Some(&ICON),
+            icon_anim_rate: None, icon_playback: None,
             image: None,
             bg: None,
             fg: None,
@@ -713,6 +725,7 @@ fn wide_unbroken_pill_and_rtl_inline_icon_never_orphan_leading_box() {
         start: ps,
         end: pe,
         icon: Some(&ICON),
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,
@@ -755,6 +768,7 @@ fn wide_unbroken_pill_and_rtl_inline_icon_never_orphan_leading_box() {
         start: p_start as u32,
         end: p_end as u32,
         icon: Some(&ICON),
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,
@@ -808,7 +822,7 @@ fn pill_chips_respect_custom_pad_x_and_margin_x_across_layout_paint_and_wrap() {
     let start = content.find("@alex").unwrap() as u32;
     let end = start + "@alex".len() as u32;
     let chip = |pad_x, margin_x, icon| PillChip {
-        start, end, icon, image: None, bg: None, fg: None, ring: None, radius: None, pad_x, margin_x, bare: None,
+        start, end, icon, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x, margin_x, bare: None,
     };
     let label_span = |layout: &Layout<Ink>| -> (f32, f32, f32) {
         let mut x0 = f32::INFINITY;
@@ -890,7 +904,7 @@ fn pill_chips_respect_custom_pad_x_and_margin_x_across_layout_paint_and_wrap() {
     let rtl_text = "שלום דוד היום";
     let rs = rtl_text.find("דוד").unwrap() as u32;
     let rpills = [PillChip {
-        start: rs, end: rs + "דוד".len() as u32, icon: Some(&DOT), image: None,
+        start: rs, end: rs + "דוד".len() as u32, icon: Some(&DOT), icon_anim_rate: None, icon_playback: None, image: None,
         bg: None, fg: None, ring: None, radius: None, pad_x: Some(2.0), margin_x: Some(0.0), bare: None,
     }];
     let rlayout = ts.layout_blocks(rtl_text, &[], &[], &rpills, style, 2.0, None, Alignment::Start);
@@ -906,7 +920,7 @@ fn pill_chips_respect_custom_pad_x_and_margin_x_across_layout_paint_and_wrap() {
     let ws = wrap_text.find("@superlongtag").unwrap() as u32;
     let we = ws + "@superlongtag".len() as u32;
     let wpills = [PillChip {
-        start: ws, end: we, icon: None, image: None, bg: None, fg: None,
+        start: ws, end: we, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None,
         ring: None, radius: None, pad_x: Some(0.0), margin_x: Some(0.0), bare: None,
     }];
     for width in (95..=170).step_by(5) {

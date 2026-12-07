@@ -1,6 +1,6 @@
 //! The small built-in glyphs components draw (check marks, chevrons, close, stars). Geometric
 //! shapes, not an icon catalog; a theme may replace any of them through `Kit::glyph`.
-//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS` and `PLUS` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
+//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK`, `CALENDAR`, `CHEVRON_LEFT`, `CHEVRON_RIGHT`, `CHEVRONS_LEFT`, `CHEVRONS_RIGHT`, `INFO`, `WARNING` and `CIRCLE_CHECK` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
 
 use rune::Icon;
 
@@ -137,12 +137,66 @@ pub static PLUS: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
+/// A clock face. Not a `Glyphs` slot: `icon(&glyphs::CLOCK, 16.0)`.
+pub static CLOCK: Icon = Icon {
+    name: "kit-clock",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor"/><path d="M8 4.5V8L10.5 9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A calendar page. Not a `Glyphs` slot: `icon(&glyphs::CALENDAR, 16.0)`.
+pub static CALENDAR: Icon = Icon {
+    name: "kit-calendar",
+    view: 16.0,
+    body: r#"<rect x="2" y="3.5" width="12" height="10.5" rx="1.5" stroke="currentColor"/><path d="M2 6.5H14M5.5 2V4.5M10.5 2V4.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A left-pointing chevron. Not a `Glyphs` slot: `icon(&glyphs::CHEVRON_LEFT, 16.0)`.
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "kit-chevron-left",
+    view: 16.0,
+    body: r#"<path d="M9.5 5L6.5 8L9.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A right-pointing chevron. Not a `Glyphs` slot: `icon(&glyphs::CHEVRON_RIGHT, 16.0)`.
+pub static CHEVRON_RIGHT: Icon = Icon {
+    name: "kit-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.5 5L9.5 8L6.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Double left-pointing chevrons (previous year). Not a `Glyphs` slot: `icon(&glyphs::CHEVRONS_LEFT, 16.0)`.
+pub static CHEVRONS_LEFT: Icon = Icon {
+    name: "kit-chevrons-left",
+    view: 16.0,
+    body: r#"<path d="M8.5 5L5.5 8L8.5 11M11.5 5L8.5 8L11.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Double right-pointing chevrons (next year). Not a `Glyphs` slot: `icon(&glyphs::CHEVRONS_RIGHT, 16.0)`.
+pub static CHEVRONS_RIGHT: Icon = Icon {
+    name: "kit-chevrons-right",
+    view: 16.0,
+    body: r#"<path d="M4.5 5L7.5 8L4.5 11M7.5 5L10.5 8L7.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 
 /// Four corners, for fitting a view to its pane. Not a `Glyphs` slot: `icon(&glyphs::FIT, 16.0)`.
 pub static FIT: Icon = Icon {
     name: "kit-fit",
     view: 16.0,
     body: r#"<path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A circled `i` for informational callouts. Not a `Glyphs` slot: `icon(&glyphs::INFO, 16.0)`.
+pub static INFO: Icon = Icon {
+    name: "kit-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7.5V11.25M8 4.75V5.25" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A warning triangle with an exclamation mark. Not a `Glyphs` slot: `icon(&glyphs::WARNING, 16.0)`.
+pub static WARNING: Icon = Icon {
+    name: "kit-warning",
+    view: 16.0,
+    body: r#"<path d="M8 2.25L14.25 13.5H1.75L8 2.25Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6.5V9.5M8 11.25V11.75" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A circled checkmark for success callouts. Not a `Glyphs` slot: `icon(&glyphs::CIRCLE_CHECK, 16.0)`.
+pub static CIRCLE_CHECK: Icon = Icon {
+    name: "kit-circle-check",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.5L11 5.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 const PAGE: &str = r#"<path d="M3.5 1.5H9.5L12.5 4.5V14.5H3.5V1.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M9.5 1.5V4.5H12.5" stroke="currentColor" stroke-linejoin="round"/>"#;

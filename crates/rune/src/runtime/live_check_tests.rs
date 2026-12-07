@@ -104,16 +104,45 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
     rt.pointer_move(60.0, row_y(0));
     rt.pointer_down(60.0, row_y(0));
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
-    // Each move enters a new-side row (a live-only hover change, checked a quarter second on)
-    // and grows the selection, whose handler changes what the view shows.
+    assert_eq!(rt.state.hovered, [0]);
+    let checks_before_drag = rt.frame.live_checks();
+    // 1. Active selection drag holds captured hover, suppresses mid-drag hover changes, and syncs on pointer_up.
     for i in [1, 2, 4, 5] {
         rt.frame(0.3);
         rt.pointer_move(200.0, row_y(i));
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.hovered, [0], "row {i} hover suppressed during drag: {:?}", rt.state.hovered);
+    }
+    assert_eq!(rt.frame.live_checks(), checks_before_drag, "no mid-drag hover callbacks fired");
+    rt.pointer_up(200.0, row_y(5));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovered, [5], "hover syncs cleanly on pointer_up");
+    assert!(rt.state.selections > 1, "expected selection growth during drag, got {}", rt.state.selections);
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+
+    // 2. Co-queuing a live-only HoverChange alongside a view-mutating selection drag still runs
+    //    the debug live_only check and blames no hover handler.
+    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
+        .find(|n| n.key.as_deref() == Some("code") && n.parent.is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+        .unwrap().path.clone();
+    rt.pointer_move(60.0, row_y(0));
+    rt.pointer_down(60.0, row_y(0));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let checks_before = rt.frame.live_checks();
+    let mut prev_sel = rt.state.selections;
+    for i in [1, 2, 4, 5] {
+        rt.frame(0.3);
+        let enter = code(&rt, &format!("r{i}"));
+        rt.frame.queue.push(Action::HoverChange(enter, true));
+        rt.pointer_move(200.0, row_y(i));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.selections > prev_sel, "row {i} drag mutated selection");
+        prev_sel = rt.state.selections;
     }
     rt.pointer_up(200.0, row_y(5));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.selections > 1 && rt.frame.live_checks() >= 4, "{} selections, {} checks", rt.state.selections, rt.frame.live_checks());
+    assert!(rt.frame.live_checks() - checks_before >= 4, "co-queued checks: {}", rt.frame.live_checks() - checks_before);
+    assert!(rt.frame.live_checks() >= 4, "total checks: {}", rt.frame.live_checks());
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
 }
 
@@ -267,4 +296,113 @@ fn a_stale_row_mounted_below_the_viewport_still_warns_after_the_viewport_grows()
     assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
     let w = &rt.frame.live_only_warnings()[0];
     assert!(w.contains("text of") && w.contains("/rows/r30/cell"), "{w}");
+}
+
+/// A `Tx::live_only` handler that delegates its work to a same-frame follow-up `poll` via
+/// `Tx::request_poll` must not warn when that poll returns `true` and commits in the same frame
+/// (including when the poll also queues a routed key that triggers a mid-frame split commit).
+#[test]
+fn live_only_request_poll_commit_does_not_warn() {
+    struct Model {
+        queued: u32,
+        displayed: u32,
+        send_key: bool,
+        keys_seen: u32,
+    }
+    fn view(s: &Model, _: &mut Cx<Model>) -> El {
+        col().w(200.0)
+            .child(text(s.displayed.to_string()).key("displayed").w(200.0).h(20.0))
+            .child(text(s.keys_seen.to_string()).key("keys").w(200.0).h(20.0))
+    }
+
+    let mut rt = Runtime::new(
+        Model { queued: 0, displayed: 0, send_key: false, keys_seen: 0 },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, e, tx| {
+        if e.key == Key::Right {
+            s.queued += 1;
+            tx.live_only();
+            tx.request_poll();
+            true
+        } else if e.key == Key::Left {
+            s.keys_seen += 1;
+            true
+        } else {
+            false
+        }
+    });
+    rt.poll = Some(|s, _, tx| {
+        if s.queued == 0 { return false; }
+        s.displayed += std::mem::take(&mut s.queued);
+        if s.send_key {
+            s.send_key = false;
+            tx.send_key(KeyEvent { key: Key::Left, mods: Mods::default() });
+        }
+        true
+    });
+
+    rt.frame(0.0);
+    // Main commit path: checked live_only key requests a follow-up poll that commits.
+    rt.frame(0.5);
+    let checks = rt.frame.live_checks();
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "the live_only key handler was checked");
+    let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
+    assert_eq!(shown.text.as_ref().unwrap().content, "1", "follow-up poll committed in the same frame");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+
+    // Split-commit path: follow-up poll commits and queues a routed key in the same frame.
+    rt.state.send_key = true;
+    rt.frame(0.5);
+    let checks = rt.frame.live_checks();
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "the second live_only key handler was checked");
+    let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
+    let keys = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("keys")).unwrap();
+    assert_eq!(shown.text.as_ref().unwrap().content, "2");
+    assert_eq!(keys.text.as_ref().unwrap().content, "1");
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+}
+
+/// Requesting a follow-up `poll` from a `Tx::live_only` handler does not silence the stale-view
+/// warning when that poll returns `false` (so release builds would not commit the view change).
+#[test]
+fn live_only_request_poll_without_commit_still_warns() {
+    struct Model {
+        displayed: u32,
+        polls: u32,
+    }
+    fn view(s: &Model, _: &mut Cx<Model>) -> El {
+        col().w(200.0).child(text(s.displayed.to_string()).key("displayed").w(200.0).h(20.0))
+    }
+
+    let mut rt = Runtime::new(Model { displayed: 0, polls: 0 }, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, _, tx| {
+        s.displayed += 1;
+        tx.live_only();
+        tx.request_poll();
+        true
+    });
+    rt.poll = Some(|s, _, _| {
+        s.polls += 1;
+        false
+    });
+
+    rt.frame(0.0);
+    rt.frame(0.5);
+    let polls_before = rt.state.polls;
+    let checks = rt.frame.live_checks();
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame.live_checks() > checks, "the live_only key handler was checked");
+    assert_eq!(rt.state.polls, polls_before + 2, "frame poll plus requested follow-up poll ran");
+    assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
+    let w = &rt.frame.live_only_warnings()[0];
+    assert!(w.starts_with("rune: on_key called Tx::live_only, but the view built something else after it: "), "{w}");
+    assert!(w.contains("text of") && w.contains("/displayed"), "{w}");
 }

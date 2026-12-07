@@ -9,6 +9,8 @@ use crate::{TextSystem, family_list, fonts::fallback, named_list};
 
 #[cfg(not(windows))]
 use super::SYMBOL_FAMILIES;
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+use super::windows_fast_path::{MsyhWeights, SegoeStyles, SpanStyleLookup};
 use super::{
     emoji_family_list, is_cjk, needs_no_font, reader_has_color_table,
 };
@@ -162,7 +164,7 @@ impl TextSystem {
                     push_named_only(collection, family_list(&self.mono, system, self.sans.as_str()), &mut candidates);
                 }
                 rune_core::tok::Family::Named(list) => {
-                    push_named_only(collection, named_list(list), &mut candidates);
+                    push_named_only(collection, named_list(list, system), &mut candidates);
                     push_named_only(collection, family_list(&self.sans, system, self.sans.as_str()), &mut candidates);
                 }
             }
@@ -209,7 +211,16 @@ impl TextSystem {
     /// Active non-emoji `FamilyId`s in shaping order for `family` (or the mono-span stack when
     /// `mono_span` is true): primary families, optional `mono_scripts`, non-emoji
     /// `symbol_families`, and already-loaded `math`.
-    fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
+    pub(super) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
+        self.active_family_ids_inner(family, mono_span, true)
+    }
+
+    fn active_family_ids_inner(
+        &mut self,
+        family: rune_core::tok::Family,
+        mono_span: bool,
+        include_symbols: bool,
+    ) -> Vec<FamilyId> {
         let mut ids = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
@@ -218,12 +229,14 @@ impl TextSystem {
         let push_tail = |collection: &mut Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
             push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
             push_named_ids(collection, aliases, extra.iter().copied(), ids);
-            push_named_ids(
-                collection,
-                aliases,
-                self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")),
-                ids,
-            );
+            if include_symbols {
+                push_named_ids(
+                    collection,
+                    aliases,
+                    self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")),
+                    ids,
+                );
+            }
             if let Some(math) = self.math.as_deref() {
                 push_named_ids(collection, aliases, math.iter().copied(), ids);
             }
@@ -236,7 +249,7 @@ impl TextSystem {
             rune_core::tok::Family::Sans => push_tail(collection, &self.sans, &[], &mut ids),
             rune_core::tok::Family::Mono => push_tail(collection, &self.mono, mono_scripts, &mut ids),
             rune_core::tok::Family::Named(list) => {
-                push_family_ids(collection, aliases, named_list(list), &mut ids);
+                push_family_ids(collection, aliases, named_list(list, system), &mut ids);
                 push_tail(collection, &self.sans, &[], &mut ids);
             }
             rune_core::tok::Family::SystemMono => {
@@ -287,11 +300,32 @@ impl TextSystem {
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
     /// family, and (Windows) the font Windows falls back to for any other character; elsewhere
     /// the symbol families. Text the active resolved fonts already cover loads nothing.
+    /// Active non-emoji `FamilyId`s for an inline [`crate::SpanFamily`].
+    pub(super) fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Vec<FamilyId> {
+        match family {
+            crate::SpanFamily::Sans => self.active_family_ids(rune_core::tok::Family::Sans, false),
+            crate::SpanFamily::Mono => self.active_family_ids(rune_core::tok::Family::Mono, false),
+            crate::SpanFamily::SystemMono => self.active_family_ids(rune_core::tok::Family::SystemMono, false),
+            crate::SpanFamily::Named(list) => {
+                let system = self.system_mono.as_deref().unwrap_or_default();
+                let mut ids = Vec::new();
+                push_family_ids(&mut self.font_cx.collection, &self.family_aliases, named_list(list, system), &mut ids);
+                ids.extend(self.active_family_ids(rune_core::tok::Family::Sans, false));
+                ids
+            }
+        }
+    }
+
+    /// Runs fallback discovery for `text` using `style`, span metadata, routed ranges, and `language`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_fallbacks(
         &mut self,
         text: &str,
         style: rune_core::tok::TextStyle,
+        #[cfg_attr(not(any(windows, all(test, not(target_arch = "wasm32")))), allow(unused_variables))]
+        spans: &[crate::Span],
         mono_spans: &crate::layout::span_map::SpanMap<()>,
+        span_styles: &[crate::SpanStyle],
         routes: &[(std::ops::Range<usize>, fallback::Route)],
         language: Option<parley::fontique::Language>,
     ) {
@@ -306,22 +340,81 @@ impl TextSystem {
             parley::FontWeight::new(style.weight),
         );
         let primary_ids = self.active_family_ids(style.family, false);
-        let mut primary_cov = FamilyCoverage::from_ids(primary_ids.clone(), attributes);
-        let mut mono_cov = (!mono_spans.is_empty() && !matches!(style.family, rune_core::tok::Family::Mono | rune_core::tok::Family::SystemMono))
+        let mut primary_cov = FamilyCoverage::from_ids(primary_ids, attributes);
+        let mut mono_cov = (!mono_spans.is_empty() && style.family != rune_core::tok::Family::Mono)
             .then(|| FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes));
-        let mut cjk_own_cov: Option<FamilyCoverage> = None;
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let win_fast_enabled = self.windows_fast_path_dir().is_some();
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let mut span_lookup = win_fast_enabled.then(|| SpanStyleLookup::new(style, spans));
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let check_msyh_upgrade = span_lookup.as_ref().is_some_and(|l| {
+            self.fallbacks.windows_fast.msyh.used()
+                && !l.all_msyh.difference(self.fallbacks.windows_fast.msyh.known()).is_empty()
+        });
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let check_segoe_upgrade = span_lookup.as_ref().is_some_and(|l| {
+            !self.fallbacks.text_symbols
+                && self.fallbacks.windows_fast.segoe.has_loaded()
+                && !l.all_segoe.difference(self.fallbacks.windows_fast.segoe.known()).is_empty()
+        });
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let (mut primary_no_sym_cov, mut mono_no_sym_cov): (Option<FamilyCoverage>, Option<FamilyCoverage>) =
+            (None, None);
+        let mut cjk_app_cov: Option<FamilyCoverage> = None;
+        let mut cjk_loaded_cov: Option<FamilyCoverage> = None;
         let mut preferred_emoji_cov: Option<FamilyCoverage> = None;
         let mut selected_color_primary: Option<FamilyCoverage> = None;
         let mut selected_color_mono: Option<FamilyCoverage> = None;
+        let mut span_covs: Vec<(std::ops::Range<usize>, FamilyCoverage)> = span_styles
+            .iter()
+            .filter_map(|s| {
+                let fam = s.span_family()?;
+                let ids = self.span_family_ids(fam);
+                Some((s.range(), FamilyCoverage::from_ids(ids, attributes)))
+            })
+            .collect();
+        let mut script_covs: rune_core::HashMap<[u8; 4], FamilyCoverage> = rune_core::HashMap::default();
 
         let (mut math, mut emoji, mut scripts) = (false, false, Vec::new());
         let (mut cjk, mut cjk_more, mut missing): (Vec<char>, Vec<char>, Vec<char>) = (Vec::new(), Vec::new(), Vec::new());
         let (mut emoji_chars, mut math_chars, mut symbol_math_chars): (Vec<char>, Vec<char>, Vec<char>) = (Vec::new(), Vec::new(), Vec::new());
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let (mut cjk_weights, mut msyh_upgrade) = (MsyhWeights::NONE, MsyhWeights::NONE);
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let (mut missing_segoe, mut segoe_upgrade) = (SegoeStyles::NONE, SegoeStyles::NONE);
         let cjk_done = self.fallbacks.cjk.contains(&locale);
         let mut route_cursor = 0usize;
         for (idx, ch) in text.char_indices() {
             if ch.is_ascii() {
                 continue;
+            }
+            while route_cursor < routes.len() && routes[route_cursor].0.end <= idx {
+                route_cursor += 1;
+            }
+            let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            let mut has_span_family = false;
+            if route != Some(fallback::Route::Emoji) {
+                if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
+                    has_span_family = true;
+                    if cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
+                }
+                if let Some(tag) = crate::fonts::script_fonts::char_script_tag(ch, &self.script_fallbacks) {
+                    let cov = script_covs.entry(tag).or_insert_with(|| {
+                        let names = self.script_fallbacks.get(&tag).map_or(&[][..], Vec::as_slice);
+                        FamilyCoverage::from_names(
+                            &mut self.font_cx.collection,
+                            &self.family_aliases,
+                            names.iter().map(String::as_str),
+                            attributes,
+                        )
+                    });
+                    if cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
+                }
             }
             if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
                 if self.scripts & (1 << i) == 0 {
@@ -331,32 +424,84 @@ impl TextSystem {
                 continue;
             }
             if is_cjk(ch) {
-                let cov = cjk_own_cov.get_or_insert_with(|| {
-                    let mut ids = primary_ids.clone();
-                    for &id in &self.fallbacks.own_families {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
+                let run_covered = if has_span_family {
+                    false
+                } else {
+                    let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                    match (in_mono, mono_cov.as_mut()) {
+                        (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
+                        _ => primary_cov.covers(&mut self.font_cx, ch),
                     }
+                };
+                if run_covered {
+                    continue;
+                }
+                // Check non-system CJK fallbacks actually registered in `cjk_families` (bundled
+                // fallback families and CJK-capable sans families shared with mono).
+                let app_cov = cjk_app_cov.get_or_insert_with(|| {
+                    let ids: Vec<FamilyId> = self
+                        .fallbacks
+                        .cjk_families
+                        .iter()
+                        .copied()
+                        .filter(|id| !self.fallbacks.system_cjk.contains(id))
+                        .collect();
                     FamilyCoverage::from_ids(ids, attributes)
                 });
-                if cov.covers(&mut self.font_cx, ch) {
+                if app_cov.covers(&mut self.font_cx, ch) {
                     continue;
                 }
                 // The language's own CJK font, the first time a text in it has CJK.
                 if !cjk_done && !cjk.contains(&ch) && cjk.len() < 64 {
                     cjk.push(ch);
+                    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                    if let Some(lookup) = span_lookup.as_mut() {
+                        cjk_weights.insert(MsyhWeights::for_weight(lookup.weight_at(idx)));
+                    }
                 } else if !self.fallbacks.asked.contains(&ch) && !cjk_more.contains(&ch) {
                     // A character the CJK fonts loaded so far may lack (Simplified Chinese in a
                     // Japanese font): the platform names a font that has it, once per character.
-                    cjk_more.push(ch);
+                    // One they have is drawn in them, without asking: each lookup costs the UI
+                    // thread a platform call, and a page of new kanji made dozens in one frame.
+                    let loaded = cjk_loaded_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes));
+                    if !loaded.covers(&mut self.font_cx, ch) {
+                        cjk_more.push(ch);
+                        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                        if let Some(lookup) = span_lookup.as_mut() {
+                            cjk_weights.insert(MsyhWeights::for_weight(lookup.weight_at(idx)));
+                        }
+                    } else {
+                        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                        if check_msyh_upgrade
+                            && let Some(lookup) = span_lookup.as_mut()
+                        {
+                            let w = MsyhWeights::for_weight(lookup.weight_at(idx));
+                            if !self.fallbacks.windows_fast.msyh.known().contains(w) {
+                                msyh_upgrade.insert(w);
+                            }
+                        }
+                    }
+                } else {
+                    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                    if cjk_done
+                        && check_msyh_upgrade
+                        && let Some(lookup) = span_lookup.as_mut()
+                    {
+                        let w = MsyhWeights::for_weight(lookup.weight_at(idx));
+                        if !self.fallbacks.windows_fast.msyh.known().contains(w)
+                            && !msyh_upgrade.contains(w)
+                        {
+                            let loaded = cjk_loaded_cov.get_or_insert_with(|| {
+                                FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes)
+                            });
+                            if loaded.covers(&mut self.font_cx, ch) {
+                                msyh_upgrade.insert(w);
+                            }
+                        }
+                    }
                 }
                 continue;
             }
-            while route_cursor < routes.len() && routes[route_cursor].0.end <= idx {
-                route_cursor += 1;
-            }
-            let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
             if route == Some(fallback::Route::Emoji) {
                 if needs_no_font(ch) {
                     continue;
@@ -403,18 +548,68 @@ impl TextSystem {
             if needs_no_font(ch) {
                 continue;
             }
-            let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-            let covered = match (in_mono, mono_cov.as_mut()) {
-                (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
-                _ => primary_cov.covers(&mut self.font_cx, ch),
+            let covered = if has_span_family {
+                false
+            } else {
+                let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                match (in_mono, mono_cov.as_mut()) {
+                    (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
+                    _ => primary_cov.covers(&mut self.font_cx, ch),
+                }
             };
             if covered {
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                if check_segoe_upgrade
+                    && !has_span_family
+                    && let Some(lookup) = span_lookup.as_mut()
+                {
+                    let (w, it) = lookup.style_at(idx);
+                    let segoe = SegoeStyles::for_style(w, it);
+                    if !self.fallbacks.windows_fast.segoe.known().contains(segoe)
+                        && !segoe_upgrade.contains(segoe)
+                    {
+                        let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                        let primary_only = if in_mono && style.family != rune_core::tok::Family::Mono {
+                            let cov = mono_no_sym_cov.get_or_insert_with(|| {
+                                FamilyCoverage::from_ids(
+                                    self.active_family_ids_inner(style.family, true, false),
+                                    attributes,
+                                )
+                            });
+                            cov.covers(&mut self.font_cx, ch)
+                        } else {
+                            let cov = primary_no_sym_cov.get_or_insert_with(|| {
+                                FamilyCoverage::from_ids(
+                                    self.active_family_ids_inner(style.family, false, false),
+                                    attributes,
+                                )
+                            });
+                            cov.covers(&mut self.font_cx, ch)
+                        };
+                        if !primary_only {
+                            segoe_upgrade.insert(segoe);
+                        }
+                    }
+                }
                 continue;
             }
             if !self.fallbacks.asked.contains(&ch) && !missing.contains(&ch) {
                 missing.push(ch);
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                if let Some(lookup) = span_lookup.as_mut() {
+                    let (w, it) = lookup.style_at(idx);
+                    missing_segoe.insert(SegoeStyles::for_style(w, it));
+                }
             }
-            if !cfg!(windows) && self.math.is_none() && fallback::needs_symbols(ch) && !symbol_math_chars.contains(&ch) {
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            let collect_non_win_symbol_math = !win_fast_enabled;
+            #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+            let collect_non_win_symbol_math = true;
+            if collect_non_win_symbol_math
+                && self.math.is_none()
+                && fallback::needs_symbols(ch)
+                && !symbol_math_chars.contains(&ch)
+            {
                 symbol_math_chars.push(ch);
             }
         }
@@ -427,7 +622,19 @@ impl TextSystem {
             let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
             self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
         }
-        if scripts.is_empty() && !math && cjk.is_empty() && cjk_more.is_empty() && !emoji && missing.is_empty() && symbol_math_chars.is_empty() {
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let windows_upgrades_empty = msyh_upgrade.is_empty() && segoe_upgrade.is_empty();
+        #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+        let windows_upgrades_empty = true;
+        if scripts.is_empty()
+            && !math
+            && cjk.is_empty()
+            && cjk_more.is_empty()
+            && !emoji
+            && missing.is_empty()
+            && symbol_math_chars.is_empty()
+            && windows_upgrades_empty
+        {
             return;
         }
         // The first system font a launch loads, for its trace (`marks`).
@@ -438,7 +645,30 @@ impl TextSystem {
         }
         if !cjk.is_empty() || !cjk_more.is_empty() {
             cjk.extend(cjk_more);
-            self.load_cjk_fallback_maybe_async(cjk, locale.as_deref(), cjk_done);
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            {
+                cjk_weights.insert(msyh_upgrade);
+                if cjk_weights.is_empty() {
+                    cjk_weights = MsyhWeights::for_weight(style.weight);
+                }
+            }
+            self.load_cjk_fallback_maybe_async(
+                cjk,
+                locale.as_deref(),
+                cjk_done,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                cjk_weights,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                attributes,
+            );
+        } else {
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            if win_fast_enabled
+                && !msyh_upgrade.is_empty()
+                && super::windows_fast_path::is_simplified_chinese_locale(locale.as_deref())
+            {
+                self.load_msyh_weights_maybe_async(msyh_upgrade);
+            }
         }
         if emoji && self.load_emoji_maybe_async() {
             let loaded_emoji = self.emoji;
@@ -449,53 +679,98 @@ impl TextSystem {
             self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
         }
         #[cfg(windows)]
-        if !missing.is_empty() {
-            // A symbol that isn't an emoji by default (☺ ✓ ♥) draws in a text face, as
-            // Chromium draws it, not in the colour emoji Windows maps it to. Chromium tries
-            // the page's families first, and official's end `system-ui, "Segoe UI",
-            // sans-serif`: Segoe UI, then Arial (Windows' sans-serif), then the standard font
-            // (Times New Roman), and only then the system fallback, Segoe UI Symbol. So ☺,
-            // which Inter and Segoe UI lack, is Arial's (CDP `getPlatformFontsForNode`,
-            // `proof\languages\symbols\chromium-faces.tsv`).
-            let windows_text_symbols = !self.fallbacks.text_symbols
-                && missing.iter().any(|&c| fallback::needs_symbols(c) && !fallback::is_emoji(c.encode_utf8(&mut [0; 4])));
-            self.load_missing_chars_maybe_async(missing, locale.as_deref(), windows_text_symbols);
-        }
+        self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);
         #[cfg(not(windows))]
-        let mut symbols_ready = self.fallbacks.symbols;
-        #[cfg(not(windows))]
-        if !missing.is_empty() {
-            if !symbols_ready {
-                symbols_ready = self.load_symbol_families_maybe_async(false);
+        {
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            if win_fast_enabled {
+                self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);
+                rune_core::marks::mark("text.fallback.loaded");
+                return;
             }
-            if symbols_ready {
-                // Skip the platform fallback scan for characters already covered by the non-emoji
-                // symbol families just loaded (avoids a second synchronous fallback load on Linux/macOS).
-                let non_emoji = SYMBOL_FAMILIES.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
-                let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
-                missing.retain(|&ch| !sym_cov.covers(&mut self.font_cx, ch));
-                // What the symbol families lack (Ethiopic, Khmer, Tibetan...): the platform's own
-                // fallback, once per character.
-                if !missing.is_empty() {
-                    self.load_missing_chars_maybe_async(missing, locale.as_deref());
+            let mut symbols_ready = self.fallbacks.symbols;
+            if !missing.is_empty() {
+                if !symbols_ready {
+                    symbols_ready = self.load_symbol_families_maybe_async(false);
+                }
+                if symbols_ready {
+                    // Skip the platform fallback scan for characters already covered by the non-emoji
+                    // symbol families just loaded (avoids a second synchronous fallback load on Linux/macOS).
+                    let non_emoji = SYMBOL_FAMILIES.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
+                    let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
+                    missing.retain(|&ch| !sym_cov.covers(&mut self.font_cx, ch));
+                    // What the symbol families lack (Ethiopic, Khmer, Tibetan...): the platform's own
+                    // fallback, once per character.
+                    if !missing.is_empty() {
+                        self.load_missing_chars_maybe_async(
+                            missing,
+                            locale.as_deref(),
+                            #[cfg(all(test, not(target_arch = "wasm32")))]
+                            SegoeStyles::NONE,
+                            #[cfg(all(test, not(target_arch = "wasm32")))]
+                            attributes,
+                        );
+                    }
                 }
             }
-        }
-        // Load the math fallback only when a non-emoji symbol in `needs_symbols` is still
-        // uncovered after primary and non-emoji symbol fallbacks.
-        #[cfg(not(windows))]
-        if symbols_ready && self.math.is_none() && !symbol_math_chars.is_empty() {
-            let non_emoji: Vec<&'static str> = self
-                .symbol_families
-                .iter()
-                .copied()
-                .filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"))
-                .collect();
-            let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
-            if symbol_math_chars.iter().any(|&ch| !sym_cov.covers(&mut self.font_cx, ch)) {
-                let _ = self.load_math_maybe_async();
+            // Load the math fallback only when a non-emoji symbol in `needs_symbols` is still
+            // uncovered after primary and non-emoji symbol fallbacks.
+            if symbols_ready && self.math.is_none() && !symbol_math_chars.is_empty() {
+                let non_emoji: Vec<&'static str> = self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")).collect();
+                let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
+                if symbol_math_chars.iter().any(|&ch| !sym_cov.covers(&mut self.font_cx, ch)) {
+                    let _ = self.load_math_maybe_async();
+                }
             }
         }
         rune_core::marks::mark("text.fallback.loaded");
     }
+}
+
+/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
+#[cfg(any(
+    target_os = "android",
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
+    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
+    let names = PropertyNamesShort::<UScript>::new();
+    let mut scripts: Vec<[u8; 4]> = Vec::new();
+    for &ch in chars {
+        let script = CodePointMapData::<UScript>::new().get(ch);
+        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
+            continue;
+        }
+        let Some(tag) = names.get_locale_script(script) else {
+            continue;
+        };
+        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
+            continue;
+        };
+        if !scripts.contains(&bytes) {
+            scripts.push(bytes);
+        }
+    }
+    scripts
+}
+
+/// Canonical `(script, locale)` cache key for fontconfig fallback queries, using fontique's own
+/// [`parley::fontique::FallbackKey`] locale canonicalization so equivalent tags such as `"zh"`,
+/// `"zh-CN"`, `"zh-Hans"`, and `"zh-Hans-CN"` share one entry without collapsing distinct CJK
+/// locales (`"zh-TW"`/`"zh-Hant"`, `"zh-HK"`, `"zh-MO"`, `"zh-SG"`, `"ja"`, `"ko"`).
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+pub(super) fn canonical_script_cache_key(
+    script: [u8; 4],
+    locale: Option<&str>,
+) -> ([u8; 4], Option<parley::fontique::Language>) {
+    let language = locale.and_then(|tag| parley::fontique::Language::parse(tag).ok());
+    let key = parley::fontique::FallbackKey::new(
+        parley::fontique::Script::from_bytes(script),
+        language.as_ref(),
+    );
+    (script, key.locale())
 }

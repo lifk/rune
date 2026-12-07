@@ -49,6 +49,7 @@ pub(in crate::runtime) struct PaintRec {
     help: [u32; 2],
     drop: [u32; 2],
     pages: [u32; 2],
+    images: [u32; 2],
     glyphs: [u32; 2],
     /// What its own fields say (`static_ok`), kept while its epoch is.
     fits: bool,
@@ -57,7 +58,7 @@ pub(in crate::runtime) struct PaintRec {
 
 impl Default for PaintRec {
     fn default() -> Self {
-        PaintRec { id: NodeId(u64::MAX), epoch: 0, up: 0, own: 0, inh: 0, end: 0, inst: [0; 2], hits: [0; 2], wheel: [0; 2], overlay: [0; 2], help: [0; 2], drop: [0; 2], pages: [0; 2], glyphs: [0; 2], fits: false, keep: false }
+        PaintRec { id: NodeId(u64::MAX), epoch: 0, up: 0, own: 0, inh: 0, end: 0, inst: [0; 2], hits: [0; 2], wheel: [0; 2], overlay: [0; 2], help: [0; 2], drop: [0; 2], pages: [0; 2], images: [0; 2], glyphs: [0; 2], fits: false, keep: false }
     }
 }
 
@@ -85,11 +86,18 @@ pub(in crate::runtime) struct PaintKeep {
     sticky_frame: Vec<[f32; 8]>,
     pages: Vec<(u16, u32)>,
     prev_pages: Vec<(u16, u32)>,
+    images: Vec<crate::pixels::Held>,
+    prev_images: Vec<crate::pixels::Held>,
     /// Nodes presented again since the last paint.
     pub(in crate::runtime) moved: Vec<NodeId>,
     moved_at: Vec<bool>,
     /// The window's shared paint state at the last paint, when it could be kept from.
     key: Option<u64>,
+    /// Focus state at the last recorded paint, used to dirty only affected nodes instead of
+    /// invalidating `key` across the whole window.
+    prev_focus: Option<String>,
+    prev_focus_flags: (bool, bool, bool),
+    prev_default_ring: Option<NodeId>,
     /// This paint copies what it can, and records what it paints (in tree order only).
     on: bool,
     recording: bool,
@@ -135,6 +143,9 @@ pub(in crate::runtime) struct PaintKeep {
     unmarked: usize,
     /// Nodes copied this paint, and why the others weren't as they were (`RUNE_PAINT_KEEP_LOG`).
     kept: usize,
+    /// Per-frame paint-keep reuse counts (reset each frame step, populated on `keep_end`).
+    pub(in crate::runtime) frame_hits: u32,
+    pub(in crate::runtime) frame_misses: u32,
     why: [usize; 6],
     /// The next paint paints everything (the raster check's fresh paint).
     pub(in crate::runtime) off_once: bool,
@@ -154,7 +165,30 @@ fn should_panic_on_mismatch(strict_check: bool, is_test: bool, env: Option<&str>
     strict_check || env == Some("1") || (is_test && env != Some("0"))
 }
 
+/// Previous paint frame's swapped hit and geometry slices kept by [`PaintKeep`].
+pub(super) struct PrevHitGeom<'a> {
+    pub(super) hits: &'a [(NodeId, [f32; 4])],
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) help: &'a [(NodeId, [f32; 4], usize, Option<usize>)],
+    pub(super) drawn: &'a [[f32; 4]],
+    pub(super) drawn_scale: &'a [f32],
+    pub(super) inh: &'a [Inh],
+}
+
 impl PaintKeep {
+    /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
+    #[inline]
+    pub(super) fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
+        PrevHitGeom {
+            hits: &self.hits,
+            #[cfg(any(target_os = "windows", test))]
+            help: &self.help,
+            drawn: &self.drawn,
+            drawn_scale: &self.drawn_scale,
+            inh: &self.inh,
+        }
+    }
+
     /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
     /// when strict mode is active. Cold path: healthy debug frames never call this, and release
     /// builds compile it out.
@@ -237,7 +271,7 @@ pub(super) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f3
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]]);
+    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
     (full, base)
 }
 
@@ -269,6 +303,7 @@ impl RuntimeCore {
         std::mem::swap(&mut k.recs, &mut k.prev);
         std::mem::swap(&mut k.shift, &mut k.prev_shift);
         std::mem::swap(&mut k.pages, &mut k.prev_pages);
+        std::mem::swap(&mut k.images, &mut k.prev_images);
         // The other pairs too, as the instances above: a paint that grows one buffer doesn't
         // leave the frame after it to grow the other.
         twin(&mut self.marks, &k.marks);
@@ -281,6 +316,8 @@ impl RuntimeCore {
         twin(&mut self.paint.inh_cold, &k.inh_cold);
         twin(&mut k.pages, &k.prev_pages);
         k.pages.clear();
+        twin(&mut k.images, &k.prev_images);
+        k.images.clear();
         k.recs.clear();
         k.recs.resize(self.tree.nodes.len(), PaintRec::default());
         k.shift.clear();
@@ -301,13 +338,18 @@ impl RuntimeCore {
         let lifted = !self.motion.flying.is_empty() || self.tree.has_raise || self.paint.has_lifted_anchors();
         let shareable = !lifted && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
             && !self.commit.defaults.force_focus_rings && !disabled();
+        let cur_focus = self.kbd.focus.path();
+        let cur_focus_flags = (
+            self.kbd.focus.keyboard(),
+            self.kbd.focus.shown(),
+            self.kbd.focus.entered_by_keys(),
+        );
+        let cur_default_ring = default_ring.map(|i| self.tree.nodes[i].id);
         let key = shareable.then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
             bits(&mut h, &vp);
             (self.paint.srgb_blend, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
-            (self.kbd.focus.path(), self.kbd.focus.keyboard(), self.kbd.focus.shown(), self.kbd.focus.entered_by_keys()).hash(&mut h);
-            default_ring.map(|i| self.tree.nodes[i].id).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -327,6 +369,7 @@ impl RuntimeCore {
         k.verify_shift.resize(n, None);
         k.verify_span = (0, 0);
         if !k.recording {
+            scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             return;
         }
         k.ranged.clear();
@@ -356,6 +399,7 @@ impl RuntimeCore {
         scan::fill_fits(self);
         let k = &mut self.paint.keep;
         if !k.on {
+            scan::sync_focus_stamp(k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
             return;
         }
         k.moved_at.clear();
@@ -365,6 +409,13 @@ impl RuntimeCore {
                 k.moved_at[i] = true;
             }
         }
+        scan::mark_focus_dirty(
+            &self.tree,
+            k,
+            self.kbd.focus.path(),
+            cur_focus_flags,
+            cur_default_ring,
+        );
         // One past each subtree, and whether each node is as it was.
         k.end.clear();
         k.end.resize(n, n as u32);
@@ -402,10 +453,11 @@ impl RuntimeCore {
         }
         let k = &mut self.paint.keep;
         k.open.clear();
-        for i in (1..n).rev() {
-            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent {
-                k.clean[p] = false;
+        for i in (0..n).rev() {
+            if k.clean[i] && { let o = k.old[i]; k.prev[o as usize].end - o != k.end[i] - i as u32 } {
+                k.clean[i] = false;
             }
+            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent { k.clean[p] = false; }
         }
     }
 
@@ -428,6 +480,7 @@ impl RuntimeCore {
             help: [self.hit.help_hits.len() as u32; 2],
             drop: [self.hit.drop_hits.len() as u32; 2],
             pages: [self.paint.keep.pages.len() as u32; 2],
+            images: [self.paint.keep.images.len() as u32; 2],
             glyphs: [glyphs as u32; 2],
             fits: self.paint.keep.fits[i],
             keep,
@@ -458,8 +511,10 @@ impl RuntimeCore {
         let force_copy = k.force_copy;
         #[cfg(not(test))]
         let force_copy = false;
+        let imgs = r.images[0] as usize..r.images[1] as usize;
         if r.inh == inh {
             if cfg!(debug_assertions) && !force_copy {
+                if !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) { return None; }
                 // Checked as one: what it holds paints as it does, inside it.
                 let (a, b) = self.paint.keep.verify_span;
                 if !(a..b).contains(&i) {
@@ -470,13 +525,17 @@ impl RuntimeCore {
                 }
                 return None;
             }
+            if !self.images.hold_all(&self.paint.keep.prev_images[imgs]) { return None; }
             self.keep_copy(i, o, end, glyph_count);
             self.paint.keep.hi = self.paint.keep.hi.max(end);
             return Some(end - i);
         }
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-        let plan = shift::plan(self, o, pinh, pcold, inh, inh_base)?;
+        let plan = shift::plan(self, i, o, pinh, pcold, inh, inh_base)?;
         if cfg!(debug_assertions) && !force_copy {
+            if plan.mode == shift::ShiftMode::Visible && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
+                return None;
+            }
             let (a, b) = self.paint.keep.verify_span;
             if !(a..b).contains(&i) {
                 self.paint.keep.verify[i] = o as u32;
@@ -484,6 +543,9 @@ impl RuntimeCore {
                 self.paint.keep.verify_span = (i, end);
                 self.paint.keep.kept += end - i;
             }
+            return None;
+        }
+        if plan.mode == shift::ShiftMode::Visible && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
             return None;
         }
         shift::copy_shifted(self, i, o, end, plan, glyph_count);
@@ -496,7 +558,7 @@ impl RuntimeCore {
         k.open.pop();
         let r = k.prev[o];
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        let at = [self.instances.len(), self.hit.hits.len(), self.hit.overlay_hits.len(), k.pages.len()];
+        let at = [self.instances.len(), self.hit.hits.len(), self.hit.overlay_hits.len(), k.pages.len(), k.images.len()];
         self.instances.extend_from_slice(&k.instances[range(r.inst)]);
         let mut copied_mark = false;
         if self.track_marks {
@@ -523,6 +585,7 @@ impl RuntimeCore {
         for &(page, texels) in &k.prev_pages[pages] {
             self.text.touch_quad(page, texels);
         }
+        k.images.extend_from_slice(&k.prev_images[range(r.images)]);
         *glyph_count += (r.glyphs[1] - r.glyphs[0]) as usize;
         let len = end - i;
         self.paint.drawn[i..end].copy_from_slice(&k.drawn[o..o + len]);
@@ -571,9 +634,17 @@ impl RuntimeCore {
                 help: shift(p.help, r.help[0], at_help),
                 drop: shift(p.drop, r.drop[0], at_drop),
                 pages: shift(p.pages, r.pages[0], at[3]),
+                images: shift(p.images, r.images[0], at[4]),
                 glyphs: shift(p.glyphs, r.glyphs[0], glyphs as usize),
                 ..p
             };
+        }
+        // `keep_copy` popped `i` from `k.open` and skipped `keep_close`, so fold its shift
+        // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
+        if let Some(p) = self.tree.nodes[i].parent {
+            let closed = k.recs[i];
+            k.recs[p].keep &= closed.keep;
+            shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
         }
         k.kept += len;
     }
@@ -581,16 +652,19 @@ impl RuntimeCore {
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
     /// found, say whether it can be copied.
     pub(in crate::runtime) fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
+        let node_image = std::mem::take(&mut self.paint.node_image);
         if !self.paint.keep.recording { return; }
         if let Some(info) = shift_node {
             shift::note_painted(self, i, info);
         }
         let k = &mut self.paint.keep;
         let start = k.recs[i].inst[0] as usize;
-        let mut ok = painted_ok;
+        let (mut ok, mut img_insts) = (painted_ok, 0usize);
         for q in &self.instances[start..] {
             let kind = q.params[1];
-            if kind == KIND_IMAGE || kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0) {
+            if kind == KIND_IMAGE {
+                img_insts += 1;
+            } else if kind == KIND_EFFECT || kind == crate::render::KIND_BACKDROP_BLUR || (kind == KIND_GLYPH && q.radii[3] > 0.0) {
                 ok = false;
             } else if kind == KIND_GLYPH {
                 let (page, texels) = (q.params[2] as u16, (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32);
@@ -600,6 +674,11 @@ impl RuntimeCore {
                     None => k.pages.push((page, texels)),
                 }
             }
+        }
+        match node_image {
+            NodeImage::Held(held) if img_insts == 1 => k.images.push(held),
+            NodeImage::None if img_insts == 0 => {}
+            _ => ok = false,
         }
         k.recs[i].keep &= ok;
     }
@@ -616,15 +695,16 @@ impl RuntimeCore {
                 if owner < r { break; }
                 layers.pop();
                 let before = self.instances.len();
-                if active_cache.is_some_and(|ac| ac.instance_start == start) {
+                let folded = if active_cache.is_some_and(|ac| ac.instance_start == start) {
                     let ac = active_cache.take().unwrap();
                     self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
+                    self.instances.len() < before
                 } else {
-                    crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start);
-                }
+                    self.paint.end_paint_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
+                };
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
-                if self.instances.len() < before {
+                if folded {
                     scan::unmark_after(&mut self.paint.keep, owner, start);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
@@ -641,6 +721,7 @@ impl RuntimeCore {
             rec.wheel[1] = self.hit.wheel_hits.len() as u32;
             rec.overlay[1] = self.hit.overlay_hits.len() as u32;
             rec.pages[1] = k.pages.len() as u32;
+            rec.images[1] = k.images.len() as u32;
             rec.glyphs[1] = *glyph_count as u32;
             let closed = *rec;
             if let Some(p) = self.tree.nodes[r].parent {
@@ -657,14 +738,15 @@ impl RuntimeCore {
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
     pub(in crate::runtime) fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
+        let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
         k.moved.clear();
         if !k.recording {
+            k.frame_misses = k.frame_misses.saturating_add(n.min(u32::MAX as usize) as u32);
             k.recs.clear();
             return;
         }
         // Subtree ends, from the tree: a record holds one past its subtree.
-        let n = self.tree.nodes.len();
         let open = &mut k.open;
         debug_assert!(open.is_empty(), "paint closed every subtree");
         for i in 0..n {
@@ -676,6 +758,8 @@ impl RuntimeCore {
             open.push(i);
         }
         for r in open.drain(..) { k.recs[r].end = n as u32; }
+        k.frame_hits = k.frame_hits.saturating_add(k.kept.min(u32::MAX as usize) as u32);
+        k.frame_misses = k.frame_misses.saturating_add(n.saturating_sub(k.kept).min(u32::MAX as usize) as u32);
         #[cfg(test)]
         {
             k.last_kept = k.kept;
@@ -717,6 +801,7 @@ impl RuntimeCore {
         if self.hit.overlay_hits[range(now.overlay)] != k.overlay[range(was.overlay)] { differ.push("overlay hits"); }
         if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
         if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
+        if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
         if !differ.is_empty() {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(false, path, &differ);
@@ -732,59 +817,8 @@ mod scan;
 mod shift;
 #[path = "slide.rs"]
 mod slide;
+pub(in crate::runtime::paint) use scan::{NodeImage, rest_paint_state};
 pub(in crate::runtime) use shift::ShiftNode;
-
-impl PaintKeep {
-    /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
-    /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
-        fn clear_shrink<T>(v: &mut Vec<T>, floor: usize) {
-            v.clear();
-            if v.capacity() > floor { v.shrink_to(floor); }
-        }
-        fn shrink<T>(v: &mut Vec<T>, floor: usize) {
-            let cap = (v.len().saturating_mul(2)).max(floor);
-            if v.capacity() > cap { v.shrink_to(cap); }
-        }
-        let nf = (live_nodes.saturating_mul(2)).max(64);
-        let inf = (live_inst.saturating_mul(2)).max(128);
-        shrink(&mut self.recs, nf);
-        shrink(&mut self.shift, nf);
-        shrink(&mut self.pages, 64);
-        shrink(&mut self.moved, 64);
-        clear_shrink(&mut self.prev, nf);
-        clear_shrink(&mut self.prev_shift, nf);
-        clear_shrink(&mut self.prev_pages, 64);
-        clear_shrink(&mut self.instances, inf);
-        clear_shrink(&mut self.marks, inf);
-        clear_shrink(&mut self.hits, nf);
-        clear_shrink(&mut self.wheel, nf);
-        clear_shrink(&mut self.overlay, 32);
-        clear_shrink(&mut self.help, 32);
-        clear_shrink(&mut self.drop, 32);
-        clear_shrink(&mut self.drawn, nf);
-        clear_shrink(&mut self.drawn_scale, nf);
-        clear_shrink(&mut self.seen, nf);
-        clear_shrink(&mut self.inh, nf);
-        clear_shrink(&mut self.inh_cold, 32);
-        clear_shrink(&mut self.sticky_frame, 32);
-        clear_shrink(&mut self.moved_at, nf);
-        clear_shrink(&mut self.old, nf);
-        self.fits_stamp = None;
-        self.base_cache = None;
-        clear_shrink(&mut self.end, nf);
-        clear_shrink(&mut self.clean, nf);
-        clear_shrink(&mut self.fits, nf);
-        clear_shrink(&mut self.ranged, nf);
-        clear_shrink(&mut self.own_at, nf);
-        clear_shrink(&mut self.keep_at, nf);
-        clear_shrink(&mut self.open, 64);
-        self.by_id.clear();
-        if self.by_id.capacity() > nf { self.by_id.shrink_to(nf); }
-        clear_shrink(&mut self.verify, nf);
-        clear_shrink(&mut self.verify_shift, nf);
-    }
-}
 
 /// `now` with room for as much as `was` holds room for.
 fn twin<T>(now: &mut Vec<T>, was: &Vec<T>) {
@@ -796,3 +830,12 @@ fn twin<T>(now: &mut Vec<T>, was: &Vec<T>) {
 #[cfg(test)]
 #[path = "keep_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "keep_modal_tests.rs"]
+mod modal_tests;
+#[cfg(test)]
+#[path = "keep_pixels_tests.rs"]
+mod pixels_tests;
+#[cfg(test)]
+#[path = "keep_rebuilt_tests.rs"]
+mod rebuilt_tests;

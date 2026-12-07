@@ -412,18 +412,19 @@ impl Default for Controls {
 }
 
 /// `attach`'s signature, for `App::attach_playground`.
-pub(crate) type Attach<S> = fn(&mut crate::Runtime<S>, Option<Playground<S>>, &crate::AppSpec<S>, Option<Option<String>>, Option<String>, bool);
+pub(crate) type Attach<S> = fn(&mut crate::Runtime<S>, Option<Playground<S>>, &crate::AppSpec<S>, Option<Option<String>>, Option<String>, bool) -> Result<(), String>;
 
 /// Shows `playground` in `rt`'s window when this run offers it: an enabled playground, in a
 /// window unless `RUNE_PLAYGROUND=0`, or wherever `--playground` asks for it, headless included,
 /// opened at the story it names, on the variant `--variant` names.
-pub(crate) fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<Playground<S>>, spec: &crate::AppSpec<S>, open: Option<Option<String>>, variant: Option<String>, windowed: bool) {
-    let Some(mut playground) = playground.filter(Playground::is_enabled) else { return };
-    if open.is_none() && (!windowed || hidden_by_env()) { return; }
+pub(crate) fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<Playground<S>>, spec: &crate::AppSpec<S>, open: Option<Option<String>>, variant: Option<String>, windowed: bool) -> Result<(), String> {
+    let Some(mut playground) = playground.filter(Playground::is_enabled) else { return Ok(()) };
+    if open.is_none() && (!windowed || hidden_by_env()) { return Ok(()); }
     playground.widths.attach_prefs(windowed, spec.title);
     let mut live = Live::new(playground, spec, windowed && cfg!(target_os = "macos"));
-    live.core.queue_launch(open, variant);
+    live.core.queue_launch(open, variant)?;
     rt.attach_playground(live);
+    Ok(())
 }
 
 /// `--playground [NAME]`'s optional story name, taking it when the next argument isn't a flag.
@@ -468,6 +469,20 @@ impl Tx {
 /// Whether `key` is the stage's, around the story's root.
 pub(crate) fn is_stage(key: &str) -> bool {
     key.strip_prefix("playground-stage-").is_some_and(|g| g.parse::<u32>().is_ok())
+}
+
+/// Enumerates registered stories without initializing app state, fonts, a GPU or a window.
+pub(crate) fn manifest<S: 'static>(playground: Playground<S>, spec: &crate::AppSpec<S>) -> serde_json::Value {
+    let live = Live::new(playground, spec, false);
+    serde_json::Value::Array(live.core.order.iter().map(|&i| {
+        let s = &live.core.stories[i];
+        serde_json::json!({
+            "path": s.path, "group": s.group, "name": s.name,
+            "layout": match s.layout { Stage::Center => "center", Stage::Scroll => "scroll", Stage::Fill => "fill" },
+            "frame": s.frame, "hasTriggers": s.has_triggers, "triggers": s.triggers,
+            "variants": s.variants, "sideKeys": s.side_keys, "isLivePage": s.is_live_page,
+        })
+    }).collect())
 }
 
 #[cfg(test)]

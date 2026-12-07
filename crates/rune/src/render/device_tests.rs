@@ -23,6 +23,15 @@ fn fallback_instance_descriptor_allows_noncompliant_adapters() {
     assert!(!desc.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 }
 
+#[test]
+fn default_backends_restricts_windows_to_dx12() {
+    let expected = if cfg!(target_os = "windows") { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
+    assert_eq!(Gpu::default_backends(), expected);
+    assert_eq!(Gpu::instance_descriptor(Gpu::default_backends(), false).backends, expected);
+    #[cfg(target_os = "windows")]
+    assert!(Gpu::enumerate_adapters_serialized(&Gpu::wgpu_instance()).iter().all(|a| a.get_info().backend == wgpu::Backend::Dx12));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapters() {
@@ -41,7 +50,7 @@ fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapter
     let desktop = Gpu::required_device_limits(&full, 128);
     assert_eq!(desktop.max_uniform_buffer_binding_size, wgpu::Limits::default().max_uniform_buffer_binding_size);
     assert_eq!(desktop.max_immediate_size, 128);
-    assert!(desktop.max_non_sampler_bindings <= 65_536);
+    assert!(desktop.max_non_sampler_bindings <= super::MAX_VIEWS);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -226,7 +235,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -494,7 +503,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -794,7 +803,7 @@ fn gpu_memory_policy_defaults_to_memory_usage_and_maps_to_wgpu_hints() {
     };
 
     assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
-    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::default()), wgpu::MemoryHints::MemoryUsage));
+    assert_manual(GpuMemoryPolicy::default(), crate::gpu::memory::MEMORY_USAGE_BLOCK_SIZE);
     assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }, (4 * MIB)..(8 * MIB));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) }, (4 * MIB)..(4 * MIB));
@@ -886,7 +895,7 @@ fn gpu_memory_policy_child() {
 
     let mode = crate::env::var("RUNE_TEST_GPU_MEMORY_POLICY").expect("policy test mode");
     let (expected_device, expected_host) = match mode.as_str() {
-        "default" => (8 * MIB, 4 * MIB),
+        "default" => (4 * MIB, 4 * MIB),
         "manual-setter" => {
             crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
             (4 * MIB, 4 * MIB)
@@ -903,6 +912,7 @@ fn gpu_memory_policy_child() {
         "parked-invalidation" => {
             #[cfg(not(target_os = "macos"))]
             {
+                let _prewarm = crate::render::lock_prewarm_for_test();
                 let Some(gpu) = Gpu::test_headless_or_noop() else { return };
                 let renderer = super::super::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);

@@ -142,6 +142,39 @@ fn without_full_keyboard_access_tab_visits_only_fields_and_lists() {
 }
 
 #[test]
+fn option_tab_visits_every_control_on_macos_only() {
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.option_tab();
+        col().size(200.0, 200.0).child(button("first")).child(button("second"))
+    }
+    let option_tab = |rt: &mut Runtime<()>, shift: bool| { rt.key(KeyEvent { key: Key::Tab, mods: Mods { alt: true, shift, ..Mods::default() } }); rt.frame(0.0); };
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.set_full_keyboard_access(false);
+    option_tab(&mut rt, false);
+    if cfg!(target_os = "macos") {
+        assert_eq!(focused(&rt), "first", "Option-Tab reaches a button with Keyboard navigation off");
+        option_tab(&mut rt, false); assert_eq!(focused(&rt), "second");
+        option_tab(&mut rt, true); assert_eq!(focused(&rt), "first", "Shift-Option-Tab goes back");
+    } else {
+        assert!(!rt.has_focus(), "Alt+Tab is the system's window switcher off macOS");
+    }
+}
+
+#[test]
+fn by_default_option_tab_leaves_focus_alone() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(button("first")).child(button("second"))
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.set_full_keyboard_access(false);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods { alt: true, ..Mods::default() } });
+    rt.frame(0.0);
+    assert!(!rt.has_focus(), "without Cx::option_tab a key with Option held moves no focus");
+}
+
+#[test]
 fn on_key_tells_a_key_nothing_focused_had_from_one_a_control_passed_on() {
     fn view(_: &Keys, _: &mut Cx<Keys>) -> El {
         col().size(200.0, 200.0).child(button("switch")).child(el().size(30.0, 30.0).focusable(true))
@@ -678,4 +711,261 @@ fn on_step_on_a_text_field_leaves_left_and_right_to_the_caret() {
     assert_eq!((rt.state.field.focus, rt.state.steps.as_slice()), (2, &[][..]), "Right moves the caret");
     for key in [Key::Up, Key::Down, Key::PageUp, Key::PageDown] { press(&mut rt, key); }
     assert_eq!(rt.state.steps, [1, -1, 10, -10], "Up, Down and Page keys still step");
+}
+
+/// A context menu over the text selection, as a browser's: Shift+F10 or a right-click opens it,
+/// its first item takes the keyboard, and the selection stays for the item to act on (it read
+/// nothing, the selection cleared as the menu took focus). A text field in the menu taking
+/// focus still takes the selection, as one anywhere else does, and so does a dialog's modal.
+#[test]
+fn a_menu_opened_over_the_text_selection_leaves_it_for_its_items() {
+    #[derive(Default)]
+    struct Picked { open: bool, search: bool, dialog: bool, field: crate::TextEdit, copied: Vec<String> }
+    fn view(s: &Picked, _: &mut Cx<Picked>) -> El {
+        let mut root = col().key("root").size(300.0, 300.0)
+            .child(crate::text("hello world").key("t").font(crate::TextStyle::new(14.0, 400.0)).w(200.0).selectable(true));
+        if s.dialog {
+            root = root.child(col().key("sheet").role("dialog").absolute(100.0, 100.0)
+                .modal(true, |s: &mut Picked| s.dialog = false)
+                .child(el().key("Close").label("Close").size(80.0, 20.0).focusable(true)));
+        }
+        if s.open {
+            root = root.child(col().key("surface").absolute(100.0, 100.0)
+                .modal(true, |s: &mut Picked| s.open = false)
+                .children(s.search.then(|| crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                    .key("field").size(80.0, 20.0).on_edit(|s: &mut Picked| &mut s.field)))
+                .child(col().key("menu").role("menu").focus_group().child(
+                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press_tx(|s: &mut Picked, tx: &mut Tx| {
+                        s.copied.push(tx.text_selection().map_or(String::new(), |sel| sel.text().to_owned()));
+                        s.open = false;
+                    }),
+                )));
+        }
+        root
+    }
+    let mut rt = Runtime::new(Picked::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_text("t", 6..11));
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("world"));
+    // Opened from the keyboard (the menu key): its item takes focus by keyboard.
+    rt.update(|s, tx| { s.open = true; tx.focus("Copy", true); });
+    rt.frame(0.0);
+    assert_eq!(focused(&rt), "Copy");
+    assert_eq!(rt.selected_text().as_deref(), Some("world"), "the menu leaves the selection");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.copied, ["world"], "its item acts on the selection");
+    assert!(!rt.state.open);
+    assert_eq!(rt.selected_text().as_deref(), Some("world"), "and it's still there after the menu closes");
+    // A menu with a text field: the field taking focus takes the selection, as before.
+    rt.update(|s, tx| { s.open = true; s.search = true; tx.focus("field", true); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "a field in a menu takes the selection");
+    // A dialog over the selection takes it, as before.
+    rt.update(|s, tx| { s.open = false; s.search = false; tx.select_text("t", 0..5); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("hello"));
+    rt.update(|s, tx| { s.dialog = true; tx.focus("Close", true); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "a dialog takes the selection");
+}
+
+/// The same over a selection across a group's texts (a reading column's paragraphs): while the
+/// menu is open the selection is drawn (both texts' ranges), heard by its `on_selection_change`
+/// element without clearing, and read whole by the menu's item.
+#[test]
+fn a_menu_over_a_selection_across_a_group_keeps_it_drawn_and_whole() {
+    #[derive(Default)]
+    struct Group { open: bool, cleared: usize, copied: Vec<String> }
+    fn view(s: &Group, _: &mut Cx<Group>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut root = col().key("root").size(300.0, 300.0).child(
+            col().key("rows").selection_group(true)
+                .on_selection_change(|s: &mut Group, change: &crate::SelectionChange, _: &mut Tx| if change.cleared() { s.cleared += 1; })
+                .child(crate::text("first para").key("a").font(font).w(200.0).selectable(true))
+                .child(crate::text("second para").key("b").font(font).w(200.0).selectable(true)),
+        );
+        if s.open {
+            root = root.child(col().key("surface").absolute(100.0, 150.0)
+                .modal(true, |s: &mut Group| s.open = false)
+                .child(col().key("menu").role("menu").focus_group().child(
+                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press_tx(|s: &mut Group, tx: &mut Tx| {
+                        s.copied.push(tx.text_selection().map_or(String::new(), |sel| sel.text().to_owned()));
+                        s.open = false;
+                    }),
+                )));
+        }
+        root
+    }
+    let mut rt = Runtime::new(Group::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("rows"));
+    rt.frame(0.0);
+    let whole = rt.selected_text().expect("selected");
+    assert!(whole.contains("first para") && whole.contains("second para"), "{whole:?}");
+    let boxes = rt.core().selection_by_path().len();
+    assert_eq!(boxes, 2, "both texts drawn");
+    rt.update(|s, tx| { s.open = true; tx.focus("Copy", true); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(whole.as_str()), "the menu leaves the selection whole");
+    assert_eq!(rt.core().selection_by_path().len(), boxes, "and drawn");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.copied, std::slice::from_ref(&whole), "its item reads it whole");
+    assert_eq!(rt.state.cleared, 0, "the group never heard it clear");
+    assert_eq!(rt.selected_text().as_deref(), Some(whole.as_str()));
+}
+
+/// A menu opened over a dialog leaves what's behind the dialog to the dialog: an
+/// `on_selection_change` behind it doesn't start hearing the dialog's selection.
+#[test]
+fn a_menu_over_a_dialog_leaves_what_is_behind_the_dialog_out_of_the_selection() {
+    #[derive(Default)]
+    struct Dlg { menu: bool, heard: usize }
+    fn view(s: &Dlg, _: &mut Cx<Dlg>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut dialog = col().key("dialog").role("dialog").absolute(20.0, 20.0).size(260.0, 200.0)
+            .modal(true, |_: &mut Dlg| {})
+            .child(crate::text("inside the dialog").key("inside").font(font).w(200.0).selectable(true));
+        if s.menu {
+            dialog = dialog.child(col().key("surface").absolute(40.0, 80.0).modal(true, |s: &mut Dlg| s.menu = false)
+                .child(col().key("menu").role("menu").focus_group()
+                    .child(el().key("item").label("Item").size(80.0, 20.0).focusable(true))));
+        }
+        col().key("root").size(300.0, 300.0)
+            .on_selection_change(|s: &mut Dlg, _: &crate::SelectionChange, _: &mut Tx| s.heard += 1)
+            .child(crate::text("behind").key("behind").font(font).w(200.0).selectable(true))
+            .child(dialog)
+    }
+    let mut rt = Runtime::new(Dlg::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("inside"));
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("inside the dialog"));
+    let heard = rt.state.heard;
+    rt.update(|s, tx| { s.menu = true; tx.focus("item", true); });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.heard, heard, "the root behind the dialog hears nothing when a menu opens over it");
+}
+
+/// Cmd+A while a menu is open and nothing is selected selects nothing behind the menu, as
+/// before: only a selection the menu was opened over stays live behind it.
+#[test]
+fn cmd_a_in_an_open_menu_with_nothing_selected_selects_nothing_behind_it() {
+    #[derive(Default)]
+    struct Doc { open: bool }
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut root = col().key("root").size(300.0, 300.0).child(
+            col().key("rows").selection_group(true)
+                .child(crate::text("first para").key("a").font(font).w(200.0).selectable(true))
+                .child(crate::text("second para").key("b").font(font).w(200.0).selectable(true)),
+        );
+        if s.open {
+            root = root.child(col().key("surface").absolute(100.0, 150.0).modal(true, |s: &mut Doc| s.open = false)
+                .child(col().key("menu").role("menu").focus_group()
+                    .child(el().key("item").label("Item").size(80.0, 20.0).focusable(true))));
+        }
+        root
+    }
+    let mut rt = Runtime::new(Doc::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // The group was the last one selected in (Cmd+A's pick), and nothing is selected now.
+    rt.update(|_, tx| tx.select_all_text("rows"));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None);
+    rt.key(crate::KeyEvent { key: Key::Command('a'), mods: crate::edit::Mods { cmd: true, ..Default::default() } });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("first para\nsecond para"), "without a menu, Cmd+A selects the group");
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.open = true; tx.focus("item", true); });
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: Key::Command('a'), mods: crate::edit::Mods { cmd: true, ..Default::default() } });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "Cmd+A in the menu selects nothing behind it");
+}
+
+#[test]
+fn modal_returning_focus_to_nothing_stays_unfocused_across_later_commits() {
+    #[derive(Default)]
+    struct Sheet { open: bool, clicks: usize, field: crate::TextEdit }
+    fn view(s: &Sheet, _: &mut Cx<Sheet>) -> El {
+        col().size(300.0, 200.0)
+            .child(button("behind").on_press(|s: &mut Sheet| s.clicks += 1))
+            .children(s.open.then(|| {
+                col().key("sheet").absolute(80.0, 0.0).size(180.0, 100.0)
+                    .modal(true, |s: &mut Sheet| s.open = false)
+                    .child(crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                        .key("entry").size(160.0, 28.0).on_edit(|s: &mut Sheet| &mut s.field))
+            }))
+    }
+    for via_escape in [true, false] {
+        let mut rt = Runtime::new(Sheet::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.set_tab_visits_controls(true);
+        rt.frame(0.0);
+        rt.update(|s, tx| { s.open = true; tx.focus_when_shown("entry", true); });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(focused(&rt), "entry");
+        if via_escape {
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        } else {
+            rt.update(|s, _| s.open = false);
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.open);
+        for _ in 0..60 {
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.has_focus(), "closing modal (via_escape: {via_escape}) must not hand focus to a behind control");
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.clicks, 0, "Space after modal returns focus to nothing must not press behind control");
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused(&rt), "behind", "Tab still reaches controls after modal closes");
+    }
+}
+
+#[test]
+fn modal_returning_focus_to_gone_opener_stays_unfocused_across_later_commits() {
+    #[derive(Clone, Copy, Debug)]
+    enum Gone { Disabled, Removed }
+    struct Sheet { open: bool, gone: bool, mode: Gone, field: crate::TextEdit }
+    fn view(s: &Sheet, _: &mut Cx<Sheet>) -> El {
+        let mut root = col().size(300.0, 200.0).child(button("behind"));
+        if !(s.gone && matches!(s.mode, Gone::Removed)) {
+            root = root.child(button("opener").disabled(s.gone && matches!(s.mode, Gone::Disabled))
+                .on_press_tx(|s: &mut Sheet, tx: &mut Tx| { s.open = true; tx.focus_when_shown("entry", true); }));
+        }
+        root.children(s.open.then(|| {
+            col().key("sheet").absolute(80.0, 0.0).size(180.0, 100.0)
+                .modal(true, |s: &mut Sheet| { s.gone = true; s.open = false; })
+                .child(crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                    .key("entry").size(160.0, 28.0).on_edit(|s: &mut Sheet| &mut s.field))
+        }))
+    }
+    for mode in [Gone::Disabled, Gone::Removed] {
+        let mut rt = Runtime::new(Sheet { open: false, gone: false, mode, field: crate::TextEdit::new("") },
+            view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.set_tab_visits_controls(true);
+        rt.frame(0.0);
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused(&rt), "opener");
+        press(&mut rt, Key::Text(" ".into()));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(focused(&rt), "entry");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.open);
+        for _ in 0..60 {
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.has_focus(), "closing modal with {mode:?} opener must not rescue focus onto behind control");
+    }
 }

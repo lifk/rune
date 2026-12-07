@@ -16,8 +16,8 @@ fn make_app(with_hook: bool) -> TypedHeadlessApp<Vec<Vec<PathBuf>>> {
         app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
     );
     let (spec, state, shared, _) = app.into_parts(None);
-    let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-    TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
+    let rt = Runtime::new(*state, spec.view, spec.size, Env::default());
+    TypedHeadlessApp { rt: rt.into(), shared: Arc::clone(&shared), shared_waker: Arc::new(|| {}), shared_defaults: None, comp: None, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
 }
 
 #[test]
@@ -58,8 +58,8 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
-        let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
+        let rt = Runtime::new(*state, spec.view, spec.size, Env::default());
+        TypedHeadlessApp { rt: rt.into(), shared: Arc::clone(&shared), shared_waker: Arc::new(|| {}), shared_defaults: None, comp: None, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
     };
 
     let mut with_hook = make(true);
@@ -69,6 +69,8 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
     with_hook.run_power(crate::PowerEvent::DidWake { user: true });
     with_hook.run_power(crate::PowerEvent::ScreenLocked);
     with_hook.run_power(crate::PowerEvent::ScreenUnlocked);
+    with_hook.run_power(crate::PowerEvent::SessionInactive);
+    with_hook.run_power(crate::PowerEvent::SessionActive);
     assert!(with_hook.rt.needs_commit(), "power events run in an update transaction and mark dirty");
     assert_eq!(
         with_hook.rt.state,
@@ -78,6 +80,8 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
             crate::PowerEvent::DidWake { user: true },
             crate::PowerEvent::ScreenLocked,
             crate::PowerEvent::ScreenUnlocked,
+            crate::PowerEvent::SessionInactive,
+            crate::PowerEvent::SessionActive,
         ],
     );
 
@@ -111,8 +115,8 @@ fn headless_run_close_request_defers_commits_dialog_and_closes_when_allowed() {
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
-        let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
+        let rt = Runtime::new(*state, spec.view, spec.size, Env::default());
+        TypedHeadlessApp { rt: rt.into(), shared: Arc::clone(&shared), shared_waker: Arc::new(|| {}), shared_defaults: None, comp: None, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
     };
 
     let mut deferred = make(true, true);
@@ -157,8 +161,8 @@ fn headless_run_quit_request_defers_commits_dialog_and_quits_when_allowed() {
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
-        let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
+        let rt = Runtime::new(*state, spec.view, spec.size, Env::default());
+        TypedHeadlessApp { rt: rt.into(), shared: Arc::clone(&shared), shared_waker: Arc::new(|| {}), shared_defaults: None, comp: None, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
     };
 
     let mut deferred = make(true, true);
@@ -205,8 +209,8 @@ fn headless_run_quit_request_exposes_quit_reason_and_session_ending_to_both_hook
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
-        let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
+        let rt = Runtime::new(*state, spec.view, spec.size, Env::default());
+        TypedHeadlessApp { rt: rt.into(), shared: Arc::clone(&shared), shared_waker: Arc::new(|| {}), shared_defaults: None, comp: None, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
     };
 
     let mut app = make();
@@ -281,6 +285,15 @@ fn headless_runtime_ignores_user_font_smoothing_and_distinguishes_on_and_off() {
             .sum()
     };
     assert!(ink(&off) < ink(&on), "On must dilate more than Off in headless runtime: off={} on={}", ink(&off), ink(&on));
+
+    // Standalone Runtime::new also ignores host AppleFontSmoothing so unit tests stay deterministic
+    // and skip the macOS CFPreferences / CFBundleGetMainBundle directory scan.
+    let mut standalone = Runtime::new((), |_: &(), _: &mut Cx<()>| {
+        text("Hamburgefonstiv").size(14.0, 400.0).color(Color::WHITE)
+    }, (240.0, 80.0), Env::new(true, 2.0));
+    standalone.set_font_smoothing(FontSmoothing::On);
+    assert!(!standalone.core().respect_user_font_smoothing());
+    assert_eq!(standalone.text.apple_pipeline(), crate::text::ApplePipeline::SMOOTHED);
 }
 
 #[test]

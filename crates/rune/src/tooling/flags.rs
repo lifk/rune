@@ -63,6 +63,8 @@ pub struct FlagSpec {
     pub feature: Option<&'static str>,
     /// Whether the flag may be passed more than once (for example `--crop`).
     pub repeatable: bool,
+    /// Whether this flag is experimental and subject to change.
+    pub experimental: bool,
 }
 
 macro_rules! define_flags {
@@ -74,6 +76,7 @@ macro_rules! define_flags {
             value: $value:expr,
             $(feature: $feature:expr,)?
             $(repeatable: $repeatable:expr,)?
+            $(experimental: $experimental:expr,)?
             description: $description:expr $(,)?
         }
     ),* $(,)?) => {
@@ -99,6 +102,7 @@ macro_rules! define_flags {
                     description: $description,
                     feature: define_flags!(@opt $($feature)?),
                     repeatable: define_flags!(@bool $($repeatable)?),
+                    experimental: define_flags!(@bool $($experimental)?),
                 },
             )*
         ];
@@ -141,6 +145,60 @@ define_flags! {
         value: FlagValue::Required("NAME"),
         description: "start from a named scene (--list-scenes)",
     },
+    StageOnly => {
+        name: "--stage-only",
+        value: FlagValue::None,
+        experimental: true,
+        description: "crop playground pixel outputs to the stage",
+    },
+    Seekable => {
+        name: "--seekable",
+        value: FlagValue::None,
+        experimental: true,
+        description: "encode all-intra H.264 or VP9 for frame-accurate seeking",
+    },
+    VideoFps => {
+        name: "--video-fps",
+        value: FlagValue::Required("N"),
+        experimental: true,
+        description: "encoded frame rate (default --fps)",
+    },
+    UntilIdle => {
+        name: "--until-idle",
+        value: FlagValue::Required("SECS"),
+        experimental: true,
+        description: "stop after continuous idle with no remaining events or scheduled wakes",
+    },
+    MaxDuration => {
+        name: "--max-duration",
+        value: FlagValue::Required("SECS"),
+        experimental: true,
+        description: "cap total virtual capture time",
+    },
+    ClipOut => {
+        name: "--clip-out",
+        value: FlagValue::Required("PATH.json"),
+        experimental: true,
+        description: "write machine-readable clip metadata",
+    },
+    Json => {
+        name: "--json",
+        value: FlagValue::None,
+        experimental: true,
+        description: "list scenes as JSON",
+    },
+    ListStories => {
+        name: "--list-stories",
+        value: FlagValue::Optional("PATH.json"),
+        experimental: true,
+        description: "list story metadata as JSON without a window (default stdout)",
+    },
+    InspectSocket => {
+        name: "--inspect-socket",
+        value: FlagValue::Required("PATH"),
+        experimental: true,
+        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a real window (Unix)",
+    },
     ListScenes => {
         name: "--list-scenes",
         value: FlagValue::None,
@@ -159,12 +217,12 @@ define_flags! {
     WholeWindow => {
         name: "--whole-window",
         value: FlagValue::None,
-        description: "capture the whole window instead of only the stage with --playground and --snap",
+        description: "capture the whole window; keyed crops can search outside the playground stage",
     },
     Settle => {
         name: "--settle",
         value: FlagValue::None,
-        description: "settle layout callbacks (and App::settle_ready) before --snap/--tree capture",
+        description: "settle layout callbacks (and App::settle_ready) before each captured frame",
     },
     At => {
         name: "--at",
@@ -260,7 +318,7 @@ define_flags! {
         name: "--crop",
         value: FlagValue::Required("x,y,w,h|KEY"),
         repeatable: true,
-        description: "crop --snap to a key/path or stack x,y,w,h regions in --strip (repeatable)",
+        description: "crop pixel outputs to a key/path or stack x,y,w,h regions in --strip (repeatable)",
     },
     Every => {
         name: "--every",
@@ -374,6 +432,51 @@ pub(crate) const fn flag_names() -> &'static [(FlagId, &'static str, Option<&'st
 
 pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
     if dev_tooling { FLAGS } else { &[] }
+}
+
+/// The tooling flags as help text, generated from the same table the parser reads, so a flag's
+/// name, value and description can't drift from it. A flag this build gates behind a Cargo
+/// feature stays out, as the hand-written help always left it out.
+///
+/// Experimental flags follow their own heading, in the order they are declared.
+pub(super) fn help_text() -> String {
+    let mut regular = String::from("usage: <app> [window]\n");
+    let mut experimental = String::from("\nExperimental flags (subject to change):\n");
+    for spec in flags_for(true) {
+        let Some(line) = help_line(spec) else { continue };
+        if spec.experimental {
+            experimental.push_str(&line);
+        } else {
+            regular.push_str(&line);
+        }
+    }
+    regular.push_str(&experimental);
+    regular.push_str("\n  other arguments are passed to the app (rune::tooling::extra_args)\n");
+    regular
+}
+
+/// One flag's help line, `  --name [VALUE]  description`, in the first column that fits; `None`
+/// for a flag gated behind a Cargo feature.
+fn help_line(spec: &FlagSpec) -> Option<String> {
+    if spec.feature.is_some() {
+        return None;
+    }
+    let mut usage = spec.name.to_owned();
+    match spec.value {
+        FlagValue::None => {}
+        FlagValue::Required(value) => {
+            usage.push(' ');
+            usage.push_str(value);
+        }
+        FlagValue::Optional(value) => {
+            usage.push_str(" [");
+            usage.push_str(value);
+            usage.push(']');
+        }
+    }
+    const COLUMN: usize = 22;
+    let pad = COLUMN.saturating_sub(usage.len()).max(1);
+    Some(format!("  {usage}{}{}\n", " ".repeat(pad), spec.description))
 }
 
 /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.

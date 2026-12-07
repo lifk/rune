@@ -1,5 +1,5 @@
 //! Content-addressed image decoding, embedded RGB ICC-to-sRGB colour management, linear-light mip
-//! generation, dynamic pixel buffers (`pixels`), SVG and AVIF codecs, OS app icon rasterization
+//! generation, dynamic pixel buffers (`pixels`), SVG, AVIF and JPEG XL codecs, OS app icon rasterization
 //! and surface placement math. Decode, ICC conversion and mip generation run off the UI thread on
 //! shared decoder workers, never in a view or a render frame. Apps normally reach this crate
 //! through `rune` (`rune::image`, `rune::Pixels`).
@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) mod animated;
 mod app_icon;
+mod atlas;
 mod avif;
 mod cache;
 mod decode;
@@ -26,6 +27,7 @@ mod icc;
 #[cfg(test)]
 mod icc_tests;
 mod image;
+mod jxl;
 mod limits;
 #[cfg(test)]
 mod mip_tests;
@@ -35,14 +37,22 @@ pub mod pixels;
 #[doc(hidden)]
 pub mod place;
 mod readback;
+mod scaled;
+#[cfg(test)]
+mod scaled_tests;
 mod shelf;
 mod slots;
 mod svg;
 #[cfg(test)]
 mod tests;
 
+pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
+pub use cache::RgbaError;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[doc(hidden)]
+pub use decode::png_rgba_bytes;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
@@ -60,8 +70,10 @@ pub use place::Align;
 pub use place::ImageFilter;
 pub use place::PixelsWrap;
 pub use place::SurfaceFit;
+pub use place::SurfacePlace;
 #[doc(hidden)]
 pub use readback::CopyPixels;
+pub use readback::FrameRgba;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
@@ -75,10 +87,8 @@ pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted
 pub(crate) use image::Input;
 #[cfg(test)]
 use mips::byte;
-use mips::maybe_downsample_rgba;
+#[cfg(test)]
 use mips::mip_chain;
-use mips::mip_chain_with_intrinsic;
-use svg::svg_rgba_with_size;
 
 /// Largest image side Rune decodes or accepts on native and web: 8192 pixels, so 8-bit RGBA
 /// stays within [`MAX_ALLOC`] before mips.
@@ -89,6 +99,21 @@ pub(crate) const MAX_PIXELS: u64 = (MAX_SIDE as u64) * (MAX_SIDE as u64);
 pub(crate) const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
 pub type ImageId = [u8; 32];
+
+/// Colour gamut of a decoded image's stored 8-bit pixels.
+///
+/// All variants share the sRGB transfer curve so hardware `Rgba8UnormSrgb` sampling and
+/// linear-light mip generation work without changing atlas texture format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorGamut {
+    /// Standard sRGB gamut (untagged images, sRGB profiles, and non-P3 ICC profiles converted to
+    /// sRGB).
+    #[default]
+    Srgb,
+    /// Apple Display P3 primaries with the sRGB transfer curve (D65 white point).
+    DisplayP3,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageError(pub String);
@@ -112,6 +137,8 @@ pub(crate) struct Decoded {
     pub motion: Option<Box<animated::Motion>>,
     /// Intrinsic logical dimensions in CSS pixels when distinct from mip 0 (SVG documents).
     pub intrinsic: Option<[f32; 2]>,
+    /// Colour gamut of the stored 8-bit pixels (`Srgb` or `DisplayP3`).
+    pub gamut: ColorGamut,
 }
 impl Decoded {
     pub(crate) fn decoded_bytes(&self) -> usize {

@@ -414,3 +414,166 @@ fn fail_poster_job_resets_busy_records_error_and_wakes_windows() {
     assert!(result.is_err());
     assert_eq!(woke.load(Ordering::SeqCst), 1, "window wake must fire after releasing locks");
 }
+
+#[allow(unsafe_code)]
+fn with_solid_cgimage<R>(
+    space_name: &objc2_core_foundation::CFString,
+    rgba: [u8; 4],
+    f: impl FnOnce(&objc2_core_graphics::CGImage) -> R,
+) -> R {
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
+    };
+    let (w, h) = (2usize, 2usize);
+    let mut buf = rgba.repeat(w * h);
+    let space = CGColorSpace::with_name(Some(space_name)).expect("valid CGColorSpace");
+    let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: `buf` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`,
+    // and outlives both `ctx` and `img`.
+    let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), info) }
+        .expect("CGBitmapContextCreate");
+    let img = CGBitmapContextCreateImage(Some(&ctx)).expect("CGBitmapContextCreateImage");
+    let out = f(&img);
+    drop(img);
+    drop(ctx);
+    drop(buf);
+    out
+}
+
+#[allow(unsafe_code)]
+#[test]
+fn cgimage_wide_gamut_preserves_display_p3_in_rgba_and_bgra() {
+    use objc2_core_graphics::{
+        kCGColorSpaceDisplayP3, kCGColorSpaceITUR_709, kCGColorSpaceITUR_2020, kCGColorSpaceSRGB,
+    };
+    use rune_image::ColorGamut;
+
+    // Out-of-sRGB-gamut Display P3 red-orange: sRGB conversion would clip this to [255, 0, 0, 255].
+    let sample = [235u8, 30, 20, 255];
+
+    // SAFETY: `kCGColorSpace*` are immutable static CoreGraphics color space name constants.
+    let (p3_name, srgb_name, rec709_name, rec2020_name) = unsafe {
+        (kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGColorSpaceITUR_709, kCGColorSpaceITUR_2020)
+    };
+
+    with_solid_cgimage(p3_name, sample, |img| {
+        let (w, h, rgba, gamut) = asset::rgba(img).unwrap();
+        assert_eq!((w, h, gamut), (2, 2, ColorGamut::DisplayP3));
+        for c in 0..4 {
+            assert!(rgba[c].abs_diff(sample[c]) <= 1, "P3 rgba ch {c}: got {:?}, want {sample:?}", &rgba[..4]);
+        }
+        let bf = asset::bgra(img).unwrap();
+        assert_eq!((bf.width, bf.height, bf.color.gamut), (2, 2, ColorGamut::DisplayP3));
+        assert_eq!(bf.color.transfer, crate::native_surface::Transfer::Srgb);
+        let want_bgra = [sample[2], sample[1], sample[0], 255];
+        for c in 0..4 {
+            assert!(bf.planes[0][c].abs_diff(want_bgra[c]) <= 1, "P3 bgra ch {c}: got {:?}", &bf.planes[0][..4]);
+        }
+    });
+
+    with_solid_cgimage(srgb_name, sample, |img| {
+        let (_, _, rgba, gamut) = asset::rgba(img).unwrap();
+        assert_eq!(gamut, ColorGamut::Srgb);
+        assert_eq!(&rgba[..4], &sample);
+        let bf = asset::bgra(img).unwrap();
+        assert_eq!(bf.color.gamut, ColorGamut::Srgb);
+        assert_eq!(&bf.planes[0][..4], &[sample[2], sample[1], sample[0], 255]);
+    });
+
+    with_solid_cgimage(rec709_name, sample, |img| {
+        assert_eq!(asset::rgba(img).unwrap().3, ColorGamut::Srgb);
+        assert_eq!(asset::bgra(img).unwrap().color.gamut, ColorGamut::Srgb);
+    });
+
+    with_solid_cgimage(rec2020_name, sample, |img| {
+        assert_eq!(asset::rgba(img).unwrap().3, ColorGamut::DisplayP3);
+        assert_eq!(asset::bgra(img).unwrap().color.gamut, ColorGamut::DisplayP3);
+    });
+}
+/// Paused videos in `Stage::Loading` with a queued resume seek (from `Event::PlayerMade`),
+/// paused videos with an in-flight seek started while playing, and stale paused seeks past
+/// `SEEK_PATIENCE` are all evictable without stranding live `AVPlayer` instances, while a fresh
+/// user-initiated paused seek stays protected. Drawing a different paused video drains other
+/// paused video players without removing the caller itself from `PARKED`.
+#[test]
+fn evictable_and_keeping_self_cover_resume_seeks_and_scroll_dwell() {
+    use crate::video::phases::{Event, Item, SEEK_PATIENCE, step};
+    use crate::video::{Meta, Pending, Seek};
+
+    let _only = crate::video::tests::PARKED_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = rune_core::time::now();
+    let sample_meta = Meta { duration: 1.0, size: Some((64, 36)), frame: Some(0.25), sound: false };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
+
+    // 1. Paused while Stage::Loading with a pending resume seek queued by Event::PlayerMade.
+    let loading_resume = Player::file(&path);
+    {
+        let mut c = loading_resume.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        c.time = 0.6;
+        step(&mut c, Event::PlayerMade { created: now });
+        assert_eq!(c.pending, Some(Pending::Seek(Seek::exact(0.6))));
+        assert!(evictable_with(&c, false, now), "loading-paused video with resume seek must be evictable");
+    }
+
+    // 2. Ready paused with an in-flight Settle::Seeking: evictable when started from play or expired.
+    let ready_seeking = Player::file(&path);
+    {
+        let mut c = ready_seeking.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Seek { to: 0.5, exact: true });
+        step(&mut c, Event::Reconcile { now });
+        assert!(c.pending.is_none());
+        assert!(c.is_seeking());
+        assert!(!evictable_with(&c, false, now), "fresh paused seek stays protected");
+        assert!(evictable_with(&c, true, now), "seek started while playing is evictable once paused");
+        assert!(
+            evictable_with(&c, false, now + SEEK_PATIENCE + Duration::from_millis(1)),
+            "abandoned off-screen paused seek becomes evictable past SEEK_PATIENCE"
+        );
+    }
+
+    // 3. `take_other_parked_videos_keeping_self` drains off-screen paused clips while keeping
+    // the paused caller itself registered in PARKED.
+    let offscreen = Player::file(&path);
+    {
+        let mut c = offscreen.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Framed { shown: 0.25 });
+        c.time = 0.25;
+    }
+    let onscreen = Player::file(&path);
+    {
+        let mut c = onscreen.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Framed { shown: 0.0 });
+    }
+    assert!(parked_with(&offscreen.shared).is_empty());
+    assert!(parked_with(&loading_resume.shared).is_empty());
+    assert!(parked_with(&onscreen.shared).is_empty());
+
+    let released = take_other_parked_videos_keeping_self(&onscreen.shared);
+    assert_eq!(released.len(), 2, "both offscreen ready-paused and loading-resume videos drain");
+    assert!(released.iter().any(|r| Arc::ptr_eq(r, &offscreen.shared)));
+    assert!(released.iter().any(|r| Arc::ptr_eq(r, &loading_resume.shared)));
+    assert!(!released.iter().any(|r| Arc::ptr_eq(r, &onscreen.shared)));
+
+    // Evicting `loading_resume` preserves its resume time and pending seek intact.
+    step(&mut loading_resume.shared.ctl.lock().unwrap(), Event::Parked);
+    assert!((loading_resume.time() - 0.6).abs() < 1e-6);
+    assert_eq!(loading_resume.shared.ctl.lock().unwrap().pending, Some(Pending::Seek(Seek::exact(0.6))));
+
+    // `onscreen` stayed in PARKED, so a third video drains it.
+    let incoming = Player::file(&path);
+    let released_onscreen = take_other_parked_videos(&incoming.shared);
+    assert_eq!(released_onscreen.len(), 1);
+    assert!(Arc::ptr_eq(&released_onscreen[0], &onscreen.shared));
+}

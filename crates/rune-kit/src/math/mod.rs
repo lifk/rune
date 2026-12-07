@@ -169,12 +169,43 @@ thread_local! {
     static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
 }
 
+struct CollectGuard {
+    active: bool,
+}
+
+impl CollectGuard {
+    fn push() -> Self {
+        COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> PendingMath {
+        self.active = false;
+        COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default()
+    }
+}
+
+impl Drop for CollectGuard {
+    fn drop(&mut self) {
+        if self.active {
+            COLLECTING
+                .try_with(|cell| {
+                    if let Ok(mut stack) = cell.try_borrow_mut() {
+                        stack.pop();
+                    }
+                })
+                .ok();
+        }
+    }
+}
+
 /// Builds `f` (a row of a host's own memo, under its `key`), noting which display math it drew
 /// that is still rendering, for [`version`].
 pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
-    COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
+    let runtime_id = rune::current_runtime_id();
+    let guard = CollectGuard::push();
     let out = f();
-    let mut waiting = COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default();
+    let mut waiting = guard.finish();
     waiting.sort();
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
@@ -182,7 +213,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
             outer.extend(waiting.iter().cloned());
         }
     });
-    ROWS.with_borrow_mut(|rows| rows.set_waiting(key, waiting));
+    ROWS.with_borrow_mut(|rows| rows.set_waiting(runtime_id, key, waiting));
     out
 }
 
@@ -190,8 +221,9 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
 /// moves only when a source that row drew while it was still rendering finishes. A bitmap leaving
 /// the cache never moves it.
 pub fn version(key: &str) -> u64 {
+    let runtime_id = rune::current_runtime_id();
     ROWS.with_borrow_mut(|rows| {
-        rows.version(key, |waiting| {
+        rows.version(runtime_id, key, |waiting| {
             let Some(c) = CACHE.get() else { return false };
             c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
         })
@@ -409,6 +441,17 @@ pub(crate) fn view(
         .w_full()
         .py(DISPLAY_PAD_Y)
         .child(scroller.child(img))
+}
+
+/// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
+    let Some(tex) = inline_tex(raw) else { return };
+    let key = MathKey::new(tex.trim(), body_pt, ink, scale);
+    let rendered = eval_wire_for_proof(&tex)
+        .and_then(|bytes| wire::decode(&bytes))
+        .and_then(|dl| raster::rasterize(&dl, body_pt, ink, scale));
+    finish_job(key, rendered);
 }
 
 /// Synchronous host-sandbox helper for external proof/fuzz harnesses (never called from the UI).

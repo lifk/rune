@@ -112,17 +112,19 @@ impl SurfaceInterface for MetalSurface {
 
     fn configure(&self, device: &DispatchDevice, config: &wgpu::SurfaceConfiguration) {
         let device = device.as_custom::<MetalDevice>().expect("a Metal device");
-        assert!(
-            matches!(
-                config.color_space,
-                wgpu::SurfaceColorSpace::Auto
-                    | wgpu::SurfaceColorSpace::Srgb
-                    | wgpu::SurfaceColorSpace::ExtendedSrgbLinear
-                    | wgpu::SurfaceColorSpace::ExtendedSrgb
-            ),
-            "RUNE_GPU_BACKEND=metal: surface color space {:?}",
-            config.color_space
-        );
+        if !matches!(
+            config.color_space,
+            wgpu::SurfaceColorSpace::Auto
+                | wgpu::SurfaceColorSpace::Srgb
+                | wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+                | wgpu::SurfaceColorSpace::ExtendedSrgb
+        ) {
+            device.shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("RUNE_GPU_BACKEND=metal: surface color space {:?}", config.color_space),
+            );
+            return;
+        }
         *self.configured.lock() = Some((device.shared.clone(), config.format));
         let layer = &self.layer;
         layer.setDevice(Some(&device.shared.device));
@@ -190,9 +192,19 @@ impl SurfaceInterface for MetalSurface {
         };
         let none = |status, shared| (None, status, DispatchSurfaceOutputDetail::custom(MetalOutput { drawable: None, transaction: false, shared }));
         if occluded(&self.layer) { return none(wgpu::SurfaceStatus::Occluded, shared) }
-        if let Some(shared) = &shared { shared.pace(); }
-        let Some(drawable) = autoreleasepool(|_| self.layer.nextDrawable()) else { return none(wgpu::SurfaceStatus::Timeout, shared) };
-        let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(drawable.texture(), format)), shared: None };
+        if let Some(shared) = &shared {
+            // Drop completed `CAMetalDrawable`s before asking the layer for a new one.
+            shared.reap();
+            shared.pace();
+        }
+        let Some((drawable, raw_texture)) = autoreleasepool(|_| {
+            let drawable = self.layer.nextDrawable()?;
+            let texture = drawable.texture();
+            Some((drawable, texture))
+        }) else {
+            return none(wgpu::SurfaceStatus::Timeout, shared);
+        };
+        let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format)), shared: None };
         let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
     }

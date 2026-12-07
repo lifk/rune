@@ -34,16 +34,32 @@ impl TextSystem {
     /// How glyphs rasterise and place ([`FontSmoothing`]).
     pub fn font_smoothing(&self) -> FontSmoothing { self.requested }
 
+    /// Whether the next `begin_frame_pinned` will switch `smoothing` to match `requested` and `lcd_ok()`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_pending_smoothing_change(&mut self) -> bool {
+        self.requested.lcd() && self.requested.drawn(self.lcd_ok()) != self.smoothing
+    }
+
     /// What the atlas quads of a still, unscaled text depend on besides its layout, origin and
-    /// inks: the atlas's clock (a page evicted or added moves masks) and how glyphs rasterise.
-    /// Quads emitted under one key can be drawn again while it holds (`El::grid` rows).
+    /// inks: the atlas's clock (a page evicted or added moves masks), the shaped epoch (fonts,
+    /// fallbacks, or language changed), and how glyphs rasterise. Quads emitted under one key can
+    /// be drawn again while it holds (`El::grid` rows, `PaintKeep`).
     #[doc(hidden)]
     pub fn emit_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
-        (self.atlas.clock, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
+        (self.atlas.clock, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
+        self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()
+    }
+
+    /// Sets an optional per-glyph mask effect (outline stroke or drop-shadow mask) for
+    /// subsequent glyph placements; pass `None` to restore normal fill rasterization.
+    #[doc(hidden)]
+    pub fn set_glyph_effect(&mut self, effect: Option<GlyphEffect>) {
+        self.glyph_effect = effect;
     }
 
     /// Marks the atlas page `quad` samples as drawn this frame, as emitting it did, so a quad
@@ -80,34 +96,44 @@ impl TextSystem {
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
         self.requested = mode;
         self.smoothing = mode.drawn(self.lcd_ok());
-        self.apple.set_pipeline(self.effective_pipeline(self.smoothing));
+        self.apple.set_state(macos::smoothing::PipelineState::from_mode(self.smoothing, self.respect_user_smoothing));
         self.atlas.lcd = self.smoothing.lcd();
         self.atlas.lcd_wanted = mode.lcd();
-    }
-
-    fn effective_pipeline(&self, mode: FontSmoothing) -> ApplePipeline {
-        if self.respect_user_smoothing {
-            mode.pipeline()
-        } else {
-            mode.pipeline_with_user_smoothing(true)
-        }
     }
 
     /// Controls whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` user
     /// setting (`true` by default, matching live AppKit/SwiftUI windows; `false` for
     /// deterministic headless snapshots and explicit `--font-smoothing` overrides so `On`
     /// always dilates regardless of the machine's `AppleFontSmoothing` preference). Re-applies
-    /// the active mode's pipeline immediately and returns whether it changed.
+    /// the active mode's pipeline immediately and returns whether it changed without triggering
+    /// a macOS `CFPreferences` read when switching to `false`.
     #[doc(hidden)]
     pub fn set_respect_user_font_smoothing(&mut self, respect: bool) -> bool {
         if self.respect_user_smoothing == respect {
             return false;
         }
         self.respect_user_smoothing = respect;
-        let next = self.effective_pipeline(self.smoothing);
-        let changed = self.apple.pipeline() != next;
-        self.apple.set_pipeline(next);
-        changed
+        let prev = self.apple.state();
+        let next = macos::smoothing::PipelineState::from_mode(self.smoothing, respect);
+        self.apple.set_state(next);
+        match (prev, next) {
+            (macos::smoothing::PipelineState::Resolved(a), macos::smoothing::PipelineState::Resolved(b)) => a != b,
+            (macos::smoothing::PipelineState::Deferred, macos::smoothing::PipelineState::Resolved(b)) => {
+                coretext_match::cached_smoothing_allowed_by_user()
+                    .is_some_and(|allowed| FontSmoothing::On.pipeline_with_user_smoothing(allowed) != b)
+            }
+            (macos::smoothing::PipelineState::Resolved(a), macos::smoothing::PipelineState::Deferred) => {
+                coretext_match::cached_smoothing_allowed_by_user()
+                    .is_none_or(|allowed| a != FontSmoothing::On.pipeline_with_user_smoothing(allowed))
+            }
+            (macos::smoothing::PipelineState::Deferred, macos::smoothing::PipelineState::Deferred) => false,
+        }
+    }
+
+    /// Whether the Apple pipeline is still waiting to resolve `AppleFontSmoothing` on first use.
+    #[cfg(test)]
+    pub(crate) fn apple_pipeline_deferred(&self) -> bool {
+        matches!(self.apple.state(), macos::smoothing::PipelineState::Deferred)
     }
 
     /// Whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` preference.

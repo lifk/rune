@@ -145,20 +145,25 @@ impl ScrollState {
 /// Steps a glide toward the current bottom, or the offset `Tx::scroll_to` asked for while the
 /// content reaches it. Returns whether it is still moving.
 pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
-    let ScrollMode::Glide { v, to: aim, .. } = st.mode else { return false };
+    let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode else { return false };
     let to = aim.offset().map_or(st.max, |to| to.min(st.max));
+    let detach = matches!(aim, GlideTo::OffsetDetached(_));
     // Content shrinking past the glide's end lands it there, rather than its speed carrying
     // it past and springing back.
     if st.offset >= st.max && to >= st.max {
         st.offset = st.max;
         st.mode = st.mode.to_rest();
+        st.let_down = detach;
         return false;
     }
     let mut glide = Some(v);
     let moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.offset, &mut glide, to, dt);
     st.mode = match glide {
-        Some(v) => st.mode.to_glide(v, aim),
-        None => st.mode.to_rest(),
+        Some(v) => st.mode.to_glide_with(v, aim, direct),
+        None => {
+            st.let_down = detach && st.offset >= st.max - 0.5;
+            st.mode.to_rest()
+        }
     };
     moving
 }
@@ -308,6 +313,19 @@ impl RuntimeCore {
         self.scroll_children(i).find(|&c| self.tree.nodes[c].growth.is_some())
     }
 
+    /// Whether any growth stack inside vertical scroll viewport `s` (without crossing a nested
+    /// vertical scroll viewport) currently has rows growing toward taller targets.
+    pub(in crate::runtime) fn viewport_growing(&self, s: usize) -> bool {
+        if self.motion.stacks.is_empty() { return false; }
+        if self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing) {
+            return true;
+        }
+        self.motion.stacks.iter().any(|(id, st)| {
+            st.growing
+                && self.tree.node_index.get(id).copied().is_some_and(|c| self.viewport_of(c) == Some(s))
+        })
+    }
+
     /// How much further content `c` of viewport `i` has to travel to its layout than the
     /// viewport's presented bottom `bottom` has.
     fn stuck_lag(&self, i: usize, c: usize, bottom: f32) -> Option<f64> {
@@ -422,15 +440,23 @@ impl RuntimeCore {
                     self.frame.queue.push(Action::AtBottom(n.path.clone(), at));
                 }
             }
-            if let Some((min, under, _)) = &h.on_far_from_bottom {
-                // Under a frame, its height counts: the nearest ancestor with that key.
-                let tall = under.as_deref().and_then(|k| {
-                    self.tree.nodes.iter().filter(|m| m.key.as_deref() == Some(k) && n.path.starts_with(&m.path) && n.path[m.path.len()..].starts_with('/'))
-                        .max_by_key(|m| m.path.len()).map(|m| m.local.h)
-                }).unwrap_or(n.local.h);
+            if let Some((min, basis, _)) = &h.on_far_from_bottom {
+                let threshold = match basis {
+                    crate::el::FarFromBottomBasis::Viewport => min.max(n.local.h),
+                    crate::el::FarFromBottomBasis::Frame(k) => {
+                        // Under a frame, its height counts: the nearest ancestor with that key.
+                        let tall = self.tree.nodes.iter()
+                            .filter(|m| m.key.as_deref() == Some(k.as_ref()) && n.path.starts_with(&m.path) && n.path[m.path.len()..].starts_with('/'))
+                            .max_by_key(|m| m.path.len())
+                            .map(|m| m.local.h)
+                            .unwrap_or(n.local.h);
+                        min.max(tall)
+                    }
+                    crate::el::FarFromBottomBasis::Fixed => min.max(0.0),
+                };
                 // Rows collapsing measure from the end they head for, glide or not.
                 let end = st.laid().map_or(st.max, |end| end.min(st.max));
-                let far = end - st.offset > f64::from(min.max(tall));
+                let far = end - st.offset > f64::from(threshold);
                 if st.far_from_bottom != Some(far) {
                     st.far_from_bottom = Some(far);
                     self.frame.queue.push(Action::FarFromBottom(n.path.clone(), far));
@@ -445,8 +471,19 @@ impl RuntimeCore {
         let i = self.scroll_viewport(key)?;
         self.scroll.at_bottom(self.tree.nodes[i].id)
     }
+
+    /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
+    /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
+    pub fn scroll_pinned(&self, key: &str) -> Option<bool> {
+        let i = self.scroll_viewport(key)?;
+        self.scroll.scrolls.get(&self.tree.nodes[i].id).map(|st| st.pinned())
+    }
 }
 
 #[cfg(test)]
 #[path = "bottom_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tail_gap_tests.rs"]
+mod tail_gap_tests;

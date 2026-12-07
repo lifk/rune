@@ -5,7 +5,43 @@ use super::*;
 impl focus_machine::KeyboardState {
     #[inline]
     pub(in crate::runtime) fn active_modal(&self) -> Option<usize> {
-        self.modal_scope.as_ref().map(|m| m.index)
+        self.modal_scope.as_ref().and_then(|m| m.layers.last()).map(|l| l.index)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_window_modal(&self) -> bool {
+        self.modal_scope.as_ref().is_some_and(|m| m.has_window_modal)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn window_modal(&self) -> Option<usize> {
+        self.modal_scope.as_ref()?.layers.iter().rev().find(|l| l.host.is_none()).map(|l| l.index)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn is_active_modal(&self, i: usize) -> bool {
+        self.modal_scope.as_ref().is_some_and(|m| m.layers.iter().any(|l| l.index == i))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn is_scoped_modal(&self, i: usize) -> bool {
+        self.modal_scope.as_ref().is_some_and(|m| m.layers.iter().any(|l| l.index == i && l.host.is_some()))
+    }
+
+    /// Whether node `i` is inside active modal `modal`'s own live surface.
+    #[inline]
+    pub(in crate::runtime) fn modal_own_member(&self, modal: usize, i: usize) -> bool {
+        self.modal_scope.as_ref()
+            .and_then(|m| m.layers.iter().find(|l| l.index == modal))
+            .is_some_and(|l| l.own.get(i).copied().unwrap_or(false))
+    }
+
+    /// The innermost active modal layer whose own surface contains node `i`.
+    #[inline]
+    pub(in crate::runtime) fn modal_containing(&self, i: usize) -> Option<usize> {
+        self.modal_scope.as_ref()?.layers.iter().rev()
+            .find(|l| l.own.get(i).copied().unwrap_or(false))
+            .map(|l| l.index)
     }
 
     /// Node `i` is inside the open modal's scope, or no modal is open.
@@ -27,6 +63,92 @@ impl RuntimeCore {
         self.kbd.active_modal()
     }
 
+    pub(crate) fn active_modals(&self) -> Vec<usize> {
+        self.kbd.modal_scope.as_ref()
+            .map(|m| m.layers.iter().map(|l| l.index).collect())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn has_window_modal(&self) -> bool {
+        self.kbd.has_window_modal()
+    }
+
+    #[inline]
+    pub(crate) fn window_modal(&self) -> Option<usize> {
+        self.kbd.window_modal()
+    }
+
+    #[inline]
+    pub(crate) fn is_active_modal(&self, i: usize) -> bool {
+        self.kbd.is_active_modal(i)
+    }
+
+    #[inline]
+    pub(crate) fn is_scoped_modal(&self, i: usize) -> bool {
+        self.kbd.is_scoped_modal(i)
+    }
+
+    #[inline]
+    pub(crate) fn modal_own_member(&self, modal: usize, i: usize) -> bool {
+        self.kbd.modal_own_member(modal, i)
+    }
+
+    #[inline]
+    pub(crate) fn modal_containing(&self, i: usize) -> Option<usize> {
+        self.kbd.modal_containing(i)
+    }
+
+    #[inline]
+    pub(crate) fn has_active_modal_path(&self, path: &str) -> bool {
+        self.kbd.modal_scope.as_ref().is_some_and(|m| {
+            m.layers.iter().any(|l| self.tree.nodes.get(l.index).is_some_and(|n| n.path == path))
+        })
+    }
+
+    /// Innermost active modal layer containing the current focus, if any.
+    #[inline]
+    pub(in crate::runtime) fn focused_modal_layer(&self) -> Option<usize> {
+        self.focused_index().and_then(|f| self.modal_containing(f))
+    }
+
+    /// Modal layer currently trapping Tab (and owning app-level paste): the innermost active modal
+    /// containing focus, else the active whole-window modal.
+    #[inline]
+    pub(in crate::runtime) fn modal_tab_scope(&self) -> Option<usize> {
+        self.focused_modal_layer().or_else(|| self.window_modal())
+    }
+
+    /// Modal layer that Escape should dismiss: the innermost active modal containing focus, else
+    /// the whole-window modal when focus is outside every scoped modal, else the topmost active
+    /// modal when nothing is focused.
+    #[inline]
+    pub(in crate::runtime) fn escape_modal(&self) -> Option<usize> {
+        if self.focused_index().is_some() {
+            self.focused_modal_layer().or_else(|| self.window_modal())
+        } else {
+            self.active_modal()
+        }
+    }
+
+    /// Whether node `i` is blocked by modal(s), all of which are menu modals.
+    pub(crate) fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
+        let Some(scope) = self.kbd.modal_scope.as_ref() else { return false };
+        if scope.members.get(i).copied().unwrap_or(false) { return false; }
+        let mut any_blocker = false;
+        for layer in &scope.layers {
+            let blocks = match &layer.host_nodes {
+                Some(hn) => hn.get(i).copied().unwrap_or(false),
+                None => !layer.own.get(i).copied().unwrap_or(false),
+            };
+            if blocks {
+                any_blocker = true;
+                if !self.is_menu_modal(layer.index) { return false; }
+            }
+        }
+        any_blocker
+    }
+
     /// Node `i` is inside the open modal's scope, or no modal is open.
     #[inline]
     pub(crate) fn modal_member(&self, i: usize) -> bool {
@@ -43,6 +165,18 @@ impl RuntimeCore {
     pub(crate) fn takes_focus(&self, n: &Node) -> bool {
         if n.focus.disabled || n.focus.opt_out { return false; }
         n.focus.enabled || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
+    }
+
+    /// Whether a pointer press may focus non-textbox node `n`: false when marked
+    /// [`El::keyboard_focus_only`], or under [`Cx::keyboard_focus_only`] unless marked
+    /// [`El::focus_on_press`].
+    #[inline]
+    pub(in crate::runtime) fn allows_press_focus(&self, n: &Node) -> bool {
+        match n.focus.press_focus {
+            crate::el::PressFocus::Default => !self.commit.defaults.keyboard_focus_only,
+            crate::el::PressFocus::KeyboardOnly => false,
+            crate::el::PressFocus::OnPress => true,
+        }
     }
 
     /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
@@ -212,7 +346,39 @@ impl RuntimeCore {
             return false;
         }
         // A part's own ring belongs to its nearest focusable ancestor-or-self.
-        !self.tree.nodes.iter().enumerate().any(|(j, m)| (m.focus.ring.is_some() || m.focus.ring_off) && self.owner_of(j) == Some(i))
+        !self.custom_ring_owner(i)
+    }
+
+    /// Whether some node's ring (or ring-off) resolves to `i` as its nearest focusable
+    /// ancestor-or-self. Answers from a table rebuilt once per tree, so a paint asks in O(1)
+    /// per painted control rather than walking every node with ring parts for each of them.
+    ///
+    /// The stamp is the nodes the table indexes, not the paint: `prune_exited` and a mid-commit
+    /// node swap shift indices while bumping only the node generation, and every paint frame
+    /// bumps the build generation without touching the tree at all.
+    fn custom_ring_owner(&self, i: usize) -> bool {
+        let stamp = (
+            self.commit.commit_gen(),
+            self.tree.nodes_gen(),
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        );
+        let mut cache = self.commit.ring_owners.borrow_mut();
+        if cache.stamp != Some(stamp) {
+            cache.stamp = Some(stamp);
+            cache.owners.clear();
+            cache.owners.resize(self.tree.nodes.len(), false);
+            #[cfg(test)]
+            note_ring_scan(self.tree.nodes.len());
+            for (j, n) in self.tree.nodes.iter().enumerate() {
+                if (n.focus.ring.is_some() || n.focus.ring_off)
+                    && let Some(owner) = self.owner_of(j)
+                {
+                    cache.owners[owner] = true;
+                }
+            }
+        }
+        cache.owners.get(i).copied().unwrap_or(false)
     }
 
     /// The nearest node at or above `j` that can take focus.
@@ -239,7 +405,70 @@ impl RuntimeCore {
                 .or_else(|| all.iter().copied().find(|&j| self.focus_group(j) == Some(g)));
             chosen == Some(i)
         }).collect();
-        order.sort_by_key(|&i| { let n = self.tree.nodes[i].focus.order; (if n > 0 { n } else { i32::MAX }, i) });
+        order.sort_by_key(|&i| tab_sort_key(&self.tree.nodes, i));
         order
     }
+
+    /// Tab into a scrolled view from outside it starts where the reader is: at its first stop
+    /// not above the view (Shift+Tab: its last not below it). The stops above, still built (a
+    /// long column's rows, a virtual list's overscan), are behind the reader. With no stop in or
+    /// past the view, `target` (the view's first or last) stays. From inside the view, or from
+    /// where a press in it left Tab's start, Tab goes on as before. Only the run of the view's
+    /// stops Tab reaches next (`order[next..]`, Shift+Tab `order[..=next]`) counts, so a stop of
+    /// the view placed elsewhere in the order (an explicit `tab_index`) is never jumped back to,
+    /// and a stop counts as in view only inside every scrolled view around it.
+    pub(in crate::runtime) fn tab_into_view(&self, order: &[usize], next: usize, from: Option<usize>, back: bool) -> usize {
+        let nodes = &self.tree.nodes;
+        let target = order[next];
+        // The outermost scrolled view around the target that focus comes into.
+        let mut view = None;
+        let mut up = nodes[target].parent;
+        while let Some(v) = up {
+            if nodes[v].scroll.is_some() && from.is_none_or(|f| !path_inside(nodes, f, v)) {
+                view = Some(v);
+            }
+            up = nodes[v].parent;
+        }
+        let rect = |i: usize| self.paint.drawn.get(i).copied();
+        let Some(v) = view else { return target };
+        // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
+        let in_view = |j: usize| {
+            let Some(r) = rect(j) else { return false };
+            let mut up = nodes[j].parent;
+            while let Some(s) = up {
+                if nodes[s].scroll.is_some() {
+                    let Some([_, top, _, h]) = rect(s) else { return false };
+                    if if back { r[1] >= top + h - 1.0 } else { r[1] + r[3] <= top + 1.0 } { return false }
+                }
+                if s == v { break }
+                up = nodes[s].parent;
+            }
+            true
+        };
+        let inside = |j: &usize| path_inside(nodes, *j, v);
+        let pick = if back {
+            order[..=next].iter().rev().copied().take_while(inside).find(|&j| in_view(j))
+        } else {
+            order[next..].iter().copied().take_while(inside).find(|&j| in_view(j))
+        };
+        pick.unwrap_or(target)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_ring_scan(steps: usize) {
+    RING_SCANS.with(|c| c.set(c.get() + steps));
+}
+
+/// Runs `f` with the ring-owner table's node visits counted from zero.
+#[cfg(test)]
+pub(super) fn count_ring_scans<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    RING_SCANS.with(|c| c.set(0));
+    let out = f();
+    (out, RING_SCANS.with(|c| c.get()))
 }

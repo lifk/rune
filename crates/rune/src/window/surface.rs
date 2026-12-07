@@ -13,6 +13,8 @@ pub(in crate::window) mod corners;
 pub(crate) mod damage;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod hidden_drawable;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(in crate::window) mod launch_display;
 #[cfg(target_os = "macos")]
 pub(in crate::window) mod launch_drawables;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +28,8 @@ pub(in crate::window) mod presented;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod redraw;
 #[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) mod retries;
+#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod win;
@@ -33,7 +37,7 @@ pub(in crate::window) mod win;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use backoff::{Backoff, BackoffEffect, BackoffEvent};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use configure::{ConfigureError, configure, configure_checked};
+pub(crate) use configure::{ConfigureError, configure, configure_checked, generation as surface_generation};
 #[cfg(test)]
 pub(crate) use configure::{ConfigureErrorKind, classify_scope_error};
 #[cfg(target_arch = "wasm32")]
@@ -41,9 +45,14 @@ pub(crate) use configure::configure_then;
 #[cfg(target_os = "macos")]
 pub(crate) use hidden_drawable::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
 #[cfg(target_os = "macos")]
+pub(crate) use launch_display::{
+    LaunchDisplay, LaunchDisplayEffect, LaunchDisplayEvent, should_attach_launch_hook,
+    should_detach_temporary_hook,
+};
+#[cfg(target_os = "macos")]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use loop_frame::LoopFrame;
+pub(in crate::window) use loop_frame::{LoopFrame, LoopGate};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,6 +227,20 @@ pub(crate) fn present_mode(
     present_mode_with(modes, frame_callback_paced, true, ALLOW_NO_VSYNC)
 }
 
+/// Whether `present_mode` maintains a display-synced FIFO presentation queue that should feed
+/// macOS `PresentDrain` lag recovery.
+///
+/// [`present_mode_with`] stores [`wgpu::PresentMode::AutoVsync`] in `wgpu::SurfaceConfiguration`
+/// by default; `wgpu` resolves `AutoVsync` to `Fifo` only inside `Surface::configure` (Metal
+/// advertises `Fifo` and `Immediate`), while `config.present_mode` keeps `AutoVsync`. Both `Fifo`
+/// and `AutoVsync` therefore accumulate a `CAMetalLayer` FIFO backlog after a slow frame, whereas
+/// `Immediate`, `AutoNoVsync`, `Mailbox`, and `FifoRelaxed` stay excluded.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const fn present_mode_tracks_fifo_drain(present_mode: wgpu::PresentMode) -> bool {
+    matches!(present_mode, wgpu::PresentMode::Fifo | wgpu::PresentMode::AutoVsync)
+}
+
 /// Whether `config` is an active wide-color extended-range linear sRGB surface
 /// (`Rgba16Float` + `ExtendedSrgbLinear`, blending in linear light).
 #[cfg(not(target_arch = "wasm32"))]
@@ -372,8 +395,10 @@ pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgp
 /// and rebuilds the `alpha` pass (when there is one) for the new format. Returns false when the
 /// surface can't be configured.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu::SurfaceConfiguration,
-    renderer: &mut Renderer, alpha: &mut Option<crate::render::surface_alpha::AlphaSurface>, rt: &mut RuntimeCore) -> bool {
+    renderer: &mut Renderer, alpha: &mut Option<crate::render::surface_alpha::AlphaSurface>, rt: &mut RuntimeCore,
+    meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>) -> bool {
     // Wide-color `Rgba16Float` + `ExtendedSrgbLinear` surfaces always blend in linear light so
     // out-of-sRGB-gamut channels (negative or > 1.0) are preserved without sRGB clamping. A
     // surface HDR did not ask for keeps that mode; an HDR request renegotiates below.
@@ -402,6 +427,9 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
             eprintln!("rune: could not reconfigure a surface for a blend switch: {error}");
             crate::window::set_hdr_status(crate::window::HdrStatus::Failed);
             return false;
+        }
+        if let Some(meter) = meter {
+            meter.configured();
         }
     }
     let target = blend_target(config.format, rt.srgb_blend());

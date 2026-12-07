@@ -16,9 +16,10 @@
 //! element dismisses its tooltip; a popup or modal over the element suppresses it until
 //! the pointer leaves. The look's fade (`HelpLook::fade`) plays as the tooltip opens and
 //! closes, the closing one fading out under the next.
-use crate::machine::Effects;
-
 use super::*;
+
+mod machine;
+use machine::*;
 
 #[derive(Default)]
 pub(in crate::runtime) struct HelpState {
@@ -34,176 +35,35 @@ pub(in crate::runtime) struct HelpState {
     regions: Vec<([f32; 4], String)>,
 }
 
-/// A help element, or one link or inline icon of its text, by path.
-#[derive(Clone, Debug, PartialEq)]
-struct Target {
-    path: String,
-    /// A link's index, or from [`ICON_HELP`] on an inline icon's (its pill's index).
-    link: Option<usize>,
-}
-
-/// A help hit's or target's `link` from here on names an inline icon of the text, by its
-/// pill's index, not one of its links.
+/// A help hit's or target's `link` in `ICON_HELP..TEXT_HELP` names an inline icon of the text,
+/// by its pill's index, not one of its links.
 pub(in crate::runtime) const ICON_HELP: usize = 1 << 24;
 
-/// How far (window points) the pointer may wander while resting on a help element before the
-/// tooltip wait timer starts over: absorbs sensor micro-jitter without missing slow drift.
-const REST_SLOP: f32 = 2.0;
+/// A help hit's or target's `link` from here on names a range-scoped text tooltip
+/// (`El::text_help`), by its index in `TextCold::helps`.
+pub(in crate::runtime) const TEXT_HELP: usize = 1 << 25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpKind {
+    Node,
+    Link(usize),
+    Icon(usize),
+    Text(usize),
+}
 
 #[inline]
-fn moved_past_rest(from: (f32, f32), to: (f32, f32)) -> bool {
-    (to.0 - from.0).hypot(to.1 - from.1) > REST_SLOP
-}
-
-/// Where the tooltip is in its life. Times are clock seconds.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum Tip {
-    /// No help element under the pointer, or a tooltip hid more than the skip delay ago.
-    #[default]
-    Idle,
-    /// A tooltip hid as the pointer left its element: until `until`, the next one opens at once.
-    Warm { until: f64 },
-    /// The pointer has rested on `target` near `at` (window points) since this clock time,
-    /// waiting `open` seconds.
-    Waiting { target: Target, since: f64, open: f64, at: (f32, f32) },
-    /// `target`'s tooltip shows, fading in from `since`.
-    Open { target: Target, since: f64 },
-    /// A press, a scroll or key, or a popup over `target` hid its tooltip until the
-    /// pointer leaves it.
-    Suppressed { target: Target },
-}
-
-impl Tip {
-    fn target(&self) -> Option<&Target> {
-        match self {
-            Tip::Waiting { target, .. } | Tip::Open { target, .. } | Tip::Suppressed { target } => Some(target),
-            Tip::Idle | Tip::Warm { .. } => None,
-        }
+fn decode_help(link: Option<usize>) -> HelpKind {
+    match link {
+        None => HelpKind::Node,
+        Some(k) if k >= TEXT_HELP => HelpKind::Text(k - TEXT_HELP),
+        Some(k) if k >= ICON_HELP => HelpKind::Icon(k - ICON_HELP),
+        Some(k) => HelpKind::Link(k),
     }
 }
 
-/// What the pointer is over as a frame draws.
-#[derive(Debug, PartialEq)]
-enum Over {
-    /// No pointer in the window: it left, or a menu took it.
-    Away,
-    /// No help element.
-    Nothing,
-    /// A reachable help element under the pointer at this window point.
-    Help(Target, (f32, f32)),
-    /// A help element, under a popup or modal that the pointer can't reach it through.
-    Covered(Target),
-    /// The help element the keyboard focused, with the pointer on no other (`HelpLook::on_focus`).
-    Focused(Target),
-    /// A help element held open (`El::help_open`), whatever the pointer does.
-    Forced(Target),
-}
-
-#[derive(Debug, PartialEq)]
-enum Event {
-    Frame { over: Over, now: f64 },
-    /// A press, a scroll or a key.
-    Dismiss,
-}
-
-#[derive(Debug, PartialEq)]
-enum Effect {
-    /// Wake at this clock time, when a wait ends.
-    WakeAt(f64),
-    /// The open tooltip closed: fade it out.
-    FadeOut,
-}
-
-/// The look's open and skip delays, in seconds.
-#[derive(Clone, Copy)]
-struct Delays {
-    open: f64,
-    skip: f64,
-}
-
-fn step(tip: &mut Tip, event: Event, delays: Delays) -> Effects<Effect> {
-    let (over, now) = match event {
-        Event::Dismiss => return suppress(tip),
-        Event::Frame { over, now } => (over, now),
-    };
-    let effects = match over {
-        // A menu the element opened took the pointer: the tooltip stays hidden over it after.
-        Over::Away if matches!(tip, Tip::Suppressed { .. }) => Effects::none(),
-        Over::Forced(at) if matches!(tip, Tip::Open { target, .. } if *target == at) => Effects::none(),
-        Over::Forced(at) => open_now(tip, at, now),
-        Over::Focused(at) if tip.target() == Some(&at) => Effects::none(),
-        Over::Focused(at) => open_now(tip, at, now),
-        Over::Covered(at) if tip.target() == Some(&at) => suppress(tip),
-        Over::Help(at, pos) if tip.target() == Some(&at) => match tip {
-            Tip::Waiting { since, open, at: wait_at, .. } if moved_past_rest(*wait_at, pos) => {
-                *since = now;
-                *open = delays.open;
-                *wait_at = pos;
-                let due = now + delays.open;
-                if now + 1e-6 < due { Effects::one(Effect::WakeAt(due)) } else { Effects::none() }
-            }
-            Tip::Waiting { since, open, .. } if open.to_bits() != delays.open.to_bits() => {
-                *open = delays.open;
-                let due = *since + delays.open;
-                if now + 1e-6 < due { Effects::one(Effect::WakeAt(due)) } else { Effects::none() }
-            }
-            _ => Effects::none(),
-        },
-        Over::Help(at, pos) => leave(tip, Some((at, pos)), now, delays),
-        Over::Away | Over::Nothing | Over::Covered(_) => leave(tip, None, now, delays),
-    };
-    match std::mem::take(tip) {
-        Tip::Warm { until } if now > until => {}
-        // The wait is over (or there was none: a zero delay opens in the frame it starts).
-        Tip::Waiting { target, since, open, .. } if now + 1e-6 >= since + open => *tip = Tip::Open { target, since: now },
-        other => *tip = other,
-    }
-    effects
-}
-
-/// The pointer left the tooltip's element for `at` (or nothing): an open tooltip closes, and
-/// within the skip delay of one closing the next opens at once.
-fn leave(tip: &mut Tip, at: Option<(Target, (f32, f32))>, now: f64, delays: Delays) -> Effects<Effect> {
-    let open = matches!(tip, Tip::Open { .. });
-    let warm = (open && delays.skip > 0.0) || matches!(tip, Tip::Warm { until } if now <= *until);
-    let mut effects = if open { Effects::one(Effect::FadeOut) } else { Effects::none() };
-    *tip = match at {
-        Some((target, _)) if warm => Tip::Open { target, since: now },
-        Some((target, at)) => {
-            let due = now + delays.open;
-            if now + 1e-6 < due { effects.push(Effect::WakeAt(due)); }
-            Tip::Waiting { target, since: now, open: delays.open, at }
-        }
-        None if open && delays.skip > 0.0 => Tip::Warm { until: now + delays.skip },
-        None if warm => std::mem::take(tip),
-        None => Tip::Idle,
-    };
-    effects
-}
-
-/// `at`'s tooltip shows now, with no wait: the one open closes.
-fn open_now(tip: &mut Tip, at: Target, now: f64) -> Effects<Effect> {
-    let effects = if matches!(tip, Tip::Open { .. }) { Effects::one(Effect::FadeOut) } else { Effects::none() };
-    *tip = Tip::Open { target: at, since: now };
-    effects
-}
-
-/// Hide the tooltip until the pointer leaves its element.
-fn suppress(tip: &mut Tip) -> Effects<Effect> {
-    match std::mem::take(tip) {
-        Tip::Open { target, .. } => {
-            *tip = Tip::Suppressed { target };
-            Effects::one(Effect::FadeOut)
-        }
-        Tip::Waiting { target, .. } | Tip::Suppressed { target } => {
-            *tip = Tip::Suppressed { target };
-            Effects::none()
-        }
-        idle @ (Tip::Idle | Tip::Warm { .. }) => {
-            *tip = idle;
-            Effects::none()
-        }
-    }
+#[inline]
+fn union_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 /// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
@@ -318,8 +178,8 @@ impl capture::PointerState {
 
 impl RuntimeCore {
     /// The look tooltips draw in now: the view's, or the system's for this window.
-    fn help_look(&self) -> super::HelpLook {
-        self.commit.defaults.help.unwrap_or_else(|| super::HelpLook::system(self.backdrop_dark().unwrap_or(self.env.system_dark)))
+    pub(crate) fn help_look(&self) -> super::HelpLook {
+        self.commit.defaults.help.unwrap_or_else(|| super::HelpLook::system(self.surface_dark()))
     }
 
     /// The host shows the system's own tooltips for [`Runtime::help_regions`], so Rune draws none.
@@ -341,10 +201,41 @@ impl RuntimeCore {
         self.pointer.tooltip_waiting(self.clock, self.help_look().fade)
     }
 
-    /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` when set.
+    /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.
     fn help_delays(&self, node: Option<usize>, link: Option<usize>, look: &super::HelpLook) -> Delays {
-        let open = link.is_none().then(|| node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay)).flatten();
+        let open = match decode_help(link) {
+            HelpKind::Node => node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay),
+            HelpKind::Text(k) => node.and_then(|i| self.tree.nodes.get(i)?.text.as_deref()?.cold.helps.get(k)?.delay),
+            HelpKind::Link(_) | HelpKind::Icon(_) => None,
+        };
         Delays { open: open.unwrap_or_else(|| look.delay.unwrap_or(self.help_delay)), skip: look.skip }
+    }
+
+    /// Resolves an `El::help_anchor` key for help node `i`, preferring a live (non-exiting,
+    /// mounted) match inside `i`'s own subtree so repeated controls can use a local key (such as
+    /// `"face"`), then falling back to window-wide [`Self::live_named`] (plain key, full path,
+    /// or key path such as `"row-3/face"`, matching [`PopupAnchor::Key`](crate::PopupAnchor::Key)).
+    fn help_anchor_node(&self, i: usize, key: &str) -> Option<usize> {
+        if key.is_empty() { return None; }
+        let has_slash = key.contains('/');
+        let matches = |j: usize| self.live_node_matches(j, key, has_slash);
+        let in_subtree = |j: &usize| {
+            std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent)
+                .any(|p| p == i)
+        };
+        (i + 1..self.tree.nodes.len())
+            .take_while(in_subtree)
+            .find(|&j| matches(j))
+            .or_else(|| self.live_named(None, key))
+    }
+
+    /// Drawn border box `[x0, y0, x1, y1]` (window points) of node `i`'s `El::help_anchor`
+    /// target, or `None` when unset, missing, exiting, unmounted, or not drawn (empty rect).
+    fn help_anchor_box(&self, i: usize) -> Option<[f32; 4]> {
+        let key = self.tree.nodes[i].cold.get()?.help_anchor.as_deref()?;
+        let j = self.help_anchor_node(i, key)?;
+        let d = self.paint.drawn.get(j).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)?;
+        Some([d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
@@ -354,6 +245,46 @@ impl RuntimeCore {
         for (k, r) in self.link_boxes_matching(i, rect, |l| l.help.is_some()) {
             let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
             self.hit.push_help_hit(id, c, seq, Some(k));
+        }
+    }
+
+    /// Line boxes in window points `(x0, y0, x1, y1)` for every `TextHelp` range of node `i`.
+    pub(crate) fn text_help_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
+        let n = &self.tree.nodes[i];
+        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        if spec.cold.helps.is_empty() || n.is_secure() { return Vec::new(); }
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        self.span_boxes_indexed(n, rect, z, spec.cold.helps.iter().enumerate().map(|(k, h)| (k, h.start, h.end)))
+    }
+
+    /// Line boxes in window points `(x0, y0, x1, y1)` for `TextHelp` range `k` of node `i`.
+    pub(crate) fn text_help_boxes_for(&self, i: usize, k: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
+        let n = &self.tree.nodes[i];
+        if n.is_secure() { return Vec::new(); }
+        let Some(h) = n.text.as_deref().and_then(|spec| spec.cold.helps.get(k)) else { return Vec::new() };
+        let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
+        self.span_boxes_indexed(n, rect, z, std::iter::once((k, h.start, h.end)))
+    }
+
+    /// Anchor box for `TextHelp` range `k` of node `i`, preferring this frame's clipped help hit
+    /// rects so partially scrolled ranges anchor to their visible box with zero extra layout queries.
+    fn text_help_anchor_box(&self, i: usize, k: usize, rect: [f32; 4]) -> Option<[f32; 4]> {
+        let id = self.tree.nodes[i].id;
+        let tag = Some(TEXT_HELP + k);
+        self.hit.help_hits().iter()
+            .filter(|&&(hid, _, _, link)| hid == id && link == tag)
+            .map(|&(_, r, _, _)| r)
+            .reduce(union_rect)
+            .or_else(|| self.text_help_boxes_for(i, k, rect).into_iter().map(|(_, r)| r).reduce(union_rect))
+    }
+
+    /// During `build`: the line boxes of node `i`'s `El::text_help` ranges, for border box `rect`
+    /// and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
+    pub(in crate::runtime) fn push_text_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
+        let id = self.tree.nodes[i].id;
+        for (k, r) in self.text_help_boxes(i, rect) {
+            let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
+            self.hit.push_help_hit(id, c, seq, Some(TEXT_HELP + k));
         }
     }
 
@@ -368,12 +299,13 @@ impl RuntimeCore {
         }
     }
 
-    /// The help text of node `i`, or of its link or inline icon `link`.
+    /// The help text of node `i`, or of its link, inline icon, or `text_help` range `link`.
     fn help_text(&self, i: usize, link: Option<usize>) -> Option<&String> {
-        match link {
-            Some(k) if k >= ICON_HELP => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k - ICON_HELP)?.bare.as_deref()?.help.as_ref(),
-            Some(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
-            None => self.tree.nodes[i].help.as_ref(),
+        match decode_help(link) {
+            HelpKind::Text(k) => self.tree.nodes[i].text.as_ref()?.cold.helps.get(k).map(|h| &h.text),
+            HelpKind::Icon(k) => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k)?.bare.as_deref()?.help.as_ref(),
+            HelpKind::Link(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
+            HelpKind::Node => self.tree.nodes[i].help.as_ref(),
         }
     }
 
@@ -529,24 +461,26 @@ impl RuntimeCore {
             let node = under.or_else(|| self.hover_live(&target.path));
             if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
                 let e = self.drawn_box(i);
-                let anchor = link.and_then(|k| {
-                    let boxes = if k >= ICON_HELP {
-                        self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
-                    } else {
-                        self.link_boxes_for(i, k, e)
-                    };
-                    boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
-                });
+                let kind = decode_help(link);
+                let anchor = match kind {
+                    HelpKind::Text(k) => self.text_help_anchor_box(i, k, e),
+                    HelpKind::Icon(k) => self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k).map(|(_, r)| r).reduce(union_rect),
+                    HelpKind::Link(k) => self.link_boxes_for(i, k, e).into_iter().map(|(_, r)| r).reduce(union_rect),
+                    HelpKind::Node => self.help_anchor_box(i),
+                };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
-                    let path = self.tree.nodes[i].path.clone();
-                    if self.paint.unresolved_anchor_warnings.insert((path.clone(), "<tooltip>".to_owned())) {
+                    let path = &self.tree.nodes[i].path;
+                    if self.paint.note_unresolved_anchor(path, "<tooltip>") {
                         eprintln!("rune: tooltip on {path:?} skipped because its anchor rect is empty (never drawn at origin)");
                     }
                 } else {
-                    let side = link.is_none()
-                        .then(|| self.tree.nodes[i].cold.get().and_then(|c| c.help_side))
-                        .flatten()
+                    let explicit_side = match kind {
+                        HelpKind::Node => self.tree.nodes[i].cold.get().and_then(|c| c.help_side),
+                        HelpKind::Text(k) => self.tree.nodes[i].text.as_deref().and_then(|t| t.cold.helps.get(k)?.side),
+                        HelpKind::Link(_) | HelpKind::Icon(_) => None,
+                    };
+                    let side = explicit_side
                         .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
@@ -811,7 +745,7 @@ impl RuntimeCore {
                     radii: [0.0; 4],
                     fill: [0.0, 0.0, 0.0, premul(ink, alpha, srgb)[3]],
                     border: [0.0; 4],
-                    params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+                    params: [image.page as f32, KIND_IMAGE, crate::runtime::paint::helpers::placed_image_flags(&image) as f32, 1.0],
                     uv: image.rect.map(|v| v as f32),
                     clip: NO_CLIP,
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
@@ -837,3 +771,11 @@ mod key_tests;
 #[cfg(test)]
 #[path = "help_wait_tests.rs"]
 mod wait_tests;
+
+#[cfg(test)]
+#[path = "help_anchor_tests.rs"]
+mod anchor_tests;
+
+#[cfg(test)]
+#[path = "text_help_tests.rs"]
+mod text_help_tests;

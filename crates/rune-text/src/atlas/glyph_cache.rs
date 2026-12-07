@@ -10,15 +10,15 @@
 //! moved, or any glyph after the atlas evicts a page, asks the atlas again.
 use std::rc::Weak;
 
-use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, place};
+use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, first_line_in_band, place};
 use crate::*;
 
 /// Bytes all entries may hold before the least recently painted go.
-const MAX_BYTES: usize = 8 << 20;
+const MAX_BYTES: usize = 4 << 20;
 /// Entries kept at most.
-const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES: usize = 2048;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
-const ENTRY_BYTES: usize = 2 << 20;
+const ENTRY_BYTES: usize = 1 << 20;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 
@@ -150,6 +150,13 @@ impl GlyphCache {
         self.bytes = 0;
     }
 
+    /// Drops every entry and frees the cache table and spare buffers (`TextSystem::release_masks`).
+    pub(crate) fn release(&mut self) {
+        self.entries = Default::default();
+        self.spare = None;
+        self.bytes = 0;
+    }
+
     /// Drops the entries whose layout is gone, and the spare one (`TextSystem::rest`).
     pub(crate) fn drop_orphans(&mut self) {
         self.entries.retain(|_, e| e.layout.strong_count() > 0);
@@ -218,6 +225,31 @@ impl TextSystem {
         band: std::ops::Range<f32>,
         out: &mut Vec<GlyphQuad>,
     ) {
+        let lo = first_line_in_band(layout, band.start);
+        let mut hi = lo;
+        while layout.get(hi).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+            hi += 1;
+        }
+        self.glyphs_in_lines_cached(layout, lo..hi, origin, k, bytes, out);
+    }
+
+    /// Like [`Self::glyphs_in_band_cached`], emitting only the visual lines in `line_range`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines_cached(
+        &mut self,
+        layout: &Rc<Layout<Ink>>,
+        line_range: std::ops::Range<usize>,
+        origin: [f32; 2],
+        k: f32,
+        bytes: bool,
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        let end = line_range.end.min(layout.len());
+        let start = line_range.start.min(end);
+        if start >= end {
+            return;
+        }
         let mut cache = std::mem::take(&mut self.glyph_cache);
         let skia = self.direct_write();
         let tag = self.smoothing.outline_key().unwrap_or_else(|| self.apple.key());
@@ -248,32 +280,22 @@ impl TextSystem {
         // A raster factor in motion changes every frame: draw directly until it rests.
         if !fits && entry.used + 1 >= frame {
             self.glyph_cache = cache;
-            return self.glyphs_in_band(layout, origin, k, bytes, band, out);
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
         if !fits || entry.glyphs.len() * size_of::<Glyph>() > ENTRY_BYTES {
             (entry.k, entry.inks) = (k.to_bits(), inks.to_vec());
             entry.clear(layout.len());
         }
         entry.used = frame;
-        let mut lo = 0;
-        if band.start > 0.0 {
-            let mut hi = layout.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if layout.get(mid).is_some_and(|l| l.metrics().block_max_coord < band.start) { lo = mid + 1 } else { hi = mid }
-            }
-        }
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
         let mut cursor = 0usize;
-        let mut i = lo;
-        while layout.get(i).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+        for i in start..end {
             if entry.lines[i].0 == UNFLAT {
                 entry.flatten(layout, i, &mut table, &mut coords);
                 cache.flattened += 1;
             }
             self.replay(entry, i, origin, k, bytes, &mut cursor, out);
-            i += 1;
         }
         self.cluster_scratch = table;
         self.coords_scratch = coords;

@@ -35,7 +35,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, W
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SUBCLASSPROC, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::runtime::{DragHit, WindowMenu, drag_hit_at};
@@ -76,13 +76,8 @@ impl CustomFrame {
             dpi_rect: Cell::new(None),
             drag_hits: RefCell::new(Vec::new()),
         });
-        let data = Rc::into_raw(state.clone());
-        // SAFETY: `data` stays alive until WM_NCDESTROY, where the subclass that reads it goes.
-        if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, data as usize) } == 0 {
-            // SAFETY: never handed to Windows.
-            drop(unsafe { Rc::from_raw(data) });
-            return None;
-        }
+        // SAFETY: `hwnd` is a live window this thread owns, and `subclass` reclaims its data as an `Rc<State>` at `WM_NCDESTROY`.
+        unsafe { SubclassRef::<State>::install(hwnd, Some(subclass), SUBCLASS, &state) }?;
         FRAMED.with(|f| f.borrow_mut().push(hwnd as usize));
         let before = client_size(hwnd);
         // SAFETY: Win32 calls on a live window this thread owns.
@@ -124,31 +119,26 @@ impl CustomFrame {
     }
 }
 
-/// Last layout-commit basis synced into Win32's `WM_NCHITTEST` drag-region list, so idle and
-/// non-committing frames do zero work.
+/// Last basis synced into Win32's `WM_NCHITTEST` drag-region list, so idle frames and animations
+/// that do not move titlebar drag geometry do zero work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DragHitSync {
     synced: bool,
     commits: u64,
+    drag_hit_gen: u64,
     zoom_bits: u32,
-    fullscreen: bool,
-    animating: bool,
+    scale_bits: u32,
+    viewport_bits: (u32, u32),
+    no_drag: bool,
 }
 
 impl DragHitSync {
-    /// Returns true only when layout committed, zoom or fullscreen changed, or motion is active
-    /// (including the first settled frame after motion ends).
-    pub(crate) fn needs_update(&mut self, commits: u64, zoom: f32, fullscreen: bool, animating: bool) -> bool {
-        let zoom_bits = zoom.to_bits();
-        let due = !self.synced
-            || self.commits != commits
-            || self.zoom_bits != zoom_bits
-            || self.fullscreen != fullscreen
-            || self.animating
-            || animating;
-        if due {
-            *self = Self { synced: true, commits, zoom_bits, fullscreen, animating };
-        }
+    /// Returns true only when layout committed, titlebar drag/overlapping hit geometry changed, or
+    /// zoom, DPI scale, viewport size, or fullscreen/window-modal suppression changed.
+    pub(crate) fn needs_update(&mut self, commits: u64, drag_hit_gen: u64, zoom: f32, scale: f32, viewport: (f32, f32), no_drag: bool) -> bool {
+        let next = Self { synced: true, commits, drag_hit_gen, zoom_bits: zoom.to_bits(), scale_bits: scale.to_bits(), viewport_bits: (viewport.0.to_bits(), viewport.1.to_bits()), no_drag };
+        let due = *self != next;
+        if due { *self = next; }
         due
     }
 }
@@ -165,13 +155,8 @@ impl DragRegions {
     pub(crate) fn install(window: &winit::window::Window, hits: Vec<DragHit>) -> Option<Self> {
         let hwnd = super::hwnd(window)?;
         let hits = Rc::new(RefCell::new(hits));
-        let data = Rc::into_raw(hits.clone());
-        // SAFETY: `data` stays alive until `WM_NCDESTROY`, where the subclass that reads it goes.
-        if unsafe { SetWindowSubclass(hwnd, Some(drag_subclass), DRAG_SUBCLASS, data as usize) } == 0 {
-            // SAFETY: never handed to Windows.
-            drop(unsafe { Rc::from_raw(data) });
-            return None;
-        }
+        // SAFETY: `hwnd` is a live window this thread owns, and `drag_subclass` reclaims its data as an `Rc<RefCell<Vec<DragHit>>>` at `WM_NCDESTROY`.
+        unsafe { SubclassRef::<RefCell<Vec<DragHit>>>::install(hwnd, Some(drag_subclass), DRAG_SUBCLASS, &hits) }?;
         Some(Self { hits })
     }
 
@@ -182,32 +167,74 @@ impl DragRegions {
     }
 }
 
+/// A subclass's `data`: the `Rc<T>` Windows keeps alive until the subclass is removed at `WM_NCDESTROY`.
+struct SubclassRef<T>(*const T);
+
+impl<T> SubclassRef<T> {
+    /// Installs `procedure` over `hwnd` with a new strong reference to `value`, or `None` when Windows refuses it.
+    ///
+    /// # Safety
+    /// `hwnd` is a live window this thread owns, and `procedure` reclaims its `dwrefdata` as a `SubclassRef::<T>` at `WM_NCDESTROY`.
+    unsafe fn install(hwnd: HWND, procedure: SUBCLASSPROC, id: usize, value: &Rc<T>) -> Option<Self> {
+        let ptr = Rc::into_raw(value.clone());
+        // SAFETY: Windows keeps `ptr` as this subclass's data until `remove` reclaims it.
+        if unsafe { SetWindowSubclass(hwnd, procedure, id, ptr as usize) } != 0 {
+            return Some(Self(ptr));
+        }
+        // SAFETY: never handed to Windows.
+        unsafe { drop(Rc::from_raw(ptr)) };
+        None
+    }
+
+    /// # Safety
+    /// `data` is the `dwrefdata` of a subclass installed by [`Self::install`].
+    unsafe fn from_data(data: usize) -> Self {
+        Self(data as *const T)
+    }
+
+    /// A strong reference for this callback, so a re-entrant `WM_NCDESTROY` cannot free it mid-frame.
+    fn value(self) -> Rc<T> {
+        // SAFETY: the subclass owns a live `Rc<T>` at its data until `WM_NCDESTROY`.
+        unsafe { Rc::increment_strong_count(self.0); Rc::from_raw(self.0) }
+    }
+
+    /// # Safety
+    /// `self` is that subclass's data and `hwnd` is its window.
+    unsafe fn remove(self, hwnd: HWND, procedure: SUBCLASSPROC, id: usize) {
+        // SAFETY: removes this subclass from the window it was set on.
+        if unsafe { RemoveWindowSubclass(hwnd, procedure, id) } != 0 {
+            // SAFETY: the subclass is gone, so this reclaims the strong reference `install` gave it.
+            unsafe { drop(Rc::from_raw(self.0)) };
+        }
+    }
+}
+
+/// The non-client hit for `WM_NCHITTEST`: the default procedure's answer unless it is the client, else `client`'s for the point in client pixels.
+///
+/// # Safety
+/// `hwnd` is a live window this thread owns and `lparam` is that message's point.
+unsafe fn hit_code(hwnd: HWND, wparam: WPARAM, lparam: LPARAM, client: impl FnOnce(POINT) -> u32) -> LRESULT {
+    // SAFETY: forwards the message to the next window procedure as documented.
+    let hit = unsafe { DefSubclassProc(hwnd, WM_NCHITTEST, wparam, lparam) };
+    if hit != HTCLIENT as LRESULT { return hit; }
+    client(screen_to_client(hwnd, lparam)) as LRESULT
+}
+
 unsafe extern "system" fn drag_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
-    let ptr = data as *const RefCell<Vec<DragHit>>;
+    // SAFETY: `data` is this subclass's data, installed by `install`.
+    let subclass_ref = unsafe { SubclassRef::<RefCell<Vec<DragHit>>>::from_data(data) };
     if message == WM_NCDESTROY {
         // SAFETY: removes this subclass; if it was still installed, reclaims the ref `install` gave it.
         unsafe {
-            if RemoveWindowSubclass(hwnd, Some(drag_subclass), DRAG_SUBCLASS) != 0 {
-                drop(Rc::from_raw(ptr));
-            }
+            subclass_ref.remove(hwnd, Some(drag_subclass), DRAG_SUBCLASS);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
     }
-    // SAFETY: `ptr` is the live `Rc<RefCell<Vec<DragHit>>>` owned by the subclass until `WM_NCDESTROY`.
-    let hits: Rc<RefCell<Vec<DragHit>>> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
+    let hits = subclass_ref.value();
     // SAFETY: reads the message's documented parameters on a live window this thread owns.
     unsafe {
         match message {
-            WM_NCHITTEST => {
-                let hit = DefSubclassProc(hwnd, message, wparam, lparam);
-                if hit != HTCLIENT as LRESULT { return hit; }
-                let mut point = client_point(lparam);
-                ScreenToClient(hwnd, &mut point);
-                return drag_hit_code(GetDpiForWindow(hwnd), point, &hits.borrow()) as LRESULT;
-            }
+            WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| drag_hit_code(GetDpiForWindow(hwnd), point, &hits.borrow())),
             // Borderless windows do not open a blocking system menu from `DefWindowProc`.
             WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => return 0,
             _ => {}
@@ -332,25 +359,17 @@ pub(super) fn installed(hwnd: HWND) -> bool {
 }
 
 unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
-    let ptr = data as *const State;
+    // SAFETY: `data` is this subclass's data, installed by `install`.
+    let subclass_ref = unsafe { SubclassRef::<State>::from_data(data) };
     if message == WM_NCDESTROY {
         FRAMED.with(|f| f.borrow_mut().retain(|&h| h != hwnd as usize));
         // SAFETY: removes this subclass; if it was still installed, reclaims the ref `install` gave it.
         unsafe {
-            if RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS) != 0 {
-                drop(Rc::from_raw(ptr));
-            }
+            subclass_ref.remove(hwnd, Some(subclass), SUBCLASS);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
     }
-    // Hold our own strong reference for the duration of this callback so a re-entrant
-    // `WM_NCDESTROY` during `DefSubclassProc` or a modal menu loop cannot free `State` while
-    // this stack frame still uses it.
-    // SAFETY: `ptr` is the live `Rc<State>` owned by the subclass until `WM_NCDESTROY`.
-    let state: Rc<State> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
+    let state: Rc<State> = subclass_ref.value();
     let state: &State = &state;
     if !framed(hwnd) {
         // Full screen: no frame to adjust, but keep suppressing GDI background erases and
@@ -381,11 +400,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 }
                 return 0;
             }
-            WM_NCHITTEST => {
-                let hit = DefSubclassProc(hwnd, message, wparam, lparam);
-                if hit != HTCLIENT as LRESULT { return hit; }
-                return hit_test(state, hwnd, POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 }) as LRESULT;
-            }
+            WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| hit_test(state, hwnd, point)),
             // The default procedure would paint the classic frame's background first.
             WM_ERASEBKGND => return 1,
             WM_NCMOUSEMOVE => {
@@ -578,8 +593,15 @@ fn client_point(lparam: LPARAM) -> POINT {
     POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 }
 }
 
-/// The window's place for a hit test: the point (screen pixels) in client pixels, and what
-/// the test reads of the window.
+/// The point a non-client mouse message carries (`lparam`), in client pixels.
+fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> POINT {
+    let mut point = client_point(lparam);
+    // SAFETY: converts the message's screen point on a live window this thread owns.
+    unsafe { ScreenToClient(hwnd, &mut point) };
+    point
+}
+
+/// The window's place for a hit test at `point` in client pixels.
 struct HitWindow {
     caption: Caption,
     width: i32,
@@ -590,18 +612,16 @@ struct HitWindow {
     point: POINT,
 }
 
-fn hit_window(state: &State, hwnd: HWND, mut point: POINT) -> HitWindow {
+fn hit_window(state: &State, hwnd: HWND, point: POINT) -> HitWindow {
     // SAFETY: Win32 calls on a live window this thread owns.
     let (dpi, zoomed, resizable) = unsafe {
-        ScreenToClient(hwnd, &mut point);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         (GetDpiForWindow(hwnd), IsZoomed(hwnd) != 0, style & WS_THICKFRAME != 0)
     };
     HitWindow { caption: state.caption(hwnd), width: client_size(hwnd).0, dpi, edge: frame_thickness(dpi), zoomed, resizable, point }
 }
 
-/// What a point (screen pixels) in the client area hits: the top resize edge, an enabled
-/// caption button, a bare `.window_drag()` region, or the client.
+/// What a point in client pixels hits: the top resize edge, a caption button, a `.window_drag()` region, or the client.
 fn hit_test(state: &State, hwnd: HWND, point: POINT) -> u32 {
     client_hit(&hit_window(state, hwnd, point), &state.drag_hits.borrow())
 }
@@ -633,7 +653,7 @@ fn drag_hit_code(dpi: u32, point: POINT, drag_hits: &[DragHit]) -> u32 {
 /// else, as over a native caption it draws, is not Rune's.
 fn own_caption_button(state: &State, hwnd: HWND, hit: WPARAM, lparam: LPARAM) -> Option<CaptionButton> {
     caption_button(hit)?;
-    owned_button(&hit_window(state, hwnd, client_point(lparam)), hit)
+    owned_button(&hit_window(state, hwnd, screen_to_client(hwnd, lparam)), hit)
 }
 
 fn owned_button(w: &HitWindow, hit: WPARAM) -> Option<CaptionButton> {
@@ -714,14 +734,24 @@ pub(super) fn restored_borders(hwnd: HWND, dpi: u32) -> RECT {
     custom_borders(b)
 }
 
-/// What a standard frame adds around the client area at `dpi`, each edge as a positive width.
+/// What a standard frame adds around the client area at `dpi`, each edge as a positive width,
+/// including the attached Win32 menu bar height (`bMenu = TRUE`) when the window has one.
 fn borders(hwnd: HWND, dpi: u32) -> RECT {
-    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: reads a live window's styles, and fills `r`.
+    // SAFETY: reads a live window's styles and menu attachment state.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        AdjustWindowRectExForDpi(&mut r, style, 0, ex, dpi);
+        let has_menu = (style & WS_CHILD) == 0 && !GetMenu(hwnd).is_null();
+        borders_for_styles(style, ex, has_menu, dpi)
+    }
+}
+
+/// Non-client border thicknesses at `dpi` for a window with `style`, `ex`, and `has_menu`.
+pub(super) fn borders_for_styles(style: u32, ex: u32, has_menu: bool, dpi: u32) -> RECT {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: pure Win32 calculation into stack `RECT`.
+    unsafe {
+        AdjustWindowRectExForDpi(&mut r, style, i32::from(has_menu), ex, dpi);
     }
     RECT { left: -r.left, top: -r.top, right: r.right, bottom: r.bottom }
 }

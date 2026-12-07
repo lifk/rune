@@ -104,7 +104,7 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             let asked = current.as_ref().map_or(0, |(n, _)| n + 1);
             *current = Some((asked, icon));
         }
-        if LAUNCHED.load(Ordering::Acquire) { crate::platform::main_queue::on_main(apply); }
+        if LAUNCHED.load(Ordering::SeqCst) { crate::platform::main_queue::on_main(apply); }
     }
     #[cfg(target_os = "windows")]
     {
@@ -121,8 +121,9 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
         };
         let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
-        let size = |px: u32| image::imageops::resize(&image, px, px, image::imageops::FilterType::Lanczos3).into_raw();
-        *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Pixels { small: size(SMALL), big: size(BIG) });
+        let (w, h) = image.dimensions();
+        let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
+        *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Pixels { small, big });
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
@@ -208,7 +209,8 @@ const LINUX_SIZE: u32 = 256;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn linux_pixels(image: &image::RgbaImage) -> Vec<u8> {
-    image::imageops::resize(image, LINUX_SIZE, LINUX_SIZE, image::imageops::FilterType::Lanczos3).into_raw()
+    let (w, h) = image.dimensions();
+    resize::resize_icon_rgba(w, h, image.as_raw(), LINUX_SIZE, LINUX_SIZE)
 }
 
 /// Linux: `attrs` with the app's icon, once `set_app_icon` has one. winit sends it as
@@ -222,16 +224,39 @@ pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window
     }
 }
 
-/// The event loop exists: sets an icon asked for before `run` once the main queue drains, which
-/// is after AppKit finishes launching (it would show the bundle's icon over an earlier one).
+/// Whether the app has asked for a custom icon (`AppIcon::Image` or `AppIcon::Pair`) rather
+/// than leaving the bundle's/executable's default icon in place.
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn has_custom_icon() -> bool {
+    CURRENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(_, icon)| !matches!(icon, AppIcon::Bundle))
+}
+
+/// The event loop exists: registers a one-shot `NSApplicationDidFinishLaunchingNotification`
+/// observer so an icon asked for before `run` (or during launch) is applied only after AppKit
+/// finishes launching and winit has set the activation policy for bare executables, instead of
+/// racing `-[NSApplication finishLaunching]` via an earlier main-queue dispatch.
 #[cfg(target_os = "macos")]
 pub(crate) fn launched() {
-    LAUNCHED.store(true, std::sync::atomic::Ordering::Release);
-    crate::platform::main_queue::on_main(apply);
+    mac::observe_launch();
+}
+
+/// Each turn of the event loop: fallback if AppKit had already finished launching before
+/// `launched()` registered its notification observer. Once launch has settled this is one
+/// atomic load.
+#[cfg(target_os = "macos")]
+pub(crate) fn settle() {
+    if LAUNCHED.load(std::sync::atomic::Ordering::Acquire) || crate::platform::macos::launching() {
+        return;
+    }
+    mac::finish_launch();
 }
 
 #[cfg(target_os = "macos")]
-fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
     use objc2::AnyThread;
     use objc2_app_kit::NSImage;
     use objc2_foundation::NSData;
@@ -246,6 +271,8 @@ fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::apply;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
+pub(crate) mod resize;
 
 #[cfg(test)]
 #[path = "app_icon_tests.rs"]

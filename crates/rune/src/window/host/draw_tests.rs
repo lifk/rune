@@ -17,7 +17,7 @@ use crate::runtime::{Env, Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::window::host::app::{TypedWindowApp, WindowApp};
 use crate::window::surface::{Backoff, Missed, Presented};
-use crate::{Cx, El, FrameOutcome, Tx, el};
+use crate::{Cx, El, FrameOutcome, FrameSkip, Tx, el};
 
 #[derive(Default)]
 struct State {
@@ -72,7 +72,7 @@ struct MockWindowFrame {
 }
 
 impl MockWindowFrame {
-    fn new(now: Instant, outcomes: Rc<RefCell<Vec<FrameOutcome>>>) -> Self {
+    fn new(now: Instant, outcomes: Rc<RefCell<Vec<(FrameOutcome, Option<FrameSkip>)>>>) -> Self {
         let mut rt = Runtime::new(State::default(), view, (40.0, 20.0), Env::default());
         rt.poll = Some(poll);
         rt.wall_start = Some(now);
@@ -83,8 +83,10 @@ impl MockWindowFrame {
         Presented::record(&mut presented, &rt, &config, false);
         let shared = Arc::new(Shared::default());
         let app = TypedWindowApp {
-            rt,
+            rt: rt.into(),
             shared,
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: None,
             comp: None,
             on_frame_drawn: None,
             on_close_request: None,
@@ -92,15 +94,21 @@ impl MockWindowFrame {
             on_close: None,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
-            on_geometry: None, on_placement: None,
-            turn_scope: None,
+            on_open_args: None,
+        on_spotlight_open: None,
+        on_geometry: None, on_placement: None,
+            turn_scope: None, turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            dev_state: None,
         };
         let reports = FrameReports::new(
-            Some(Box::new(move |f| outcomes.borrow_mut().push(f.outcome()))),
+            Some(Box::new(move |f| outcomes.borrow_mut().push((f.outcome(), f.skipped())))),
             Some("main"),
         );
         let clipboard_memory = crate::clipboard::memory();
@@ -217,7 +225,7 @@ fn post_step_reblend_failure_runs_missed_frame_cleanup_without_double_stepping()
         Some("copied-before-reblend-miss"),
         "clipboard request from the stepped frame must reach the clipboard"
     );
-    assert_eq!(*outcomes.borrow(), [FrameOutcome::Skipped], "failed reblend reports a skipped frame");
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Surface))], "failed reblend reports a skipped frame");
 }
 
 #[test]
@@ -240,7 +248,7 @@ fn pre_step_reblend_failure_runs_covered_wake_once_and_schedules_backoff() {
         Some("copied-before-reblend-miss"),
         "clipboard request from covered_wake must reach the clipboard"
     );
-    assert_eq!(*outcomes.borrow(), [FrameOutcome::Skipped]);
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
 }
 
 #[test]
@@ -300,8 +308,10 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
     );
     rt.frame(0.0);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: None,
@@ -309,12 +319,18 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
             on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
     let mut timer = TimerFrame::default();
     let mut loops = LoopFrame::default();
@@ -415,7 +431,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
     assert!(!finalize_present_retries(is_lost, &mut retries), "a lost present must return false");
     assert_eq!(
         apply_lost_present_core(
-            &retries, Policy::Automatic, true,
+            &mut retries, Policy::Automatic, true,
             &mut host.surface_ok, &mut host.presented, &mut host.backoff, &mut host.reports, &mut idle, now,
         ),
         LostPresent::Retry,
@@ -424,7 +440,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
     assert!(host.presented.is_none(), "a lost present clears cached presentation");
     assert!(idle, "a lost present stops immediate redraws until backoff lapses");
     assert_eq!(host.backoff.deadline(), Some(now + SURFACE_BACKOFF), "first loss backs off by SURFACE_BACKOFF");
-    assert_eq!(*outcomes.borrow(), [FrameOutcome::Skipped]);
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
     drop(lost_gpu);
 
     // 2. Consecutive lost presents walk Hardware (2 retries -> switch to Software on 3rd) ->
@@ -447,7 +463,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
         let is_lost = gpu.as_ref().is_none_or(Gpu::is_lost);
         assert!(!finalize_present_retries(is_lost, &mut retries));
         match apply_lost_present_core(
-            &retries, Policy::Automatic, true,
+            &mut retries, Policy::Automatic, true,
             &mut host.surface_ok, &mut host.presented, &mut host.backoff, &mut host.reports, &mut idle, now,
         ) {
             LostPresent::Retry => {
@@ -480,7 +496,9 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
         SurfaceStep::Replace { mode: GpuMode::Hardware, switched_to_software: false },
     );
     assert_eq!(recovering.failures(t0), 1);
+    assert!(recovering.recovery_paint_due(false, false), "replacement owes a healthy present");
     assert!(finalize_present_retries(false, &mut recovering));
+    assert!(!recovering.recovery_paint_due(false, false), "healthy present settles recovery");
     assert_eq!(recovering.failures(t0 + Duration::from_secs(10)), 1, "a single healthy frame must not reset losses");
     assert_eq!(recovering.failures(t0 + FORGIVE_LOSS), 0, "one loss is forgiven after 5 minutes");
 }
@@ -596,7 +614,7 @@ fn wheel_scroll_settles_into_coasting_with_zero_idle_draws_and_drops_stale_redra
     redraw = next;
     assert!(satisfied, "stale RedrawRequested after DisplayTick must be recognized as satisfied");
     let skip_stale = satisfied
-        && presented.is_some()
+        && Presented::is_valid(&presented)
         && !rt.core().stale()
         && !rt.core().live_pending()
         && !rt.core().has_pending_input()
@@ -664,8 +682,10 @@ fn window_app_forwards_release_compositor_gpu() {
 
     let releases = Arc::new(AtomicUsize::new(0));
     let mut app: Box<dyn WindowApp> = Box::new(TypedWindowApp {
-        rt: crate::runtime::Runtime::new((), view, (100.0, 100.0), crate::Env::default()),
+        rt: crate::runtime::Runtime::new((), view, (100.0, 100.0), crate::Env::default()).into(),
         shared: Arc::new(crate::app::Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: Some(Box::new(CountingComp(releases.clone()))),
         on_frame_drawn: None,
         on_close_request: None,
@@ -673,12 +693,18 @@ fn window_app_forwards_release_compositor_gpu() {
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
             on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     });
     app.release_compositor_gpu();
     assert_eq!(releases.load(Ordering::Relaxed), 1);
@@ -763,8 +789,10 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
     rt.core_mut().set_defer_titlebar_drag(true);
     rt.frame(0.0);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: None,
@@ -772,12 +800,18 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
             on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
     let mut timer = TimerFrame::default();
     let mut loops = LoopFrame::default();
@@ -939,4 +973,26 @@ fn window_frame_acquire_skips_minimized_syncs_stale_size_and_resumes_cleanly_on_
     assert_eq!(host_step::run(&mut host), Outcome::Missed);
     assert!(!host.inner.surface_ok);
     assert_eq!((host.configure_calls, host.acquire_calls), (2, 2));
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Covered)), (FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
+}
+
+#[test]
+fn quiet_adjusted_timing_excludes_display_link_and_acquire_waits() {
+    use std::time::Duration;
+    let t0 = crate::time::now();
+    // Step took 0.5 ms, then DisplayLink + Acquire waited 12 ms, post-acquire sync took 0.1 ms,
+    // and GPU encode finished 1.0 ms later.
+    let quiet = Duration::from_micros(500);
+    let post_acquire = t0 + Duration::from_micros(12_500);
+    let sync_at = post_acquire + Duration::from_micros(100);
+    let encoded = sync_at + Duration::from_millis(1);
+    let (update_ms, started) = super::quiet_adjusted_timing(post_acquire, sync_at, Some(quiet));
+    let encode_ms = (encoded.saturating_duration_since(started).as_secs_f64() * 1000.0 - update_ms).max(0.0);
+    assert!((update_ms - 0.6).abs() < 1e-6, "update_ms={update_ms}");
+    assert!((encode_ms - 1.0).abs() < 1e-6, "encode_ms={encode_ms}");
+
+    // Normal Gate::Draw frame leaves post_acquire untouched.
+    let (plain_update, plain_started) = super::quiet_adjusted_timing(post_acquire, sync_at, None);
+    assert!((plain_update - 0.1).abs() < 1e-6);
+    assert_eq!(plain_started, post_acquire);
 }

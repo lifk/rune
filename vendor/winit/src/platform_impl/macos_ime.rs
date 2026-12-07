@@ -22,8 +22,13 @@ pub(crate) enum ImeState {
 /// Phase within a single `keyDown:` -> `interpretKeyEvents:` call.
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
 enum KeyDownPhase {
+    /// Outside `keyDown:` (e.g. Emoji & Symbols picker, dictation, press-and-hold popover click,
+    /// or another external `NSTextInputClient` insert).
     #[default]
     Idle,
+
+    /// Inside `keyDown:` -> `interpretKeyEvents:`, before any marked-text commit.
+    Active,
 
     /// Marked text was committed via `insertText:replacementRange:` during this `keyDown:`.
     /// Stays set even if `unmarkText` or empty `setMarkedText:` subsequently transitions
@@ -36,8 +41,76 @@ enum KeyDownPhase {
 pub(crate) enum InsertTextAction {
     /// Commit the marked text: clear `marked_text`, emit empty `Ime::Preedit`, emit `Ime::Commit`.
     CommitMarked,
+    /// Commit directly inserted text outside `keyDown:` with no marked text (for example from
+    /// the Emoji & Symbols picker or dictation): emit `Ime::Commit` without changing IME state.
+    CommitDirect,
     /// Do not emit an IME event; any follow-up key forwarding is recorded on the state machine.
     None,
+}
+
+/// Lifecycle state of `WinitView`'s lazy `NSTextInputContext`.
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+pub(crate) enum InputContextState {
+    /// `-[NSView inputContext]` (`super`) has not been called on this view yet.
+    #[default]
+    Uncreated,
+    /// `-[NSView inputContext]` (`super`) has instantiated and cached an `NSTextInputContext`.
+    Created,
+}
+
+/// Side effect for `WinitView::set_ime_allowed` to perform on its `NSTextInputContext`.
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum InputContextAction {
+    /// Do not create, activate, or deactivate `NSTextInputContext`.
+    None,
+    /// Fetch `[super inputContext]` (creating it lazily if needed) and call `activate`.
+    Activate,
+    /// Fetch the already-created `[super inputContext]` and call `deactivate` if it is currently
+    /// `NSTextInputContext.currentInputContext`.
+    DeactivateIfCurrent,
+}
+
+/// Tracks whether `WinitView` has created AppKit's `NSTextInputContext` and decides when
+/// `-[WinitView inputContext]` exposes it and when `set_ime_allowed` activates or deactivates it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LazyInputContext {
+    state: InputContextState,
+}
+
+impl LazyInputContext {
+    pub(crate) fn is_created(&self) -> bool {
+        self.state == InputContextState::Created
+    }
+
+    pub(crate) fn mark_created(&mut self) {
+        self.state = InputContextState::Created;
+    }
+
+    /// Whether `-[WinitView inputContext]` should call `[super inputContext]` rather than
+    /// returning `nil` (matching Apple's `-[NSView inputContext]` contract and Chromium's
+    /// `BridgedContentView`).
+    pub(crate) fn should_expose(&self, ime_allowed: bool, has_marked_text: bool) -> bool {
+        ime_allowed || has_marked_text
+    }
+
+    /// Decides the `NSTextInputContext` transition when `ime_allowed` changes.
+    pub(crate) fn on_ime_allowed_changed(
+        &self,
+        ime_allowed: bool,
+        is_active_first_responder: bool,
+    ) -> InputContextAction {
+        if ime_allowed {
+            if is_active_first_responder {
+                InputContextAction::Activate
+            } else {
+                InputContextAction::None
+            }
+        } else if self.is_created() {
+            InputContextAction::DeactivateIfCurrent
+        } else {
+            InputContextAction::None
+        }
+    }
 }
 
 /// Tracks macOS `WinitView` IME state across `setMarkedText:`, `unmarkText`,
@@ -67,10 +140,25 @@ impl MacosIme {
         was_enabled
     }
 
+    /// Called at the start of `keyDown:` when `selectedKeyboardInputSource` differs from the last
+    /// recorded input source.
+    ///
+    /// Keeps an active marked-text composition enabled so `interpretKeyEvents:` can commit it via
+    /// `insertText:replacementRange:`. Once marked text is gone, disables the IME and returns
+    /// `true` so the caller updates its recorded input source and emits `Ime::Disabled`.
+    pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool {
+        if self.is_enabled() && !has_marked_text {
+            self.disable();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
     /// Returns the `ImeState` prior to `interpretKeyEvents:`.
     pub(crate) fn begin_key_down(&mut self) -> ImeState {
-        self.key_down_phase = KeyDownPhase::Idle;
+        self.key_down_phase = KeyDownPhase::Active;
         self.forward_key_to_app = false;
         self.state
     }
@@ -105,19 +193,40 @@ impl MacosIme {
 
     /// Called from `insertText:replacementRange:` before clearing `marked_text`.
     pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
-        let is_control = text.chars().next().is_some_and(|c| c.is_control());
+        let has_control = text.chars().any(char::is_control);
 
-        if has_marked_text && self.is_enabled() && !is_control {
-            self.state = ImeState::Committed;
-            self.key_down_phase = KeyDownPhase::Committed;
+        if has_marked_text && self.is_enabled() && !has_control {
+            if self.key_down_phase == KeyDownPhase::Idle {
+                // External commit outside `keyDown:` (for example clicking a candidate or picking
+                // an emoji while marked text is active): return directly to `Ground` so the next
+                // `keyDown:` is not treated as part of this commit and swallowed.
+                self.state = ImeState::Ground;
+            } else {
+                self.state = ImeState::Committed;
+                self.key_down_phase = KeyDownPhase::Committed;
+            }
             return InsertTextAction::CommitMarked;
+        }
+
+        // Outside `keyDown:` with no marked text (Emoji & Symbols picker, dictation,
+        // press-and-hold popover click, text services): commit non-empty, non-control text
+        // directly without perturbing IME state or the next keypress.
+        if self.key_down_phase == KeyDownPhase::Idle
+            && !has_marked_text
+            && !text.is_empty()
+            && !has_control
+        {
+            if self.state == ImeState::Committed {
+                self.state = ImeState::Ground;
+            }
+            return InsertTextAction::CommitDirect;
         }
 
         // After committing marked text in the same `keyDown:`, a follow-up `insertText:` with
         // non-empty, non-control text (such as Space ending a Vietnamese Telex word, or ASCII
         // punctuation/digits after a Korean syllable) means the input method committed the
         // preedit and let AppKit deliver the triggering key. Forward it as `KeyboardInput`.
-        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !is_control {
+        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
             self.forward_key_to_app = true;
         }
 
@@ -130,7 +239,9 @@ impl MacosIme {
             return;
         }
 
-        self.forward_key_to_app = true;
+        if self.key_down_phase != KeyDownPhase::Idle {
+            self.forward_key_to_app = true;
+        }
 
         if has_marked_text && self.state == ImeState::Preedit {
             // Leave preedit so that we also report the key-up for this key.
@@ -169,12 +280,17 @@ impl MacosIme {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImeState, InsertTextAction, MacosIme};
+    use super::{
+        ImeState, InputContextAction, InputContextState, InsertTextAction, LazyInputContext,
+        MacosIme,
+    };
 
     #[derive(Debug, Default)]
     struct Harness {
         ime: MacosIme,
         marked: String,
+        input_source: String,
+        active_input_source: String,
         events: Vec<String>,
     }
 
@@ -183,9 +299,14 @@ mod tests {
             !self.marked.is_empty()
         }
 
+        fn set_input_source(&mut self, source: &str) {
+            self.active_input_source = source.to_owned();
+        }
+
         fn set_marked_text(&mut self, text: &str) {
             self.marked = text.to_owned();
             if self.ime.set_marked_text(self.has_marked()) {
+                self.input_source = self.active_input_source.clone();
                 self.events.push("enabled".to_owned());
             }
             self.events.push(format!("preedit:{text}"));
@@ -198,11 +319,16 @@ mod tests {
         }
 
         fn insert_text(&mut self, text: &str) {
-            let action = self.ime.insert_text(self.has_marked(), text);
-            if action == InsertTextAction::CommitMarked {
-                self.marked.clear();
-                self.events.push("preedit:".to_owned());
-                self.events.push(format!("commit:{text}"));
+            match self.ime.insert_text(self.has_marked(), text) {
+                InsertTextAction::CommitMarked => {
+                    self.marked.clear();
+                    self.events.push("preedit:".to_owned());
+                    self.events.push(format!("commit:{text}"));
+                },
+                InsertTextAction::CommitDirect => {
+                    self.events.push(format!("commit:{text}"));
+                },
+                InsertTextAction::None => {},
             }
         }
 
@@ -211,6 +337,13 @@ mod tests {
         }
 
         fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
+            if self.input_source != self.active_input_source && self.ime.is_enabled() {
+                let has_marked = self.has_marked();
+                if self.ime.on_input_source_changed(has_marked) {
+                    self.input_source = self.active_input_source.clone();
+                    self.events.push("disabled".to_owned());
+                }
+            }
             let old = self.ime.begin_key_down();
             interpret(self);
             if self.ime.state() == ImeState::Committed {
@@ -468,5 +601,260 @@ mod tests {
         h.key_down("b", |h| h.insert_text("b"));
         h.key_up("b");
         assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
+    }
+
+    #[test]
+    fn input_source_change_during_marked_text_keeps_conversion_commit_alive() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.key_up("n");
+        assert_eq!(h.events, vec!["enabled", "preedit:にほん"]);
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+        h.events.clear();
+
+        // Input source changes while marked text is still active (e.g. Japanese conversion or
+        // switching to ABC). Marked text stays enabled through conversion and commit.
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("Space", |h| h.set_marked_text("日本"));
+        h.key_up("Space");
+        assert_eq!(h.events, vec!["preedit:日本"]);
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+        h.events.clear();
+
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        assert!(!h.has_marked());
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        h.events.clear();
+
+        // Once marked text is gone, the next key processes the input-source change and disables
+        // IME before forwarding normal Latin input.
+        h.key_down("a", |h| h.insert_text("a"));
+        h.key_up("a");
+        assert_eq!(h.events, vec!["disabled", "key_down:a", "key_up:a"]);
+        assert_eq!(h.input_source, "com.apple.keylayout.ABC");
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+    }
+
+    #[test]
+    fn input_source_change_between_imes_re_enables_after_marked_text_commits() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.events.clear();
+
+        h.set_input_source("com.apple.inputmethod.SCIM.ITABC");
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        h.events.clear();
+
+        // Next key under the new IME disables the old session and immediately enables the new one.
+        h.key_down("n", |h| h.set_marked_text("n"));
+        assert_eq!(h.events, vec!["disabled", "enabled", "preedit:n"]);
+        assert_eq!(h.input_source, "com.apple.inputmethod.SCIM.ITABC");
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+    }
+
+    #[test]
+    fn input_source_change_without_marked_text_or_after_cancel_and_external_commit() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(!h.has_marked());
+        h.events.clear();
+
+        // In Ground with no marked text, an input-source change disables IME immediately.
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("a", |h| h.insert_text("a"));
+        h.key_up("a");
+        assert_eq!(h.events, vec!["disabled", "key_down:a", "key_up:a"]);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+
+        // Input source changes while marked text is active, then Escape cancels via unmarkText.
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("k", |h| h.set_marked_text("か"));
+        h.events.clear();
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("Escape", |h| h.unmark_text());
+        assert_eq!(h.events, vec!["preedit:"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        h.events.clear();
+
+        h.key_down("x", |h| h.insert_text("x"));
+        assert_eq!(h.events, vec!["disabled", "key_down:x"]);
+
+        // External insertText: commit outside keyDown: clears marked text and returns to Ground;
+        // next key disables IME.
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("k", |h| h.set_marked_text("か"));
+        h.events.clear();
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.insert_text("蚊");
+        assert_eq!(h.events, vec!["preedit:", "commit:蚊"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(!h.has_marked());
+        h.events.clear();
+
+        h.key_down("y", |h| h.insert_text("y"));
+        assert_eq!(h.events, vec!["disabled", "key_down:y"]);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+    }
+
+    #[test]
+    fn input_source_change_with_followup_key_or_transient_revert() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.events.clear();
+
+        // Transient change during conversion that reverts before the next key causes no disable.
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese.Katakana");
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        h.events.clear();
+
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("k", |h| h.set_marked_text("か"));
+        assert_eq!(h.events, vec!["preedit:か"]);
+        h.events.clear();
+
+        // Commit + follow-up character on the same keyDown: while input source changed commits
+        // marked text, forwards the follow-up key, and disables IME on the next key.
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("Space", |h| {
+            h.insert_text("蚊");
+            h.insert_text(" ");
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:蚊", "key_down:Space"]);
+        h.events.clear();
+
+        h.key_down("z", |h| h.insert_text("z"));
+        assert_eq!(h.events, vec!["disabled", "key_down:z"]);
+    }
+
+    #[test]
+    fn external_insert_without_marked_text_commits_emoji_and_keeps_next_key_normal() {
+        let mut h = Harness::default();
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+
+        // Emoji & Symbols picker calls insertText: outside keyDown: with no marked text.
+        // Cover single-scalar emoji, skin-tone modifier, VS16 sequence, ZWJ family, flag tags,
+        // and non-emoji symbols.
+        for sample in ["👍", "👍🏽", "❤️", "👨‍👩‍👧", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "⌘", "→"] {
+            h.events.clear();
+            h.insert_text(sample);
+            assert_eq!(h.events, vec![format!("commit:{sample}")], "sample {sample:?}");
+            assert_eq!(h.ime.state(), ImeState::Disabled);
+        }
+
+        // Empty and control strings outside keyDown: are ignored and emit nothing.
+        h.events.clear();
+        for ignored in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "\0", "👍\n"] {
+            assert_eq!(h.ime.insert_text(false, ignored), InsertTextAction::None, "{ignored:?}");
+        }
+        assert!(h.events.is_empty());
+
+        // Plain typing immediately after a picker insert still arrives once as KeyboardInput
+        // (never double-committed and never swallowed), with its matching keyUp.
+        h.key_down("a", |h| h.insert_text("a"));
+        h.key_up("a");
+        assert_eq!(h.events, vec!["key_down:a", "key_up:a"]);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+
+        // Dead keys and CJK composition still work normally after picker inserts, and picking
+        // another emoji in Ground leaves Ground intact without disturbing the next key.
+        h.events.clear();
+        h.key_down("Opt+E", |h| h.set_marked_text("´"));
+        h.key_down("e", |h| h.insert_text("é"));
+        h.key_up("e");
+        assert_eq!(h.events, vec!["enabled", "preedit:´", "preedit:", "commit:é", "key_up:e"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        h.events.clear();
+        h.insert_text("👍");
+        assert_eq!(h.events, vec!["commit:👍"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        h.events.clear();
+        h.key_down("b", |h| h.insert_text("b"));
+        h.key_up("b");
+        assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
+    }
+
+    #[test]
+    fn external_commit_with_marked_text_and_in_key_down_insert_behave_cleanly() {
+        let mut h = Harness::default();
+
+        // Inside keyDown:, insertText: without marked text must never direct-commit (otherwise
+        // normal keys would commit twice: once via Ime::Commit and once via KeyboardInput).
+        h.key_down("a", |h| {
+            assert_eq!(h.ime.insert_text(false, "a"), InsertTextAction::None);
+            assert_eq!(h.ime.insert_text(false, "👍"), InsertTextAction::None);
+        });
+        assert_eq!(h.events, vec!["key_down:a"]);
+
+        // External insertText: while marked text is active (e.g. clicking an emoji or candidate
+        // without changing input source) commits marked text, returns to Ground, and must not
+        // swallow the very next keyDown:.
+        h.events.clear();
+        h.key_down("Opt+E", |h| h.set_marked_text("´"));
+        h.events.clear();
+        h.insert_text("👍");
+        assert_eq!(h.events, vec!["preedit:", "commit:👍"]);
+        assert!(!h.has_marked());
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        h.events.clear();
+        h.key_down("x", |h| h.insert_text("x"));
+        h.key_up("x");
+        assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
+    }
+
+    #[test]
+    fn lazy_input_context_stays_uncreated_until_ime_is_allowed_and_active() {
+        let mut ctx = LazyInputContext::default();
+        assert!(!ctx.is_created());
+        assert_eq!(ctx.state, InputContextState::Uncreated);
+
+        // At window creation (`makeKeyAndOrderFront:`), IME is disallowed and nothing is marked:
+        // `-[WinitView inputContext]` returns `nil` so AppKit does not start text input /
+        // Writing Tools before any text field has focus.
+        assert!(!ctx.should_expose(false, false));
+        // Disabling IME while uncreated does not materialize the context.
+        assert_eq!(ctx.on_ime_allowed_changed(false, true), InputContextAction::None);
+        assert_eq!(ctx.on_ime_allowed_changed(false, false), InputContextAction::None);
+
+        // Enabling IME on an unfocused or inactive window exposes `inputContext` when AppKit asks
+        // on activation, without eagerly creating or activating it while unfocused.
+        assert!(ctx.should_expose(true, false));
+        assert_eq!(ctx.on_ime_allowed_changed(true, false), InputContextAction::None);
+        assert!(!ctx.is_created());
+
+        // Enabling IME while this view is the key window's active first responder lazily creates
+        // and activates the context.
+        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
+        ctx.mark_created();
+        assert!(ctx.is_created());
+
+        // Active marked text keeps `inputContext` exposed even if `ime_allowed` is cleared first,
+        // so `discardMarkedText` can still clean up composition.
+        assert!(ctx.should_expose(false, true));
+        assert!(!ctx.should_expose(false, false));
+
+        // Disabling IME after creation deactivates the context if it is still current.
+        assert_eq!(
+            ctx.on_ime_allowed_changed(false, true),
+            InputContextAction::DeactivateIfCurrent
+        );
+        assert_eq!(
+            ctx.on_ime_allowed_changed(false, false),
+            InputContextAction::DeactivateIfCurrent
+        );
+
+        // Re-enabling IME while active reuses the cached context and activates it again.
+        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
     }
 }

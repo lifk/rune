@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(feature = "syntax")]
 use rune::text::{GlyphQuad, TextSystem};
 
 /// Each code block's syntax spans, in document order, rendered with `style`.
+#[cfg(feature = "syntax")]
 fn spans(src: &str, style: &MarkdownStyle) -> Vec<(String, Vec<Span>)> {
     spans_with(src, style, Highlighter::builtin())
 }
@@ -19,10 +21,8 @@ fn spans_with(src: &str, style: &MarkdownStyle, highlighter: Highlighter) -> Vec
         }
     }
     let (blocks, sources, tasks, _, _) = doc_cached(src);
-    let r = Renderer { s: style.clone(), highlights: Vec::new(), reveal: 0.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, code_link: None, on_task: None,
-        tasks_read_only: false, selectable: false, scroll_wide: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter, sources: sources.clone(),
-        next_source: Cell::new(0), next_diff: Cell::new(0), tasks, next_task: Cell::new(0), current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")] diagram_frame: None, code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, flow: Cell::default() };
+    let cfg = Markdown::new("").highlighter(highlighter);
+    let r = test_renderer(&cfg, style, sources.clone(), tasks);
     let mut found = Vec::new();
     codes(&blocks, &mut found);
     assert_eq!(found.len(), sources.len(), "one source per code block");
@@ -40,6 +40,7 @@ fn coloured<'a>(code: &'a str, spans: &[Span], c: Color) -> Vec<&'a str> {
     spans.iter().filter(|s| s.color == Some(c)).map(|s| &code[s.start as usize..s.end as usize]).collect()
 }
 
+#[cfg(feature = "syntax")]
 #[test]
 fn known_languages_are_coloured_and_others_stay_plain() {
     let style = MarkdownStyle::neutral(true);
@@ -57,6 +58,7 @@ fn known_languages_are_coloured_and_others_stay_plain() {
     assert_eq!(coloured(&got[5].0, &got[5].1, style.syntax.color(Syntax::Keyword)), ["select "]);
 }
 
+#[cfg(feature = "syntax")]
 #[test]
 fn a_streaming_fence_colours_only_its_finished_lines() {
     let style = MarkdownStyle::neutral(false);
@@ -67,6 +69,7 @@ fn a_streaming_fence_colours_only_its_finished_lines() {
     assert_eq!(last_end("```ts\nconst a = 1\nlet b = 2\n```"), "const a = 1\nlet b = 2".len());
 }
 
+#[cfg(feature = "syntax")]
 #[test]
 fn syntax_builders_override_and_switch_off_colour() {
     let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -99,6 +102,7 @@ fn a_highlighter_gets_each_fence_language_as_written() {
 
 /// Apps that don't pass a highlighter get exactly the built-in one's colours, and with colour
 /// off nothing runs.
+#[cfg(feature = "syntax")]
 #[test]
 fn without_a_highlighter_the_output_is_the_builtin_ones() {
     let style = MarkdownStyle::neutral(false);
@@ -137,6 +141,7 @@ fn rebuilding_a_view_runs_the_highlighter_once_per_block() {
 
 /// Colour is the only thing a highlight changes: every glyph lands in the same place, wrapped
 /// or not, as in the plain block and in the block mid-stream.
+#[cfg(feature = "syntax")]
 #[test]
 fn highlighting_never_moves_a_glyph() {
     const INTER: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/InterVariable.ttf");
@@ -213,7 +218,7 @@ fn a_stream_reparses_from_its_last_block_and_matches_a_whole_parse() {
             assert_eq!(&*tasks, &want_tasks[..], "tasks of {src:?}");
             assert_eq!(&*starts, &want_starts[..], "block starts of {src:?}");
             assert_eq!(&*maps, &want_maps[..], "maps of {src:?}");
-            let cuts = CACHE.with_borrow(|c| c.peek(src, false).unwrap().cuts.clone());
+            let cuts = CACHE.with_borrow(|c| c.peek(src, Dialect::default()).unwrap().cuts.clone());
             assert_eq!(&*cuts, &want_cuts[..], "cuts of {src:?}");
         }
         let (whole, tail) = (parses().0 - before.0, parses().1 - before.1);
@@ -245,11 +250,11 @@ fn a_stream_drops_the_strings_it_grew_from() {
         doc_cached(&stream[..end]);
     }
     CACHE.with_borrow(|c| {
-        let last = c.peek(stream.as_str(), false).expect("the whole stream is cached");
+        let last = c.peek(stream.as_str(), Dialect::default()).expect("the whole stream is cached");
         let bytes = 2 * stream.len() + 64 * last.cuts.len() + 128;
         assert_eq!(c.docs.bytes(), held + bytes, "only the newest string of the stream is held");
         for doc in &docs {
-            assert!(c.peek(doc.as_str(), false).is_some(), "{doc:?} was evicted");
+            assert!(c.peek(doc.as_str(), Dialect::default()).is_some(), "{doc:?} was evicted");
         }
     });
 }
@@ -272,10 +277,9 @@ fn link_spans_come_before_inner_inline_styles_so_bold_em_and_code_keep_theirs() 
     });
     let (blocks, sources, tasks, _, _) = doc_cached("[**bold** *em* `code` plain](session:1)");
     let Block::Para(inl) = &blocks[0] else { panic!() };
-    let r = Renderer { s: style.clone(), highlights: Vec::new(), reveal: 0.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: Some(look), link_help: None, link_ring: None, code_link: None, on_task: None,
-        tasks_read_only: false, selectable: false, scroll_wide: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter: Highlighter::builtin(), sources,
-        next_source: Cell::new(0), next_diff: Cell::new(0), tasks, next_task: Cell::new(0), current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")] diagram_frame: None, code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, flow: Cell::default() };
+    let mut cfg = Markdown::new("");
+    cfg.link_look = Some(look);
+    let r = test_renderer(&cfg, &style, sources, tasks);
     let spans = r.spans(inl, style.body);
     // The link span is first so `flatten_spans` applies inner Strong/Em/Code over it.
     assert_eq!((spans[0].start, spans[0].end, spans[0].color, spans[0].weight, spans[0].bg, spans[0].bg_pad), (0, inl.text.len() as u32, Some(Color::WHITE), Some(500.0), Some(bg), 3.0));

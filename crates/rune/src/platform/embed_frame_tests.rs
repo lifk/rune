@@ -460,4 +460,47 @@ fn embed_frame_honors_on_popup_menu_fallback_and_cancels_when_unregistered() {
     assert_eq!(rt.state.picks.len(), 1, "missed_step must not cancel fallback pop-up");
 }
 
+#[test]
+fn run_embed_frame_at_advances_clock_to_target_and_preserves_wall_cpu_timing() {
+    let start = crate::time::now();
+    let mut surface = MockEmbedSurface::new(start);
+    surface.acquires.push_back(Acquire::Ready(1));
+    surface.acquires.push_back(Acquire::Ready(2));
+
+    // First frame settles at a future display-link target (start + 8.333 ms).
+    let target1 = start + Duration::from_micros(8_333);
+    let out1 = run_embed_frame_at(&mut surface, Some(target1));
+    assert!(out1.drew);
+    assert_eq!(surface.clock.last(), target1, "FrameClock must advance to targetTimestamp");
+    assert_eq!(surface.rt.core().frame.frame_target(), Some(target1));
+    // CPU timing is measured against wall-clock `started`, not the future target.
+    assert!(out1.cpu_us < 1_000_000);
+
+    // Second frame 8.333 ms later steps by the exact display-link cadence (8.333 ms).
+    let target2 = target1 + Duration::from_micros(8_333);
+    surface.comp_animating = true;
+    let out2 = run_embed_frame_at(&mut surface, Some(target2));
+    assert!(out2.drew);
+    assert_eq!(surface.clock.last(), target2);
+    assert_eq!(surface.rt.core().frame.frame_target(), Some(target2));
+}
+
+#[test]
+fn run_embed_frame_at_none_matches_untimed_embed_frame_entry_point() {
+    let start = crate::time::now();
+    let mut s_none = MockEmbedSurface::new(start);
+    s_none.acquires.push_back(Acquire::Ready(1));
+    let out_none = run_embed_frame_at(&mut s_none, None);
+
+    let mut s_plain = MockEmbedSurface::new(start);
+    s_plain.acquires.push_back(Acquire::Ready(1));
+    let out_plain = run_embed_frame(&mut s_plain);
+
+    assert!(out_none.drew);
+    assert!(out_plain.drew);
+    assert_eq!(s_none.rt.core().frame.frame_target(), Some(s_none.clock.last()));
+    assert_eq!(s_plain.rt.core().frame.frame_target(), Some(s_plain.clock.last()));
+}
+
+
 

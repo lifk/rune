@@ -184,7 +184,7 @@ impl FramePresentReports {
     pub(crate) fn wanted(&self) -> bool { self.0.is_some() }
 
     /// Whether any submitted frames are still waiting for presentation feedback.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn has_pending(&self) -> bool {
         self.0.as_ref().is_some_and(|t| !t.pending.is_empty())
     }
@@ -201,18 +201,28 @@ impl FramePresentReports {
     /// `PresentSource` (macOS Metal) and immediately drains any completions that have landed.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn push_and_drain(&mut self, drawable_seq: u64, frame_seq: u64) {
+        self.push_and_drain_with(drawable_seq, frame_seq, |_, _| {});
+    }
+
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn push_and_drain_with(
+        &mut self,
+        drawable_seq: u64,
+        frame_seq: u64,
+        on_completion: impl FnMut(u64, Option<Instant>),
+    ) {
         let Some(t) = self.0.as_mut() else { return };
         if t.source.is_none() { return; }
         if t.pending.len() >= MAX_PENDING {
             t.pending.pop_front();
         }
         t.pending.push_back(Pending { drawable_seq, frame_seq, status: Status::Waiting });
-        self.drain();
+        self.drain_with(on_completion);
     }
 
     /// Records a `Drawn` frame's `(drawable_seq, frame_seq)` correlation for a UI-thread
     /// presentation tracker (Windows DXGI or Linux Wayland `wp_presentation`).
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn push_pending(&mut self, drawable_seq: u64, frame_seq: u64) {
         let Some(t) = self.0.as_mut() else { return };
         if t.pending.len() >= MAX_PENDING {
@@ -236,7 +246,7 @@ impl FramePresentReports {
 
     /// Applies completions produced by a UI-thread presentation tracker (Windows DXGI or Linux
     /// Wayland `wp_presentation`) and delivers contiguous ready frames in submission order.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn apply_completions(&mut self, completions: impl IntoIterator<Item = (u64, Option<Instant>)>) {
         let Some(t) = self.0.as_mut() else { return };
         if t.pending.is_empty() { return; }
@@ -260,6 +270,12 @@ impl FramePresentReports {
     /// submission order and clears the source watch automatically once the queue empties so idle
     /// windows never wake.
     pub(crate) fn drain(&mut self) {
+        self.drain_with(|_, _| {});
+    }
+
+    /// Like [`drain`](Self::drain), also forwarding each raw `(drawable_seq, presented_at)`
+    /// completion read from the attached `PresentSource` to `on_completion`.
+    pub(crate) fn drain_with(&mut self, mut on_completion: impl FnMut(u64, Option<Instant>)) {
         let Some(t) = self.0.as_mut() else { return };
         if t.pending.is_empty() { return; }
         let Some(source) = t.source.as_ref() else { return };
@@ -267,6 +283,7 @@ impl FramePresentReports {
         t.scratch.clear();
         source.poll_and_watch(&mut t.scratch, true);
         for (drawable_seq, presented_at) in t.scratch.drain(..) {
+            on_completion(drawable_seq, presented_at);
             if let Some(p) = t.pending.iter_mut().find(|p| p.drawable_seq == drawable_seq && p.status == Status::Waiting) {
                 p.status = Status::Ready(presented_at);
             }
@@ -332,7 +349,7 @@ fn record_first_on_display(at: Instant) {
 }
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(dead_code))]
 fn deliver_ready(t: &mut Tracker) {
     t.ready.clear();
     while t.pending.front().is_some_and(|front| matches!(front.status, Status::Ready(_))) {

@@ -3,6 +3,155 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Runs `f` on `host` with its runtime's [`crate::el::PassiveShapeMode`] set to `mode`,
+    /// restoring the previous mode even if `f` unwinds.
+    #[inline]
+    pub(crate) fn with_passive_shape_mode_in<H: ?Sized, R>(
+        host: &mut H,
+        rt_mut: fn(&mut H) -> &mut Self,
+        mode: crate::el::PassiveShapeMode,
+        f: impl FnOnce(&mut H) -> R,
+    ) -> R {
+        struct Guard<'a, H: ?Sized> {
+            host: &'a mut H,
+            rt_mut: fn(&mut H) -> &mut RuntimeCore,
+            prev: crate::el::PassiveShapeMode,
+        }
+        impl<H: ?Sized> Drop for Guard<'_, H> {
+            fn drop(&mut self) {
+                (self.rt_mut)(self.host).paint.passive_shape_mode = self.prev;
+            }
+        }
+        let prev = std::mem::replace(&mut rt_mut(host).paint.passive_shape_mode, mode);
+        let guard = Guard { host, rt_mut, prev };
+        f(guard.host)
+    }
+
+    /// Whether any mounted versioned shape (`El::shape_with_rev`, `El::shape_with_live`,
+    /// `El::live_shape`) has a revision newer than its last painted pass. O(1) when absent.
+    #[inline]
+    pub(crate) fn has_dirty_versioned_shape(&self) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree
+                .nodes
+                .get(i)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .is_some_and(|sb| sb.is_dirty())
+        })
+    }
+
+    /// Whether any mounted **active** live shape (`El::live_shape` / `El::shape_with_live`) has a
+    /// revision newer than its last painted pass. Passive `El::shape_with_rev` nodes are excluded
+    /// so quiet/speculative idle skips hold passive bumps unchanged.
+    #[inline]
+    pub(crate) fn has_dirty_active_shape(&self) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree
+                .nodes
+                .get(i)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .is_some_and(|sb| sb.is_dirty_active())
+        })
+    }
+
+    /// Whether a `loop_step` fast path must yield for a dirty shape under the current
+    /// [`crate::el::PassiveShapeMode`]: any versioned shape in `Live`, active shapes in `Hold`.
+    #[inline]
+    pub(in crate::runtime) fn has_dirty_shape_for_mode(&self) -> bool {
+        if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live {
+            self.has_dirty_versioned_shape()
+        } else {
+            self.has_dirty_active_shape()
+        }
+    }
+
+    /// Snapshots active shape revisions once before `prepare_cache_layers` and `keep_begin` so a
+    /// concurrent background-thread update cannot skew keys within a single `build()` pass.
+    #[inline]
+    pub(in crate::runtime::paint) fn begin_versioned_shape_frame(&self) {
+        if !self.tree.has_versioned_shapes() {
+            return;
+        }
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+                sb.begin_paint_frame();
+            }
+        }
+    }
+
+    /// Advances `last_painted_rev` for versioned shapes observed during this paint pass (`Live`
+    /// for passive shapes, `Live` or `Hold` for active `LiveShape` / `LiveRev`).
+    #[inline]
+    pub(in crate::runtime::paint) fn finish_versioned_shape_frame(&self) {
+        if !self.tree.has_versioned_shapes() {
+            return;
+        }
+        let mode = self.paint.passive_shape_mode;
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+                sb.mark_live_painted_in_frame(mode);
+            }
+        }
+    }
+
+    /// Repaints in [`crate::el::PassiveShapeMode::Live`] when a quiet/speculative step decided it
+    /// must draw while a passive shape revision was held back.
+    ///
+    /// Preserves single-frame `PaintKeep` hit/miss totals, replays active text flights at the same
+    /// `self.t`, resizes `marks` when tracked, and re-arms paced animated SVG icon wakes cleared
+    /// by `begin_paint_frame`.
+    pub(crate) fn repaint_dirty_versioned_shapes(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            self.paint.fast.last_repaint_spliced = false;
+        }
+        if !self.has_dirty_versioned_shape() {
+            return false;
+        }
+        if self.try_splice_dirty_versioned_shapes() {
+            return true;
+        }
+        let was_idle = self.paint.fast.idle_stamp.is_some();
+        self.paint.fast.invalidate_idle();
+        self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+        // Preserve `PaintKeep` reuse across the Hold -> Live promotion whenever the Hold pass did
+        // not mutate interaction tracks via `scene.set`. Without advancing `keep.frame`,
+        // `keep_begin` sees `second == true` and repaints the entire window from scratch.
+        if !self.paint.fast.last_build_interaction {
+            self.paint.advance_keep_frame();
+        }
+        self.paint.keep.frame_hits = 0;
+        self.paint.keep.frame_misses = 0;
+        let build_anim = self.build();
+        if !self.motion.flights().is_empty() {
+            let _ = self.paint.draw_text_flights(
+                self.motion.flights_mut(),
+                &self.tree.nodes,
+                &self.scene,
+                &mut self.text,
+                &mut self.images,
+                &mut self.instances,
+                self.env.scale,
+                self.t,
+                self.reduced_motion,
+                self.viewport,
+            );
+            if self.track_marks {
+                self.marks.resize(self.instances.len(), 0);
+            }
+        }
+        self.images.end_frame();
+        if was_idle && self.motion.flights().is_empty() {
+            self.record_idle_paint_stamp(self.animating, build_anim);
+        }
+        if let Some(at) = self.paint.icon_anim_wake() {
+            self.wake_for_icon_anim(at);
+        }
+        true
+    }
+
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
@@ -12,6 +161,7 @@ impl RuntimeCore {
             r_exact,
             origin_pt,
             shape_size,
+            direct_turn,
             rigid,
             snaps,
             radii,
@@ -22,59 +172,58 @@ impl RuntimeCore {
             fade,
             cover,
             scale_motion,
+            still_exact,
+            moving_to_one,
             gliding,
+            pos_gliding,
             ..
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
-        let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
         let k_px = sc * s;
         let n = &self.tree.nodes[i];
         let node_id = n.id;
-        if let Some(shape) = n.vis.resolve_shape(shape_size, s) {
-            // At rest a shape draws from its exact box's origin rounded to the device grid against
-            // its rigid translation (paint containment and scroll), at its exact scale, as Chromium
-            // draws a canvas or an inline SVG: what it holds keeps its geometry against the grid,
-            // so a sheet's 1 px header line covers the same device rows (one whole and half the
-            // next at 1.5x) wherever the sheet sits, and scrolled shapes move with their box's
-            // rounded scroll shift. Moving or scaled, it stays centred in its snapped box, sharing
-            // the centre fills, borders and icons use, so a glide or a swap to an icon doesn't
-            // wobble. A view-boxed shape stretches to the box. `Shape::rect` / `rounded_rect` ops
-            // snap all four edges independently in window space like box fills when at rest and
-            // unscaled with pixel snapping enabled.
-            let still = cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (sc - 1.0).abs() < 1e-5;
-            let at = if snaps && still {
-                [on_grid(r_exact[0], rigid[0]), on_grid(r_exact[1], rigid[1])]
-            } else {
-                [r[0] + (w - w_exact) * 0.5, r[1] + (h - h_exact) * 0.5]
+        let is_versioned = self.tree.has_versioned_shapes()
+            && n.vis
+                .cold
+                .get()
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .is_some_and(|sb| sb.is_versioned());
+        let resolved = n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode);
+        if resolved.is_some() || is_versioned {
+            let emit = shape_patch::ShapeEmitArgs {
+                r,
+                r_exact,
+                origin_pt,
+                shape_size,
+                direct_turn,
+                rigid,
+                snaps,
+                sc,
+                o,
+                draw,
+                clip,
+                fade,
+                cover_is_none: cover.is_none(),
+                scale_motion,
+                still_exact,
+                moving_to_one,
+                gliding,
+                pos_gliding,
+                trim: self.scene.get(node_id, P_TRIM),
             };
-            let (origin, k) = match shape.view_box {
-                Some([vw, vh]) => ([r[0], r[1]], [w / vw, h / vh]),
-                None => (at, [k_px, k_px]),
-            };
-            let rect_snap = if snaps && still {
-                paint::shape::RectSnap::Window {
-                    origin_pt: shape.view_box.is_none().then_some(origin_pt),
-                    s,
-                    // A view-boxed shape places its ops from its already-snapped box `r`, whose
-                    // edges already carry `round(rigid)` rather than raw `rigid`.
-                    rigid: if shape.view_box.is_some() { [0.0; 2] } else { rigid },
-                }
-            } else {
-                let exact_origin = match shape.view_box {
-                    Some(_) => [r[0], r[1]],
-                    None if still => [r_exact[0], r_exact[1]],
-                    None => at,
-                };
-                paint::shape::RectSnap::Exact { origin: exact_origin }
-            };
-            if let Some(t) = self.scene.get(node_id, P_TRIM) {
-                // A presence draw traces the trimmed span on from its start.
-                let end = t.x + (t.y - t.x) * draw;
-                push_shape(&mut self.instances, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, o, srgb, clip, fade);
-            } else if draw < 1.0 {
-                push_shape(&mut self.instances, &shape.drawn(draw), origin, k, k_px, rect_snap, o, srgb, clip, fade);
-            } else {
-                push_shape(&mut self.instances, &shape, origin, k, k_px, rect_snap, o, srgb, clip, fade);
+            let shape_start = self.instances.len() as u32;
+            let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
+            if let Some(shape) = resolved.as_deref() {
+                shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb);
+            }
+            if is_versioned {
+                self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {
+                    node_idx: i,
+                    node_id,
+                    abs_inst: [shape_start, self.instances.len() as u32],
+                    had_overlaps,
+                    emit,
+                });
             }
         }
         let n = &self.tree.nodes[i];
@@ -99,13 +248,14 @@ impl RuntimeCore {
             };
             let span = [crop[2] - crop[0], crop[3] - crop[1]];
             if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
-                && let Some((image, next)) = self.images.place_at_filtered(
+                && let Some((image, next, held)) = self.images.place_at_filtered_held(
                     pixels,
                     mip_size,
                     Some(now),
                     n.vis.image_filter,
                 )
             {
+                self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
                 let image_filter = n.vis.image_filter;
                 let pixels_tint = n.vis.pixels_tint;
                 if let Some(at) = next {
@@ -114,7 +264,7 @@ impl RuntimeCore {
                 let [x, y, iw, ih] = image.rect.map(|v| v as f32);
                 // A letterboxed image rounds its own, smaller corners.
                 let half = rect[2].min(rect[3]) * 0.5;
-                let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+                let mut flags = placed_image_flags(&image);
                 if image_filter == crate::ImageFilter::Nearest {
                     flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
                 }
@@ -136,6 +286,8 @@ impl RuntimeCore {
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
+            } else {
+                self.paint.node_image = paint_keep::NodeImage::Unkeepable;
             }
         }
     }

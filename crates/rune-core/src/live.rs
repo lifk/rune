@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use portable_atomic::AtomicU128;
 use rune_motion::{Anim, Spring};
+use crate::shape::Shape;
 use crate::sync::lock_unpoisoned;
 use crate::{Color, Waker};
 
@@ -94,6 +95,157 @@ impl LiveText {
     }
 }
 
+struct LiveShapeState {
+    current: Shape,
+    spare: Shape,
+    rev: u64,
+}
+
+struct LiveShapeInner {
+    state: Mutex<LiveShapeState>,
+    rev: AtomicU64,
+}
+
+fn stash_spare_shape(slot: &mut Shape, mut recycled: Shape) {
+    recycled.clear();
+    if recycled.ops.capacity() >= slot.ops.capacity() {
+        *slot = recycled;
+    }
+}
+
+/// Latest-wins vector [`Shape`] handle backed by an active wake source.
+///
+/// Bind with `canvas_live` or `El::live_shape` to update geometry from `Tx::live_only` handlers
+/// or background threads without rebuilding or laying out the view. Equal shapes do not wake
+/// subscribers. Use [`Self::update`] to rebuild geometry in a cleared, capacity-recycled [`Shape`]
+/// buffer without holding the internal lock while the closure runs.
+#[derive(Clone)]
+pub struct LiveShape {
+    inner: Arc<LiveShapeInner>,
+    #[doc(hidden)]
+    pub source: Arc<Source>,
+}
+
+impl Default for LiveShape {
+    fn default() -> Self {
+        Self::new(Shape::new())
+    }
+}
+
+impl std::fmt::Debug for LiveShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveShape").finish_non_exhaustive()
+    }
+}
+
+impl LiveShape {
+    /// Creates a new live shape holding `shape`.
+    pub fn new(shape: Shape) -> Self {
+        Self {
+            inner: Arc::new(LiveShapeInner {
+                state: Mutex::new(LiveShapeState { current: shape, spare: Shape::new(), rev: 0 }),
+                rev: AtomicU64::new(0),
+            }),
+            source: Source::new(0),
+        }
+    }
+
+    /// Returns a clone of the current [`Shape`].
+    pub fn get(&self) -> Shape {
+        lock_unpoisoned(&self.inner.state).current.clone()
+    }
+
+    /// Replaces the stored [`Shape`]. Returns `false` without waking subscribers when `shape`
+    /// equals the current one.
+    pub fn set(&self, shape: Shape) -> bool {
+        {
+            let mut inner = lock_unpoisoned(&self.inner.state);
+            if inner.current == shape {
+                stash_spare_shape(&mut inner.spare, shape);
+                return false;
+            }
+            let prev = std::mem::replace(&mut inner.current, shape);
+            stash_spare_shape(&mut inner.spare, prev);
+            inner.rev = inner.rev.wrapping_add(1);
+            self.inner.rev.store(inner.rev, Ordering::Release);
+        }
+        self.source.notify();
+        true
+    }
+
+    /// Rebuilds the stored [`Shape`] from a cleared, capacity-recycled buffer without holding the
+    /// internal lock while `f` runs. Returns `false` without waking subscribers when the returned
+    /// shape equals the current one.
+    pub fn update(&self, f: impl FnOnce(Shape) -> Shape) -> bool {
+        let mut buf = {
+            let mut inner = lock_unpoisoned(&self.inner.state);
+            std::mem::take(&mut inner.spare)
+        };
+        buf.clear();
+        let next = f(buf);
+        self.set(next)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.inner.rev.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn read_into(&self, dst: &mut Shape) -> u64 {
+        let inner = lock_unpoisoned(&self.inner.state);
+        dst.ops.clone_from(&inner.current.ops);
+        dst.view_box = inner.current.view_box;
+        inner.rev
+    }
+}
+
+/// Thread-safe active invalidation counter backed by an active wake source.
+///
+/// Pair with `canvas_with_live` or `El::shape_with_live` when paint-time geometry depends on
+/// laid-out `[width, height]` and device `scale`. Calling [`Self::bump`] advances the revision
+/// and wakes idle windows and overlays without rebuilding or laying out the view.
+#[derive(Clone)]
+pub struct LiveRev {
+    rev: Arc<AtomicU64>,
+    #[doc(hidden)]
+    pub source: Arc<Source>,
+}
+
+impl Default for LiveRev {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for LiveRev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveRev").field("rev", &self.get()).finish_non_exhaustive()
+    }
+}
+
+impl LiveRev {
+    /// Creates a new counter starting at revision `0`.
+    pub fn new() -> Self {
+        Self { rev: Arc::new(AtomicU64::new(0)), source: Source::new(0) }
+    }
+
+    /// Returns the current revision counter.
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    /// Advances the revision counter by one (wrapping on overflow), wakes subscribed windows, and
+    /// returns the new revision.
+    pub fn bump(&self) -> u64 {
+        let next = self.rev.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.source.notify();
+        next
+    }
+}
+
 /// The small, atomically published values supported by [`Live`].
 pub trait LiveValue: sealed::Sealed + Copy + Send + Sync + 'static {
     /// `None` when any lane is NaN. ±inf clamps to ±`f32::MAX` and -0.0 becomes 0.0, so producers
@@ -133,19 +285,38 @@ impl LiveValue for Color {
     }
 }
 
+/// Whether `Live` 128-bit atomic storage is supported on a target.
+///
+/// WebAssembly has no 128-bit atomic instructions, so `AtomicU128::is_lock_free()` is always
+/// `false` there — both single-threaded and under `target_feature = "atomics"`. Allowing wasm
+/// unconditionally is safe because `portable-atomic`'s `fallback` implementation uses a striped,
+/// tear-free, spin-only seqlock (`spin_loop_hint`, plus `yield_now` when its `std` feature is
+/// enabled) with no `memory.atomic.wait` / `Atomics.wait`, so it cannot tear across worker
+/// threads or trap on the browser main thread. Real-time/wait-free native desktop and mobile
+/// threads (such as audio callbacks) still require `AtomicU128::is_lock_free()`.
+#[inline]
+const fn supports_live_atomics(is_wasm: bool, is_lock_free: bool) -> bool {
+    is_wasm || is_lock_free
+}
+
 /// Cloneable, thread-safe, coherent latest value. Equal bit patterns do not wake a window.
 /// NaN is ignored (`set` returns false; `new` starts at zero), ±inf clamps to ±`f32::MAX`. Opacity is clamped by presentation; scale must be nonnegative.
-/// Publication is lock-free on supported desktop CPUs. Window notification is coalesced;
-/// its platform callback is not a hard-real-time API.
+/// Publication is lock-free on supported desktop CPUs (on WebAssembly, `portable-atomic`'s
+/// spin-only seqlock fallback keeps 128-bit reads and writes tear-free without blocking waits).
+/// Window notification is coalesced; its platform callback is not a hard-real-time API.
 pub struct Live<T: LiveValue> { #[doc(hidden)] pub source: Arc<Source>, _t: PhantomData<T> }
 impl<T: LiveValue> Clone for Live<T> {
     fn clone(&self) -> Self { Self { source: self.source.clone(), _t: PhantomData } }
 }
+impl<T: LiveValue> std::fmt::Debug for Live<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live").finish_non_exhaustive()
+    }
+}
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
-        // Wasm without the atomics feature has one thread, so portable-atomic's fallback can't tear.
         assert!(
-            cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) || AtomicU128::is_lock_free(),
+            supports_live_atomics(cfg!(target_family = "wasm"), AtomicU128::is_lock_free()),
             "Rune Live requires lock-free 128-bit atomics on this CPU"
         );
         Self { source: Source::new(value.encode().unwrap_or(0)), _t: PhantomData }
@@ -165,6 +336,19 @@ impl<T: LiveValue> Live<T> {
             return false;
         }
         self.source.bump_seq(KIND_SET);
+        self.source.notify();
+        true
+    }
+    /// [`Self::set`], with the velocity (units per second) a smoothed binding's spring starts at
+    /// instead of the one it has: a motion handed over to a new value, as a flight picked up
+    /// mid-way in a new frame of reference, or a gesture's release. Unsmoothed bindings land as
+    /// with `set`, and so do colour (`El::live_fill` and the like), `El::live_range_value` and
+    /// `El::live_rect` bindings, whose motion has no velocity to start from.
+    pub fn set_with_velocity(&self, value: T, velocity: T) -> bool {
+        let (Some(bits), Some(vel)) = (value.encode(), velocity.encode()) else { return false };
+        self.source.value.store(bits, Ordering::Release);
+        self.source.active.store(vel, Ordering::Release);
+        self.source.bump_seq(KIND_MOVING);
         self.source.notify();
         true
     }
@@ -227,6 +411,7 @@ const KIND_MASK: u64 = 0b11;
 const KIND_SET: u64 = 0;
 const KIND_SNAP: u64 = 1;
 const KIND_PULSE: u64 = 2;
+const KIND_MOVING: u64 = 3;
 
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -234,11 +419,13 @@ pub enum LatchOp {
     Snap(u128),
     Set(u128),
     Pulse { active: u128, rest: u128, hold: f64 },
+    /// `Live::set_with_velocity`: `to`, its spring starting at `velocity`.
+    Moving { to: u128, velocity: u128 },
 }
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue }
+pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac }
 impl Property {
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
@@ -291,6 +478,7 @@ impl Bound {
         let op = match seq & KIND_MASK {
             KIND_SNAP => LatchOp::Snap(bits),
             KIND_SET => LatchOp::Set(bits),
+            KIND_MOVING => LatchOp::Moving { to: bits, velocity: self.source.active.load(Ordering::Acquire) },
             _ => LatchOp::Pulse {
                 active: self.source.active.load(Ordering::Acquire),
                 rest: bits,
@@ -517,6 +705,18 @@ mod tests {
         drop(wake);
         live.set(102.0);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn lock_free_policy_allows_wasm_fallback_and_requires_native_lock_free() {
+        assert!(supports_live_atomics(true, false));
+        assert!(supports_live_atomics(true, true));
+        assert!(!supports_live_atomics(false, false));
+        assert!(supports_live_atomics(false, true));
+        assert!(supports_live_atomics(
+            cfg!(target_family = "wasm"),
+            AtomicU128::is_lock_free(),
+        ));
     }
 
     #[test]

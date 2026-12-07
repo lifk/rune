@@ -37,25 +37,11 @@ mod selection_toolbar;
 mod text_selection;
 pub(crate) use copy_join::CopyJoin;
 pub(crate) use selection_toolbar::OnPress;
-pub use text_selection::{SelectedText, SelectionChange, TextSelection};
-
-/// The commit, the selection's ends and whether a press is making it: what a selection read
-/// from them depends on.
-type Basis = (u64, Option<String>, usize, usize, Option<String>, bool);
-
-/// `Tx::text_selection`'s snapshot and what it was taken from.
-pub(in crate::runtime) struct Snapshot {
-    from: Basis,
-    selection: Option<Rc<TextSelection>>,
-}
-
-/// What each `El::on_selection_change` element last heard, by path, and what that was checked
-/// against.
-#[derive(Default)]
-pub(in crate::runtime) struct Heard {
-    from: Option<Basis>,
-    by_path: HashMap<String, Rc<TextSelection>>,
-}
+pub(crate) use text_selection::LazyVirtualSelection;
+pub(in crate::runtime) use text_selection::{Heard, Snapshot};
+pub use text_selection::{
+    SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Unit {
@@ -112,15 +98,21 @@ fn word_ends(text: &str) -> impl Iterator<Item = usize> {
     rune_text::segmenter::word_ends(text).into_iter()
 }
 
+/// Widens a double-click's word `(a, b)` over immediately following spaces and tabs when
+/// `enabled` is true; line breaks and whitespace-only words stay untouched.
+pub(crate) fn with_trailing_space_if(text: &str, (a, b): (usize, usize), enabled: bool) -> (usize, usize) {
+    if !enabled || b > text.len() || text[a..b].trim().is_empty() {
+        return (a, b);
+    }
+    (a, text.len() - text[b..].trim_start_matches([' ', '\t']).len())
+}
+
 /// A double-click's word on Windows takes the spaces after it along, as Chromium's does there
 /// (`select_trailing_whitespace_enabled`, measured on official OpenCode Desktop 2.4.0: `aaa bbb`
 /// selects `aaa `, `trail  ` selects `trail  `); a line break stays out, and a drag from it
 /// extends by plain words. Elsewhere the word as it is.
-pub(crate) fn with_trailing_space(text: &str, (a, b): (usize, usize)) -> (usize, usize) {
-    if !cfg!(target_os = "windows") || b > text.len() || text[a..b].trim().is_empty() {
-        return (a, b);
-    }
-    (a, text.len() - text[b..].trim_start_matches([' ', '\t']).len())
+pub(crate) fn with_trailing_space(text: &str, range: (usize, usize)) -> (usize, usize) {
+    with_trailing_space_if(text, range, cfg!(target_os = "windows"))
 }
 /// The selection a drag from unit range `origin` to unit range `at` makes: (anchor, focus).
 pub(crate) fn extend(origin: (usize, usize), at: (usize, usize)) -> (usize, usize) {
@@ -133,6 +125,11 @@ pub(crate) fn extend(origin: (usize, usize), at: (usize, usize)) -> (usize, usiz
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_selection(out: &mut Vec<Instance>, flow: TextFlow<'_>, a: usize, b: usize, origin: [f32; 2], k: f32,
     fill: [f32; 4], s: f32, clip: [f32; 4], fade: [f32; 4], join_from: usize) {
+    if flow.is_multi_column() {
+        // Multi-column line boxes share y bands across gutters; never bridge them with `extend_run`.
+        push_field_selection(out, flow, a, b, origin, k, fill, s, clip, fade);
+        return;
+    }
     for (bb, _) in flow.range_boxes(a, b, true) {
         let rect = super::text_marks::pixel_rect(origin, bb, k);
         if !super::visibility::rect_in_clip(rect, clip) { continue; }
@@ -236,38 +233,6 @@ pub(in crate::runtime) fn same_keyed_path(a: &str, b: &str) -> bool {
         .eq(kb.split('/').filter(|s| !element_path::is_unkeyed_segment(s)))
 }
 
-impl caret::TextInputState {
-    /// With nothing selected the basis reads ends of 0: nothing that compares it can change its
-    /// answer, since any selection made since differs in its path.
-    pub(super) fn same_selection_basis(&self, commits: u64, from: &Basis) -> bool {
-        let phase = &self.selectable.phase;
-        let sel = phase.selection();
-        from.0 == commits
-            && from.1.as_deref() == sel.map(|s| s.path.as_str())
-            && from.2 == sel.map_or(0, |s| s.anchor)
-            && from.3 == sel.map_or(0, |s| s.focus)
-            && from.4.as_deref() == sel.and_then(|s| s.far.as_ref()).map(|f| f.path.as_str())
-            && from.5 == phase.dragging()
-    }
-
-    pub(super) fn selection_basis(&self, commits: u64) -> Basis {
-        let phase = &self.selectable.phase;
-        let sel = phase.selection();
-        (commits, sel.map(|s| s.path.clone()), sel.map_or(0, |s| s.anchor), sel.map_or(0, |s| s.focus),
-            sel.and_then(|s| s.far.as_ref()).map(|f| f.path.clone()), phase.dragging())
-    }
-
-    pub(super) fn cached_selection_snapshot(&self, commits: u64) -> Option<Option<Rc<TextSelection>>> {
-        let cache = self.sel_snapshot.borrow();
-        cache.as_ref().filter(|s| self.same_selection_basis(commits, &s.from)).map(|s| s.selection.clone())
-    }
-
-    pub(super) fn cache_selection_snapshot(&self, commits: u64, selection: Option<Rc<TextSelection>>) {
-        let from = self.selection_basis(commits);
-        *self.sel_snapshot.borrow_mut() = Some(Snapshot { from, selection });
-    }
-}
-
 impl RuntimeCore {
     pub(in crate::runtime) fn is_selectable(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
@@ -291,7 +256,7 @@ impl RuntimeCore {
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).
     pub(in crate::runtime) fn member(&self, j: usize, g: usize) -> bool {
-        self.is_selectable(j) && self.group_of(j) == Some(g) && !self.subtree_exiting(j) && self.allowed(j)
+        self.is_selectable(j) && self.group_of(j) == Some(g) && !self.subtree_exiting(j) && self.selection_allowed(j)
     }
 
     /// Group `g`'s selectable texts, in tree order.
@@ -319,7 +284,7 @@ impl RuntimeCore {
             EndRef::Mounted(i) => Some(i),
             EndRef::Offscreen(vi, ti) => match self.focus_holder_end(h) {
                 Some(EndRef::Mounted(j)) => Some(j),
-                _ => self.end_group_path(h).and_then(|g| self.live(g)).or_else(|| self.live(&self.offscreen_text(vi, ti).list_path)),
+                _ => self.end_group_path(h).and_then(|g| self.selection_live(g)).or_else(|| self.selection_live(&self.offscreen_text(vi, ti).list_path)),
             },
         }
     }
@@ -341,7 +306,7 @@ impl RuntimeCore {
             ((f, sel.focus), (h, sel.anchor))
         };
         let Some(g_path) = self.end_group_path(h) else { return Vec::new() };
-        let Some(g) = self.live(g_path) else { return Vec::new() };
+        let Some(g) = self.selection_live(g_path) else { return Vec::new() };
         if let (EndRef::Mounted(i0), EndRef::Mounted(i1)) = (first, last) {
             return (i0..=i1).filter(|&j| self.member(j, g)).filter_map(|j| {
                 let len = self.content_of(j).len();
@@ -405,91 +370,17 @@ impl RuntimeCore {
     /// The selection as [`Tx::text_selection`] reads it, `None` with nothing selected.
     pub(crate) fn selection(&self, app: &dyn ViewDriver) -> Option<TextSelection> {
         if self.selection_spans_unmounted() {
+            if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
+                && let Some(sel) = lazy.try_provider_selection()
+            {
+                return Some(sel);
+            }
             return self.collect_virtual_selection(app, None);
         }
         let ranges = self.selection_ranges();
         if ranges.is_empty() { return None; }
         let texts = ranges.iter().map(|&(i, a, b)| self.selected_piece(i, a..b, None)).collect();
         Some(TextSelection { texts, text: self.joined(&ranges), backward: self.selection_backward(), truncated: false })
-    }
-
-    /// [`Runtime::selection`] for a handler's `Tx`, kept until a commit or the selection changes.
-    pub(in crate::runtime) fn selection_snapshot(&self, app: &dyn ViewDriver) -> Option<Rc<TextSelection>> {
-        self.edit.selectable.phase.selection()?;
-        if let Some(cached) = self.edit.cached_selection_snapshot(self.commit.commits) {
-            return cached;
-        }
-        let selection = self.selection(app).map(Rc::new);
-        self.edit.cache_selection_snapshot(self.commit.commits, selection.clone());
-        selection
-    }
-
-    /// The `El::on_selection_change` calls owed since the last check: each element whose part
-    /// of the selection changed, started or cleared.
-    pub(in crate::runtime) fn selection_changes(&mut self, app: &dyn ViewDriver) -> Vec<Action> {
-        if self.edit.sel_heard.from.as_ref().is_some_and(|f| self.edit.same_selection_basis(self.commit.commits, f)) { return Vec::new(); }
-        // A release is heard by whoever holds the selection, though it didn't change.
-        let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
-        self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));
-        if self.edit.sel_heard.by_path.is_empty() && !self.tree.nodes.iter().any(|n| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some())) {
-            return Vec::new();
-        }
-        let watchers: Vec<usize> = (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some()) && !self.subtree_exiting(i) && self.allowed(i))
-            .collect();
-        if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() { return Vec::new(); }
-        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
-        if self.has_nonempty_selection()
-            && let Some(h) = self.selection_holder_end()
-        {
-            for e in [Some(h), self.focus_holder_end(h)].into_iter().flatten() {
-                if let virtual_selection::EndRef::Offscreen(vi, ti) = e
-                    && let Some(ln) = self.live(&self.offscreen_text(vi, ti).list_path)
-                    && !selected.contains(&ln)
-                {
-                    selected.push(ln);
-                }
-            }
-        }
-        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent).any(|p| p == w);
-        if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
-            return Vec::new();
-        }
-        let sel = (!selected.is_empty()).then(|| self.selection_snapshot(app)).flatten();
-        let (mut out, mut heard) = (Vec::new(), HashMap::default());
-        for w in watchers {
-            let path = self.tree.nodes[w].path.clone();
-            let now = sel.clone().filter(|_| selected.iter().any(|&j| inside(w, j)));
-            let before = self.edit.sel_heard.by_path.remove(&path).or_else(|| {
-                let k = self.edit.sel_heard.by_path.keys().find(|k| same_keyed_path(k, &path))?.clone();
-                self.edit.sel_heard.by_path.remove(&k)
-            });
-            let same = match (&before, &now) {
-                (Some(a), Some(b)) => {
-                    Rc::ptr_eq(a, b)
-                        || (a.text == b.text
-                            && a.backward == b.backward
-                            && a.truncated == b.truncated
-                            && a.texts.len() == b.texts.len()
-                            && a.texts.iter().zip(&b.texts).all(|(x, y)| {
-                                x.key == y.key
-                                    && x.range == y.range
-                                    && x.len == y.len
-                                    && x.whole == y.whole
-                                    && x.text == y.text
-                                    && (x.path == y.path || same_keyed_path(&x.path, &y.path))
-                            }))
-                }
-                (a, b) => a.is_none() && b.is_none(),
-            };
-            if !same || (released && now.is_some()) {
-                let change = SelectionChange { selection: now.clone(), was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
-                out.push(Action::SelectionChange(path.clone(), change));
-            }
-            if let Some(now) = now { heard.insert(path, now); }
-        }
-        self.edit.sel_heard.by_path = heard;
-        out
     }
 
     /// Node `i` as a [`SelectedText`] with `range` selected, its path relative to `base`'s.
@@ -511,9 +402,20 @@ impl RuntimeCore {
 
     /// What copying the selection puts on the clipboard: the nearest [`El::selection_copy`]
     /// around it says, else the text as drawn.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn copy_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        self.copy_content(app).map(|(text, _)| text)
+    }
+
+    /// The text and HTML copying puts on the clipboard: the nearest [`El::selection_copy`] around
+    /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
+    /// the drawn text's HTML, as before), else the text as drawn and its HTML.
+    pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
+        if let Some(text) = self.try_virtual_document_copy() {
+            return Some((text, None));
+        }
         if self.selection_spans_unmounted() {
-            return self.copy_virtual_text(app);
+            return self.copy_virtual_content(app);
         }
         let ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
@@ -525,13 +427,20 @@ impl RuntimeCore {
             let g = self.group_of(first);
             let texts = (p..self.tree.nodes.len())
                 .take_while(|&j| around(p, j))
-                .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j))
+                .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
                 .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
-            if let Some(text) = f(&TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false }) { return Some(text); }
+            let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
+            if let Some(text) = f(&sel) {
+                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
+                    Some(h) => h(&sel),
+                    None => self.copy_html(),
+                };
+                return Some((text, html));
+            }
         }
-        (!drawn.is_empty()).then_some(drawn)
+        (!drawn.is_empty()).then(|| (drawn, self.copy_html()))
     }
 
     /// The texts of `ranges` joined as copying joins them.
@@ -723,13 +632,10 @@ impl RuntimeCore {
         if c == 'a' { return self.select_all_key(app); }
         let Some(h) = holder else { return false };
         let path = self.end_path(h).to_owned();
-        let Some(text) = self.copy_text(app) else { return false };
+        let Some((text, html)) = self.copy_content(app) else { return false };
         log_event!(self, "copy {path}");
         // Its formatting too, as a browser copies a page's selection.
-        match self.copy_html() {
-            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-            None => tx.copy(text),
-        }
+        tx.copy_text_or_html(text, html);
         true
     }
 
@@ -749,8 +655,7 @@ impl RuntimeCore {
             self.edit.selectable.presses = Default::default();
             self.select_step(phase::Event::Select(phase::Selection::new(path.to_owned(), content, (a, b), (a, b))));
         }
-        let text = self.copy_text(app);
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
@@ -764,10 +669,7 @@ impl RuntimeCore {
             anchor: crate::PopupAnchor::Point(x, y),
             on_pick: Box::new(move |_, picked, tx| {
                 if picked == Some("copy") && let Some(text) = text {
-                    match html {
-                        Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                        None => tx.copy(text),
-                    }
+                    tx.copy_text_or_html(text, html);
                 }
             }),
             field: None,
@@ -782,6 +684,9 @@ pub(crate) mod virtual_selection;
 #[cfg(test)]
 #[path = "../virtual_selection_tests.rs"]
 mod virtual_selection_tests;
+#[cfg(test)]
+#[path = "../virtual_document_copy_tests.rs"]
+mod virtual_document_copy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -819,6 +724,17 @@ mod tests {
         assert_eq!(super::with_trailing_space("trail  ", (0, 5)), if win { (0, 7) } else { (0, 5) });
         assert_eq!(super::with_trailing_space("end\nnext", (0, 3)), (0, 3), "a line break stays out");
         assert_eq!(super::with_trailing_space("a  b", (1, 3)), (1, 3), "a run of spaces takes nothing more");
+        let line = "var config = ParseConfig(path) ?? Default;";
+        assert_eq!(super::with_trailing_space_if(line, (0, 3), true), (0, 4));
+        assert_eq!(super::with_trailing_space_if(line, (0, 3), false), (0, 3));
+        assert_eq!(super::with_trailing_space_if(line, (4, 10), true), (4, 11));
+        assert_eq!(super::with_trailing_space_if(line, (4, 10), false), (4, 10));
+        assert_eq!(super::with_trailing_space_if(line, (13, 24), true), (13, 24));
+        assert_eq!(super::with_trailing_space_if("key\t\tval", (0, 3), true), (0, 5));
+        assert_eq!(super::with_trailing_space_if("key\t\tval", (0, 3), false), (0, 3));
+        assert_eq!(super::with_trailing_space_if("trail  ", (0, 5), false), (0, 5));
+        assert_eq!(super::with_trailing_space_if("end\r\nnext", (0, 3), true), (0, 3));
+        assert_eq!(super::with_trailing_space_if("a  b", (1, 3), true), (1, 3));
     }
 
     #[test]

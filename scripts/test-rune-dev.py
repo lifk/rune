@@ -99,6 +99,107 @@ class WatchTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in on_change.call_args_list], [edited, {}])
         self.assertEqual(on_tick.call_count, 5)
 
+    def test_inputs_skips_directory_entries(self):
+        (self.root / "examples/settings/subdir").mkdir(parents=True, exist_ok=True)
+        self.names.append("examples/settings/subdir")
+        collected = dev.inputs({})
+        self.assertNotIn("examples/settings/subdir", collected)
+        self.assertEqual(collected, self.fresh())
+
+
+class SubmoduleGitlinkTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    @staticmethod
+    def git(directory, *args):
+        dev.subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+        )
+
+    def init_repo(self, directory, files):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.git(directory, "init", "-q")
+        for rel, content in files.items():
+            path = directory / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, newline="\n")
+        self.git(directory, "add", ".")
+        self.git(directory, "commit", "-q", "-m", "init")
+
+    def test_nested_submodule_gitlinks_are_excluded_from_collection(self):
+        leaf = self.root / "leaf_origin"
+        self.init_repo(leaf, {
+            "Cargo.toml": '[package]\nname = "leaf"\n',
+            "src/lib.rs": "pub fn leaf() {}\n",
+        })
+
+        helper = self.root / "helper_origin"
+        self.init_repo(helper, {
+            "Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nleaf = { path = "vendor/leaf" }\n',
+            "src/lib.rs": "pub fn helper() {}\n",
+        })
+        self.git(helper, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(leaf), "vendor/leaf")
+        self.git(helper, "commit", "-q", "-m", "add leaf")
+
+        app = self.root / "app"
+        self.init_repo(app, {
+            "Cargo.toml": '[package]\nname = "app"\n[dependencies]\nhelper = { path = "deps/helper" }\n',
+            "src/lib.rs": "pub fn app() {}\n",
+        })
+        self.git(app, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(helper), "deps/helper")
+        self.git(app, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+        self.git(app, "commit", "-q", "-m", "add helper")
+
+        # Uninitialized / absent-on-disk 160000 gitlink in the index must also be excluded by mode.
+        leaf_sha = dev.subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=leaf, text=True).strip()
+        self.git(app, "update-index", "--add", "--cacheinfo", f"160000,{leaf_sha},deps/uninit")
+
+        # Untracked file inside submodule should still be collected; untracked nested git repo must not poison scan.
+        (app / "deps/helper/src/extra.rs").write_text("pub fn extra() {}\n", newline="\n")
+        untracked_repo = app / "deps/untracked_repo"
+        self.init_repo(untracked_repo, {"README.md": "nested\n"})
+
+        layout = dev.external_layout(app / "Cargo.toml")
+        with patch.object(dev, "EXTERNAL", layout):
+            ext_keys = [p for p in dev.files() if p.startswith("external/")]
+            self.assertNotIn("external/deps/helper", ext_keys)
+            self.assertNotIn("external/deps/helper/vendor/leaf", ext_keys)
+            self.assertNotIn("external/deps/uninit", ext_keys)
+            self.assertNotIn("external/deps/untracked_repo", ext_keys)
+            for expected in (
+                "external/Cargo.toml",
+                "external/src/lib.rs",
+                "external/deps/helper/Cargo.toml",
+                "external/deps/helper/src/lib.rs",
+                "external/deps/helper/src/extra.rs",
+                "external/deps/helper/vendor/leaf/Cargo.toml",
+                "external/deps/helper/vendor/leaf/src/lib.rs",
+            ):
+                self.assertIn(expected, ext_keys)
+            data = dev.inputs({})
+            self.assertNotIn("external/deps/helper", data)
+            self.assertNotIn("external/deps/helper/vendor/leaf", data)
+            self.assertEqual(data["external/src/lib.rs"], b"pub fn app() {}\n")
+            self.assertEqual(data["external/deps/helper/src/lib.rs"], b"pub fn helper() {}\n")
+            self.assertEqual(data["external/deps/helper/src/extra.rs"], b"pub fn extra() {}\n")
+            self.assertEqual(data["external/deps/helper/vendor/leaf/src/lib.rs"], b"pub fn leaf() {}\n")
+
+        # Non-external ROOT listing must exclude 160000 gitlinks and nested repo dirs too.
+        with patch.object(dev, "EXTERNAL", None), patch.object(dev, "ROOT", app):
+            root_keys = dev.files()
+            self.assertNotIn("deps/helper", root_keys)
+            self.assertNotIn("deps/uninit", root_keys)
+            self.assertNotIn("deps/untracked_repo", root_keys)
+            self.assertNotIn("deps/untracked_repo/", root_keys)
+            self.assertIn("Cargo.toml", root_keys)
+            self.assertIn("src/lib.rs", root_keys)
+
 
 class ArgumentTests(unittest.TestCase):
     def test_examples_keep_their_old_command_lines(self):
@@ -278,6 +379,44 @@ class ExternalTests(unittest.TestCase):
         self.write("ws/app/Cargo.toml", '[package]\nname = "app"\nworkspace = ".."\n')
         self.assertEqual(dev.workspace_key("external/app", {"external/Cargo.toml": b"[workspace]\n", "external/app/Cargo.toml": b'[package]\nworkspace = ".."\n'}), "external/Cargo.toml")
         self.assertEqual(dev.mirror_overrides("external/app", {"external/app/Cargo.toml": b'[package]\nname = "app"\n'}), {}, "a lone crate is mirrored as is")
+
+    def test_staged_workspace_prunes_members_with_crlf_headers(self):
+        for header in ("[workspace]", "  [workspace]  ", "[workspace] # comment"):
+            lf = (
+                f'{header}\n'
+                'resolver = "2"\n'
+                'members = [\n'
+                '  "app",  # staged\n'
+                '  "crates/*",\n'
+                '  "other",\n'
+                ']\n'
+                'default-members = ["app", "other"]\n'
+                'exclude = ["crates/old"]\n'
+                '\n'
+                '[workspace.dependencies]\n'
+                'ui = { path = "crates/ui" }\n'
+            )
+            crlf = lf.replace("\n", "\r\n")
+            with self.subTest(header=header):
+                lf_out = dev.staged_workspace(lf, ["app", "crates/ui", "crates/old"])
+                crlf_out = dev.staged_workspace(crlf, ["app", "crates/ui", "crates/old"])
+                self.assertEqual(crlf_out.replace("\r\n", "\n"), lf_out)
+                self.assertIn("\r\n", crlf_out)
+                parsed = dev.tomllib.loads(crlf_out)
+                self.assertEqual(parsed["workspace"]["members"], ["app", "crates/ui"])
+                self.assertEqual(parsed["workspace"]["default-members"], ["app"])
+                self.assertEqual(parsed["workspace"]["dependencies"], {"ui": {"path": "crates/ui"}})
+        # Production mirror_overrides() path decodes raw CRLF bytes without universal-newline translation.
+        data = {
+            "external/Cargo.toml": b'[workspace]\r\nmembers = ["app", "other"]\r\ndefault-members = ["app", "other"]\r\n',
+            "external/app/Cargo.toml": b'[package]\r\nname = "app"\r\n',
+        }
+        overrides = dev.mirror_overrides("external/app", data)
+        self.assertEqual(list(overrides), ["external/Cargo.toml"])
+        self.assertEqual(
+            overrides["external/Cargo.toml"],
+            b'[workspace]\r\nmembers = ["app"]\r\ndefault-members = ["app"]\r\n',
+        )
 
     def test_only_globbed_rust_files_in_the_app_crate_patch(self):
         allowed = dev.patchable("external/work/app", ["src/ui/*.rs", "src/views/**/*.rs"])
@@ -488,6 +627,99 @@ class BinEntryTouchTests(unittest.TestCase):
             self.assertEqual(touched, [entry])
             self.assertEqual(entry.read_bytes(), b"fn main() {}")
             self.assertGreater(entry.stat().st_mtime_ns, before_ns)
+
+
+class DevStateHandoffTests(unittest.TestCase):
+    def test_handoff_env_request_save_and_cleanup(self):
+        with dev.DevStateHandoff(timeout=1.0) as handoff:
+            env = handoff.env()
+            state_file = Path(env["RUNE_DEV_STATE_FILE"])
+            host, port = env["RUNE_DEV_STATE_CONTROL"].rsplit(":", 1)
+            self.assertEqual(host, "127.0.0.1")
+            self.assertEqual(int(port), handoff.port)
+            self.assertTrue(state_file.parent.is_dir())
+            # No connected app returns immediately without blocking.
+            self.assertFalse(handoff.request_save(timeout=0.5))
+
+            # Connected app receives SAVE\n, writes state_file, and replies OK\n.
+            seen = []
+            connected = threading.Event()
+
+            def fake_app():
+                with socket.create_connection(("127.0.0.1", handoff.port), timeout=2) as sock:
+                    connected.set()
+                    data = sock.recv(64)
+                    seen.append(data)
+                    state_file.write_bytes(b"snapshot-bytes")
+                    sock.sendall(b"OK\n")
+
+            t = threading.Thread(target=fake_app, daemon=True)
+            t.start()
+            self.assertTrue(connected.wait(timeout=2))
+            # Wait briefly for accept() thread to register the client.
+            for _ in range(100):
+                with handoff._lock:
+                    if handoff._clients:
+                        break
+                threading.Event().wait(0.01)
+            self.assertTrue(handoff.request_save(timeout=2.0))
+            t.join(timeout=2)
+            self.assertEqual(seen, [b"SAVE\n"])
+            self.assertEqual(state_file.read_bytes(), b"snapshot-bytes")
+        self.assertFalse(state_file.parent.exists(), "session temp dir must be cleaned up on close")
+
+    def test_handoff_times_out_cleanly_when_client_hangs(self):
+        with dev.DevStateHandoff(timeout=0.1) as handoff:
+            with socket.create_connection(("127.0.0.1", handoff.port), timeout=2) as sock:
+                for _ in range(100):
+                    with handoff._lock:
+                        if handoff._clients:
+                            break
+                    threading.Event().wait(0.01)
+                # Client never replies; request_save must return False after timeout.
+                self.assertFalse(handoff.request_save(timeout=0.05))
+                sock.close()
+
+    def test_desk_requests_save_before_stopping_previous_app(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            sha1 = dev.hashlib.sha256(b"v1").hexdigest()
+            sha2 = dev.hashlib.sha256(b"v2").hexdigest()
+            exe1 = cache / sha1[:16] / "app"
+            exe2 = cache / sha2[:16] / "app"
+            for exe, body in ((exe1, b"v1"), (exe2, b"v2")):
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_bytes(body)
+            events = []
+            handoff = Mock()
+            handoff.request_save.side_effect = lambda: events.append("save")
+            desk = dev.Desk("pro", cache, [], cache, {}, handoff=handoff)
+            first_proc, second_proc = Mock(pid=101), Mock(pid=102)
+            first_proc.poll.return_value = None
+            second_proc.poll.return_value = None
+            with patch.object(dev, "stop", side_effect=lambda p: events.append(("stop", p.pid))), \
+                 patch.object(dev.subprocess, "Popen", side_effect=[first_proc, second_proc]):
+                desk.base({"exe": "/remote/app", "sha256": dev.sha256(exe1), **dev.platform_info()})
+                desk.base({"exe": "/remote/app", "sha256": dev.sha256(exe2), **dev.platform_info()})
+            self.assertEqual(events, ["save", ("stop", 101)])
+
+    def test_local_shares_one_handoff_across_restarts(self):
+        seen_handoffs = []
+        def fake_run(argv, handoff=None):
+            seen_handoffs.append(handoff)
+            if len(seen_handoffs) == 1:
+                raise dev.Restart()
+            return 0
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUNE_DEV_WRAP", None)
+            os.environ.pop("RUNE_DEV_STATE_FILE", None)
+            with patch.object(dev, "run", side_effect=fake_run):
+                code = dev.local(["settings"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(seen_handoffs), 2)
+        self.assertIsNotNone(seen_handoffs[0])
+        self.assertIs(seen_handoffs[0], seen_handoffs[1])
+        self.assertFalse(seen_handoffs[0].state_file.parent.exists())
 
 
 if __name__ == "__main__":

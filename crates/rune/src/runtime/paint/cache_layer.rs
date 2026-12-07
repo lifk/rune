@@ -87,8 +87,6 @@ pub(in crate::runtime) struct NodeCache {
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,
-    /// Visible material nodes inside this cached layer that overflowed `max_native_materials`.
-    pub(in crate::runtime) material_fallbacks: Vec<NodeId>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,12 +96,17 @@ pub(in crate::runtime) struct ActiveCache {
     pub(in crate::runtime) instance_start: usize,
     pub(in crate::runtime) origin: [f32; 2],
     pub(in crate::runtime) size: [f32; 2],
+    /// Rectangular clip outside the cached layer (before isolation cleared `paint_clip`).
+    pub(in crate::runtime) outer_clip: [f32; 4],
+    pub(in crate::runtime) vp: [f32; 4],
+    pub(in crate::runtime) outer_turn: Option<Turn>,
     pub(in crate::runtime) cur_scale: f32,
     pub(in crate::runtime) scale: ScaleSettle,
     pub(in crate::runtime) env_scale: f32,
     pub(in crate::runtime) effective_opacity: f32,
     pub(in crate::runtime) material_start: usize,
-    pub(in crate::runtime) fallback_start: usize,
+    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+    pub(in crate::runtime) windows_material_start: usize,
     /// Everything outside commits that paints the subtree: hover, press, links, an outside
     /// hover group and the window-wide state in `build`'s paint hash.
     pub(in crate::runtime) paint_hash: u64,
@@ -175,7 +178,7 @@ impl RuntimeCore {
                 .hash(&mut h);
             // A selection's colours follow the window's focus (`El::selection_style`).
             if !sel_ranges.is_empty() {
-                self.host.window_focused.hash(&mut h);
+                self.caret_window_focused().hash(&mut h);
             }
             mark_ranges.hash(&mut h);
             let mut scroll_mix = 0u64;
@@ -214,20 +217,32 @@ impl RuntimeCore {
                     // Sticky and anchored descendants move within a raster without motion tracks.
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
+                    || n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|s| s.uses_clock() || s.has_live())
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
-                        && (n.vis.icon.is_some_and(|(ic, _)| {
-                            let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                            self.text.icon_anim_live(ic, self.t, mount_t)
-                        }) || n.text.as_ref().is_some_and(|t| {
-                            t.cold.pills.iter().any(|p| {
-                                p.icon.is_some_and(|ic| {
-                                    let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                                    self.text.icon_anim_live(ic, self.t, mount_t)
+                        && {
+                            let el_pb = self
+                                .scene
+                                .get(n.id, P_ICON_PROGRESS)
+                                .map(crate::AnimPlayback::progress)
+                                .unwrap_or(n.vis.icon_playback);
+                            n.vis.icon.is_some_and(|(ic, _)| {
+                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic as *const crate::text::Icon as usize);
+                                let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
+                                self.text.icon_anim_live_with_playback(ic, self.t, input)
+                            }) || n.text.as_ref().is_some_and(|t| {
+                                t.cold.pills.iter().any(|p| {
+                                    p.icon.is_some_and(|ic| {
+                                        let scope = super::content::icon::pill_icon_scope(n.id, p.start);
+                                        let pb = p.icon_playback.unwrap_or(el_pb);
+                                        let clock = self.paint.icon_playback_clock(n.id, scope, ic as *const crate::text::Icon as usize);
+                                        let input = crate::text::PlaybackInput { playback: pb, clock, reduced_motion: false };
+                                        self.text.icon_anim_live_with_playback(ic, self.t, input)
+                                    })
                                 })
                             })
-                        })))
+                        })
                     || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
                     || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
@@ -249,6 +264,7 @@ impl RuntimeCore {
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text.as_ref().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || self.edit.caret_blink.is_target_node(n.id)
                     || n.text.as_ref().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
@@ -257,14 +273,23 @@ impl RuntimeCore {
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
-                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links {
+                let shape_rev = if self.tree.has_versioned_shapes() {
+                    n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
+                } else {
+                    None
+                };
+                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let mut ph = rune_motion::Fx::default();
                     ph.write_u64(n.id.0);
-                    for prop in [P_HOVER, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY] {
+                    for prop in [P_HOVER, P_GROUP_LIT, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     if links { self.link_states(i).hash(&mut ph); }
-                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(ph.finish());
+                    if let Some(rev) = shape_rev {
+                        ph.write_u64(splitmix64(rev ^ n.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                    }
+                    // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
+                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(splitmix64(ph.finish()));
                 }
                 if let Some(p) = n.parent {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
@@ -276,6 +301,15 @@ impl RuntimeCore {
         }
         paint_state_hash
     }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its
@@ -359,46 +393,27 @@ impl state::PaintState {
                 let b2 = (ac.origin[0] + entry.rel_bounds[2] * k).ceil();
                 let b3 = (ac.origin[1] + entry.rel_bounds[3] * k).ceil();
                 let sig = entry.signature;
-                // Replay recorded material draws translated to `ac.origin`, scaled by `k`, and
-                // scaled by outer opacity so `Runtime::system_materials()` and `on_materials` stay
-                // complete with zero heap allocations while reusing the cached raster.
-                for m in &entry.materials {
-                    let opacity = (m.rel_opacity * ac.effective_opacity).clamp(0.0, 1.0);
-                    if opacity <= 0.001 {
-                        continue;
-                    }
-                    if self.materials.len() < self.max_native_materials {
-                        let replayed = crate::system_material::MaterialDraw {
-                            id: m.id,
-                            material: m.material,
-                            rect: [
-                                ac.origin[0] + m.rel_rect[0] * k,
-                                ac.origin[1] + m.rel_rect[1] * k,
-                                m.rel_rect[2] * k,
-                                m.rel_rect[3] * k,
-                            ],
-                            radius: m.radius * k,
-                            continuous: m.continuous,
-                            opacity,
-                            params: m.params,
-                        };
-                        self.materials.push(replayed);
-                        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-                        if m.windows_backdrop {
-                            self.windows_material_draws.push(replayed);
-                        }
-                    } else {
-                        self.material_fallbacks.push(m.id);
-                    }
-                }
-                for &id in &entry.material_fallbacks {
-                    self.material_fallbacks.push(id);
-                }
+                // Replay recorded material draws translated to `ac.origin`, scaled by `k`, clipped
+                // to the cache's outer clip/viewport, and scaled by outer opacity so
+                // `Runtime::system_materials()` and `on_materials` stay complete with zero heap
+                // allocations while reusing the cached raster.
+                Self::replay_cached_materials(
+                    &entry.materials,
+                    ac,
+                    k,
+                    self.max_native_materials,
+                    &mut self.materials,
+                    &mut self.material_fallbacks,
+                    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+                    &mut self.windows_material_draws,
+                );
                 Self::seal_cache_marker(instances, marks, track_marks, start, [b0, b1, (b2 - b0).max(0.0), (b3 - b1).max(0.0)], ac.node_id, sig);
                 *glyph_count += glyphs;
                 return;
             }
         };
+
+        let mut cached_materials = self.capture_and_filter_cached_materials(ac);
 
         if instances.len() == start + 1 && surfaces.len() == surface_start {
             instances.pop();
@@ -437,7 +452,12 @@ impl state::PaintState {
         let bh = (b3 - b1).max(0.0);
         if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
             self.evict_cache(text, ac.node_id);
+            let before = instances.len();
+            let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+            }
             return;
         }
         let mut sig = h.finish();
@@ -445,35 +465,12 @@ impl state::PaintState {
         let rel_bounds = [b0 - ac.origin[0], b1 - ac.origin[1], b2 - ac.origin[0], b3 - ac.origin[1]];
         let glyphs = *glyph_count - glyph_start;
         let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig);
-        let (mut cached_materials, mut cached_fallbacks) = match self.node_caches.get_mut(&ac.node_id) {
-            Some(prev) => (
-                std::mem::take(&mut prev.materials),
-                std::mem::take(&mut prev.material_fallbacks),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
-        cached_materials.clear();
-        cached_fallbacks.clear();
-        let inv_opacity = if ac.effective_opacity > 1e-6 { 1.0 / ac.effective_opacity } else { 0.0 };
-        for draw in &self.materials[ac.material_start..] {
-            cached_materials.push(CachedMaterial {
-                id: draw.id,
-                material: draw.material,
-                params: draw.params,
-                rel_rect: [
-                    draw.rect[0] - ac.origin[0],
-                    draw.rect[1] - ac.origin[1],
-                    draw.rect[2],
-                    draw.rect[3],
-                ],
-                radius: draw.radius,
-                continuous: draw.continuous,
-                rel_opacity: (draw.opacity * inv_opacity).clamp(0.0, 1.0),
-                #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-                windows_backdrop: self.windows_material_draws.iter().any(|w| w.id == draw.id),
-            });
+        if cached_materials.is_empty()
+            && let Some(prev) = self.node_caches.get_mut(&ac.node_id)
+        {
+            cached_materials = std::mem::take(&mut prev.materials);
+            cached_materials.clear();
         }
-        cached_fallbacks.extend_from_slice(&self.material_fallbacks[ac.fallback_start..]);
         self.node_caches.insert(ac.node_id, NodeCache {
             signature: sig,
             raster_scale: ac.cur_scale,
@@ -484,7 +481,6 @@ impl state::PaintState {
             glyphs,
             commit_gen,
             materials: cached_materials,
-            material_fallbacks: cached_fallbacks,
         });
         if is_resident && surfaces.len() == surface_start {
             instances.truncate(start + 1);
@@ -504,6 +500,105 @@ impl state::PaintState {
         if track_marks {
             let mark = marks.get(start).copied().unwrap_or(0);
             marks.resize(instances.len(), mark);
+        }
+    }
+
+    /// Captures materials emitted during a cache's paint pass in cache-local coordinates, then
+    /// replays only those whose own box reaches into the cache's outer clip and viewport under the
+    /// per-window material cap.
+    fn capture_and_filter_cached_materials(&mut self, ac: ActiveCache) -> Vec<CachedMaterial> {
+        if self.materials.len() == ac.material_start {
+            return Vec::new();
+        }
+        let mut cached = self
+            .node_caches
+            .get_mut(&ac.node_id)
+            .map_or_else(Vec::new, |prev| std::mem::take(&mut prev.materials));
+        cached.clear();
+        let inv_opacity = if ac.effective_opacity > 1e-6 { 1.0 / ac.effective_opacity } else { 0.0 };
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        let win_slice = &self.windows_material_draws[ac.windows_material_start..];
+        for draw in &self.materials[ac.material_start..] {
+            cached.push(CachedMaterial {
+                id: draw.id,
+                material: draw.material,
+                params: draw.params,
+                rel_rect: [
+                    draw.rect[0] - ac.origin[0],
+                    draw.rect[1] - ac.origin[1],
+                    draw.rect[2],
+                    draw.rect[3],
+                ],
+                radius: draw.radius,
+                continuous: draw.continuous,
+                rel_opacity: (draw.opacity * inv_opacity).clamp(0.0, 1.0),
+                #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+                windows_backdrop: win_slice.iter().any(|w| w.id == draw.id),
+            });
+        }
+        self.materials.truncate(ac.material_start);
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        self.windows_material_draws.truncate(ac.windows_material_start);
+        Self::replay_cached_materials(
+            &cached,
+            ac,
+            1.0,
+            self.max_native_materials,
+            &mut self.materials,
+            &mut self.material_fallbacks,
+            #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+            &mut self.windows_material_draws,
+        );
+        cached
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_cached_materials(
+        cached: &[CachedMaterial],
+        ac: ActiveCache,
+        k: f32,
+        max_native_materials: usize,
+        materials: &mut Vec<crate::system_material::MaterialDraw>,
+        material_fallbacks: &mut Vec<NodeId>,
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        windows_material_draws: &mut Vec<crate::system_material::MaterialDraw>,
+    ) {
+        for m in cached {
+            let opacity = (m.rel_opacity * ac.effective_opacity).clamp(0.0, 1.0);
+            if opacity <= 0.001 {
+                continue;
+            }
+            let x = ac.origin[0] + m.rel_rect[0] * k;
+            let y = ac.origin[1] + m.rel_rect[1] * k;
+            let rw = m.rel_rect[2] * k;
+            let rh = m.rel_rect[3] * k;
+            let edges = [x, y, x + rw, y + rh];
+            let in_view = match ac.outer_turn {
+                None => helpers::box_reaches_clip(edges, ac.outer_clip, ac.vp),
+                Some(t) => helpers::box_reaches_clip(edges, ac.outer_clip, NO_CLIP)
+                    && helpers::box_reaches_clip(t.bbox(edges), t.outer_clip, ac.vp),
+            };
+            if !in_view {
+                continue;
+            }
+            if materials.len() < max_native_materials {
+                let replayed = crate::system_material::MaterialDraw {
+                    id: m.id,
+                    material: m.material,
+                    rect: [x, y, rw, rh],
+                    radius: m.radius * k,
+                    continuous: m.continuous,
+                    opacity,
+                    params: m.params,
+                };
+                materials.push(replayed);
+                #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+                if m.windows_backdrop {
+                    windows_material_draws.push(replayed);
+                }
+            } else {
+                material_fallbacks.push(m.id);
+            }
         }
     }
 

@@ -27,6 +27,8 @@ pub(crate) struct Shared {
     /// Whether any descendant holds a `Pixels` / `Image` handle (`El::pixels`, `El::image_menu`,
     /// inline/pill image, or `El::pill_image`).
     pub(crate) has_pixels: bool,
+    /// Whether any descendant holds a `NativeSurface` / video stream handle (`El::native_surface` / `El::video`).
+    pub(crate) has_surface: bool,
 }
 
 impl El {
@@ -77,7 +79,8 @@ pub(crate) fn el_flatten_reusable(e: &El) -> bool {
         && (c.growth.is_none() || indexed)
         && c.aspect_fit <= 0.0
         && c.above.is_none()
-        && c.input.is_none()
+        && !c.a11y.secure
+        && c.input.as_ref().is_none_or(|i| !i.edit.is_secure())
         && e.handlers.get().is_none_or(|h| h.modal.is_none())
         && e.text.as_ref().is_none_or(|t| !t.redacted)
         && e.memo_children().is_none_or(|m| m.reusable && !m.duplicate_keys)
@@ -90,7 +93,7 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
     if el.cold.input.is_none()
         && let Some(t) = &el.text
         && !t.redacted
-        && t.case.is_none()
+        && !t.has_display_projection()
         && t.cold.rings.is_empty()
         && t.shape.is_none_or(|s| s.0 != scale.to_bits())
         && let Some(t) = &mut el.text
@@ -112,7 +115,7 @@ fn has_path_bind(el: &El) -> bool {
 fn own_has_pixels(el: &El) -> bool {
     el.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
         || el.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-        || el.cold.get().is_some_and(|c| c.input.as_ref().is_some_and(|i| i.pill_image.is_some()))
+        || el.cold.get().is_some_and(|c| c.input.as_deref().is_some_and(crate::el::InputSpec::has_pixel_closures))
 }
 
 /// Whether `el` or anything under it holds a `Pixels` / `Image` handle.
@@ -120,6 +123,18 @@ pub(crate) fn el_has_pixels(el: &El) -> bool {
     own_has_pixels(el)
         || el.memo_children().is_some_and(|m| m.has_pixels)
         || el.children.iter().any(el_has_pixels)
+}
+
+/// Whether `el` itself (excluding children) holds a `NativeSurface` / video stream handle.
+fn own_has_surface(el: &El) -> bool {
+    el.vis.cold.get().is_some_and(|v| v.surface.is_some())
+}
+
+/// Whether `el` or anything under it holds a `NativeSurface` / video stream handle.
+fn el_has_surface(el: &El) -> bool {
+    own_has_surface(el)
+        || el.memo_children().is_some_and(|m| m.has_surface)
+        || el.children.iter().any(el_has_surface)
 }
 
 /// Whether `el` or anything under it is a focused field.
@@ -138,6 +153,8 @@ pub(crate) struct Built {
     pub(crate) has_path_bind: bool,
     /// Whether the root or any descendant holds a `Pixels` / `Image` handle.
     pub(crate) has_pixels: bool,
+    /// Whether the root or any descendant holds a `NativeSurface` / video stream handle.
+    pub(crate) has_surface: bool,
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
@@ -149,7 +166,7 @@ static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
     pub(super) fn new(mut el: El, scale: f32, region: bool) -> (Rc<Built>, Option<String>) {
-        let key = el.key.take();
+        let key = el.key.take_string();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let shared = if el.children.is_empty() && let Some(built) = el.memo.take() {
             prekey_text_shapes(&mut el, scale);
@@ -164,14 +181,16 @@ impl Built {
             let reusable = !duplicate_keys && children.iter().all(el_flatten_reusable);
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
-            Rc::new(Shared { children, focused_input, duplicate_keys, has_virtual, reusable, has_path_bind, has_pixels })
+            let has_surface = children.iter().any(el_has_surface);
+            Rc::new(Shared { children, focused_input, duplicate_keys, has_virtual, reusable, has_path_bind, has_pixels, has_surface })
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
         let reusable = shared.reusable && !shared.duplicate_keys && el_flatten_reusable(&el);
         let has_path_bind = shared.has_path_bind || el.cold.get().is_some_and(|c| c.on_path.is_some());
         let has_pixels = shared.has_pixels || own_has_pixels(&el);
+        let has_surface = shared.has_surface || own_has_surface(&el);
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
-        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, region, root: el, children: shared }), key)
+        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, has_surface, region, root: el, children: shared }), key)
     }
 
     /// The root, with its children shared rather than copied.
@@ -180,7 +199,7 @@ impl Built {
     #[inline]
     pub(super) fn placeholder(self: &Rc<Self>, key: Option<String>) -> El {
         let mut el = self.root.clone();
-        el.key = key;
+        el.key.replace_text(key);
         if self.children.has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
         }

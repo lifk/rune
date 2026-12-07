@@ -13,20 +13,61 @@ use crate::windows::WindowSpec;
 use super::{WakeEvent, Windows};
 use super::Factory;
 
+/// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct LaunchConfig {
+    accessory: bool,
+    open_inactive: bool,
+    single_instance_dbus: bool,
+    prewarm: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    cpu_first: crate::CpuFirst,
+}
+
+impl LaunchConfig {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn for_app<S>(app: &App<S>) -> Self {
+        Self {
+            accessory: app.accessory,
+            open_inactive: app.open_inactive,
+            single_instance_dbus: app.single_instance_dbus,
+            prewarm: app.gpu.is_none(),
+            cpu_first: app.cpu_first,
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    const fn for_windows(options: crate::RunOptions) -> Self {
+        Self {
+            accessory: options.accessory,
+            open_inactive: false,
+            single_instance_dbus: true,
+            prewarm: true,
+            cpu_first: crate::CpuFirst::Auto,
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
-    let accessory = app.accessory;
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, accessory)
+    let config = LaunchConfig::for_app(&app);
+    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, config)
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (args, options);
+        if args.inspect_socket.is_some() {
+            return Err("--inspect-socket is not supported on Android".to_owned());
+        }
+        let _ = options;
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, options.accessory)
+    run_configured(factory, args, LaunchConfig::for_windows(options))
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -112,15 +153,59 @@ pub(crate) fn exit_action(
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn mark_wayland_display_dead(ptr: usize) {
+    crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
+    crate::platform::wayland::drop::mark_display_dead(ptr);
+    crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+}
+
+/// Runs `on_drop` once with `display_ptr` on scope exit (normal return or panic unwind).
+/// Declared after `Windows` in `run_configured` so foreign-display holders are marked dead
+/// before `Windows` drops if `EventLoop::run_app` unwinds after disconnecting `wl_display`.
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+struct DisplayCloseGuard<F: FnOnce(usize)> {
+    display_ptr: Option<usize>,
+    on_drop: Option<F>,
+}
+
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+impl<F: FnOnce(usize)> DisplayCloseGuard<F> {
+    fn new(display_ptr: Option<usize>, on_drop: F) -> Self {
+        Self { display_ptr, on_drop: Some(on_drop) }
+    }
+}
+
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+impl<F: FnOnce(usize)> Drop for DisplayCloseGuard<F> {
+    fn drop(&mut self) {
+        if let (Some(ptr), Some(on_drop)) = (self.display_ptr.take(), self.on_drop.take()) {
+            on_drop(ptr);
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: bool) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), String> {
-    let _ = accessory;
+fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
+    let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
+    if args.inspect_socket.is_some() {
+        crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
+    }
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
@@ -128,9 +213,14 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
     super::display_queue::reset_closed();
     crate::tooling::perf_warn::launch::run_starts();
     crate::platform::ready_signal::run_starts();
-    // `RUNE_OPEN_INACTIVE` (a tool's launch): the app doesn't take activation at launch either.
+    // `App::open_inactive` and `RUNE_OPEN_INACTIVE` leave activation alone at launch while
+    // keeping a regular app's Dock icon and default menu bar.
     #[cfg(target_os = "macos")]
-    let inactive = accessory || std::env::var_os("RUNE_OPEN_INACTIVE").is_some();
+    let activation = crate::platform::macos::launch_policy::LaunchActivation::resolve(
+        config.accessory,
+        config.open_inactive,
+        std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
+    );
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
     #[cfg(target_os = "macos")]
@@ -138,24 +228,37 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
-    let beside = crate::platform::macos::launch::begin(!inactive).inspect_err(|_| crate::render::discard_prewarm())?;
-    // While AppKit starts up.
-    crate::render::prewarm_gpu();
+    let beside = crate::platform::macos::launch::begin(activation.takes_activation())
+        .inspect_err(|_| crate::render::discard_prewarm())?;
+    // While AppKit starts up (skip when the app already supplied its own GPU, or on macOS when
+    // no Metal device exists / `CpuFirst::Only` opens on the CPU renderer).
+    #[cfg(target_os = "macos")]
+    let prewarm = config.prewarm && !super::macos::skip_prewarm(config.cpu_first);
+    #[cfg(not(target_os = "macos"))]
+    let prewarm = config.prewarm;
+    if prewarm {
+        crate::render::prewarm_gpu();
+    }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();
     #[cfg(target_os = "macos")]
-    if inactive {
+    if activation.inactive {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        if accessory {
+        if activation.accessory_policy {
             builder.with_activation_policy(ActivationPolicy::Accessory).with_default_menu(false);
         }
-        builder.with_activate_ignoring_other_apps(false);
+        builder.with_activate_ignoring_other_apps(activation.activate_ignoring_other_apps());
     }
-    // The first window is made and drawn as AppKit starts to launch, not after it has finished:
-    // on macOS 27 AppKit's own launch work takes 30,000 to 55,000 µs after
-    // `applicationWillFinishLaunching:`. `RUNE_WINDOW_AFTER_LAUNCH` keeps the old order.
+    // Create the first window in `applicationDidFinishLaunching:` by default so AppKit finishes
+    // Launch Services and Dock handoff before windows, delegate hooks, and winit's running state
+    // initialize. `RUNE_WINDOW_BEFORE_LAUNCH` opts back into `applicationWillFinishLaunching:`;
+    // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
     #[cfg(target_os = "macos")]
-    if !accessory && std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_none() {
+    if crate::platform::macos::launch_policy::should_init_before_finish_launching(
+        config.accessory,
+        std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_some(),
+        std::env::var_os("RUNE_WINDOW_BEFORE_LAUNCH").is_some(),
+    ) {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_init_before_finish_launching(true);
     }
@@ -163,7 +266,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
     // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
     // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
     #[cfg(target_os = "macos")]
-    if !accessory && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
         crate::native_menu::bar_waits();
@@ -201,6 +304,20 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
+    let inspect = if let Some(path) = args.inspect_socket.as_deref() {
+        let wake_proxy = proxy.clone();
+        let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
+            wake_proxy.send_event(WakeEvent::InspectSocket).ok();
+        });
+        let server = crate::tooling::inspect_socket::transport::InspectServer::bind(
+            path,
+            crate::tooling::dev_tooling_enabled(),
+            wake,
+        )?;
+        Some(super::host::inspect::InspectBridge::new(server, args.window.clone()))
+    } else {
+        None
+    };
     let mut windows = Windows {
         factory: Some(factory), args, proxy, hosts: Vec::new(), gpu: Rc::default(),
         any_shown: false, startup_error: None,
@@ -212,12 +329,39 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
+        session_lock: super::session_lock::SessionLockController::default(),
+        focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),
+        quit_cleanup: crate::quit::cleanup::CleanupDriver::for_process(),
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
+        inspect,
     };
     crate::open_url::incoming::prepare();
+    crate::open_url::instance::start_dbus(config.single_instance_dbus);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
+        .ok()
+        .and_then(|display| match display.as_raw() {
+            winit::raw_window_handle::RawDisplayHandle::Wayland(wl) => Some(wl.display.as_ptr() as usize),
+            _ => None,
+        });
+    // Declared after `windows` so on panic unwind out of `run_app` (after winit drops
+    // `event_loop` and disconnects `wl_display`) foreign-display handles are marked dead *before*
+    // `windows` drops.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
+    // Winit owns `wl_display` and has closed it now that `run_app` returned. Mark every surviving
+    // `SharedGlobals` (including evicted entries) and wire controller dead, and detach any
+    // surviving `SessionLockWire` directly without relying on `DisplayPool` or `wl_display` ptr.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        drop(dead_display_guard);
+        windows.session_lock.forget_wayland();
+    }
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();
     let warm_shutdown = crate::render::shutdown_prewarm();
@@ -225,6 +369,8 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
     {
         crate::platform::wayland::primary_selection::wire::shutdown();
         crate::platform::wayland::drop::shutdown();
+        #[cfg(x11)]
+        crate::platform::x11::drag_source::shutdown();
         crate::platform::wayland::backdrop::shutdown();
         crate::platform::wayland::presentation::shutdown();
         crate::platform::wayland::serial::wire::shutdown();
@@ -253,6 +399,16 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         ExitAction::Return => {
             // An orderly exit: the windows and their renderers go here. `RUNE_LOOP_CHECK=2` found a
             // differing picture: the process ends with 3, as a fast exit does (`quit::end_process`).
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if wayland_display_ptr.is_some()
+                && (display_error.is_some() || result.is_err())
+                && !windows.hosts.is_empty()
+            {
+                std::mem::forget(windows);
+            } else {
+                drop(windows);
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             drop(windows);
             if panic.is_none() && pixel_check_failed { std::process::exit(3); }
             finish_run(result, display_error.as_deref(), startup_error, panic)
@@ -393,4 +549,103 @@ fn exit_action_returns_when_drained_and_ends_process_without_destructors_on_time
             message: format!("rune: run: display failed\nrune: 1 GPU warm-up thread(s) did not finish within {secs} s before exit; ending process without destructors"),
         },
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_forwards_open_inactive_and_preserves_normal_launch_activation() {
+    #[cfg(target_os = "macos")]
+    use crate::platform::macos::launch_policy::LaunchActivation;
+    #[cfg(not(target_os = "macos"))]
+    use crate::platform::macos_launch_policy::LaunchActivation;
+
+    let normal = App::new(crate::AppSpec::new("normal", (200.0, 100.0), || (), |_, _| crate::el()));
+    let normal_cfg = LaunchConfig::for_app(&normal);
+    assert!(!normal_cfg.accessory);
+    assert!(!normal_cfg.open_inactive);
+    let normal_act = LaunchActivation::resolve(normal_cfg.accessory, normal_cfg.open_inactive, false);
+    assert!(!normal_act.inactive);
+    assert!(normal_act.takes_activation());
+    assert!(normal_act.activate_ignoring_other_apps());
+
+    let inactive = App::new(crate::AppSpec::new("inactive", (200.0, 100.0), || (), |_, _| crate::el()))
+        .open_inactive();
+    let inactive_cfg = LaunchConfig::for_app(&inactive);
+    assert!(!inactive_cfg.accessory);
+    assert!(inactive_cfg.open_inactive);
+    let inactive_act = LaunchActivation::resolve(inactive_cfg.accessory, inactive_cfg.open_inactive, false);
+    assert!(inactive_act.inactive);
+    assert!(!inactive_act.accessory_policy, "open_inactive must keep the regular Dock icon and menu");
+    assert!(!inactive_act.takes_activation());
+    assert!(!inactive_act.activate_ignoring_other_apps());
+
+    let accessory = App::new(crate::AppSpec::new("acc", (200.0, 100.0), || (), |_, _| crate::el()))
+        .accessory();
+    let accessory_cfg = LaunchConfig::for_app(&accessory);
+    assert!(accessory_cfg.accessory);
+    assert!(!accessory_cfg.open_inactive);
+    let accessory_act = LaunchActivation::resolve(accessory_cfg.accessory, accessory_cfg.open_inactive, false);
+    assert!(accessory_act.inactive);
+    assert!(accessory_act.accessory_policy);
+    assert!(!accessory_act.takes_activation());
+    assert!(!accessory_act.activate_ignoring_other_apps());
+
+    let windows_default = LaunchConfig::for_windows(crate::RunOptions::default());
+    assert!(!windows_default.accessory);
+    assert!(!windows_default.open_inactive);
+
+    let windows_acc = LaunchConfig::for_windows(crate::RunOptions { accessory: true });
+    assert!(windows_acc.accessory);
+    assert!(!windows_acc.open_inactive);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn display_close_guard_marks_display_dead_before_holder_drops_on_return_and_unwind() {
+    use std::sync::{Arc, Mutex};
+
+    struct Holder {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            self.log.lock().unwrap().push("holder.drop".into());
+        }
+    }
+
+    // Normal return: explicit drop marks dead once before holder drops.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    {
+        let holder = Holder { log: Arc::clone(&log) };
+        let mark_log = Arc::clone(&log);
+        let guard = DisplayCloseGuard::new(Some(0x1234), move |ptr| {
+            mark_log.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+        });
+        drop(guard);
+        drop(holder);
+    }
+    assert_eq!(*log.lock().unwrap(), vec!["mark_dead:0x1234", "holder.drop"]);
+
+    // Panic unwind: guard declared after holder drops first, marking display dead before holder drops.
+    let unwind_log = Arc::new(Mutex::new(Vec::new()));
+    let unwind_log_inner = Arc::clone(&unwind_log);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _holder = Holder { log: Arc::clone(&unwind_log_inner) };
+        let mark_log = Arc::clone(&unwind_log_inner);
+        let _guard = DisplayCloseGuard::new(Some(0x5678), move |ptr| {
+            mark_log.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+        });
+        panic!("simulated run_app unwind");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(*unwind_log.lock().unwrap(), vec!["mark_dead:0x5678", "holder.drop"]);
+
+    // Absent display pointer (e.g. X11 / non-Wayland): callback is not invoked.
+    let none_log = Arc::new(Mutex::new(Vec::new()));
+    let mark_none = Arc::clone(&none_log);
+    let guard = DisplayCloseGuard::new(None, move |ptr| {
+        mark_none.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+    });
+    drop(guard);
+    assert!(none_log.lock().unwrap().is_empty());
 }

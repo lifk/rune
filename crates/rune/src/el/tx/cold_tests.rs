@@ -25,6 +25,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.color_motion(Spring::new(0.3, 0.0));
     tx.follow_edge();
     tx.live_only();
+    tx.local_only();
     tx.wake_after(std::time::Duration::from_millis(5));
     tx.wake_at(1.0);
     tx.request_poll();
@@ -32,11 +33,18 @@ fn hot_requests_and_reads_box_nothing() {
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
     assert!(!tx.tracing());
+    assert!(!tx.text_focused());
     assert!(!tx.frame_work());
     assert!(!tx.scroll_asked());
     assert!(tx.reveals_asked().is_empty() && tx.growth_asked().is_empty() && tx.tail_rooms_asked().is_empty());
     assert_eq!(tx.activation_token(), None);
     assert!(tx.text_selection().is_none());
+    assert_eq!(tx.link_rect(), None);
+    assert_eq!(tx.input_visual_line("field"), None);
+    assert_eq!(tx.input_at_visual_edge("field", true), None);
+    assert_eq!(tx.input_at_visual_edge("field", false), None);
+    assert_eq!(tx.press_activation(), None);
+    assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
@@ -47,7 +55,7 @@ fn hot_requests_and_reads_box_nothing() {
 #[test]
 fn drag_context_stays_inline() {
     let tx = Tx {
-        drop_point: Some(PointerEvent { x: 1.0, y: 2.0, w: 3.0, h: 4.0, window_x: 1.0, window_y: 2.0, pressing: false }),
+        drop_point: Some(PointerEvent { x: 1.0, y: 2.0, w: 3.0, h: 4.0, window_x: 1.0, window_y: 2.0, pressing: false, touch: false }),
         drag_mods: crate::Mods { shift: true, ..crate::Mods::default() },
         drop_operation: Some(crate::DragOperation::Copy),
         ..Tx::default()
@@ -55,6 +63,7 @@ fn drag_context_stays_inline() {
     assert_eq!(tx.drop_point().map(|p| p.x), Some(1.0));
     assert!(tx.drag_mods().shift);
     assert_eq!(tx.drop_operation(), Some(crate::DragOperation::Copy));
+    assert!(tx.drag_id().is_none());
     assert!(tx.drag_paths().is_none());
     assert!(tx.cold.is_none(), "reading the drag a handler runs under boxes nothing");
 }
@@ -62,13 +71,20 @@ fn drag_context_stays_inline() {
 #[test]
 fn scroll_flight_growth_appearance_and_drop_requests_box() {
     type Ask = fn(&mut Tx);
-    let frame_work: [(&str, Ask); 12] = [
+    let frame_work: [(&str, Ask); 19] = [
+        ("read_highlights_after_layout", |tx| tx.read_highlights_after_layout("list", ["m0"], |_: &mut (), _, _| {})),
         ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
         ("scroll_into_view", |tx| tx.scroll_into_view("row")),
         ("scroll_center", |tx| tx.scroll_center("row")),
+        ("scroll_center_unless_visible_in", |tx| tx.scroll_center_unless_visible_in("list", "row")),
+        ("scroll_center_highlight_in", |tx| tx.scroll_center_highlight_in("list", "row", "mark")),
+        ("scroll_center_highlight_unless_visible_in_instant", |tx| tx.scroll_center_highlight_unless_visible_in_instant("list", "row", "mark")),
         ("scroll_to", |tx| tx.scroll_to("list", 0.0, 10.0)),
+        ("scroll_to_with_hand", |tx| tx.scroll_to_with_hand("list", 0.0, 10.0, crate::WheelCurve::FAST_START_SPRING)),
+        ("scroll_to_glide", |tx| tx.scroll_to_glide("list", 0.0, 10.0, crate::ScrollGlide::new().pre_jump(false))),
         ("scroll_page", |tx| tx.scroll_page("list", 1)),
         ("stop_scroll", |tx| tx.stop_scroll("list")),
+        ("release_stick_bottom", |tx| tx.release_stick_bottom("list")),
         ("keep_on_screen", |tx| tx.keep_on_screen("row")),
         ("fly_text", |tx| tx.fly_text("a", "b")),
         ("launch", |tx| tx.launch("a", "b")),
@@ -82,14 +98,23 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 7] = [
+    let others: [(&str, Ask); 16] = [
+        ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
+        ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
+        ("recheck_held_drag", |tx| tx.recheck_held_drag("track")),
         ("grow_visible_tail", |tx| tx.grow_visible_tail("rows")),
         ("grow_visible_tail_from", |tx| tx.grow_visible_tail_from("rows", "row", "panel")),
         ("unclipped_flights", |tx| tx.unclipped_flights()),
         ("set_srgb_blend", |tx| tx.set_srgb_blend(false)),
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
+        ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
+        ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),
+        ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),
         ("set_drop_operation", |tx| tx.set_drop_operation(None)),
         ("set_drop_description", |tx| tx.set_drop_description(None)),
+        ("wake_at_key", |tx| tx.wake_at_key(WakeKey::new(1), 5.0)),
+        ("wake_after_key", |tx| tx.wake_after_key(WakeKey::new(1), std::time::Duration::from_secs(1))),
+        ("cancel_wake", |tx| tx.cancel_wake(WakeKey::new(1))),
     ];
     for (name, ask) in others {
         let mut tx = Tx::default();
@@ -126,4 +151,14 @@ fn return_focus_keeps_a_focus_already_asked() {
     tx.focus("picked", true);
     tx.return_focus("trigger", false);
     assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some(("picked".into(), true, FocusAsk::Focus)));
+}
+
+#[test]
+fn return_focus_respects_explicit_blur() {
+    let mut tx = Tx::default();
+    assert!(!tx.keyboard_focus_only());
+    tx.blur();
+    tx.return_focus("trigger", false);
+    assert!(tx.cold().and_then(|cold| cold.focus_to.as_ref()).is_none());
+    assert!(tx.blur);
 }

@@ -38,7 +38,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use rune::{Align, Color, Drag, El, KeyEvent, Phase, TextStyle, Tx};
+use rune::{Align, Color, Drag, El, KeyEvent, TextStyle, Tx};
+use rune_headless::table::{
+    self as htable, ColumnResizeDrag, ColumnResizeUpdate,
+};
 
 use crate::Kit;
 use crate::grip::Grip;
@@ -46,33 +49,15 @@ use crate::list_nav::{NavAction, NavPolicy, page_size};
 
 mod order;
 mod render;
+mod tree;
 mod view;
 mod window;
+#[cfg(test)]
+mod custom_tests;
 
+pub use rune_headless::table::SortDir;
+pub use tree::TableRowNesting;
 pub use view::Table;
-
-/// Which way a column sorts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SortDir {
-    Ascending,
-    Descending,
-}
-
-impl SortDir {
-    pub fn flip(self) -> SortDir {
-        match self {
-            SortDir::Ascending => SortDir::Descending,
-            SortDir::Descending => SortDir::Ascending,
-        }
-    }
-    /// Applies the direction to an ascending comparison.
-    pub fn apply(self, o: std::cmp::Ordering) -> std::cmp::Ordering {
-        match self {
-            SortDir::Ascending => o,
-            SortDir::Descending => o.reverse(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Width {
@@ -86,6 +71,7 @@ enum Width {
 pub struct TableColumn {
     id: String,
     title: String,
+    label: Option<String>,
     width: Width,
     min: f32,
     max: f32,
@@ -101,6 +87,7 @@ impl TableColumn {
         TableColumn {
             id: id.into(),
             title: title.into(),
+            label: None,
             width: Width::Flex(1.0),
             min: 48.0,
             max: f32::INFINITY,
@@ -108,6 +95,15 @@ impl TableColumn {
             sortable: false,
             resizable: true,
         }
+    }
+    /// Accessible name for this column's header and resize handle, defaulting to [`Self::title`].
+    ///
+    /// Use when the visible header is a symbol or blank (such as `"#"` for a row-number column)
+    /// so assistive technology reads a descriptive name. Blank strings clear the override and
+    /// fall back to [`Self::title`].
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = crate::nonblank(label);
+        self
     }
     /// A fixed width in points.
     pub fn width(mut self, w: f32) -> Self {
@@ -157,6 +153,10 @@ impl TableColumn {
     /// ```
     pub fn title(&self) -> &str {
         &self.title
+    }
+    /// The column's accessible name: the override from [`Self::label`], else [`Self::title`].
+    pub fn accessible_label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.title)
     }
     /// The declared fixed width in points, or `None` for a flex column.
     ///
@@ -234,7 +234,7 @@ impl TableColumn {
     }
     /// `w` within the column's min and max.
     pub fn clamp(&self, w: f32) -> f32 {
-        w.max(self.min).min(self.max.max(self.min))
+        htable::clamp_column_width(w, self.min, self.max)
     }
     /// Sizes `el` (a header or body cell) to this column's declared width or flex weight and
     /// min/max bounds, using `override_width` (for example from [`TableState::column_width`])
@@ -318,6 +318,10 @@ impl From<&str> for Cell {
 /// gives, so the selection follows a row through a re-sort.
 pub struct TableState {
     key: String,
+    /// `key`'s viewport child, built once so a scrolling build needn't format it every frame.
+    viewport_key: String,
+    /// `key`'s viewport child when wrapped by [`Table::scroll_bar`] (`wrap_scroll_area`).
+    viewport_bar_key: String,
     multi: bool,
     sort: Option<(String, SortDir)>,
     widths: HashMap<String, f32>,
@@ -328,7 +332,7 @@ pub struct TableState {
     reorder: Grip<order::ColumnLift>,
     /// Each column's laid-out width, for starting a drag.
     laid_out: HashMap<String, f32>,
-    resize: Grip<ColumnDrag>,
+    resize: Grip<ColumnResizeDrag>,
     selected: HashSet<String>,
     cursor: Option<String>,
     /// Where the cursor's row was last seen, to find it again without a scan.
@@ -351,6 +355,8 @@ impl TableState {
     pub fn new() -> TableState {
         TableState {
             key: "table".into(),
+            viewport_key: "table/viewport".into(),
+            viewport_bar_key: "table/viewport-scroll-area/viewport".into(),
             multi: false,
             sort: None,
             widths: HashMap::new(),
@@ -373,6 +379,8 @@ impl TableState {
     /// [`Self::reveal`] looks for the row there, so give each table on screen its own.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = key.into();
+        self.viewport_key = format!("{}/viewport", self.key);
+        self.viewport_bar_key = format!("{}/viewport-scroll-area/viewport", self.key);
         self
     }
     /// Several rows can be selected (Shift, Cmd-click, Cmd-A).
@@ -394,10 +402,7 @@ impl TableState {
     /// What a click on `column`'s header sorts by: the other way if it's the sort column,
     /// otherwise ascending.
     pub fn next_sort(&self, column: &str) -> SortDir {
-        match &self.sort {
-            Some((c, d)) if c == column => d.flip(),
-            _ => SortDir::Ascending,
-        }
+        htable::next_sort(self.sort(), column)
     }
 
     /// The width the user gave `column` by dragging, if any.
@@ -501,6 +506,14 @@ impl TableState {
         self.select(id);
     }
 
+    /// Moves the cursor and single selection to row `target` (`id`) and scrolls it into view.
+    fn move_cursor_to(&mut self, target: usize, id: String, tx: &mut Tx) {
+        self.cursor_hint.set(target);
+        self.anchor_hint.set(target);
+        self.select(id.clone());
+        tx.scroll_into_view_in(self.key.clone(), id);
+    }
+
     fn find_at(id: &str, hint: &std::cell::Cell<usize>, len: usize, id_at: &IdAt<'_>) -> Option<usize> {
         let h = hint.get();
         if h < len && id_at(h) == id {
@@ -522,21 +535,19 @@ impl TableState {
 
     /// A click on row `i` with `mods`, as [`Table`] handles it.
     fn click(&mut self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) {
-        let id = id_at(i).into_owned();
-        if self.multi && mods.shift {
-            return self.extend(i, len, id_at);
-        }
-        self.cursor_hint.set(i);
-        self.anchor_hint.set(i);
-        if self.multi && mods.cmd {
-            if !self.selected.remove(&id) {
-                self.selected.insert(id.clone());
-            }
-            self.cursor = Some(id.clone());
-            self.anchor = Some(id);
-            return;
-        }
-        self.select(id);
+        let anchor_idx = if self.multi && mods.shift { self.anchor_row(len, id_at) } else { None };
+        let (cur_idx, anc_idx) = htable::apply_row_click(
+            &mut self.selected,
+            &mut self.cursor,
+            &mut self.anchor,
+            anchor_idx,
+            i,
+            self.multi,
+            mods,
+            |j| id_at(j).into_owned(),
+        );
+        self.cursor_hint.set(cur_idx);
+        self.anchor_hint.set(anc_idx);
     }
 
     /// Selects from the anchor to row `i`.
@@ -585,7 +596,10 @@ impl TableState {
                 return KeyOutcome::Handled;
             }
             NavAction::Escape => return KeyOutcome::Ignored,
-            NavAction::Move { step, extend } => (step.target(at, len, false).unwrap(), extend),
+            NavAction::Move { step, extend } => match step.target(at, len, false) {
+                Some(target) => (target, extend),
+                None => return KeyOutcome::Ignored,
+            },
         };
         let before = self.cursor.clone();
         if extend && self.multi {
@@ -620,8 +634,12 @@ impl TableState {
         dir
     }
 
-    fn update_viewport(&mut self, x: f32, height: f32, row_height: f32, tx: &mut Tx) {
-        self.columns.set_viewport_x(x);
+    fn handle_horizontal_key(&self, ev: &KeyEvent, viewport_path: &str, total_width: f32, tx: &mut Tx) -> bool {
+        self.columns.step_horizontal_key(ev, viewport_path, total_width, tx)
+    }
+
+    fn update_viewport(&mut self, x: f32, width: f32, height: f32, row_height: f32, tx: &mut Tx) {
+        self.columns.set_viewport_bounds(x, width);
         if self.viewport == height && self.row_height == row_height {
             tx.live_only();
         }
@@ -643,23 +661,12 @@ impl TableState {
 
     fn resize_drag(&mut self, c: &TableColumn, d: &Drag) {
         let id = &c.id;
-        match d.phase {
-            Phase::Down => {
-                let (restore, laid_out) = (self.column_width(id), self.laid_out.get(id).copied());
-                self.resize.press(
-                    ColumnDrag { id: id.clone(), restore, from: restore.or(laid_out).unwrap_or(c.min) },
-                    Some(d.window_point()),
-                );
-            }
-            Phase::Move => if let Some(from) = self.resize.moved(d.window_point()).map(|drag| drag.from) {
-                self.set_column_width(id.clone(), c.clamp(from + d.dx));
-            },
-            Phase::Up => match self.resize.release() {
-                Some(ColumnDrag { restore: Some(w), .. }) if d.cancelled() => self.set_column_width(id.clone(), w),
-                Some(_) if d.cancelled() => self.reset_column_width(id),
-                Some(drag) => self.set_column_width(id.clone(), c.clamp(drag.from + d.dx)),
-                None => {}
-            },
+        let current = self.column_width(id);
+        let laid_out = self.laid_out.get(id).copied();
+        match htable::step_column_resize(&mut self.resize, id, current, laid_out, c.min, c.max, d) {
+            Some(ColumnResizeUpdate::Set(w)) => self.set_column_width(id.clone(), w),
+            Some(ColumnResizeUpdate::Reset) => self.reset_column_width(id),
+            None => {}
         }
     }
 }
@@ -670,11 +677,6 @@ enum KeyOutcome {
     Moved,
     Open(usize),
 }
-
-/// A drag on a column's edge: its column id, the width a cancel puts back (`None`: none of its
-/// own), and the width it started from.
-#[derive(Clone, Debug, PartialEq)]
-struct ColumnDrag { id: String, restore: Option<f32>, from: f32 }
 
 /// A table's metrics and colours. [`TableStyle::from_kit`] takes them from the theme;
 /// `MarkdownStyle::table_like` draws Markdown tables with the same font, padding and rules.
@@ -701,8 +703,8 @@ impl TableStyle {
     pub fn from_kit(k: &Kit) -> TableStyle {
         let c = &k.c;
         TableStyle {
-            row_height: 28.0,
-            header_height: 30.0,
+            row_height: k.text_size(28.0),
+            header_height: k.text_size(30.0),
             cell_pad: 10.0,
             font: k.ty.text_small,
             mono: k.ty.mono.features("'tnum' 1"),
@@ -748,6 +750,7 @@ mod tests {
         let default = TableColumn::new("name", "Name");
         assert_eq!(default.id(), "name");
         assert_eq!(default.title(), "Name");
+        assert_eq!(default.accessible_label(), "Name");
         assert_eq!(default.fixed_width(), None);
         assert_eq!(default.flex_weight(), Some(1.0));
         assert_eq!(default.min_width(), 48.0);
@@ -776,6 +779,21 @@ mod tests {
         let weighted = TableColumn::new("desc", "Description").flex(2.5);
         assert_eq!(weighted.fixed_width(), None);
         assert_eq!(weighted.flex_weight(), Some(2.5));
+        let labelled = TableColumn::new("n", "#").label("Row");
+        assert_eq!(labelled.title(), "#");
+        assert_eq!(labelled.accessible_label(), "Row");
+        assert_eq!(labelled.label("   ").accessible_label(), "#", "blank label falls back to title");
+    }
+
+    #[test]
+    fn a_table_key_names_its_viewport_for_the_wide_layout_measure() {
+        let st = TableState::new();
+        assert_eq!(st.viewport_key, "table/viewport");
+        assert_eq!(st.viewport_bar_key, "table/viewport-scroll-area/viewport");
+        let st = st.key("log-table");
+        assert_eq!(st.key, "log-table");
+        assert_eq!(st.viewport_key, "log-table/viewport");
+        assert_eq!(st.viewport_bar_key, "log-table/viewport-scroll-area/viewport");
     }
 
     #[test]

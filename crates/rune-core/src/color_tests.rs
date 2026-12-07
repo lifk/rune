@@ -35,6 +35,15 @@ fn display_p3_primaries_preserve_extended_linear_srgb_channels() {
     assert!(p3_blue.r.abs() < 1e-6);
     assert!(p3_blue.g.abs() < 1e-6);
     assert!((p3_blue.b - 1.098_273_6).abs() < 1e-5, "p3 blue b={}", p3_blue.b);
+
+    // linear_p3_to_srgb matches Color::p3 on linear primaries and is linear in scaling.
+    assert_eq!(linear_p3_to_srgb([1.0, 0.0, 0.0]), [p3_red.r, p3_red.g, p3_red.b]);
+    let half = linear_p3_to_srgb([0.5, 0.0, 0.0]);
+    assert!((half[0] - p3_red.r * 0.5).abs() < 1e-6);
+    assert!((half[1] - p3_red.g * 0.5).abs() < 1e-6);
+    assert!((half[2] - p3_red.b * 0.5).abs() < 1e-6);
+    let white = linear_p3_to_srgb([1.0, 1.0, 1.0]);
+    assert!((white[0] - 1.0).abs() < 1e-5 && (white[1] - 1.0).abs() < 1e-5 && (white[2] - 1.0).abs() < 1e-5);
 }
 
 #[test]
@@ -97,4 +106,20 @@ fn oklch_wide_preserves_out_of_srgb_gamut_while_oklch_stays_clamped() {
     let in_gamut_clamped = oklch(0.6, 0.08, 240.0);
     let in_gamut_wide = oklch_wide(0.6, 0.08, 240.0);
     assert_eq!(in_gamut_clamped, in_gamut_wide);
+}
+
+#[test]
+fn brightness_scales_srgb_clamps_and_preserves_alpha() {
+    let mid = Color { r: srgb_decode(0.5), g: srgb_decode(0.4), b: srgb_decode(0.9), a: 0.7 };
+    let wide = Color::p3a(1.0, 0.0, 0.0, 0.8);
+    assert_eq!(wide.brightness(1.0), wide);
+    assert_eq!(wide.brightness(f32::NAN), wide);
+    assert_eq!(wide.brightness(f32::INFINITY), wide);
+    assert_eq!(mid.brightness(0.0), Color { r: 0.0, g: 0.0, b: 0.0, a: 0.7 });
+    assert_eq!(mid.brightness(-2.0), Color { r: 0.0, g: 0.0, b: 0.0, a: 0.7 });
+    let bright = mid.brightness(1.25);
+    assert!((srgb_encode(bright.r) - 0.625).abs() < 1e-5);
+    assert!((srgb_encode(bright.g) - 0.5).abs() < 1e-5);
+    assert!((srgb_encode(bright.b) - 1.0).abs() < 1e-5);
+    assert_eq!(bright.a, 0.7);
 }

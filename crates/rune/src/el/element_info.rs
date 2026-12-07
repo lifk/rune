@@ -14,8 +14,10 @@ impl Default for ElementInfo {
             focus_visible: false,
             inert: false,
             exiting: false,
+            flying: false,
             path: String::new(),
             key: None,
+            test_id: None,
             role: "group",
             label: None,
             text: None,
@@ -59,6 +61,7 @@ impl Default for ElementInfo {
             level: None,
             expanded: None,
             item_selected: false,
+            busy: false,
             stuck: 0.0,
             material_fallback: false,
         }

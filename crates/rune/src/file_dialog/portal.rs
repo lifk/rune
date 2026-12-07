@@ -1,8 +1,8 @@
 //! xdg-desktop-portal FileChooser over zbus. Dialog tasks run on the shared portal worker
 //! (`platform::portal::spawn`), so any executor can poll them, the event loop never blocks,
 //! and no thread is leaked per call. Dropping the future closes the portal request.
-use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult};
-use super::portal_format::{filters, outcome, outcome_many, parent_window, path_bytes};
+use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult, SaveFileDialogResult};
+use super::portal_format::{Filter, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
 use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
 use futures_lite::FutureExt;
 use std::{collections::HashMap, sync::atomic::{AtomicU32, Ordering}, time::Duration};
@@ -14,10 +14,12 @@ const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
 /// has no timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The focused X11 window, the dialog's parent. 0 is none, and Wayland windows stay 0.
+/// The focused X11 window, the dialog's parent. 0 is none; a Wayland window's parent is its
+/// xdg-foreign export (`platform/wayland/foreign`).
 static PARENT: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
+    crate::platform::wayland::foreign::wire::window_focus(window, focused);
     let Ok(handle) = window.window_handle() else { return };
     let id = match handle.as_raw() {
         RawWindowHandle::Xlib(w) => u32::try_from(w.window).unwrap_or(0),
@@ -27,6 +29,11 @@ pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
     if id == 0 { return; }
     if focused { PARENT.store(id, Ordering::Relaxed); }
     else { PARENT.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed).ok(); }
+}
+
+/// The window is hiding or closing: a Wayland window's export goes with it.
+pub(crate) fn window_hidden(window: &winit::window::Window) {
+    crate::platform::wayland::foreign::wire::window_hidden(window);
 }
 
 fn unavailable() -> FileDialogError { FileDialogError("no XDG desktop portal FileChooser is available".into()) }
@@ -56,6 +63,11 @@ fn uris(results: &HashMap<String, OwnedValue>) -> Vec<String> {
     results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default()
 }
 
+/// A reply's `current_filter` (`(sa(us))`), `None` when absent or mistyped.
+fn current_filter(results: &HashMap<String, OwnedValue>) -> Option<Filter> {
+    results.get("current_filter").and_then(|v| v.try_clone().ok()).and_then(|v| Filter::try_from(v).ok())
+}
+
 pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> FileDialogResult {
     show_outcome(kind, false, options).await.map(DialogAnswer::into_single)
 }
@@ -64,9 +76,14 @@ pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesRes
     show_outcome(FileDialogKind::Open, true, options).await.map(DialogAnswer::into_many)
 }
 
+pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
+    show_outcome(FileDialogKind::Save, false, options).await.map(DialogAnswer::into_save_choice)
+}
+
 pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
     let (reply, result) = async_channel::bounded(1);
-    let parent = parent_window(PARENT.load(Ordering::Relaxed));
+    let wayland = crate::platform::wayland::foreign::wire::parent();
+    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
     portal::spawn(move || run(kind, multiple, options, parent, reply)).map_err(FileDialogError)?;
     result.recv().await.unwrap_or_else(|_| Err(FileDialogError("file dialog worker stopped".into())))
 }
@@ -99,6 +116,7 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
     };
     // A folder is OpenFile's `directory` choice (portal version 3).
     let method = match kind { FileDialogKind::Open | FileDialogKind::Folder => "OpenFile", FileDialogKind::Save => "SaveFile" };
+    let sent_filters = if kind == FileDialogKind::Save { filters_indexed(&options) } else { Vec::new() };
     let body = (parent.as_str(), options.title.as_str(), request_options(kind, multiple, &options, &token));
     let response = portal::request(
         &conn,
@@ -115,6 +133,9 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
             let reply_uris = uris(&results);
             let answer = if multiple && kind == FileDialogKind::Open {
                 outcome_many(status, &reply_uris).map(DialogAnswer::Many)
+            } else if kind == FileDialogKind::Save {
+                let selected = current_filter(&results);
+                outcome_save(status, &reply_uris, selected.as_ref(), &sent_filters).map(DialogAnswer::Saved)
             } else {
                 outcome(status, &reply_uris).map(DialogAnswer::Single)
             };
@@ -146,24 +167,45 @@ mod tests {
         assert!(uris(&HashMap::new()).is_empty());
         let mistyped = HashMap::from([("uris".to_string(), OwnedValue::try_from(Value::from(7u32)).unwrap())]);
         assert!(uris(&mistyped).is_empty());
+
+        let filter: Filter = ("DXF".to_string(), vec![(0u32, "*.[dD][xX][fF]".to_string())]);
+        let with_filter = HashMap::from([
+            ("uris".to_string(), OwnedValue::try_from(Value::from(vec!["file:///tmp/out".to_string()])).unwrap()),
+            ("current_filter".to_string(), OwnedValue::try_from(Value::from(filter.clone())).unwrap()),
+        ]);
+        assert_eq!(current_filter(&with_filter), Some(filter));
+        assert_eq!(current_filter(&HashMap::new()), None);
+        let bad_filter = HashMap::from([("current_filter".to_string(), OwnedValue::try_from(Value::from("DXF")).unwrap())]);
+        assert_eq!(current_filter(&bad_filter), None);
+
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]).filter("DXF", &["dxf"]);
+        let sent = filters_indexed(&opts);
+        let selected = current_filter(&with_filter);
+        assert_eq!(
+            outcome_save(0, &uris(&with_filter), selected.as_ref(), &sent).unwrap(),
+            Some(super::super::SaveFileChoice { path: PathBuf::from("/tmp/out"), filter_index: Some(1) })
+        );
     }
     #[test]
     fn options_carry_token_filters_folder_multiple_and_save_name() {
         let options = FileDialogOptions { title: "Import".into(), directory: Some("/home/a/Downloads".into()),
-            file_name: Some("export.csv".into()), filters: vec![] }.filter("Exports", &["csv"]);
+            file_name: Some("export.csv".into()), ..Default::default() }.filter("Exports", &["csv"]);
         let open = request_options(FileDialogKind::Open, false, &options, "t1");
         assert_eq!(open.get("handle_token"), Some(&Value::from("t1")));
-        assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));
+        assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.[cC][sS][vV]".to_string())])])));
         assert_eq!(open.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open.contains_key("current_name"));
         assert!(!open.contains_key("directory"));
         assert!(!open.contains_key("multiple"));
         let open_many = request_options(FileDialogKind::Open, true, &options, "t5");
         assert_eq!(open_many.get("multiple"), Some(&Value::from(true)));
-        assert_eq!(open_many.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));
+        assert_eq!(open_many.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.[cC][sS][vV]".to_string())])])));
         assert_eq!(open_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open_many.contains_key("current_name"));
         assert!(!open_many.contains_key("directory"));
+        let allow_dirs = options.clone().allow_directories(true);
+        let open_allow_dirs = request_options(FileDialogKind::Open, true, &allow_dirs, "t6");
+        assert!(!open_allow_dirs.contains_key("directory"));
         let folder = request_options(FileDialogKind::Folder, true, &options, "t4");
         assert_eq!(folder.get("directory"), Some(&Value::from(true)));
         assert!(!folder.contains_key("filters"));

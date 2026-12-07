@@ -1,4 +1,4 @@
-use super::{feed_compose, named_keysym, read_keymap_fd};
+use super::{feed_compose, modifier_keysym, named_keysym, read_keymap_fd};
 use crate::platform::layer_shell_machine::keyboard::MAX_KEYMAP_BYTES;
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::{Key, MediaKey};
@@ -6,31 +6,44 @@ use crate::{Key, MediaKey};
 #[test]
 fn special_keysyms_are_named_keys() {
     for (symbol, key) in [
-        (0xff14, Key::ScrollLock), (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
+        (0xffe5, Key::CapsLock), (0xff7f, Key::NumLock), (0xff14, Key::ScrollLock), (0xff7e, Key::ModeChange), (0xfe08, Key::GroupNext),
+        (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
         (0xff61, Key::PrintScreen), (0xff15, Key::PrintScreen), (0xff63, Key::Insert),
         (0xffbe, Key::Function(1)), (0xffd5, Key::Function(24)), (0xff55, Key::PageUp),
-        (xkbcommon::xkb::keysyms::KEY_XF86Back, Key::BrowserBack),
-        (xkbcommon::xkb::keysyms::KEY_XF86Forward, Key::BrowserForward),
+        (super::xkb::keysyms::XF86_Back, Key::BrowserBack),
+        (super::xkb::keysyms::XF86_Forward, Key::BrowserForward),
     ] {
         assert_eq!(named_keysym(symbol), Some(key), "keysym {symbol:#x}");
     }
     for (symbol, media) in [
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioPlay, MediaKey::Play),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioPause, MediaKey::Pause),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioNext, MediaKey::Next),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioPrev, MediaKey::Previous),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioStop, MediaKey::Stop),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioForward, MediaKey::FastForward),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioRewind, MediaKey::Rewind),
+        (super::xkb::keysyms::XF86_AudioPlay, MediaKey::Play),
+        (super::xkb::keysyms::XF86_AudioPause, MediaKey::Pause),
+        (super::xkb::keysyms::XF86_AudioNext, MediaKey::Next),
+        (super::xkb::keysyms::XF86_AudioPrev, MediaKey::Previous),
+        (super::xkb::keysyms::XF86_AudioStop, MediaKey::Stop),
+        (super::xkb::keysyms::XF86_AudioForward, MediaKey::FastForward),
+        (super::xkb::keysyms::XF86_AudioRewind, MediaKey::Rewind),
     ] {
         assert_eq!(named_keysym(symbol), Some(Key::Media(media)), "media keysym {symbol:#x}");
     }
     assert_eq!(named_keysym(0x61), None);
+    for symbol in [0xfe03, 0xfe04, 0xfe05] {
+        assert_eq!(modifier_keysym(symbol, Some(symbol)), Some(crate::Modifier::AltGraph), "keysym {symbol:#x}");
+        assert_eq!(named_keysym(symbol), None, "AltGraph routes via ModifierKeys, not Key");
+    }
+    assert_eq!(modifier_keysym(0xffed, Some(0xffed)), Some(crate::Modifier::HyperLeft));
+    assert_eq!(modifier_keysym(0xffee, Some(0xffee)), Some(crate::Modifier::HyperRight));
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe7)), Some(crate::Modifier::MetaLeft));
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffe8)), Some(crate::Modifier::MetaRight));
+    // Shifted Alt_L/Alt_R producing Meta_L/Meta_R must stay AltLeft/AltRight, not override to Meta.
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe9)), None);
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffea)), None);
+    assert_eq!(modifier_keysym(0xffe9, Some(0xffe9)), None);
 }
 
 #[test]
 fn keypad_keysyms_map_to_named_keys_and_produce_key_events() {
-    use xkbcommon::xkb::keysyms;
+    use super::xkb::keysyms;
     use crate::platform::layer_shell_machine::keyboard::key_event_from;
     use crate::{KeyEvent, Mods, PhysicalKeyCode};
 
@@ -38,22 +51,22 @@ fn keypad_keysyms_map_to_named_keys_and_produce_key_events() {
     let ctrl = Mods { ctrl: true, cmd: true, ..Default::default() };
 
     for (symbol, expected, utf32, text, physical) in [
-        (keysyms::KEY_KP_Tab, Key::Tab, '\t' as u32, "\t", None),
-        (keysyms::KEY_KP_Enter, Key::Enter, '\r' as u32, "\r", Some(PhysicalKeyCode::NumpadEnter)),
-        (keysyms::KEY_KP_F1, Key::Function(1), 0, "", None),
-        (keysyms::KEY_KP_F2, Key::Function(2), 0, "", None),
-        (keysyms::KEY_KP_F3, Key::Function(3), 0, "", None),
-        (keysyms::KEY_KP_F4, Key::Function(4), 0, "", None),
-        (keysyms::KEY_KP_Home, Key::Home, 0, "", Some(PhysicalKeyCode::Numpad7)),
-        (keysyms::KEY_KP_Left, Key::Left, 0, "", Some(PhysicalKeyCode::Numpad4)),
-        (keysyms::KEY_KP_Up, Key::Up, 0, "", Some(PhysicalKeyCode::Numpad8)),
-        (keysyms::KEY_KP_Right, Key::Right, 0, "", Some(PhysicalKeyCode::Numpad6)),
-        (keysyms::KEY_KP_Down, Key::Down, 0, "", Some(PhysicalKeyCode::Numpad2)),
-        (keysyms::KEY_KP_Page_Up, Key::PageUp, 0, "", Some(PhysicalKeyCode::Numpad9)),
-        (keysyms::KEY_KP_Page_Down, Key::PageDown, 0, "", Some(PhysicalKeyCode::Numpad3)),
-        (keysyms::KEY_KP_End, Key::End, 0, "", Some(PhysicalKeyCode::Numpad1)),
-        (keysyms::KEY_KP_Insert, Key::Insert, 0, "", Some(PhysicalKeyCode::Numpad0)),
-        (keysyms::KEY_KP_Delete, Key::Delete, 0x7f, "\x7f", Some(PhysicalKeyCode::NumpadDecimal)),
+        (keysyms::KP_Tab, Key::Tab, '\t' as u32, "\t", None),
+        (keysyms::KP_Enter, Key::Enter, '\r' as u32, "\r", Some(PhysicalKeyCode::NumpadEnter)),
+        (keysyms::KP_F1, Key::Function(1), 0, "", None),
+        (keysyms::KP_F2, Key::Function(2), 0, "", None),
+        (keysyms::KP_F3, Key::Function(3), 0, "", None),
+        (keysyms::KP_F4, Key::Function(4), 0, "", None),
+        (keysyms::KP_Home, Key::Home, 0, "", Some(PhysicalKeyCode::Numpad7)),
+        (keysyms::KP_Left, Key::Left, 0, "", Some(PhysicalKeyCode::Numpad4)),
+        (keysyms::KP_Up, Key::Up, 0, "", Some(PhysicalKeyCode::Numpad8)),
+        (keysyms::KP_Right, Key::Right, 0, "", Some(PhysicalKeyCode::Numpad6)),
+        (keysyms::KP_Down, Key::Down, 0, "", Some(PhysicalKeyCode::Numpad2)),
+        (keysyms::KP_Page_Up, Key::PageUp, 0, "", Some(PhysicalKeyCode::Numpad9)),
+        (keysyms::KP_Page_Down, Key::PageDown, 0, "", Some(PhysicalKeyCode::Numpad3)),
+        (keysyms::KP_End, Key::End, 0, "", Some(PhysicalKeyCode::Numpad1)),
+        (keysyms::KP_Insert, Key::Insert, 0, "", Some(PhysicalKeyCode::Numpad0)),
+        (keysyms::KP_Delete, Key::Delete, 0x7f, "\x7f", Some(PhysicalKeyCode::NumpadDecimal)),
     ] {
         let named = named_keysym(symbol);
         assert_eq!(named.as_ref(), Some(&expected), "keysym {symbol:#x}");
@@ -70,7 +83,7 @@ fn keypad_keysyms_map_to_named_keys_and_produce_key_events() {
     }
 
     // Typing or unmapped keypad keysyms stay None in named_keysym.
-    for symbol in [keysyms::KEY_KP_Space, keysyms::KEY_KP_Begin, keysyms::KEY_KP_0, keysyms::KEY_KP_9] {
+    for symbol in [keysyms::KP_Space, keysyms::KP_Begin, keysyms::KP_0, keysyms::KP_9] {
         assert_eq!(named_keysym(symbol), None, "keysym {symbol:#x}");
     }
 }
@@ -124,27 +137,21 @@ fn read_keymap_fd_ignores_and_preserves_shared_file_offset() -> std::io::Result<
 
 #[test]
 fn xkb_compose_feeds_dead_keys_and_resets_after_composed_or_cancelled() {
-    use xkbcommon::xkb;
+    use super::xkb;
     use crate::platform::layer_shell_machine::keyboard::ComposeOutcome;
 
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let context = xkb::Context::new().expect("libxkbcommon loaded");
     let table_src = concat!(
         "<dead_acute> <a> : \"á\" aacute\n",
         "<dead_acute> <A> : \"Á\" Aacute\n",
         "<dead_acute> <dead_acute> : \"´\" acute\n",
     );
-    let table = xkb::compose::Table::new_from_buffer(
-        &context,
-        table_src.as_bytes(),
-        "en_US.UTF-8",
-        xkb::compose::FORMAT_TEXT_V1,
-        xkb::compose::COMPILE_NO_FLAGS,
-    )
-    .expect("in-memory compose table");
-    let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+    let table = xkb::compose::Table::new_from_buffer(&context, table_src.as_bytes(), "en_US.UTF-8")
+        .expect("in-memory compose table");
+    let mut compose = xkb::compose::State::new(&table).expect("compose state");
 
-    let dead_acute = xkb::Keysym::new(xkb::keysyms::KEY_dead_acute);
-    let shift = xkb::Keysym::new(xkb::keysyms::KEY_Shift_L);
+    let dead_acute = xkb::Keysym::new(xkb::keysyms::dead_acute);
+    let shift = xkb::Keysym::new(xkb::keysyms::Shift_L);
     let key_a = xkb::Keysym::new('a' as u32);
     let key_cap_a = xkb::Keysym::new('A' as u32);
     let key_q = xkb::Keysym::new('q' as u32);
@@ -176,7 +183,7 @@ fn xkb_compose_feeds_dead_keys_and_resets_after_composed_or_cancelled() {
 
 #[test]
 fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
-    use xkbcommon::xkb;
+    use super::xkb;
     use crate::platform::layer_shell_machine::compose_cache::{MAX_LOCALES, TableCache};
     use crate::platform::layer_shell_machine::keyboard::ComposeOutcome;
 
@@ -197,29 +204,63 @@ fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
     let mut compiles = 0usize;
     let mut build = |locale: &str| {
         compiles += 1;
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        xkb::compose::Table::new_from_buffer(
-            &context,
-            table_src.as_bytes(),
-            locale,
-            xkb::compose::FORMAT_TEXT_V1,
-            xkb::compose::COMPILE_NO_FLAGS,
-        )
-        .ok()
+        let context = xkb::Context::new()?;
+        xkb::compose::Table::new_from_buffer(&context, table_src.as_bytes(), locale)
     };
     let table_a = cache.resolve("en_US.UTF-8", &mut build).expect("first cached table");
     let table_b = cache.resolve("en_US.UTF-8", &mut build).expect("reused cached table");
     assert_eq!(compiles, 1, "same locale must share one compiled xkb::compose::Table");
 
-    let mut surface_a = xkb::compose::State::new(&table_a, xkb::compose::STATE_NO_FLAGS);
-    let mut surface_b = xkb::compose::State::new(&table_b, xkb::compose::STATE_NO_FLAGS);
-    let dead_acute = xkb::Keysym::new(xkb::keysyms::KEY_dead_acute);
+    let mut surface_a = xkb::compose::State::new(&table_a).expect("compose state a");
+    let mut surface_b = xkb::compose::State::new(&table_b).expect("compose state b");
+    let dead_acute = xkb::Keysym::new(xkb::keysyms::dead_acute);
     let key_a = xkb::Keysym::new('a' as u32);
 
     assert_eq!(feed_compose(&mut surface_a, dead_acute), ComposeOutcome::Composing);
     assert_eq!(feed_compose(&mut surface_b, key_a), ComposeOutcome::Nothing);
     surface_b.reset();
     assert_eq!(feed_compose(&mut surface_a, key_a), ComposeOutcome::Composed(Some("á".into())));
+}
+
+#[test]
+fn xkb_compose_table_compilations_tracks_only_calling_thread_and_its_workers() {
+    // This thread's off-thread warm worker must count into this thread's total once.
+    super::compose::clear_cache_for_test();
+    let before_warm = super::compose::table_compilations();
+    super::compose::warm_for_test("C");
+    let _ = super::compose::state_for_locale("C");
+    let after_warm = super::compose::table_compilations();
+    assert_eq!(after_warm, before_warm + 1, "calling thread's warm worker must count once");
+
+    // Compilations on another thread (both sync and off-thread warm) must not move this thread's count.
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        super::compose::warm_for_test("C");
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's warm worker must not increment this thread's count",
+    );
+
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's synchronous compile must not increment this thread's count",
+    );
 }
 
 #[test]
@@ -353,13 +394,13 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
         assert!(layer.has_pending_events(), "queued event must make has_pending_events return true");
 
         let changes = layer.dispatch();
-        assert_eq!(changes.scale, Some(2));
+        assert_eq!(changes.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
         assert!(!layer.has_pending_events(), "dispatch must clear pending events");
 
         // Compositor closes the layer surface (zwlr_layer_surface_v1.closed opcode 1).
         // It waits for a wl_display.sync roundtrip before reporting Closed so an unplug's
         // wl_registry.global_remove can overtake it.
-        let layer_proto_id = layer.layer.id().protocol_id();
+        let layer_proto_id = layer.layer().id().protocol_id();
         send_msg(&mut server_tx, layer_proto_id, 1, &[])?;
         host_read_once(&host);
         assert!(layer.has_pending_events());
@@ -536,18 +577,20 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let cb2_proto_id = cb2_id.protocol_id();
         let surface_id = layer.surface.id();
         let surface_proto_id = surface_id.protocol_id();
-        let layer_id = layer.layer.id();
-        let shell_id = layer.globals.shell().id();
+        let layer_id = layer.layer().id();
+        let shell = layer.globals.layer_shell().expect("shell");
+        let shell_id = shell.id();
         let compositor_id = layer.globals.compositor().id();
         let registry_id = layer.globals.registry_id();
         let weaks = [
             ("registry", layer.globals.registry_object_data().unwrap()),
             ("compositor", Arc::downgrade(layer.globals.compositor().object_data().unwrap())),
-            ("shell", Arc::downgrade(layer.globals.shell().object_data().unwrap())),
+            ("shell", Arc::downgrade(shell.object_data().unwrap())),
             ("surface", Arc::downgrade(layer.surface.object_data().unwrap())),
-            ("layer", Arc::downgrade(layer.layer.object_data().unwrap())),
+            ("layer", Arc::downgrade(layer.layer().object_data().unwrap())),
             ("frame_callback", Arc::downgrade(cb2.object_data().unwrap())),
         ];
+        drop(shell);
         drop(cb2);
 
         // Queue `wl_callback.done` and `wl_surface.preferred_buffer_scale` into `EventQueueInner`
@@ -831,6 +874,55 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
     );
 
     other_surface.destroy();
+    drop(layer);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn request_frame_reports_done_id_in_changes_only_after_compositor_answers() -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use std::ptr::NonNull;
+    use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+    use wayland_client::{Connection, Proxy};
+
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (_shell_destroyed, server_thread) = spawn_mock_compositor(server);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = crate::overlay::Placement {
+        edge: crate::ScreenEdge::Top,
+        margin: 0.0,
+        align: crate::Align::Center,
+        inset: 0.0,
+        size: (120.0, 40.0),
+    };
+    let options = crate::OverlayOptions::default();
+    let mut layer = super::LayerSurface::new(display, "test-frame-done", placement, false, &options, None, false)
+        .expect("layer surface");
+    while !layer.is_configured() && layer.is_live() {
+        host_read_once(&host);
+        let _ = layer.dispatch();
+    }
+
+    let frame_id = layer.request_frame().expect("request_frame returns callback id");
+    assert!(!layer.frame_ready());
+    // Before wl_callback.done arrives, Changes::frame_done is empty.
+    assert!(layer.dispatch().frame_done.is_empty());
+
+    let cb_proto_id = layer.state.frame_callback.as_ref().unwrap().1.id().protocol_id();
+    send_msg(&mut server_tx, cb_proto_id, 0, &99u32.to_ne_bytes())?;
+    host_read_once(&host);
+    let changes = layer.dispatch();
+    assert!(layer.frame_ready());
+    assert_eq!(changes.frame_done, vec![frame_id]);
+    assert!(layer.dispatch().frame_done.is_empty(), "frame_done drains once");
+
     drop(layer);
     drop(host);
     drop(server_tx);

@@ -4,7 +4,7 @@
 //! `<clipPath>` definitions and `clip-path="url(#...)"` on groups and shapes). What
 //! `defs`, `clipPath`, `mask` and the like hold doesn't paint directly.
 
-mod aaa;
+pub(crate) mod aaa;
 pub(crate) mod anim;
 mod area;
 mod clip;
@@ -16,7 +16,7 @@ mod view_box;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use swash::zeno::{Cap, Fill, Join, Point, Transform};
+use zeno::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
 

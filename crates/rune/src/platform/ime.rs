@@ -145,13 +145,20 @@ pub(crate) fn take_select(_window: &winit::window::Window) -> Option<std::ops::R
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(crate) fn cancel(window: &winit::window::Window) {
-    use windows_sys::Win32::UI::Input::Ime::{CPS_CANCEL, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR};
+    use windows_sys::Win32::UI::Input::Ime::{
+        CPS_CANCEL, GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+        ImmReleaseContext, NI_COMPOSITIONSTR,
+    };
     let Some(hwnd) = super::win32::hwnd(window) else { return };
     // SAFETY: `hwnd` is this thread's live window; a context it hands out is released here.
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc.is_null() { return; }
-        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        // Mirror macOS's `hasMarkedText` guard: skip the IMM32/TSF cancel IPC when no
+        // composition string is open (negative values are `IMM_ERROR_*`).
+        if ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0) > 0 {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        }
         ImmReleaseContext(hwnd, himc);
     }
 }
@@ -207,55 +214,13 @@ pub(crate) fn is_rtl_primary_lang_id(lang: u16) -> bool {
     matches!(lang, LANG_ARABIC | LANG_HEBREW | LANG_URDU | LANG_PERSIAN | LANG_SYRIAC | LANG_UIGHUR)
 }
 
-/// Maps a UTF-16 code-unit offset in `text` to a valid UTF-8 byte boundary, snapping down to the
-/// scalar's start if `units` lands in the middle of a surrogate pair and clamping at `text.len()`.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn utf16_to_utf8_floor(text: &str, units: usize) -> usize {
-    let mut seen = 0usize;
-    for (byte, ch) in text.char_indices() {
-        if seen >= units {
-            return byte;
-        }
-        let next = seen + ch.len_utf16();
-        if units < next {
-            return byte;
-        }
-        seen = next;
-    }
-    text.len()
-}
-
-/// Maps a UTF-16 code-unit offset in `text` to a valid UTF-8 byte boundary, snapping up to the
-/// scalar's end if `units` lands in the middle of a surrogate pair and clamping at `text.len()`.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn utf16_to_utf8_ceil(text: &str, units: usize) -> usize {
-    let mut seen = 0usize;
-    for (byte, ch) in text.char_indices() {
-        if seen >= units {
-            return byte;
-        }
-        let next = seen + ch.len_utf16();
-        if units < next {
-            return byte + ch.len_utf8();
-        }
-        seen = next;
-    }
-    text.len()
-}
-
-/// Maps a UTF-8 byte offset in `text` to its UTF-16 code-unit offset, snapping down if
-/// `byte_offset` falls inside a multi-byte UTF-8 sequence and clamping at `text.len()`.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
-    let mut units = 0usize;
-    for (byte, ch) in text.char_indices() {
-        if byte >= byte_offset || byte + ch.len_utf8() > byte_offset {
-            return units;
-        }
-        units += ch.len_utf16();
-    }
-    units
-}
+// The UTF-16 <-> UTF-8 conversions, shared with the iOS and Android bridges
+// (`platform::text_offsets`), under the names Windows' IME code and its tests use.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code, unused_imports))]
+pub(crate) use crate::platform::text_offsets::{
+    byte_to_utf16 as utf8_to_utf16_offset, utf16_to_byte_ceil as utf16_to_utf8_ceil,
+    utf16_to_byte_floor as utf16_to_utf8_floor,
+};
 
 /// Converts a Windows `IMR_CONFIRMRECONVERTSTRING` `(dwCompStrOffset, dwCompStrLen)` pair
 /// (UTF-16 byte offset from string start and UTF-16 code-unit length) into a valid UTF-8 byte
@@ -272,7 +237,7 @@ pub(crate) fn confirm_reconvert_range(
     }
     let from_u16 = (comp_str_offset_bytes / 2) as usize;
     let to_u16 = from_u16.checked_add(comp_str_len_units as usize)?;
-    let total_u16 = text.encode_utf16().count();
+    let total_u16 = crate::platform::text_offsets::utf16_len(text);
     if to_u16 > total_u16 {
         return None;
     }

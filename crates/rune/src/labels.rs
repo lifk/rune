@@ -34,8 +34,8 @@ pub enum Label<'a> {
     /// it's named in the app's language ([`set_locale`]) where the platform can, else in
     /// English. The submenu lists them in the order of their names.
     Language(&'a str),
-    /// A top-level menu of the macOS menu bar, by the name its items give (`MenuItem::menu`):
-    /// Rune's own "Edit" and "Window", or one of the app's.
+    /// A top-level menu of the native menu bar (macOS and Windows), by the name its items give
+    /// (`MenuItem::menu`): Rune's own "Edit" and "Window", or one of the app's.
     Menu(&'a str),
     /// The Window menu's Minimize item (macOS) and the Windows custom-titlebar minimize button.
     Minimize,
@@ -162,6 +162,19 @@ pub enum Label<'a> {
     ZoomToFit,
     /// A drawn pop-up or context menu's accessible name (English: `"Context menu"`).
     ContextMenu,
+    /// A sortable item's assistive action that moves it up one slot (English: `"Move up"`).
+    MoveUp,
+    /// A sortable item's assistive action that moves it down one slot (English: `"Move down"`).
+    MoveDown,
+    /// A find bar's previous-match button (English: `"Previous match"`).
+    PreviousMatch,
+    /// A find bar's next-match button (English: `"Next match"`).
+    NextMatch,
+    /// A find bar's status readout when a non-empty query matches nothing (English: `"No matches"`).
+    NoMatches,
+    /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
+    /// `total` matches (English: `"{current} of {total}"`).
+    MatchCount(usize, usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -266,6 +279,12 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::ZoomOut => "Zoom out".into(),
         Label::ZoomToFit => "Zoom to fit".into(),
         Label::ContextMenu => "Context menu".into(),
+        Label::MoveUp => "Move up".into(),
+        Label::MoveDown => "Move down".into(),
+        Label::PreviousMatch => "Previous match".into(),
+        Label::NextMatch => "Next match".into(),
+        Label::NoMatches => "No matches".into(),
+        Label::MatchCount(current, total) => format!("{current} of {total}"),
     }
 }
 

@@ -25,6 +25,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Uniforms, taps) == 32);
 };
 
+#[derive(Clone)]
 pub(super) struct Pipeline {
     pipelines: [wgpu::RenderPipeline; 5],
     layout: wgpu::BindGroupLayout,
@@ -82,8 +83,25 @@ pub(crate) const MODES: [(f64, f64); 5] = [
 ];
 
 impl Pipeline {
-    /// The pipelines for layers of `format` (`layers::FORMAT`).
+    /// The pipelines for layers of `format` (`layers::FORMAT`), reusing the per-device cache
+    /// when available.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let precompiled = super::pipelines::cache::pass_precompiled();
+        let cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+            .then(|| super::pipelines::cache::for_device(device))
+            .flatten();
+        if let Some(cached) = cache.as_ref().and_then(|c| c.get_layer_blur(format, precompiled)) {
+            return cached;
+        }
+        let built = Self::new_uncached(device, format);
+        if let Some(c) = &cache {
+            c.put_layer_blur(format, precompiled, built.clone());
+        }
+        built
+    }
+
+    /// Builds fresh layer-blur pipelines for `format` without consulting or updating the cache.
+    pub(super) fn new_uncached(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gaussian inputs"), entries: &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
@@ -103,15 +121,12 @@ impl Pipeline {
         let make = |vertex: &wgpu::ShaderModule, fragments: &[&wgpu::ShaderModule; 5], overrides: bool| std::array::from_fn(|i| {
             let (mode, additive) = MODES[i];
             let constants = [(shader_consts::LAYER_BLUR_OVERRIDE_MODE, mode), (shader_consts::LAYER_BLUR_OVERRIDE_ADDITIVE, additive)];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("layer gaussian"), layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module: vertex, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState { module: fragments[i], entry_point: Some("fs"),
-                    compilation_options: wgpu::PipelineCompilationOptions { constants: if overrides { &constants } else { &[] }, ..Default::default() },
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-                multiview_mask: None, cache: None,
-            })
+            super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::pipelines::fullscreen::FullscreenPipeline::new(
+                    "layer gaussian", &pipeline_layout, vertex, fragments[i], format,
+                ).constants(if overrides { constants.as_slice() } else { &[] }),
+            )
         });
         #[cfg(target_os = "windows")]
         let precompiled = super::dxbc::layer_blur(device, WGSL, |m| make(&m[0], &[&m[1], &m[2], &m[3], &m[4], &m[5]], false));

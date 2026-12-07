@@ -2,7 +2,7 @@
 
 use accesskit::{Action as Ak, ActionData, ActionRequest, TreeId};
 
-use crate::{Cx, El, Env, Runtime, TextEdit, col, el, text_input};
+use crate::{Cx, El, Env, Runtime, TextEdit, col, el, row, text_input};
 
 struct Slider {
     value: f64,
@@ -782,4 +782,94 @@ fn delegated_a11y_action_mirrors_and_dispatches_on_web() {
     assert!(!rt.web_a11y_action(&json!({"kind": "a11y_press", "path": disabled_path})));
     rt.frame(0.016);
     assert_eq!(rt.state.log, vec![("o1".to_owned(), Ak::Click), ("t1".to_owned(), Ak::Click)]);
+}
+
+#[test]
+fn indexed_a11y_actions_resolve_click_caret_browse_and_scroll_without_touching_exiting_nodes() {
+    struct A11yIdx {
+        clicks: usize,
+        epoch: u32,
+    }
+    fn view(s: &A11yIdx, _: &mut Cx<A11yIdx>) -> El {
+        col()
+            .size(240.0, 160.0)
+            .child(
+                el().key("btn")
+                    .size(80.0, 28.0)
+                    .label("Go")
+                    .on_press(|s: &mut A11yIdx| s.clicks += 1),
+            )
+            .child(
+                col()
+                    .key(format!("sc-{}", s.epoch))
+                    .size(200.0, 60.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .transition(crate::Transition::opacity())
+                    .child(el().key("tall").size(200.0, 300.0).min_h(300.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(A11yIdx { clicks: 0, epoch: 0 }, view, (240.0, 160.0), Env::default());
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("btn", Ak::Click, None));
+    assert!(rt.accessibility_action(
+        "sc-0",
+        Ak::ScrollDown,
+        Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item)),
+    ));
+    rt.frame(0.016);
+    assert_eq!(rt.state.clicks, 1);
+    let tall_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tall")).unwrap();
+    assert!(tall_el.scrolled[1] > 0.0, "tall scrolled={:?}", tall_el.scrolled);
+
+    // Unmount `sc-0` into an exiting fade and verify `a11y_action` rejects the exiting node id.
+    let sc0_node = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("sc-0"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    rt.update(|s, _| s.epoch = 1);
+    rt.frame(0.016);
+    assert!(!rt.core_mut().a11y_action(&accesskit::ActionRequest {
+        action: Ak::ScrollDown,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: sc0_node,
+        data: None,
+    }));
+}
+
+#[test]
+fn scroll_actions_match_the_axes_a_viewport_can_actually_scroll() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(240.0, 120.0)
+            .child(row().key("strip").size(200.0, 40.0).scroll_x().child(el().w(600.0).h(40.0)))
+            .child(el().key("fixed").role("group").label("Fixed").size(200.0, 40.0))
+    }
+    let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // The scroll step lands the viewport limits after the first layout.
+    rt.frame(0.5 / 60.0);
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).expect("strip").id;
+    assert!(rt.scroll.scrolls[&id].x.max > 0.0, "fixture must overflow horizontally");
+    assert_eq!(rt.scroll.scrolls[&id].max, 0.0, "fixture must not overflow vertically");
+
+    let item = || Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item));
+    // Nothing to reveal vertically: the strip takes neither vertical action.
+    assert!(!rt.accessibility_action("strip", Ak::ScrollDown, item()));
+    assert!(!rt.accessibility_action("strip", Ak::ScrollUp, item()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll.scrolls[&id].offset, 0.0);
+
+    // A viewport with no scroll at all takes neither axis.
+    assert!(!rt.accessibility_action("fixed", Ak::ScrollDown, item()));
+    assert!(!rt.accessibility_action("fixed", Ak::ScrollRight, item()));
+
+    // The overflowing horizontal axis still scrolls.
+    assert!(rt.accessibility_action("strip", Ak::ScrollRight, item()));
+    rt.frame(2.0 / 60.0);
+    assert!(rt.scroll.scrolls[&id].x.offset > 0.0, "ScrollRight reveals the right of the strip");
 }

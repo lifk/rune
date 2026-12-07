@@ -37,12 +37,77 @@ fn the_frame_can_be_forced_either_way() {
 
 #[test]
 fn the_desktops_layout_is_kept_and_a_new_one_is_reported() {
-    assert_eq!(desktop_layout(), ButtonLayout::default(), "three at the right until the desktop says");
+    let (initial, gen0) = desktop_layout_with_generation();
+    assert_eq!(initial, ButtonLayout::default(), "three at the right until the desktop says");
     assert!(set_desktop_layout("appmenu:close"));
+    let (after_close, gen1) = desktop_layout_with_generation();
+    assert!(gen1 > gen0, "changing the layout bumps its generation");
+    assert_eq!(after_close.buttons, [Some(Close), None, None]);
     assert!(!set_desktop_layout("appmenu:close"), "the same layout again is no change");
-    assert_eq!(desktop_layout().buttons, [Some(Close), None, None]);
+    assert_eq!(desktop_layout_generation(), gen1, "an unchanged layout keeps its generation");
     assert!(set_desktop_layout("close,minimize,maximize:"));
-    assert!(desktop_layout().leading);
+    let (leading, gen2) = desktop_layout_with_generation();
+    assert!(gen2 > gen1);
+    assert!(leading.leading);
+}
+
+#[test]
+fn decide_own_frame_resolves_per_window_and_skips_probe_when_decided() {
+    use crate::Titlebar;
+    use std::cell::Cell;
+
+    let default_tb = Titlebar::new(40.0);
+    let own_tb = Titlebar::new(40.0).own_frame(true);
+
+    let never_probe = || -> bool { panic!("xdg-decoration probe must not run when the result is already decided") };
+
+    // No titlebar (or borderless window, which clears titlebar): never Rune's own frame.
+    for forced in [None, Some(false), Some(true)] {
+        for wayland in [false, true] {
+            assert!(!decide_own_frame(None, forced, wayland, never_probe));
+        }
+    }
+
+    // RUNE_LINUX_FRAME=0 keeps the native frame whatever the app asks, on both Wayland and X11.
+    for tb in [default_tb, own_tb] {
+        for wayland in [false, true] {
+            assert!(!decide_own_frame(Some(tb), Some(false), wayland, never_probe));
+        }
+    }
+
+    // RUNE_LINUX_FRAME=1 draws Rune's own frame on both Wayland and X11 without probing.
+    for tb in [default_tb, own_tb] {
+        for wayland in [false, true] {
+            assert!(decide_own_frame(Some(tb), Some(true), wayland, never_probe));
+        }
+    }
+
+    // Titlebar::own_frame(true) opts into Rune's own frame on both Wayland and X11 without probing.
+    assert!(decide_own_frame(Some(own_tb), None, false, never_probe));
+    assert!(decide_own_frame(Some(own_tb), None, true, never_probe));
+
+    // Default Titlebar on X11 keeps the native frame without probing.
+    assert!(!decide_own_frame(Some(default_tb), None, false, never_probe));
+
+    // Default Titlebar on Wayland probes once: true when compositor lacks xdg-decoration (GNOME),
+    // false when compositor decorates (KDE/Sway/Hyprland/niri).
+    let probes = Cell::new(0usize);
+    assert!(decide_own_frame(Some(default_tb), None, true, || {
+        probes.set(probes.get() + 1);
+        true
+    }));
+    assert_eq!(probes.get(), 1);
+    assert!(!decide_own_frame(Some(default_tb), None, true, || {
+        probes.set(probes.get() + 1);
+        false
+    }));
+    assert_eq!(probes.get(), 2);
+
+    // Two windows in the same process on X11 or a server-decorating Wayland compositor can differ.
+    assert!(!decide_own_frame(Some(default_tb), None, false, never_probe));
+    assert!(decide_own_frame(Some(own_tb), None, false, never_probe));
+    assert!(!decide_own_frame(Some(default_tb), None, true, || false));
+    assert!(decide_own_frame(Some(own_tb), None, true, never_probe));
 }
 
 #[test]
@@ -102,3 +167,91 @@ fn a_tiled_side_has_no_resize_edge() {
     // Tiled and maximized: none, whatever is tiled.
     assert!(!Caption::own_frame(44.0, layout, WindowState { tiled: left_half, maximized: true, ..FLOATING }).edges.any());
 }
+#[test]
+fn niri_compositor_is_detected_from_socket_or_xdg_current_desktop() {
+    // Non-empty NIRI_SOCKET identifies niri regardless of XDG_CURRENT_DESKTOP.
+    assert!(is_no_grab_compositor(Some("/run/user/1000/niri.wayland-1.sock"), None));
+    assert!(is_no_grab_compositor(Some("/run/user/1000/niri.wayland-1.sock"), Some("KDE")));
+    // Blank NIRI_SOCKET falls through to XDG_CURRENT_DESKTOP.
+    assert!(!is_no_grab_compositor(Some(""), None));
+    assert!(!is_no_grab_compositor(Some("   "), Some("KDE")));
+    assert!(is_no_grab_compositor(Some("   "), Some("niri")));
+    // Colon-separated XDG_CURRENT_DESKTOP entries match ASCII case-insensitively.
+    assert!(is_no_grab_compositor(None, Some("niri")));
+    assert!(is_no_grab_compositor(None, Some("Niri")));
+    assert!(is_no_grab_compositor(None, Some("GNOME:niri")));
+    assert!(is_no_grab_compositor(None, Some("niri:wlroots")));
+    assert!(is_no_grab_compositor(None, Some(" niri : GNOME ")));
+    // Compositors with outer grab handles or unrelated substrings do not match.
+    for desktop in ["KDE", "labwc", "labwc:wlroots", "sway", "Hyprland", "GNOME", "paniri", ""] {
+        assert!(!is_no_grab_compositor(None, Some(desktop)), "desktop={desktop:?}");
+    }
+    assert!(!is_no_grab_compositor(None, None));
+}
+
+#[test]
+fn server_resize_edges_respects_policy_compositor_and_window_state() {
+    use crate::{DecorationMode, ResizeEdges};
+
+    let tiled_all = WindowState { tiled: Sides::ALL, ..FLOATING };
+    let tiled_left = WindowState { tiled: Sides { right: false, ..Sides::ALL }, ..FLOATING };
+
+    // Auto on niri (no outer grab borders): all four sides, including tiled sides.
+    for state in [FLOATING, tiled_left, tiled_all] {
+        assert_eq!(
+            server_resize_edges(ResizeEdges::Auto, true, DecorationMode::Server, true, false, false, state),
+            Some(Sides::ALL),
+            "Auto on niri must enable all sides for {state:?}",
+        );
+    }
+
+    // Auto on KWin/labwc (has outer grab borders): untouched so edge scrollbars are never stolen.
+    for state in [FLOATING, tiled_left, tiled_all] {
+        assert_eq!(
+            server_resize_edges(ResizeEdges::Auto, true, DecorationMode::Server, false, false, false, state),
+            None,
+            "Auto on KWin/labwc must stay None for {state:?}",
+        );
+    }
+
+    // Always enables all four sides on any Wayland DecorationMode::Server compositor.
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Server, false, false, false, FLOATING),
+        Some(Sides::ALL),
+    );
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Server, false, false, false, tiled_all),
+        Some(Sides::ALL),
+    );
+
+    // Never opts out even on niri.
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Never, true, DecorationMode::Server, true, false, false, FLOATING),
+        None,
+    );
+
+    // Full screen, maximized, and non-resizable suppress bands (keeping the frame wrapper).
+    for policy in [ResizeEdges::Auto, ResizeEdges::Always] {
+        for suppressed in [
+            WindowState { full_screen: true, ..FLOATING },
+            WindowState { maximized: true, ..FLOATING },
+            WindowState { resizable: false, ..FLOATING },
+        ] {
+            assert_eq!(
+                server_resize_edges(policy, true, DecorationMode::Server, true, false, false, suppressed),
+                Some(Sides::NONE),
+                "policy={policy:?}, state={suppressed:?}",
+            );
+        }
+    }
+
+    // Non-Wayland, non-Server decoration modes, borderless, and Rune's own CSD frame emit None.
+    for policy in [ResizeEdges::Auto, ResizeEdges::Always] {
+        assert_eq!(server_resize_edges(policy, false, DecorationMode::Server, true, false, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Client, true, false, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Unknown, true, false, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Server, true, true, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Server, true, false, true, FLOATING), None);
+    }
+}
+

@@ -31,6 +31,27 @@ let id = handle.register_shortcut("ctrl+alt+k".parse()?, |state, tx| {
 handle.unregister_shortcut(id)?;
 ```
 
+Hold-to-talk shortcuts opt into press and release phases (`ShortcutPhase::Pressed` /
+`ShortcutPhase::Released` via `GlobalShortcutEvent`), synthesizing a clean `Released`
+if unregistered while held:
+
+```rust,ignore
+let app = App::new(spec)
+    .global_shortcut_hold("ctrl+alt+space", |state, ev, _tx| {
+        state.talking = ev.phase == ShortcutPhase::Pressed;
+    })
+    .global_double_press(ShortcutModifier::Alt, |state, _tx| {
+        state.app_handle.open();
+    });
+```
+
+Modifier double-press (`App::global_double_press`, `App::global_double_press_hold`,
+`AppHandle::register_double_press`, `AppHandle::register_double_press_hold`) accepts
+a `ShortcutModifier` (side-agnostic `Alt`/`Ctrl`/`Shift`/`Super` or per-side
+`RightAlt`/`RightCtrl`/…) or `DoublePress::new(modifier).within(duration)` (default
+350 ms). Pressing any other key in between cancels the double-press; hold mode fires
+`Pressed` on the second press and `Released` on key-up.
+
 After a `Conflict`, `handle.shortcut_owner(&shortcut)` names the holder when Rune or
 the desktop knows it: this App or another Rune App in the process (its `AppSpec`
 title), or a macOS system shortcut ("Spotlight", "Mission Control", "Input Sources",
@@ -196,7 +217,9 @@ prevents its descendants from firing.
 (`orderFrontStandardAboutPanel:`) at index 0. At most one About replacement may appear
 in a snapshot, and it must stay in the app menu (cannot use `menu`, `dock`, `after`, or
 `alternate`). Clearing custom items (or handing the menu bar to another window without a
-custom About item) restores AppKit's standard About item.
+custom About item) restores AppKit's standard About item. To keep AppKit's standard About
+panel while supplying app-owned values (such as a localized version line, copyright, credits,
+or custom icon), call `AboutPanel::new()...show()` from the `MenuItem::about` action.
 
 `MenuItem::separator()` is a separator line (`NSMenuItem.separatorItem` on macOS), placed
 with `menu`, `dock`, or inside a submenu in list order like any item. It needs no id, takes no
@@ -258,10 +281,13 @@ Every item has a nil target, so AppKit sends it to the key window's first respon
 - An IME composition (or a dead key's accent) in the focused field ends first, as in an
   NSTextView: the input method commits it into the field, then the command acts. One
   that doesn't commit is dropped, so the key still reaches Rune.
-- ⌘W and ⌘M reach Rune the same way first. If no handler takes them and the window has
-  that title-bar button, the window then closes or minimizes as a click on the button
-  would: `on_close` and `keep_running` hiding apply. A window without the button
-  (borderless, an overlay or nonactivating panel) only gets the key. An app that binds ⌘W itself keeps it.
+- ⌘W and ⌘M reach Rune the same way first (including focused `El::on_physical_input`
+  handlers, where `Tx::key_fallback()` reports `Some(KeyFallback::Close)` or
+  `Some(KeyFallback::Minimize)` on the initial press so raw-key forwarders can decline
+  them). If no handler takes them and the window has that title-bar button, the window
+  then closes or minimizes as a click on the button would: `on_close` and `keep_running`
+  hiding apply. A window without the button (borderless, an overlay or nonactivating panel)
+  only gets the key. An app that binds ⌘W itself keeps it.
 
 Without `standard_menus`, an accessory app's keys don't change.
 

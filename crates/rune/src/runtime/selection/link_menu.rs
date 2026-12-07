@@ -162,8 +162,7 @@ impl RuntimeCore {
         }) else { return false };
         let link_rect = self.link_drawn_rect(i, k, at);
         let selectable = self.is_selectable(i);
-        let text = selectable.then(|| self.copy_text(app)).flatten();
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = selectable.then(|| self.copy_content(app)).flatten().map_or((None, None), |(t, h)| (Some(t), h));
         let Some(menu) = build_context_menu(ContextMenuTarget {
             has_link: true,
             has_on_link: on_link.is_some(),
@@ -178,18 +177,15 @@ impl RuntimeCore {
             on_pick: Box::new(move |states, picked, tx| match picked {
                 Some("open-link") => {
                     if let Some(f) = on_link {
-                        let prev = std::mem::replace(&mut tx.link_rect, link_rect);
+                        let prev = tx.replace_link_rect(link_rect);
                         (f.0)(states, &id, tx);
-                        tx.link_rect = prev;
+                        tx.replace_link_rect(prev);
                     }
                 }
                 Some("copy-link") => tx.copy(address),
                 Some("copy") => {
                     if let Some(text) = text {
-                        match html {
-                            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                            None => tx.copy(text),
-                        }
+                        tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}

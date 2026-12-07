@@ -9,8 +9,17 @@ use super::{Renderer, hash_of};
 #[cfg(feature = "math")]
 const INLINE_MATH_SIZE: f32 = 1.1 / 1.21;
 
-fn rest_pad_sizes() {
-    PAD_SIZES.try_with(|c| {
+/// How inline code's two `U+202F` padding spaces (`PAD`) reach `pad` points per side without
+/// ever exceeding `font.size` (which would inflate the line box and drop the baseline below a
+/// list marker).
+#[derive(Clone, Copy)]
+struct PadStyle {
+    size: Option<f32>,
+    letter_spacing: Option<f32>,
+}
+
+fn rest_pad_styles() {
+    PAD_STYLES.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() {
             c.clear();
             if c.capacity() > 32 { c.shrink_to(0); }
@@ -19,36 +28,97 @@ fn rest_pad_sizes() {
 }
 
 thread_local! {
-    static PAD_SIZES: RefCell<std::collections::HashMap<u64, f32>> = {
-        rune::register_thread_rest_hook(rest_pad_sizes);
+    static PAD_STYLES: RefCell<std::collections::HashMap<u64, PadStyle>> = {
+        rune::register_thread_rest_hook(rest_pad_styles);
         RefCell::new(std::collections::HashMap::new())
     };
 }
 
-/// The size that sets inline code's padding spaces (`PAD`, in the text's own `font`) to `pad`
-/// points a side, so the text beside the chip sits where a page's `padding: 0 4px` puts it.
-/// Solved twice: a variable font's optical size moves its spaces' widths with the size.
-fn pad_size(font: TextStyle, pad: f32) -> f32 {
-    let key = hash_of((font, pad.to_bits(), rune::text::font_epoch()));
-    if let Some(size) = PAD_SIZES.with_borrow(|m| m.get(&key).copied()) {
-        return size;
+/// Computes the font size (always `<= font.size`) and per-atom letter spacing that set `PAD`
+/// (two `U+202F` spaces in `font`) to `pad` points per side, matching CSS `padding: 0 <pad>px`
+/// without altering line height or baseline on native, web, or fallback fonts lacking `U+202F`.
+fn pad_style(font: TextStyle, pad: f32) -> PadStyle {
+    let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+    if pad == 0.0 || font.size <= 0.0 {
+        return PadStyle {
+            size: Some(0.0),
+            letter_spacing: (font.tracking != 0.0).then_some(0.0),
+        };
     }
+    let key = hash_of((font, pad.to_bits(), rune::text::font_epoch()));
+    if let Some(cached) = PAD_STYLES.with_borrow(|m| m.get(&key).copied()) {
+        return cached;
+    }
+    // Measure with `tracking: 0.0` so `letter_spacing` (which replaces `style.tracking` while
+    // keeping any font `trak` adjustment from the resolved font) yields exact `pad` width.
+    let base_font = TextStyle { tracking: 0.0, ..font };
     let probe = PAD.repeat(64);
-    let wide = |size: f32| (rune::text::measure(&probe, &[], TextStyle { size, ..font }, None).0 / 64.0).max(0.1);
-    let first = font.size * pad / wide(font.size);
-    let size = first * pad / wide(first);
-    PAD_SIZES.with_borrow_mut(|m| {
+    let wide = |size: f32| {
+        let w = rune::text::measure(&probe, &[], TextStyle { size, ..base_font }, None).0 / 64.0;
+        if w.is_finite() { w.max(0.0) } else { 0.0 }
+    };
+    let base_w = wide(font.size);
+    let at_body_size = || {
+        let ls = (pad - base_w) * 0.5;
+        PadStyle {
+            size: None,
+            letter_spacing: (ls != 0.0 || font.tracking != 0.0).then_some(ls),
+        }
+    };
+    let style = if pad >= base_w {
+        at_body_size()
+    } else {
+        // Solved twice: a variable font's optical size moves its spaces' widths with the size.
+        let first = (font.size * pad / base_w.max(0.1)).min(font.size);
+        let size = (first * pad / wide(first).max(0.1)).min(font.size);
+        if size >= font.size {
+            at_body_size()
+        } else {
+            PadStyle {
+                size: Some(size),
+                letter_spacing: (font.tracking != 0.0).then_some(0.0),
+            }
+        }
+    };
+    PAD_STYLES.with_borrow_mut(|m| {
         if m.len() >= 64 {
             m.clear();
         }
-        m.insert(key, size);
+        m.insert(key, style);
     });
-    size
+    style
 }
 
-impl Renderer {
+/// What a justified paragraph keeps whole: each inline code span with its padding, and each
+/// link's label.
+pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<(usize, usize)> = inl.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::CodePad | Style::Link)).map(|s| (s.0, s.1)).collect();
+    ranges.sort_unstable();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.end => last.end = last.end.max(b),
+            _ => out.push(a..b),
+        }
+    }
+    out
+}
+
+impl Renderer<'_> {
+    /// `e`, the document's last paragraph, showing only its first `lines` lines
+    /// ([`Markdown::reveal_lines`]).
+    pub(in crate::markdown) fn revealing(&self, e: El, lines: f32) -> El {
+        let line = self.s.body.line_px();
+        let fade = if lines.fract() > 0.0 { line * 0.75 } else { 0.0 };
+        col().w_full().max_h(lines * line).clip_fade(0.0, 0.0, 0.0, fade).child(e)
+    }
+
+    #[cfg(test)]
     pub(in crate::markdown) fn spans(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
-        let inl = &*self.with_code_links(inl);
+        self.spans_resolved(&self.resolve_links(inl), font).0
+    }
+
+    pub(in crate::markdown) fn spans_resolved(&self, inl: &Inline, font: TextStyle) -> (Vec<Span>, Vec<rune::SpanStyle>) {
         let s = &self.s;
         let base = font.size;
         let code_ranges = self.code_link_ranges(inl);
@@ -69,6 +139,8 @@ impl Renderer {
         // Code keeps its own weight in bold text, as `markdown.css`'s `:not(pre) > code` sets it, so
         // its spans go after the rest: of overlapping spans, the later one's weight wins.
         let mut code = Vec::new();
+        let mut span_styles = Vec::new();
+        let mut cached_pad: Option<PadStyle> = None;
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Link | Style::Strike | Style::Math) {
                 continue;
@@ -105,7 +177,14 @@ impl Renderer {
                 }
                 Style::CodePad => {
                     if in_link.is_none() {
-                        sp.size = Some(pad_size(font, s.inline_code_pad));
+                        let ps = *cached_pad.get_or_insert_with(|| pad_style(font, s.inline_code_pad));
+                        sp.size = ps.size;
+                        if let Some(ls) = ps.letter_spacing
+                            && let Some(rel) = inl.text.get(a..b).and_then(|slice| slice.find(PAD))
+                        {
+                            let pad_start = a + rel;
+                            span_styles.push(rune::SpanStyle::new(pad_start, pad_start + PAD.len()).letter_spacing(ls));
+                        }
                     }
                 }
                 Style::Strong => {
@@ -153,7 +232,7 @@ impl Renderer {
             out = strong_colors;
         }
         out.extend(code);
-        out
+        (out, span_styles)
     }
 
     /// Resolves `hl` against [`MarkdownStyle`] into a [`TextHighlight`] template (range `0..0`).
@@ -203,16 +282,16 @@ impl Renderer {
         if self.selectable { e.selectable(true).selection_color(self.s.selection) } else { e }
     }
 
-    /// `e`, the text of `inl`, with its strikethroughs, highlights, links and selectable, copying
-    /// without inline code's padding.
-    pub(in crate::markdown) fn select_inline(&self, mut e: El, inl: &Inline, map: Option<&SpanMap>) -> El {
+    /// `e`, the text of `inl` (already resolved via [`Self::resolve_links`]), with its
+    /// strikethroughs, highlights, links and selectable, copying without inline code's padding.
+    pub(in crate::markdown) fn select_inline_resolved(&self, mut e: El, inl: &Inline, map: Option<&SpanMap>) -> El {
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Strike) {
                 e = e.strike(a, b, None);
             }
         }
         e = e.text_highlights(self.text_highlights_for(&inl.text, map));
-        let e = self.select(self.wire_link(self.link_icons(e, inl), inl));
+        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl), inl));
         if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0..s.1))
     }
@@ -251,10 +330,23 @@ impl Renderer {
         }
     }
 
-    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color) -> El {
+    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: bool) -> El {
+        let resolved = self.resolve_links(inl);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item.
-        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines();
+        // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
+        // re-breaks lines or changes height on the frame streaming ends.
+        let (spans, span_styles) = self.spans_resolved(&resolved, style);
+        let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines();
+        if !span_styles.is_empty() {
+            e = e.span_styles(span_styles);
+        }
+        let code = inl.spans.iter().any(|s| matches!(s.2, Style::Code));
+        e = if justify && inl.text.contains(' ') && !(code && self.flow.get().quoted) {
+            e.justify_total_fit().no_wrap_ranges(atoms(&resolved))
+        } else {
+            e.wrap_greedy()
+        };
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }
@@ -266,6 +358,6 @@ impl Renderer {
             Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
-        self.select_inline(e, inl, map)
+        self.select_inline_resolved(e, &resolved, map)
     }
 }

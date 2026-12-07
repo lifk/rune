@@ -371,7 +371,7 @@ pub(crate) fn effect_bits_for_operation(op: Option<DragOperation>, allowed: u32)
         Some(DragOperation::Copy) => EFFECT_COPY,
         Some(DragOperation::Move) => EFFECT_MOVE,
         Some(DragOperation::Link) => EFFECT_LINK,
-        None => EFFECT_NONE,
+        Some(DragOperation::Ask) | None => EFFECT_NONE,
     };
     want & allowed
 }
@@ -390,7 +390,7 @@ pub(crate) fn resolve_effect_bits(
         return EFFECT_NONE;
     }
     match feedback {
-        Some(fb) => effect_bits_for_operation(fb.operation(), allowed),
+        Some(fb) => effect_bits_for_operation(fb.resolved_operation(crate::Mods::default()), allowed),
         None => EFFECT_COPY & allowed,
     }
 }

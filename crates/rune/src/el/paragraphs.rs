@@ -59,7 +59,15 @@ impl El {
                 Some(*last)
             })
             .collect();
-        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.truncate || t.truncate_fade || t.max_lines > 0;
+        let projection_crosses_paragraph = t.cold.get().is_some_and(|c| {
+            let inside_one = |s: u32, e: u32| {
+                let (s, e) = (s as usize, e as usize);
+                paragraphs.iter().any(|&(a, b)| a <= s && e <= b)
+            };
+            c.concealed.iter().any(|&(s, e)| !inside_one(s, e))
+                || c.replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
+        });
+        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
         if whole || dirs.iter().all(|&d| d == dirs[0]) {
             return self;
         }
@@ -119,10 +127,19 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
     if !t.cold.is_empty() {
         let cold = &mut *p.cold;
         cold.links = t.cold.links.iter().filter_map(|l| clip(l.start, l.end).map(|(start, end)| Link { start, end, ..l.clone() })).collect();
+        cold.helps = t.cold.helps.iter().filter_map(|h| clip(h.start, h.end).map(|(start, end)| crate::el::TextHelp { start, end, ..h.clone() })).collect();
         cold.uncopied = t.cold.uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
         cold.rings = t.cold.rings.iter().filter_map(|&(s, e, c, w)| clip(s, e).map(|(s, e)| (s, e, c, w))).collect();
         cold.strikes = t.cold.strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+        cold.double_strikes = t.cold.double_strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+        cold.double_underlines = t.cold.double_underlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
         cold.overlines = t.cold.overlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+        cold.no_wrap_ranges = t.cold.no_wrap_ranges.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.case_ranges = t.cold.case_ranges.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+        cold.concealed = t.cold.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.replacements = t.cold.replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+        cold.source_uncopied = t.cold.source_uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.span_styles = t.cold.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
         cold.span_boxes = t.cold.span_boxes.iter().filter_map(|b| {
             let (start, end) = clip(b.start, b.end)?;
             let (cs, ce) = (b.start < a32, b.end > b32);
@@ -145,6 +162,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         // A chip lies inside one line; one across a newline has no paragraph to sit in.
         cold.pills = t.cold.pills.iter().filter(|c| a32 <= c.start && c.end <= b32).map(|c| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }).collect();
         cold.blocks = t.cold.blocks.get(k).copied().into_iter().collect();
+        cold.line_layouts = t.cold.line_layouts.get(k).copied().filter(|l| !l.is_default()).into_iter().collect();
         cold.soft_breaks.clear();
         if k > 0 {
             cold.text_indent = 0.0;

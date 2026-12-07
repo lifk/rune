@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rune::{Anim, Blend, Color, Curve, Easing, Spring, Velocity};
+use rune::{Anim, Blend, Color, Curve, Easing, Spring, SystemContrast, Velocity};
 
 use crate::Kit;
 #[cfg(doc)]
@@ -28,6 +28,8 @@ pub(super) const MIN_THUMB: f32 = 24.0;
 pub(super) const HOLD: Duration = Duration::from_millis(750);
 pub(super) const ENTER: Anim = Anim::new(Curve::Spring(Spring::new(0.14, 0.0)));
 pub(super) const LEAVE: Anim = Anim::new(Curve::Spring(Spring::new(0.28, 0.0)));
+/// Dwell delay (s) matching `ENTER`'s response before a hover-revealed overlay takes hits.
+pub(super) const REVEAL_HIT_DELAY: f32 = 0.14;
 /// CSS `transition: opacity 200ms ease`: a new fade starts from where the last one stopped, at
 /// rest, as a CSS transition does, and lands exactly on its end value.
 pub(super) const CSS_FADE: Anim = Anim { blend: Blend::Merge, velocity: Velocity::Zero, ..Anim::new(Curve::tween(0.2, Easing::EASE)) };
@@ -37,20 +39,65 @@ pub(super) const WIDEN: Spring = Spring::new(0.12, 0.0);
 pub(super) const PAGE_DELAY: Duration = Duration::from_millis(300);
 pub(super) const PAGE_EVERY: Duration = Duration::from_millis(60);
 
+/// Windows 11 (`SysListView32`) scroll bar metrics at 100% scale: a 17 pt strip with 17 pt arrow
+/// buttons at each end, a centred 6 pt thumb at least 17 pt long with 2 pt rounded corners, and
+/// 40 pt line steps on arrow presses (matching Chromium's `kPixelsPerLineStep`).
+pub(super) const WINDOWS_STRIP: f32 = 17.0;
+pub(super) const WINDOWS_ARROW: f32 = 17.0;
+pub(super) const WINDOWS_THUMB: f32 = 6.0;
+pub(super) const WINDOWS_MIN_THUMB: f32 = 17.0;
+pub(super) const WINDOWS_RADIUS: f32 = 2.0;
+pub(super) const ARROW_STEP: f32 = 40.0;
+
+pub(super) static ARROW_UP: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-up",
+    view: 17.0,
+    body: r#"<path d="M8.5 6.25L12 10.25H5L8.5 6.25Z" fill="currentColor"/>"#,
+};
+pub(super) static ARROW_DOWN: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-down",
+    view: 17.0,
+    body: r#"<path d="M5 6.75H12L8.5 10.75L5 6.75Z" fill="currentColor"/>"#,
+};
+pub(super) static ARROW_LEFT: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-left",
+    view: 17.0,
+    body: r#"<path d="M6.25 8.5L10.25 5V12L6.25 8.5Z" fill="currentColor"/>"#,
+};
+pub(super) static ARROW_RIGHT: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-right",
+    view: 17.0,
+    body: r#"<path d="M6.75 5L10.75 8.5L6.75 12V5Z" fill="currentColor"/>"#,
+};
+
 /// The most scroll bars kept between views; past it they're all dropped, and each comes back on
 /// its next commit.
 pub(super) const KEPT: usize = 256;
 
+/// Colours for end arrow buttons when a style draws them (such as [`ScrollBarStyle::windows`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ArrowColors {
+    pub(super) ink: Color,
+    pub(super) ink_hover: Color,
+    pub(super) ink_press: Option<Color>,
+    pub(super) hover: Color,
+    pub(super) press: Color,
+}
+
 /// How a scroll bar's thumb and optional track look, at rest and while the pointer is over the
 /// bar or holds the thumb: `viewport.scroll_bar_styled(ScrollBarStyle::from_kit(&k).thumb_hover(k.c.border_hover))`.
-/// Built from a kit by [`ScrollBarStyle::from_kit`] or [`ScrollBarStyle::scroll_view`], or
-/// without one by [`ScrollBarStyle::neutral`]; each builder overrides one thing.
+/// Built from a kit by [`ScrollBarStyle::from_kit`], [`ScrollBarStyle::scroll_view`] or
+/// [`ScrollBarStyle::windows`], or without one by [`ScrollBarStyle::neutral`]; each builder
+/// overrides one thing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollBarStyle {
     pub(super) thumb: Color,
     pub(super) thumb_hover: Color,
+    pub(super) thumb_press: Option<Color>,
     pub(super) track_fill: Option<Color>,
     pub(super) track_hover: Option<Color>,
+    pub(super) track_border: Option<(f32, Color)>,
+    pub(super) arrows: Option<ArrowColors>,
     pub(super) width: f32,
     pub(super) hover_width: f32,
     pub(super) track: Track,
@@ -81,6 +128,15 @@ pub(super) struct Track {
     /// transparent` on a Chromium thumb): the thumb is sized and placed on the track with it, and
     /// drawn without it.
     pub(super) border: f32,
+    /// Length along the scroll axis of the arrow button at each end of the strip, or 0 for none.
+    pub(super) arrow: f32,
+    /// Centres the thumb across the strip instead of pinning it `edge` points from the outer side.
+    pub(super) centered: bool,
+    /// Explicit thumb corner radius in points, or `None` for a full pill (`widest() / 2.0`).
+    pub(super) thumb_radius: Option<f32>,
+    /// Uses Shift+click as the track-jump modifier on every platform (on Windows, Shift+click
+    /// always jumps regardless of this flag).
+    pub(super) shift_jumps: bool,
     /// How the bar's visibility relates to the system preference.
     pub(super) show: ShowMode,
     /// The strip sits beside the viewport, in room the caller leaves for it, rather than over
@@ -109,6 +165,8 @@ pub(super) struct Track {
     pub(super) tint: Spring,
     /// Device pixels per point the thumb is sized and placed in whole pixels of, or 0 for none.
     pub(super) pixels: f32,
+    /// Uniform row pitch in points for quarter-row drag and page steering, or 0 for none.
+    pub(super) row_pitch: f32,
 }
 
 pub(super) const KIT_TRACK: Track = Track {
@@ -117,6 +175,10 @@ pub(super) const KIT_TRACK: Track = Track {
     inset: INSET,
     min_thumb: MIN_THUMB,
     border: 0.0,
+    arrow: 0.0,
+    centered: false,
+    thumb_radius: None,
+    shift_jumps: false,
     show: ShowMode::System,
     gutter: false,
     x: false,
@@ -131,6 +193,7 @@ pub(super) const KIT_TRACK: Track = Track {
     leave: LEAVE,
     tint: WIDEN,
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 /// `@opencode/ui` ScrollView (`scroll-view.css`, `scroll-view.tsx`): a 12 point strip with a 4
@@ -142,6 +205,10 @@ pub(super) const SCROLL_VIEW_TRACK: Track = Track {
     inset: 8.0,
     min_thumb: 32.0,
     border: 0.0,
+    arrow: 0.0,
+    centered: false,
+    thumb_radius: None,
+    shift_jumps: false,
     show: ShowMode::Overlay,
     gutter: false,
     x: false,
@@ -156,6 +223,7 @@ pub(super) const SCROLL_VIEW_TRACK: Track = Track {
     leave: CSS_FADE,
     tint: Spring::new(0.15, 0.0),
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 /// `@opencode/ui`'s `scrollbar.css`, which every plain `overflow: auto` container gets: an 8
@@ -169,6 +237,10 @@ pub(super) const NATIVE_TRACK: Track = Track {
     inset: 4.0,
     min_thumb: 32.0,
     border: 2.0,
+    arrow: 0.0,
+    centered: false,
+    thumb_radius: None,
+    shift_jumps: false,
     show: ShowMode::Overlay,
     gutter: true,
     x: false,
@@ -183,6 +255,7 @@ pub(super) const NATIVE_TRACK: Track = Track {
     leave: Anim::INSTANT,
     tint: Spring::NONE,
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 /// `@opencode/ui`'s MenuScroll (`menu-scroll.tsx`, `menu-scroll.css`), a menu's or dialog list's
@@ -197,6 +270,36 @@ pub(super) const MENU_SCROLL_TRACK: Track = Track {
     scroll_only: true,
     tint: Spring::NONE,
     ..SCROLL_VIEW_TRACK
+};
+
+/// Windows 11 (`SysListView32`) bar: an always-shown 17 point strip with 17 point arrow buttons at
+/// both ends, a centred 6 point thumb at least 17 points long with 2 point corners, repeating track
+/// paging and Shift+click jump.
+pub(super) const WINDOWS_TRACK: Track = Track {
+    strip: WINDOWS_STRIP,
+    edge: 0.0,
+    inset: 0.0,
+    min_thumb: WINDOWS_MIN_THUMB,
+    border: 0.0,
+    arrow: WINDOWS_ARROW,
+    centered: true,
+    thumb_radius: Some(WINDOWS_RADIUS),
+    shift_jumps: true,
+    show: ShowMode::Always,
+    gutter: false,
+    x: false,
+    thumb_only: false,
+    area_reveals: false,
+    targeted: false,
+    scroll_only: false,
+    top: 0.0,
+    end: 0.0,
+    hold: HOLD,
+    enter: Anim::INSTANT,
+    leave: Anim::INSTANT,
+    tint: WIDEN,
+    pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 impl Track {
@@ -218,8 +321,11 @@ impl ScrollBarStyle {
         Self {
             thumb: k.c.border_base,
             thumb_hover: k.c.border_strong,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
+            arrows: None,
             width: THUMB,
             hover_width: THUMB_HOVER,
             track: KIT_TRACK,
@@ -233,8 +339,11 @@ impl ScrollBarStyle {
         Self {
             thumb: k.c.border_muted,
             thumb_hover: k.c.border_strong,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
+            arrows: None,
             width: 4.0,
             hover_width: 4.0,
             track: SCROLL_VIEW_TRACK,
@@ -252,8 +361,11 @@ impl ScrollBarStyle {
         Self {
             thumb,
             thumb_hover,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
+            arrows: None,
             width: 4.0,
             hover_width: 4.0,
             track: NATIVE_TRACK,
@@ -268,11 +380,94 @@ impl ScrollBarStyle {
         Self {
             thumb,
             thumb_hover,
+            thumb_press: None,
             track_fill: None,
             track_hover: None,
+            track_border: None,
+            arrows: None,
             width: 4.0,
             hover_width: 4.0,
             track: MENU_SCROLL_TRACK,
+        }
+    }
+
+    /// Floating overlay pill for wide Markdown tables: a 4 point `thumb` pill on an 8 point strip
+    /// (2 points in from the edge, 4 points in from the ends, 24 long at least), hidden at rest
+    /// and eased in over 200 ms while the pointer is over the table or the viewport scrolls (held
+    /// 800 ms after), turning `thumb_hover` under the pointer or held, without capturing presses
+    /// outside the thumb.
+    #[cfg(feature = "markdown")]
+    pub(crate) fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
+        Self {
+            thumb,
+            thumb_hover,
+            thumb_press: None,
+            track_fill: None,
+            track_hover: None,
+            track_border: None,
+            arrows: None,
+            width: 4.0,
+            hover_width: 4.0,
+            track: Track {
+                strip: 8.0,
+                edge: 2.0,
+                inset: 4.0,
+                min_thumb: 24.0,
+                ..SCROLL_VIEW_TRACK
+            },
+        }
+    }
+
+    /// Windows 11's scroll bar (`SysListView32`): an always-shown 17 point strip with a 17 point
+    /// arrow button at each end, a centred 6 point thumb at least 17 points long with 2 point
+    /// rounded corners, repeating track paging, 40 point arrow line steps, and Shift+click jump.
+    /// Pair with [`Self::horizontal`] or [`ScrollBar::scroll_bars_xy_styled`] for sideways bars.
+    /// When [`Kit::forced`] is set, colours automatically adapt to forced-colors mode; chain
+    /// [`Self::system_contrast`] with [`rune::Cx::system_contrast`] for the full OS contrast
+    /// palette.
+    ///
+    /// ```
+    /// # use rune::{col, el, ScrollSpec};
+    /// # use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// col().key("list").w(240.0).h(200.0)
+    ///     .scroll(ScrollSpec { stick_bottom: false })
+    ///     .child(el().w_full().h(800.0))
+    ///     .scroll_bar_styled(ScrollBarStyle::windows(&k))
+    /// # ;
+    /// ```
+    pub fn windows(k: &Kit) -> Self {
+        let base = Self {
+            thumb: k.c.icon_muted,
+            thumb_hover: k.c.icon_base,
+            thumb_press: None,
+            track_fill: Some(k.c.layer_02),
+            track_hover: None,
+            track_border: None,
+            arrows: Some(ArrowColors {
+                ink: k.c.icon_muted,
+                ink_hover: k.c.icon_base,
+                ink_press: None,
+                hover: k.c.hover,
+                press: k.c.pressed,
+            }),
+            width: WINDOWS_THUMB,
+            hover_width: WINDOWS_THUMB,
+            track: WINDOWS_TRACK,
+        };
+        match k.forced {
+            Some(highlight) => base.system_contrast(Some(SystemContrast {
+                window: k.c.bg_base,
+                text: k.c.text_base,
+                highlight,
+                highlight_text: k.c.text_contrast,
+                disabled: k.c.text_faint,
+                button: k.c.bg_base,
+                button_text: k.c.text_base,
+                link: highlight,
+            })),
+            None => base,
         }
     }
 
@@ -285,7 +480,26 @@ impl ScrollBarStyle {
         self
     }
 
-    /// The bar along the bottom edge of a viewport that scrolls sideways ([`El::scroll_x`])
+    /// Places the strip beside the viewport in reserved gutter space instead of over its edge.
+    pub fn gutter(mut self) -> Self {
+        self.track.gutter = true;
+        self
+    }
+
+    /// Captures pointer drags only on the thumb, letting clicks on empty track space pass through.
+    pub fn thumb_only(mut self) -> Self {
+        self.track.thumb_only = true;
+        self
+    }
+
+    /// Reveals an overlay bar only while scrolling (holding while hovered on the shown thumb).
+    pub fn scroll_only(mut self) -> Self {
+        self.track.scroll_only = true;
+        self
+    }
+
+    /// The bar along the bottom edge of a viewport that scrolls sideways
+    /// ([`El::scroll_x`](rune::El::scroll_x))
     /// rather than down its right edge.
     pub fn horizontal(mut self) -> Self {
         self.track.x = true;
@@ -305,7 +519,8 @@ impl ScrollBarStyle {
     /// Starts the track `top` points further down the viewport than its top and ends its strip
     /// `end` points in from the viewport's end edge, as ScrollView's `thumbContainer` mounts its
     /// thumb in a track the page places: a column's gutter under its sticky header, with the
-    /// track as long as the viewport below `top` and the thumb sized to it.
+    /// track as long as the viewport below `top`, the thumb sized to it, and track pages stepped
+    /// against the visible span below `top` (`viewport - top`).
     pub fn track_offset(mut self, top: f32, end: f32) -> Self {
         self.track.top = top.max(0.0);
         self.track.end = end;
@@ -329,9 +544,17 @@ impl ScrollBarStyle {
         self
     }
 
-    /// The thumb's colour while the pointer is over the bar or holds the thumb.
+    /// The thumb's colour while the pointer is over the bar or holds the thumb (unless
+    /// [`Self::thumb_press`] is set for an active drag).
     pub fn thumb_hover(mut self, c: Color) -> Self {
         self.thumb_hover = c;
+        self
+    }
+
+    /// The thumb's colour while actively pressed and dragged (including a Shift+click track jump
+    /// while held). Unset by default, falling back to [`Self::thumb_hover`].
+    pub fn thumb_press(mut self, c: Color) -> Self {
+        self.thumb_press = Some(c);
         self
     }
 
@@ -365,6 +588,85 @@ impl ScrollBarStyle {
     /// ```
     pub fn track_hover(mut self, c: Color) -> Self {
         self.track_hover = Some(c);
+        self
+    }
+
+    /// Paints an inner separator border along the viewport-facing edge of the scroll bar strip
+    /// (left in LTR and right in RTL for vertical bars; top for horizontal bars) without widening
+    /// [`Self::strip`]. Non-positive or non-finite `width` clears the border.
+    pub fn track_border(mut self, width: f32, c: Color) -> Self {
+        self.track_border = (width.is_finite() && width > 0.0).then_some((width, c));
+        self
+    }
+
+    /// Rest glyph ink colour for end arrow buttons. No-op on styles without end arrows.
+    pub fn arrow_ink(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.ink = c;
+        }
+        self
+    }
+
+    /// Hovered glyph ink colour for end arrow buttons (also used while pressed unless
+    /// [`Self::arrow_ink_press`] is set). No-op on styles without end arrows.
+    pub fn arrow_ink_hover(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.ink_hover = c;
+        }
+        self
+    }
+
+    /// Pressed glyph ink colour for end arrow buttons. Unset by default, falling back to
+    /// [`Self::arrow_ink_hover`]. No-op on styles without end arrows.
+    pub fn arrow_ink_press(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.ink_press = Some(c);
+        }
+        self
+    }
+
+    /// Background fill for an end arrow button while hovered. No-op on styles without end arrows.
+    pub fn arrow_hover(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.hover = c;
+        }
+        self
+    }
+
+    /// Background fill for an end arrow button while pressed. No-op on styles without end arrows.
+    pub fn arrow_press(mut self, c: Color) -> Self {
+        if let Some(a) = &mut self.arrows {
+            a.press = c;
+        }
+        self
+    }
+
+    /// Adapts track, border, thumb, and end arrow colours to a Windows Contrast / CSS
+    /// `forced-colors` palette ([`rune::Cx::system_contrast`]), leaving `self` unchanged when
+    /// `contrast` is `None`. Chain [`Self::thumb_press`], [`Self::track_border`], or `arrow_*`
+    /// setters afterwards to override individual slots.
+    ///
+    /// - Track: `window` fill (clearing any `track_hover`) and a `1.0` pt `button_text` inner border.
+    /// - Thumb: `button_text` at rest, `highlight` on hover and press.
+    /// - Arrows (when present): `button_text` rest ink; `highlight` hover fill with `highlight_text`
+    ///   ink; `button_text` pressed fill with `button` ink.
+    pub fn system_contrast(mut self, contrast: Option<SystemContrast>) -> Self {
+        let Some(sc) = contrast else {
+            return self;
+        };
+        self.thumb = sc.button_text;
+        self.thumb_hover = sc.highlight;
+        self.thumb_press = Some(sc.highlight);
+        self.track_fill = Some(sc.window);
+        self.track_hover = None;
+        self.track_border = Some((1.0, sc.button_text));
+        if let Some(a) = &mut self.arrows {
+            a.ink = sc.button_text;
+            a.ink_hover = sc.highlight_text;
+            a.ink_press = Some(sc.button);
+            a.hover = sc.highlight;
+            a.press = sc.button_text;
+        }
         self
     }
 
@@ -443,9 +745,40 @@ impl ScrollBarStyle {
         self
     }
 
+    /// Steers thumb drags and track page steps for lists whose rows are evenly spaced `points`
+    /// apart, so continuous drags don't alias onto whole-row multiples that read as still or
+    /// moving backwards.
+    ///
+    /// When positive:
+    /// - Continuous thumb drags whose step is at least half a row step whole rows plus a quarter
+    ///   row in the drag direction, staying within half a row of the thumb and landing exact at
+    ///   `0.0` and `max`. Short lists where a pixel of thumb is under half a row stay linear.
+    /// - A fine nudge after the thumb rests for at least 100 ms moves by the exact raw delta from
+    ///   the previous thumb position without a catch-up jump.
+    /// - Track page steps snap to whole rows plus a quarter row when `0.9 * visible >= points`,
+    ///   falling back to `0.9 * visible` otherwise.
+    ///
+    /// `0.0` (the default) disables steering; non-positive or non-finite values disable it too.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// let style = ScrollBarStyle::from_kit(&k).row_pitch(276.0);
+    /// ```
+    pub fn row_pitch(mut self, points: f32) -> Self {
+        self.track.row_pitch = if points.is_finite() && points > 0.0 { points } else { 0.0 };
+        self
+    }
+
     /// The widest the thumb gets.
     pub(super) fn widest(&self) -> f32 {
         self.width.max(self.hover_width)
+    }
+
+    /// Corner radius for the thumb element.
+    pub(super) fn thumb_radius(&self) -> f32 {
+        let half = self.widest() / 2.0;
+        self.track.thumb_radius.map_or(half, |r| r.min(half))
     }
 
     pub(crate) fn top_offset(&self) -> f32 {
@@ -454,5 +787,10 @@ impl ScrollBarStyle {
 
     pub(crate) fn end_offset(&self) -> f32 {
         self.track.end
+    }
+
+    /// Delay before a hover-revealed overlay strip accepts pointer hits (0 for instant bars).
+    pub(super) fn reveal_hit_delay(&self) -> f32 {
+        if self.track.enter == Anim::INSTANT { 0.0 } else { REVEAL_HIT_DELAY }
     }
 }

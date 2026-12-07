@@ -34,7 +34,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     assert!(step(&mut state, Event::Axis { axis: Axis::Vertical, value: 15.0 }).is_empty());
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: -WHEEL_LINE_POINTS, ticks: Some(-1.0), mods: plain, phase: GesturePhase::Moved,
+        dx: 0.0, dy: -WHEEL_LINE_POINTS, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved,
         precise: false, notch: true, pinch: true,
     })]);
 
@@ -48,7 +48,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     step(&mut state, Event::AxisSource(AxisSource::Wheel));
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: WHEEL_LINE_POINTS, ticks: Some(1.0), mods: plain, phase: GesturePhase::Moved,
+        dx: 0.0, dy: WHEEL_LINE_POINTS, ticks: Some(1.0), unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved,
         precise: false, notch: true, pinch: true,
     })]);
 
@@ -58,7 +58,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 3.75 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: -30.0, ticks: Some(-0.25), mods: plain, phase: GesturePhase::Moved,
+        dx: 0.0, dy: -30.0, ticks: Some(-0.25), unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved,
         precise: false, notch: false, pinch: true,
     })]);
 
@@ -68,7 +68,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 15.0 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: -WHEEL_LINE_POINTS, ticks: Some(-1.0), mods: plain, phase: GesturePhase::Moved,
+        dx: 0.0, dy: -WHEEL_LINE_POINTS, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved,
         precise: false, notch: true, pinch: true,
     })]);
 
@@ -78,7 +78,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     step(&mut state, Event::AxisValue120 { axis: Axis::Vertical, value120: 120 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: -WHEEL_LINE_POINTS, dy: 0.0, ticks: None, mods: shift, phase: GesturePhase::Moved,
+        dx: -WHEEL_LINE_POINTS, dy: 0.0, ticks: Some(-1.0), unrouted_dy: Some(-WHEEL_LINE_POINTS), page: false, mods: shift, phase: GesturePhase::Moved,
         precise: false, notch: true, pinch: true,
     })]);
 
@@ -87,7 +87,7 @@ fn pointer_wheel_value120_and_discrete_match_wayland_window_units_and_signs() {
     step(&mut state, Event::AxisValue120 { axis: Axis::Horizontal, value120: -120 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: WHEEL_LINE_POINTS, dy: 0.0, ticks: Some(0.0), mods: shift, phase: GesturePhase::Moved,
+        dx: WHEEL_LINE_POINTS, dy: 0.0, ticks: Some(0.0), unrouted_dy: None, page: false, mods: shift, phase: GesturePhase::Moved,
         precise: false, notch: true, pinch: true,
     })]);
 }
@@ -109,7 +109,7 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     assert_eq!(got, [Effect::Wheel(WheelInput {
         dx: FINGER_POINTS_PER_AXIS_UNIT as f32,
         dy: (-2.5 * FINGER_POINTS_PER_AXIS_UNIT) as f32,
-        ticks: None, mods: plain, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
+        ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
     })]);
 
     // Stopping one axis while the other still moves keeps the gesture Moved.
@@ -119,14 +119,14 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
         dx: 0.0, dy: (-3.0 * FINGER_POINTS_PER_AXIS_UNIT) as f32,
-        ticks: None, mods: plain, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
+        ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
     })]);
 
     // Final axis_stop ends the gesture with zero delta; a duplicate stop while idle emits nothing.
     step(&mut state, Event::AxisStop { axis: Axis::Vertical });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: 0.0, ticks: None, mods: plain, phase: GesturePhase::Ended, precise: true, notch: false, pinch: true,
+        dx: 0.0, dy: 0.0, ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Ended, precise: true, notch: false, pinch: true,
     })]);
     step(&mut state, Event::AxisStop { axis: Axis::Horizontal });
     assert!(step(&mut state, Event::Frame { mods: plain, framed: true }).is_empty());
@@ -137,7 +137,7 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 5.0 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: -5.0, ticks: None, mods: plain, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
+        dx: 0.0, dy: -5.0, ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
     })]);
 
     // Continuous source uses the same finger gain and starts with Began; Reset clears active gesture
@@ -147,7 +147,7 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
         dx: 0.0, dy: -FINGER_POINTS_PER_AXIS_UNIT as f32,
-        ticks: None, mods: plain, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
+        ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
     })]);
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 4.0 });
     assert!(step(&mut state, Event::Reset).is_empty());
@@ -158,7 +158,7 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
     assert_eq!(got[0], Effect::Wheel(WheelInput {
         dx: 0.0, dy: -FINGER_POINTS_PER_AXIS_UNIT as f32,
-        ticks: None, mods: plain, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
+        ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
     }));
 
     // Unframed wl_pointer (< v5) uses gain 1.0 and unphased Moved.
@@ -166,7 +166,7 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 15.0 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: false }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: -15.0, ticks: None, mods: plain, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
+        dx: 0.0, dy: -15.0, ticks: None, unrouted_dy: None, page: false, mods: plain, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
     })]);
 }
 
@@ -268,12 +268,13 @@ fn layer_shell_apply_wheel_line_scales_detents_and_keeps_touchpad_points() {
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(offset(&rt), (75.0, 0.0));
 
-    // 3. Pre-v8 discrete notch with Shift -> 60 pt horizontal.
+    // 3. Pre-v8 discrete notch with Shift -> 60 pt horizontal, keeping ticks and scaling unrouted_dy.
     let shift = Mods { shift: true, ..plain };
     step(&mut ptr, Event::AxisSource(AxisSource::Wheel));
     step(&mut ptr, Event::AxisDiscrete { axis: Axis::Vertical, discrete: 1 });
     for Effect::Wheel(wheel) in step(&mut ptr, Event::Frame { mods: shift, framed: true }) {
         let wheel = apply_wheel_line(wheel, rt.wheel_line());
+        assert_eq!((wheel.dx, wheel.dy, wheel.ticks, wheel.unrouted_dy, wheel.page), (-60.0, 0.0, Some(-1.0), Some(-60.0), false));
         wheel_core(rt.core_mut(), wheel);
     }
     assert!(!rt.frame(1.0 / 60.0));
@@ -331,7 +332,141 @@ fn wire_axis_values_that_are_not_finite_numbers_never_reach_a_wheel_event() {
         for effect in step(&mut state, Event::Frame { mods: plain, framed: true }) {
             let Effect::Wheel(wheel) = effect;
             assert!(wheel.dx.is_finite() && wheel.dy.is_finite(), "wire {value} stays finite: {wheel:?}");
-            assert!(wheel.ticks.is_none_or(f32::is_finite));
+            assert!(wheel.ticks.is_none_or(f32::is_finite) && wheel.unrouted_dy.is_none_or(f32::is_finite));
         }
+    }
+}
+
+#[test]
+fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() {
+    use super::{Axis, AxisSource, Effect, Event, FINGER_POINTS_PER_AXIS_UNIT, State, WHEEL_LINE_POINTS, step};
+    use crate::input::host_events::{WheelInput, wheel_core};
+    use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, WheelEvent, col, el};
+
+    let mut state = State::default();
+    let shift = Mods { shift: true, ..Mods::default() };
+
+    // Finger vertical swipe with Shift held keeps (0.0, -24.0) on Began, Moved, and Ended.
+    step(&mut state, Event::AxisSource(AxisSource::Finger));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: 2.0 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: 0.0, dy: (-2.0 * FINGER_POINTS_PER_AXIS_UNIT) as f32,
+        ticks: None, unrouted_dy: None, page: false, mods: shift, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
+    })]);
+
+    step(&mut state, Event::AxisSource(AxisSource::Finger));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: 1.5 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: 0.0, dy: (-1.5 * FINGER_POINTS_PER_AXIS_UNIT) as f32,
+        ticks: None, unrouted_dy: None, page: false, mods: shift, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
+    })]);
+
+    step(&mut state, Event::AxisSource(AxisSource::Finger));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: 1.0 });
+    step(&mut state, Event::AxisStop { axis: Axis::Vertical });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: 0.0, dy: (-FINGER_POINTS_PER_AXIS_UNIT) as f32,
+        ticks: None, unrouted_dy: None, page: false, mods: shift, phase: GesturePhase::Ended, precise: true, notch: false, pinch: true,
+    })]);
+
+    // A sideways finger swipe with Shift stays horizontal, distinct from the vertical one.
+    step(&mut state, Event::AxisSource(AxisSource::Finger));
+    step(&mut state, Event::Axis { axis: Axis::Horizontal, value: 2.0 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: (-2.0 * FINGER_POINTS_PER_AXIS_UNIT) as f32, dy: 0.0,
+        ticks: None, unrouted_dy: None, page: false, mods: shift, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
+    })]);
+    step(&mut state, Event::Reset);
+
+    // Continuous vertical scroll with Shift also stays vertical.
+    step(&mut state, Event::AxisSource(AxisSource::Continuous));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: 2.0 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: 0.0, dy: (-2.0 * FINGER_POINTS_PER_AXIS_UNIT) as f32,
+        ticks: None, unrouted_dy: None, page: false, mods: shift, phase: GesturePhase::Began, precise: true, notch: false, pinch: true,
+    })]);
+    step(&mut state, Event::Reset);
+
+    // Mouse-wheel notch (value120 = -120) still turns horizontal to (120.0, 0.0).
+    step(&mut state, Event::AxisSource(AxisSource::Wheel));
+    step(&mut state, Event::AxisValue120 { axis: Axis::Vertical, value120: -120 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: WHEEL_LINE_POINTS, dy: 0.0,
+        ticks: Some(1.0), unrouted_dy: Some(WHEEL_LINE_POINTS), page: false, mods: shift, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true,
+    })]);
+
+    // Wheel axis-only frame between detents (unphased) still turns horizontal.
+    step(&mut state, Event::AxisSource(AxisSource::Wheel));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: 5.0 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
+    assert_eq!(got, [Effect::Wheel(WheelInput {
+        dx: -5.0, dy: 0.0,
+        ticks: None, unrouted_dy: Some(-5.0), page: false, mods: shift, phase: GesturePhase::Moved, precise: true, notch: false, pinch: true,
+    })]);
+
+    // Through wheel_core, on_wheel distinguishes vertical vs sideways finger swipes with Shift,
+    // while an unhandled vertical finger swipe with Shift still falls through to shift_scroll_delta.
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(f32, f32, bool)>,
+        consume: bool,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 200.0).child(
+            col().key("list").size(200.0, 200.0).scroll_xy()
+                .on_wheel(|s: &mut S, ev: WheelEvent, _| {
+                    s.seen.push((ev.dx, ev.dy, ev.mods.shift));
+                    s.consume
+                })
+                .child(el().size(2000.0, 2000.0)),
+        )
+    }
+    let mut rt = Runtime::new(S { seen: Vec::new(), consume: true }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    let mut ptr = State::default();
+    step(&mut ptr, Event::AxisSource(AxisSource::Finger));
+    step(&mut ptr, Event::Axis { axis: Axis::Vertical, value: 2.0 });
+    for Effect::Wheel(w) in step(&mut ptr, Event::Frame { mods: shift, framed: true }) {
+        wheel_core(rt.core_mut(), w);
+    }
+    step(&mut ptr, Event::AxisStop { axis: Axis::Vertical });
+    for Effect::Wheel(w) in step(&mut ptr, Event::Frame { mods: shift, framed: true }) {
+        wheel_core(rt.core_mut(), w);
+    }
+    step(&mut ptr, Event::AxisSource(AxisSource::Finger));
+    step(&mut ptr, Event::Axis { axis: Axis::Horizontal, value: 2.0 });
+    for Effect::Wheel(w) in step(&mut ptr, Event::Frame { mods: shift, framed: true }) {
+        wheel_core(rt.core_mut(), w);
+    }
+    step(&mut ptr, Event::AxisStop { axis: Axis::Horizontal });
+    for Effect::Wheel(w) in step(&mut ptr, Event::Frame { mods: shift, framed: true }) {
+        wheel_core(rt.core_mut(), w);
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen[0], (0.0, -24.0, true));
+    assert_eq!(rt.state.seen[2], (-24.0, 0.0, true));
+
+    // When on_wheel declines, shift_scroll_delta still decides how the scroller moves.
+    rt.state.consume = false;
+    step(&mut ptr, Event::AxisSource(AxisSource::Finger));
+    step(&mut ptr, Event::Axis { axis: Axis::Vertical, value: 2.0 });
+    for Effect::Wheel(w) in step(&mut ptr, Event::Frame { mods: shift, framed: true }) {
+        wheel_core(rt.core_mut(), w);
+    }
+    rt.frame(1.0 / 60.0);
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let st = &rt.scroll.scrolls[&id];
+    if crate::runtime::SHIFT_TURNS_WHEEL {
+        assert_eq!((st.offset, st.x.offset), (0.0, 24.0));
+    } else {
+        assert_eq!((st.offset, st.x.offset), (24.0, 0.0));
     }
 }

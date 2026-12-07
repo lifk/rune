@@ -119,7 +119,8 @@ fn only_the_same_growing_source_on_the_same_line_is_outgrown() {
 fn entries_and_bytes_stay_within_their_caps_least_recently_used_first() {
     let style = DiagramStyle::neutral(true);
     let srcs: Vec<String> = (0..CACHE_LEN * 3).map(|i| format!("graph TD\n  N{i}")).collect();
-    let key = |i: usize| Lookup::new(&srcs[i], &style, None, false);
+    let epoch = rune::text::font_epoch();
+    let key = |i: usize| Lookup::with_epoch(&srcs[i], &style, None, false, epoch);
     let mut c = Cache::default();
     for i in 0..srcs.len() {
         c.insert(&key(i), none());
@@ -156,4 +157,92 @@ fn rest_keeps_only_what_the_last_commit_used() {
     c.rest();
     assert_eq!(c.len(), 0);
     assert_eq!(c.bytes(), 0);
+}
+
+#[test]
+fn a_cold_multiline_burst_caps_builds_and_caches_the_line_before() {
+    reset();
+    let style = DiagramStyle::neutral(true);
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..30 {
+        src.push_str(&format!("  N{i}[Node {i}] --> N{}[Node {}]\n", i + 1, i + 1));
+    }
+    src.push_str("  N30 --> Tail");
+    growing(&src, &style, None).unwrap();
+    assert_eq!(BUILDS.get(), 2, "cold 32-line burst must only build before + last, never replay all 32 lines");
+    // Subsequent tokens arriving on the last line reuse the cached line before and cost 1 build.
+    let before = BUILDS.get();
+    src.push_str(" --> Extra");
+    growing(&src, &style, None).unwrap();
+    assert_eq!(BUILDS.get() - before, 1, "subsequent token on last line reuses cached prefix");
+}
+
+#[test]
+fn newer_font_epoch_replaces_stale_same_source_and_growing_prefix_without_cross_epoch_hits() {
+    let style = DiagramStyle::neutral(true);
+    let mut c = Cache::default();
+    let old_line = Lookup::with_epoch("flowchart LR", &style, None, true, 10);
+    let old_prefix = Lookup::with_epoch("flowchart LR\n  A", &style, None, true, 10);
+    let new_line = Lookup::with_epoch("flowchart LR", &style, None, true, 11);
+    let new_full = Lookup::with_epoch("flowchart LR\n  A --> B", &style, None, true, 11);
+
+    c.insert(&old_line, none());
+    c.insert(&old_prefix, none());
+    // Lookups stay strictly font_epoch-isolated.
+    assert!(c.get(&new_line).is_none());
+    // Inserting the newer-epoch entries supersedes both the same-source entry and the outgrown prefix.
+    c.insert(&new_line, none());
+    c.insert(&new_full, none());
+    assert_eq!(c.len(), 2);
+    assert!(c.contains(&new_line));
+    assert!(c.contains(&new_full));
+    assert!(!c.contains(&old_line));
+    assert!(!c.contains(&old_prefix));
+}
+
+#[test]
+fn settled_epoch_allows_unchanged_and_cold_init_only() {
+    assert_eq!(settled_epoch(0, 0), Some(0));
+    assert_eq!(settled_epoch(5, 5), Some(5));
+    assert_eq!(settled_epoch(0, 1), Some(1));
+    assert_eq!(settled_epoch(1, 2), None);
+    assert_eq!(settled_epoch(0, 2), None);
+    assert_eq!(settled_epoch(1 << 63, (1 << 63) + 1), None);
+}
+
+#[test]
+fn stale_scenes_evict_by_commit_age_on_insert() {
+    let _fonts = rune::text::with_families("Inter", "ui-monospace");
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    let style = DiagramStyle::neutral(true);
+    let old_k = Lookup::new("graph TD\n  Old", &style, None, false);
+    let warm_k = Lookup::new("graph TD\n  Warm", &style, None, false);
+    let bump_k = Lookup::new("graph TD\n  Bump", &style, None, false);
+    let fresh_k = Lookup::new("graph TD\n  Fresh", &style, None, false);
+
+    commit();
+    let mut c = Cache::default();
+    // Stay at or below half budget: stale entries remain warm until pressure passes CACHE_BYTES / 2.
+    c.insert_sized(&old_k, none(), CACHE_BYTES / 4);
+    c.insert_sized(&warm_k, none(), CACHE_BYTES / 4);
+    for step in 0..=STALE_COMMITS {
+        commit();
+        if step == STALE_COMMITS / 2 {
+            assert!(c.get(&warm_k).is_some());
+        }
+    }
+    c.insert_sized(&bump_k, none(), 64);
+    assert!(c.contains(&old_k), "below half budget, stale scene is kept");
+    assert!(c.bytes() > CACHE_BYTES / 2);
+
+    // Once above half budget, the next insert sweeps entries older than STALE_COMMITS.
+    c.insert_sized(&fresh_k, none(), 64);
+    assert!(!c.contains(&old_k), "scene unused past STALE_COMMITS is evicted above half budget");
+    assert!(c.contains(&warm_k), "recently used scene stays cached");
+    assert!(c.contains(&bump_k));
+    assert!(c.contains(&fresh_k));
 }

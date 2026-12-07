@@ -96,6 +96,32 @@ fn radial_gradients_scale_with_the_box_and_soft_clips_become_masks() {
 }
 
 #[test]
+fn conic_gradient_css_export() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let red = crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let blue = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        crate::col().key("root").w_full().role("main")
+            .child(crate::col().key("zero").w(100.0).h(100.0)
+                .conic_gradient([0.5, 0.5], 0.0, [(0.0, red), (1.0, blue)]))
+            .child(crate::col().key("rot").w(100.0).h(100.0)
+                .conic_gradient([0.25, 0.75], std::f32::consts::FRAC_PI_2, [(0.0, red), (0.5, blue), (1.0, red)]))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let bgs: Vec<&str> = nodes
+        .iter()
+        .flat_map(|n| n.decls.iter())
+        .filter(|(k, _)| *k == "background")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(bgs, vec![
+        "conic-gradient(from 0rad at 50% 50%,#ff0000 0%,#0000ff 100%)",
+        "conic-gradient(from 1.57rad at 25% 75%,#ff0000 0%,#0000ff 50%,#ff0000 100%)",
+    ]);
+}
+
+#[test]
 fn text_that_wraps_anywhere_breaks_inside_a_long_word() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::row().key("root").w_full().role("main")
@@ -108,6 +134,25 @@ fn text_that_wraps_anywhere_breaks_inside_a_long_word() {
     let decls = |text: &str| nodes.iter().find(|n| n.inner.starts_with(text)).map(|n| n.decls.clone()).unwrap_or_default();
     assert!(decls("crates/").contains(&("overflow-wrap", "anywhere".into())), "{:?}", decls("crates/"));
     assert!(!decls("words").iter().any(|d| d.0 == "overflow-wrap"));
+}
+
+#[test]
+fn mono_tab_columns_exports_css_tab_size_only_for_non_default_mono() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mono = crate::TextStyle::new(13.0, 400.0).family(crate::Family::Mono);
+        let two = std::num::NonZeroU8::new(2).unwrap();
+        crate::col().key("root").w_full().role("main")
+            .child(crate::text("\tcustom").key("c").font(mono).mono_tab_columns(two))
+            .child(crate::text("\tdefault").key("d").font(mono))
+            .child(crate::text("\tprose").key("p").mono_tab_columns(two))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |needle: &str| nodes.iter().find(|n| n.inner.contains(needle)).map(|n| n.decls.clone()).unwrap_or_default();
+    assert!(decls("custom").contains(&("tab-size", "2".into())), "{:?}", decls("custom"));
+    assert!(!decls("default").iter().any(|d| d.0 == "tab-size"), "{:?}", decls("default"));
+    assert!(!decls("prose").iter().any(|d| d.0 == "tab-size"), "{:?}", decls("prose"));
 }
 
 #[test]
@@ -575,4 +620,62 @@ fn exported_cased_text_keeps_authored_html_and_emits_css_text_transform() {
     let plain = nodes.iter().find(|n| n.path.ends_with("plain")).expect("plain node");
     assert_eq!(plain.inner, "Plain");
     assert!(!plain.decls.iter().any(|d| d.0 == "text-transform"), "{:?}", plain.decls);
+}
+
+#[test]
+fn html_export_writes_grid_columns_and_places() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main").child(
+            crate::el().key("grid").w(300.0).grid_columns(&[crate::GridTrack::new(80.0, 1.0), crate::GridTrack::fixed(50.0), crate::GridTrack::new(0.0, 2.0)])
+                .child(crate::el().key("wide").h(10.0).grid_place(0, 2, 1, 3))
+                .child(crate::el().key("cols").equal_columns(3)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("grid").contains(&("grid-template-columns", "minmax(80px,1fr) 50px minmax(0,2fr)".into())), "{:?}", decls("grid"));
+    assert!(decls("wide").contains(&("grid-column", "1 / span 2".into())), "{:?}", decls("wide"));
+    assert!(decls("wide").contains(&("grid-row", "2 / span 3".into())), "{:?}", decls("wide"));
+    assert!(decls("cols").contains(&("grid-template-columns", "1fr 1fr 1fr".into())), "{:?}", decls("cols"));
+}
+
+#[test]
+fn html_export_writes_shrink_by_factors_including_small_positive_weights() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::row().key("root").w(300.0).role("main")
+            .child(crate::el().key("default_one").w(100.0).h(10.0).shrink())
+            .child(crate::el().key("slow").w(100.0).h(10.0).shrink_by(0.05))
+            .child(crate::el().key("tiny").w(100.0).h(10.0).shrink_by(0.001))
+            .child(crate::el().key("fast").w(100.0).h(10.0).shrink_by(3.0))
+            .child(crate::el().key("none").w(100.0).h(10.0).shrink_by(0.0))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(!decls("default_one").iter().any(|(k, _)| *k == "flex-shrink"), "{:?}", decls("default_one"));
+    assert!(decls("slow").contains(&("flex-shrink", "0.05".into())), "{:?}", decls("slow"));
+    assert!(decls("tiny").contains(&("flex-shrink", "0.001".into())), "{:?}", decls("tiny"));
+    assert!(decls("fast").contains(&("flex-shrink", "3".into())), "{:?}", decls("fast"));
+    assert!(decls("none").contains(&("flex-shrink", "0".into())), "{:?}", decls("none"));
+}
+#[test]
+fn text_html_exports_span_letter_spacing_and_omits_uncopied_code_pad() {
+    let s = "hi \u{202f}\u{202f}\u{2066}ok\u{2069}\u{202f}\u{202f}!";
+    let open = "hi ".len();
+    let code = s.find("ok").unwrap();
+    let close_end = s.len() - 1;
+    let padded = crate::rich(s, vec![crate::Span::new(code, code + 2).mono().bg(crate::Color::BLACK, 6.0)])
+        .span_style(crate::SpanStyle::new(open, open + 6).letter_spacing(1.5))
+        .uncopied(open..code)
+        .uncopied(code + 2..close_end);
+    let html = super::css::text_html(padded.text.as_deref().unwrap());
+    assert!(!html.contains('\u{202f}'), "uncopied CodePad must be stripped: {html}");
+    assert!(html.contains("padding:0 6px"), "code chip padding preserved: {html}");
+
+    let spaced = crate::text("hello").span_style(crate::SpanStyle::new(1, 4).letter_spacing(2.5));
+    let html_s = super::css::text_html(spaced.text.as_deref().unwrap());
+    assert!(html_s.contains("letter-spacing:2.5px"), "expected letter-spacing CSS: {html_s}");
 }

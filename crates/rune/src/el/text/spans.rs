@@ -23,6 +23,152 @@ impl El {
     pub fn decorations(self, spans: impl Into<Vec<Span>>) -> Self {
         self.spans(spans)
     }
+    /// Hide UTF-8 byte `ranges` of a [`text`](crate::text()), [`rich`], or [`text_input`]'s text
+    /// without removing them from the authored string (replaces any earlier concealed ranges; pass
+    /// an empty iterator to clear).
+    ///
+    /// Concealed bytes take no advance width and draw nothing, and take precedence over overlapping
+    /// [`El::replace_range`] spans. Whole lines or a trailing `\n` may be concealed (for code
+    /// folding or suppressing a phantom trailing blank line).
+    ///
+    /// - On [`text_input`]: caret motion and pointer hit-testing step over hidden ranges,
+    ///   accessibility exposes only the visible text with mapped selection offsets, and copy, cut,
+    ///   find, and undo operate on the full [`TextEdit::text`] (offsets shift across any active
+    ///   IME preedit as [`El::spans`] do).
+    /// - On static [`text`](crate::text()) / [`rich`]: follows [`El::text_case`] semantics —
+    ///   copying, [`TextSelection::text`](crate::TextSelection::text), accessibility, and
+    ///   [`ElementInfo::text`](crate::ElementInfo::text) keep the authored UTF-8 string (including
+    ///   leading/trailing hidden bytes when selecting to the edge), input byte ranges
+    ///   ([`Span`], [`Link`], [`TextHighlight`](crate::TextHighlight), etc.) remap onto displayed
+    ///   bytes, and selection/hit-test byte ranges stay in displayed bytes.
+    ///
+    /// Ranges are clamped to UTF-8 char boundaries, sorted, and merged when overlapping or
+    /// touching. Ignored on [`El::secure`] elements.
+    pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                inp.edit.set_concealed(ranges);
+                inp.concealed_override = Some(inp.edit.concealed().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text
+            && !t.redacted
+        {
+            let canon = crate::text::CaseSource::canonicalize_concealed(&t.content, ranges);
+            if canon.is_empty() {
+                if let Some(cold) = t.cold.get_mut_if_some()
+                    && !cold.concealed.is_empty()
+                {
+                    cold.concealed.clear();
+                    t.shape = None;
+                }
+            } else {
+                t.cold.concealed = canon;
+                t.shape = None;
+            }
+        }
+        self
+    }
+    /// Draw literal `replacement` in place of authored UTF-8 byte `range` on a
+    /// [`text`](crate::text()), [`rich`], or [`text_input`] without mutating the authored string
+    /// (appending to any existing replacements; see [`El::replace_ranges`]).
+    pub fn replace_range(
+        mut self,
+        range: std::ops::Range<usize>,
+        replacement: impl Into<String>,
+    ) -> Self {
+        let replacement = replacement.into();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                let mut list = inp.edit.replacements().to_vec();
+                list.push((range, replacement));
+                inp.edit.set_replacements(list);
+                inp.replacements_override = Some(inp.edit.replacements().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text
+            && !t.redacted
+        {
+            let len = t.content.len();
+            let s = t.content.floor_char_boundary(range.start.min(len));
+            let e = t.content.floor_char_boundary(range.end.min(len));
+            if s < e {
+                let entry = (s as u32, e as u32, replacement);
+                let reps = &mut t.cold.replacements;
+                let in_order = reps.last().is_none_or(|prev| prev.1 <= entry.0);
+                reps.push(entry);
+                if !in_order {
+                    crate::text::CaseSource::sort_dedup_replacements(reps);
+                }
+                t.shape = None;
+            }
+        }
+        self
+    }
+    /// Draw literal replacement strings in place of authored UTF-8 byte ranges on a
+    /// [`text`](crate::text()), [`rich`], or [`text_input`] without mutating the authored string
+    /// (replaces any earlier replacements; pass an empty iterator to clear).
+    ///
+    /// Each replacement is measured at its own width and drawn verbatim (even under
+    /// [`El::text_case`] or [`El::text_case_range`]). Empty replacement strings behave as
+    /// concealed ranges. Ranges are clamped to UTF-8 char boundaries, sorted stably by
+    /// `(start, end)`, and overlapping later entries are skipped while touching non-overlapping
+    /// entries stay distinct. Composes with [`El::conceal`] (which takes precedence on overlap)
+    /// and [`El::spans`].
+    ///
+    /// - On [`text_input`]: replacements act as atomic units for caret stepping, hit-testing,
+    ///   selection, Backspace/Delete, and accessibility, while copy, cut, find, and undo operate
+    ///   on the original [`TextEdit::text`] (shifting across IME preedits).
+    /// - On static [`text`](crate::text()) / [`rich`]: follows [`El::text_case`] semantics —
+    ///   copying, [`TextSelection::text`](crate::TextSelection::text), accessibility, and
+    ///   [`ElementInfo::text`](crate::ElementInfo::text) keep the authored UTF-8 string, input
+    ///   byte ranges remap onto displayed bytes, and selection/hit-test byte ranges stay in
+    ///   displayed bytes.
+    ///
+    /// Ignored on [`El::secure`] elements.
+    pub fn replace_ranges<S: Into<String>>(
+        mut self,
+        replacements: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
+    ) -> Self {
+        let list: Vec<(std::ops::Range<usize>, String)> =
+            replacements.into_iter().map(|(r, s)| (r, s.into())).collect();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if !inp.edit.is_secure() {
+                inp.edit.set_replacements(list);
+                inp.replacements_override = Some(inp.edit.replacements().to_vec());
+                if let Some(t) = &mut self.text {
+                    t.replace_content(inp.edit.display().0);
+                }
+                self.sync_input_pills();
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text
+            && !t.redacted
+        {
+            let canon = crate::text::CaseSource::canonicalize_replacements(&t.content, list);
+            if canon.is_empty() {
+                if let Some(cold) = t.cold.get_mut_if_some()
+                    && !cold.replacements.is_empty()
+                {
+                    cold.replacements.clear();
+                    t.shape = None;
+                }
+            } else {
+                t.cold.replacements = canon;
+                t.shape = None;
+            }
+        }
+        self
+    }
     /// An inset `color` border ring `width` points wide inside the rounded [`Span::bg`] of bytes
     /// `start..end`. Touching runs of the range on one line share one ring; wrapped lines each
     /// get their own. No background means no ring. Later overlapping rings win.
@@ -168,6 +314,83 @@ impl El {
         }
         self
     }
+    /// A double underline beneath bytes `start..end` in `color` (`None`: the span's or text's
+    /// colour), matching CSS `text-decoration: underline double`. Paints two parallel whole-pixel
+    /// strokes positioned from the font's underline metrics without splitting glyph runs; wrapped
+    /// lines each get their own pair. Ranges follow [`El::text_case`], [`El::isolate`] and
+    /// elision, and clear when text is concealed on secure fields. On a [`text_input`], byte
+    /// offsets are relative to `edit.text` and shift across any active IME preedit.
+    pub fn double_underline(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
+        if start >= end {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decoration_double_underlines.push((start as u32, end as u32, color));
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.double_underlines.push((start as u32, end as u32, color));
+        }
+        self
+    }
+    /// Double underlines `(start, end, color)` for multiple byte ranges (see
+    /// [`El::double_underline`]).
+    pub fn double_underlines(mut self, underlines: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.decoration_double_underlines.len();
+            inp.decoration_double_underlines.extend(
+                underlines.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
+            );
+            if inp.decoration_double_underlines.len() != before {
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text {
+            for (start, end, color) in underlines {
+                if start < end {
+                    t.cold.double_underlines.push((start as u32, end as u32, color));
+                }
+            }
+        }
+        self
+    }
+    /// A double strikethrough across bytes `start..end` in `color` (`None`: the span's or text's
+    /// colour), matching CSS `text-decoration: line-through double`. Paints two parallel
+    /// whole-pixel strokes centered on the font's strikethrough metric without splitting glyph
+    /// runs; wrapped lines each get their own pair. HTML clipboard copy emits `<s>...</s>` while
+    /// plain-text copy stays untouched. Ranges follow [`El::text_case`], [`El::isolate`] and
+    /// elision, and clear when text is concealed on secure fields. On a [`text_input`], byte
+    /// offsets are relative to `edit.text` and shift across any active IME preedit.
+    pub fn double_strike(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
+        if start >= end {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decoration_double_strikes.push((start as u32, end as u32, color));
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.double_strikes.push((start as u32, end as u32, color));
+        }
+        self
+    }
+    /// Double strikethroughs `(start, end, color)` for multiple byte ranges (see
+    /// [`El::double_strike`]).
+    pub fn double_strikes(mut self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.decoration_double_strikes.len();
+            inp.decoration_double_strikes.extend(
+                strikes.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
+            );
+            if inp.decoration_double_strikes.len() != before {
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text {
+            for (start, end, color) in strikes {
+                if start < end {
+                    t.cold.double_strikes.push((start as u32, end as u32, color));
+                }
+            }
+        }
+        self
+    }
     /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text.
     ///
     /// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or
@@ -226,6 +449,113 @@ impl El {
         }
         self
     }
+    /// Overrides the font family over UTF-8 byte `range` of a [`text`](crate::text()) or
+    /// [`rich`] element (accepts [`Family`](crate::Family), [`SpanFamily`](crate::SpanFamily),
+    /// `&str`, or `String`).
+    ///
+    /// Named families not registered via `AppSpec::fonts` / `add_font` load lazily from the
+    /// system on first use, just as [`Family::Named`](crate::Family::Named) on an element does.
+    /// Ignored on [`text_input`] fields.
+    pub fn span_family(self, range: std::ops::Range<usize>, family: impl Into<crate::text::SpanFamily>) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).family(family))
+    }
+    /// Overrides the font family over multiple UTF-8 byte ranges (see [`El::span_family`]).
+    pub fn span_families<F: Into<crate::text::SpanFamily>>(
+        self,
+        families: impl IntoIterator<Item = (std::ops::Range<usize>, F)>,
+    ) -> Self {
+        self.span_styles(families.into_iter().map(|(r, f)| crate::text::SpanStyle::new(r.start, r.end).family(f)))
+    }
+    /// Adds or overrides one OpenType feature `(tag, value)` (for example `(*b"tnum", 1)` or
+    /// `(*b"smcp", 1)`) over UTF-8 byte `range` on top of the element's features.
+    pub fn span_feature(self, range: std::ops::Range<usize>, tag: [u8; 4], value: u16) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).feature(tag, value))
+    }
+    /// Adds or overrides OpenType `(tag, value)` features over UTF-8 byte `range` on top of the
+    /// element's features.
+    pub fn span_features(
+        self,
+        range: std::ops::Range<usize>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).features(features))
+    }
+    /// Parses a CSS `font-feature-settings` string (for example `"'tnum' 1, 'smcp' 1"`) and layers
+    /// its features over UTF-8 byte `range` on top of the element's features.
+    pub fn span_features_css(self, range: std::ops::Range<usize>, css: &str) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).features_css(css))
+    }
+    /// Shifts the inline baseline over UTF-8 byte `range` by `points` logical points (positive =
+    /// raised superscript, negative = lowered subscript) within the same shaped paragraph run.
+    ///
+    /// Non-finite values are ignored. Uses CSS `line-height: 0` semantics so typical superscripts
+    /// and subscripts do not inflate surrounding paragraph line spacing; pass a
+    /// [`SpanStyle`](crate::SpanStyle) with
+    /// [`expand_line_height(true)`](crate::SpanStyle::expand_line_height) to let the shifted
+    /// range expand the line box. Ignored on [`text_input`].
+    pub fn span_baseline_offset(self, range: std::ops::Range<usize>, points: f32) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).baseline_offset(points))
+    }
+    /// Shifts the inline baseline over multiple UTF-8 byte ranges (see
+    /// [`El::span_baseline_offset`]).
+    pub fn span_baseline_offsets(
+        self,
+        offsets: impl IntoIterator<Item = (std::ops::Range<usize>, f32)>,
+    ) -> Self {
+        self.span_styles(offsets.into_iter().map(|(r, pt)| crate::text::SpanStyle::new(r.start, r.end).baseline_offset(pt)))
+    }
+    /// Overrides the [`LineHeightMode`](crate::LineHeightMode) over UTF-8 byte `range` on top of
+    /// the element's paragraph mode (`El::line_height_mode`). Ignored on [`text_input`].
+    pub fn span_line_height_mode(
+        self,
+        range: std::ops::Range<usize>,
+        mode: crate::text::LineHeightMode,
+    ) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).line_height_mode(mode))
+    }
+    /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family, OpenType features,
+    /// inline baseline offset, and/or line-height mode) to a [`text`](crate::text()) or [`rich`]
+    /// element. Ignored on [`text_input`].
+    pub fn span_style(self, style: crate::text::SpanStyle) -> Self {
+        self.span_styles([style])
+    }
+    /// Attaches multiple per-range [`SpanStyle`](crate::SpanStyle) overrides (see
+    /// [`El::span_style`]).
+    pub fn span_styles(mut self, styles: impl IntoIterator<Item = crate::text::SpanStyle>) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else { return self };
+        let len = t.content.len();
+        let mut added = false;
+        for s in styles {
+            let start = (s.start() as usize).min(len);
+            let end = (s.end() as usize).min(len);
+            if !s.has_effect() || start >= end || !t.content.is_char_boundary(start) || !t.content.is_char_boundary(end) {
+                continue;
+            }
+            t.cold.span_styles.push(s.with_range(start as u32, end as u32));
+            added = true;
+        }
+        if added {
+            t.shape = None;
+        }
+        self
+    }
+    /// Layers OpenType `(tag, value)` features (for example `[(*b"tnum", 1), (*b"zero", 1)]`) onto
+    /// this text element's `TextStyle::features`.
+    pub fn font_features(mut self, features: impl IntoIterator<Item = ([u8; 4], u16)>) -> Self {
+        let Some(t) = &mut self.text else { return self };
+        let mut added = false;
+        for (tag, value) in features {
+            crate::text::push_feature(&mut t.cold.font_features, tag, value);
+            added = true;
+        }
+        if added {
+            t.shape = None;
+        }
+        self
+    }
     /// Set the visual palette for rich inline marks (`code`, `link`) and paragraph blocks
     /// (`quote`, `code block`, list markers) on a [`text_input`].
     pub fn rich_style(mut self, style: crate::edit::RichStyle) -> Self {
@@ -236,5 +566,46 @@ impl El {
             t.cold.rich_style = Some(style);
         }
         self
+    }
+    fn update_code_block_style(mut self, f: impl FnOnce(crate::edit::CodeBlockStyle) -> crate::edit::CodeBlockStyle) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.code_block_style = f(inp.code_block_style);
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.code_block_style = f(t.cold.code_block_style);
+        }
+        self
+    }
+    /// Set the [`CodeBlockStyle`](crate::CodeBlockStyle) (gutter line numbers, inner padding,
+    /// outer vertical spacing, and gutter colours) for [`Block::Code`](crate::Block::Code) runs
+    /// inside a rich [`text_input`].
+    pub fn code_block_style(self, style: crate::edit::CodeBlockStyle) -> Self {
+        self.update_code_block_style(|_| style)
+    }
+    /// Show 1-based right-aligned monospace line numbers in a left gutter inside every
+    /// [`Block::Code`](crate::Block::Code) run on a rich [`text_input`], shifting code text,
+    /// caret, selection, and hit-testing cleanly past the gutter.
+    pub fn code_line_numbers(self, on: bool) -> Self {
+        self.update_code_block_style(|s| s.line_numbers(on))
+    }
+    /// Inner horizontal (`pad_x`) and vertical (`pad_y`) padding in points inside each
+    /// [`Block::Code`](crate::Block::Code) background rectangle on a rich [`text_input`].
+    pub fn code_padding(self, pad_x: f32, pad_y: f32) -> Self {
+        self.update_code_block_style(|s| s.padding(pad_x, pad_y))
+    }
+    /// Outer vertical spacing (margin) in points above and below each contiguous
+    /// [`Block::Code`](crate::Block::Code) block on a rich [`text_input`].
+    pub fn code_spacing(self, margin_y: f32) -> Self {
+        self.update_code_block_style(|s| s.spacing(margin_y))
+    }
+    /// Set the colour of [`Block::Code`](crate::Block::Code) gutter line numbers when
+    /// [`El::code_line_numbers`] is enabled.
+    pub fn code_line_number_color(self, color: Color) -> Self {
+        self.update_code_block_style(|s| s.line_number_color(color))
+    }
+    /// Set the colour of the 1 pt vertical gutter divider between [`Block::Code`](crate::Block::Code)
+    /// line numbers and code text. Pass [`Color::TRANSPARENT`] to hide the divider.
+    pub fn code_gutter_divider(self, color: Color) -> Self {
+        self.update_code_block_style(|s| s.gutter_divider(color))
     }
 }

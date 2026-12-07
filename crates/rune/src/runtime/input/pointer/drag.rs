@@ -25,8 +25,28 @@ impl RuntimeCore {
     /// and the release that follows does nothing. A press selecting text lets go where the
     /// selection stands, without a click. False when no drag is held.
     pub(in crate::runtime) fn cancel_drag(&mut self) -> bool {
-        if self.cancel_edge_drag() { return true; }
-        if self.cancel_drag_at(self.pointer.pos) { return true; }
+        self.cancel_drag_with(false)
+    }
+
+    /// [`Self::cancel_drag`] triggered by Escape: marks any queued cancelled `Phase::Up` with
+    /// [`Drag::escaped`] as well as [`Drag::cancelled`].
+    pub(in crate::runtime) fn escape_drag(&mut self) -> bool {
+        let was_left = self.pointer.left() || self.pointer.app_drag.preview.pointer_left();
+        let cancelled = self.cancel_drag_with(true);
+        if cancelled {
+            if was_left || self.pointer.pos.is_some_and(|(x, y)| !self.in_viewport(x, y)) {
+                self.leave_after_release(was_left);
+            } else if let Some((x, y)) = self.pointer.pos {
+                self.refresh_hover(x, y);
+            }
+        }
+        cancelled
+    }
+
+    fn cancel_drag_with(&mut self, escaped: bool) -> bool {
+        if self.cancel_app_drag_with(escaped) { return true; }
+        if self.cancel_edge_drag_with(escaped) { return true; }
+        if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
         if !self.edit.selectable.phase.dragging() || !self.pointer.press.is_held() || self.edit.input_click.captured() { return false; }
         self.drop_press();
         true
@@ -37,11 +57,21 @@ impl RuntimeCore {
     /// drag it was making, and with it the list's edge scroll. Returns the press.
     pub(in crate::runtime) fn drop_press(&mut self) -> Option<Box<capture::Held>> {
         self.select_step(selectable::phase::Event::Release);
-        self.pointer.press.drop_held()
+        self.stop_drag_edge_scroll();
+        self.pointer.end_press_repeat();
+        let held = self.pointer.press.drop_held();
+        if held.is_some() {
+            self.pointer.hover_dirty = true;
+        }
+        held
     }
 
     /// [`Self::cancel_drag`], its last report at `point`, or where the press began.
     pub(super) fn cancel_drag_at(&mut self, point: Option<(f32, f32)>) -> bool {
+        self.cancel_drag_at_with(point, false)
+    }
+
+    fn cancel_drag_at_with(&mut self, point: Option<(f32, f32)>, escaped: bool) -> bool {
         if self.edit.input_click.captured() { return false; }
         let Some(held) = self.pointer.press.held() else { return false };
         let Some(fallback) = held.drag_handler.clone() else { return false };
@@ -57,9 +87,9 @@ impl RuntimeCore {
         let screen = self.screen_at(x, y);
         let Some(held) = self.drop_press() else { return false };
         if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, window: [x, y], screen, ..held.drag };
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, ..held.drag };
         self.pointer.push_drag_gone(held.path.clone(), handler);
-        self.frame.queue.push(Action::Drag(held.path, d, held.button));
+        self.frame.queue.push_press(Action::Drag(held.path, d, held.button), held.activation);
         self.pointer.end_press_repeat();
         true
     }
@@ -87,8 +117,39 @@ impl RuntimeCore {
         (!already_live).then(|| next.path.clone())
     }
 
+    /// Whether `path` belongs to a row that is still present in a live, interactive virtual list
+    /// (`El::virtual_rows` / `El::virtualize`) and only left `self.tree.nodes` because its row
+    /// scrolled outside the mounted window.
+    ///
+    /// Returns `false` if the row was deleted from the list's keys, if the row is mounted (so a
+    /// removed descendant or dropped `on_drag` handler truly ended the drag), or if the virtual
+    /// list container itself left the tree, started exiting, or became inert / modal-blocked.
+    pub(in crate::runtime) fn virtual_drag_alive(&self, path: &str) -> bool {
+        for (vpath, v) in &self.commit.virtuals {
+            let Some(rest) = path.strip_prefix(vpath.as_str()).and_then(|r| r.strip_prefix('/')) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let Some(vi) = self.live_index(vpath) else {
+                continue;
+            };
+            if !self.allowed(vi) {
+                continue;
+            }
+            if let Some(row_idx) = matching_virtual_row_index(v, rest)
+                && !v.is_mounted(row_idx)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// After a commit: a held drag whose element left the tree, started exiting, turned inert
-    /// or stopped dragging ends with a cancelled `Phase::Up`; one that stayed live refreshes
+    /// or stopped dragging ends with a cancelled `Phase::Up` (unless it lives inside an unmounted
+    /// virtual row that is still present in a live virtual list); one that stayed live refreshes
     /// its fallback handler from the new view.
     pub(in crate::runtime) fn sync_held_drag(&mut self) {
         self.sync_held_edge_drag();
@@ -104,6 +165,9 @@ impl RuntimeCore {
             if let Some(held) = self.pointer.press.held_mut() {
                 held.drag_handler = fresh;
             }
+            return;
+        }
+        if self.virtual_drag_alive(&path) {
             return;
         }
         self.cancel_drag();
@@ -122,7 +186,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn start_drag_out(&mut self, app: &dyn ViewDriver, path: String) -> bool {
         let Some(held) = self.pointer.press.held_mut() else { return false };
         held.drag_out = None;
-        let press = held.at;
+        let (press, activation) = (held.at, held.activation);
         let Some(i) = self.live_index(&path) else { return false };
         let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
@@ -133,7 +197,7 @@ impl RuntimeCore {
         let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];
         log_event!(self, "drag-out {path}");
         self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(path.clone()));
+        self.frame.queue.push_press(Action::DragStart(path.clone()), activation);
         self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart { path, item, rect, bounds: r, press });
         self.drop_press();
         self.pointer_leave();
@@ -156,3 +220,24 @@ impl RuntimeCore {
         }
     }
 }
+
+/// Matches the virtual row key prefix of `rest` (the path suffix after `vpath/`), checking the
+/// full suffix first and walking back across `/` boundaries so row keys containing `/` still
+/// resolve without allocating.
+fn matching_virtual_row_index(v: &crate::el::virtual_list::VirtualList, rest: &str) -> Option<usize> {
+    if let Some(i) = v.index_of(rest) {
+        return Some(i);
+    }
+    let mut end = rest.len();
+    while let Some(slash) = rest[..end].rfind('/') {
+        if let Some(i) = v.index_of(&rest[..slash]) {
+            return Some(i);
+        }
+        end = slash;
+    }
+    None
+}
+
+#[cfg(test)]
+#[path = "drag_tests.rs"]
+mod tests;

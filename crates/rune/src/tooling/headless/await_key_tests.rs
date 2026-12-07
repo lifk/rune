@@ -27,17 +27,21 @@ fn make_app<S: 'static>(
     let (spec, state, shared, _) = app.into_parts(None);
     shared.core.connect(wake.waker());
     let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-    let mut rt = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
+    let mut rt = Runtime::new(*state, spec.view, spec.size, Env::new(true, 1.0));
     rt.poll = spec.poll;
     rt.set_live_waker(wake.waker());
     let typed = TypedHeadlessApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::clone(&shared),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_close_request,
         on_quit_request,
         on_close,
         on_quit,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen,
         on_power,
         on_open_url,

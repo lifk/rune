@@ -4,6 +4,7 @@ use super::*;
 
 pub(crate) mod action;
 pub(super) mod api;
+pub(super) mod app_drag;
 pub(super) mod app_ime;
 pub(super) mod autoscroll;
 pub(super) mod capture;
@@ -34,6 +35,31 @@ pub(super) mod press_run;
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod primary_selection;
 pub(super) mod secondary;
+pub(super) mod share;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
+pub(super) mod user_presence;
+
+/// Result of routing a logical key press through handlers and built-in fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum KeyOutcome {
+    /// Nothing took the key.
+    Ignored,
+    /// Built-in keyboard scrolling took the key without running an app handler or changing
+    /// view state: the key is consumed, and no view commit is needed.
+    Scrolled,
+    /// Built-in runtime handling (such as selectable-text Cmd+A / Cmd+C) took the key without
+    /// running an app handler or mutating state: consumed, and no view commit is needed.
+    Local,
+    /// A handler or state-changing action took the key.
+    Handled,
+}
+
+impl KeyOutcome {
+    #[inline]
+    pub(in crate::runtime) fn consumed(self) -> bool { self != Self::Ignored }
+
+    #[inline]
+    pub(in crate::runtime) fn commits(self) -> bool { self == Self::Handled }
+}

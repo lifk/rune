@@ -1,5 +1,7 @@
 use super::super::*;
-use super::{Prepared, SurfaceRenderer, TimingPool};
+#[cfg(not(target_arch = "wasm32"))]
+use super::TimingPool;
+use super::{Prepared, SurfaceRenderer};
 use bytemuck::{Pod, Zeroable};
 use rune_core::Blend;
 use wgpu::util::DeviceExt;
@@ -13,7 +15,7 @@ struct Uniforms {
     radii: [f32; 4],
     clip: [f32; 4],
     fade: [u32; 4],
-    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix (0 601, 1 709), transfer (0 sRGB->lin, 1 BT.709->lin, 2 sRGB pass-through, 3 BT.709->sRGB), alpha
+    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709; bit 1: 0 sRGB / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
     color: [f32; 4],
     // Exact mapping flag, source dimensions, horizontal mirror flag.
     sampling: [f32; 4],
@@ -105,13 +107,16 @@ fn write_uniform(
 impl SurfaceRenderer {
 
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, draws: &[SurfaceDraw], viewport: (u32, u32)) {
-        *self.queries_used.get_mut() = false;
-        // Release an unsubmitted preparation before acquiring its replacement. Submitted
-        // slots stay leased by their completion callbacks, including the deferred resolve.
-        self.queries = None;
-        // GPU times only for a surface someone watches: resolving them costs a submission a frame.
-        if draws.iter().any(|d| d.surface.observed()) {
-            self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.queries_used.get_mut() = false;
+            // Release an unsubmitted preparation before acquiring its replacement. Submitted
+            // slots stay leased by their completion callbacks, including the deferred resolve.
+            self.queries = None;
+            // GPU times only for a surface someone watches: resolving them costs a submission a frame.
+            if draws.iter().any(|d| d.surface.observed()) {
+                self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
+            }
         }
         self.importer.prepare_retain(draws);
         // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
@@ -160,11 +165,10 @@ impl SurfaceRenderer {
                         Format::Nv12Video => 1.0,
                         Format::Nv12Full => 2.0,
                     },
-                    match f.color.matrix {
-                        Matrix::Bt601 => 0.0,
-                        Matrix::Bt709 => 1.0,
-                        Matrix::Bt2020 => 2.0,
-                    },
+                    // Colour flags: bit 0 BT.709 (else BT.601), bit 1 Display P3, bit 2 BT.2020.
+                    (if f.color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 })
+                        + (if f.color.gamut == ColorGamut::DisplayP3 { 2.0 } else { 0.0 })
+                        + (if f.color.matrix == Matrix::Bt2020 { 4.0 } else { 0.0 }),
                     // 0 sRGB, 1 BT.709, 2 already linear (gamma blending), 3 PQ, 4 HLG.
                     if self.srgb_blend { 2.0 } else { match f.color.transfer {
                         Transfer::Srgb => 0.0,
@@ -311,17 +315,24 @@ impl SurfaceRenderer {
     /// Plain `Queue::submit` does not retain the timing slot and may let it be reused
     /// while the recorded pass is still in flight.
     pub fn timestamp_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        if self.draws.is_empty() {
-            return None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
         }
-        self.queries.as_ref().map(|slot| {
-            self.queries_used.store(true, std::sync::atomic::Ordering::Relaxed);
-            wgpu::RenderPassTimestampWrites {
-                query_set: &slot.pool.queries,
-                beginning_of_pass_write_index: Some(slot.start),
-                end_of_pass_write_index: Some(slot.start + 1),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.draws.is_empty() {
+                return None;
             }
-        })
+            self.queries.as_ref().map(|slot| {
+                self.queries_used.store(true, std::sync::atomic::Ordering::Relaxed);
+                wgpu::RenderPassTimestampWrites {
+                    query_set: &slot.pool.queries,
+                    beginning_of_pass_write_index: Some(slot.start),
+                    end_of_pass_write_index: Some(slot.start + 1),
+                }
+            })
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -408,7 +419,36 @@ impl SurfaceRenderer {
     }
     #[cfg(target_arch = "wasm32")]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
-        assert!(self.draws.is_empty(), "native video surfaces are unsupported on web");
+        let submitted_at = rune_core::time::now();
+        let frames: Vec<_> = self
+            .draws
+            .iter()
+            .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|p| {
+                (
+                    p.surface.clone(),
+                    FrameTiming {
+                        frame_id: p.imported.frame.id,
+                        submitted_at,
+                        completed_at: None,
+                        gpu_start_seconds: None,
+                        gpu_end_seconds: None,
+                    },
+                )
+            })
+            .collect();
+        for (surface, t) in &frames {
+            surface.report(t.clone());
+        }
+        if !frames.is_empty() {
+            encoder.on_submitted_work_done(move || {
+                let completed_at = rune_core::time::now();
+                for (surface, mut t) in frames {
+                    t.completed_at = Some(completed_at);
+                    surface.report(t);
+                }
+            });
+        }
         self.importer.advance_gen();
         queue.submit([encoder.finish()])
     }

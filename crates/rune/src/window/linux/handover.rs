@@ -480,6 +480,8 @@ impl Host {
         let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
         if on_software && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        self.wayland_backdrop_ready();
+        self.sync_window_backdrop(false);
         crate::marks::mark("gpu.window.attached");
         if let Some(w) = self.win.as_ref() { w.request_redraw(); }
     }
@@ -502,8 +504,14 @@ impl Host {
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         w.surface = None;
         w.surface_ok = false;
-        self.gpu = None;
+        self.recover_wake.disconnect();
+        let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            drop(renderer);
+            gpu
+        });
+        crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
+        drop(old_gpu);
         w.request_redraw();
     }
 
@@ -536,8 +544,14 @@ impl Host {
         // restore CPU glyph fills and invalidate both atlases so the CPU painter keeps drawing
         // and the next GPU try uploads everything cleanly.
         w.surface = None;
-        self.gpu = None;
+        self.recover_wake.disconnect();
+        let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            drop(renderer);
+            gpu
+        });
+        crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
+        drop(old_gpu);
         crate::window::cpu_takes_atlases_back(self.app.rt_mut());
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
         w.request_redraw();

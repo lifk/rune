@@ -92,6 +92,8 @@ pub(crate) struct DirectDriverInput<'a> {
     pub previously_failed: bool,
     /// Whether any variable in [`OVERRIDE_ENV_VARS`] is set.
     pub env_override: bool,
+    /// Whether the app set an explicit GPU power preference (`set_gpu_power_preference`).
+    pub app_power_preference: bool,
     /// Whether the vendored `wgpu-hal` direct-driver hook is compiled in.
     pub hal_hook_available: bool,
     /// Whether the Vulkan loader is eligible to support `VK_LUNARG_direct_driver_loading`.
@@ -109,6 +111,7 @@ pub(crate) enum FallbackReason {
     DebugOrValidation,
     PreviouslyFailed,
     EnvOverride,
+    AppPowerPreference,
     UnpatchedHal,
     ExtensionAbsent,
     UnknownDriver,
@@ -139,6 +142,9 @@ pub(crate) fn decide<'a>(input: &DirectDriverInput<'a>) -> DirectDriverPlan<'a> 
     }
     if input.env_override {
         return DirectDriverPlan::Default(FallbackReason::EnvOverride);
+    }
+    if input.app_power_preference {
+        return DirectDriverPlan::Default(FallbackReason::AppPowerPreference);
     }
     if !input.hal_hook_available {
         return DirectDriverPlan::Default(FallbackReason::UnpatchedHal);
@@ -530,8 +536,7 @@ mod direct_vulkan {
         unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
             hal.shared_instance()
                 .extensions()
-                .iter()
-                .any(|ext| *ext == c"VK_LUNARG_direct_driver_loading")
+                .contains(&c"VK_LUNARG_direct_driver_loading")
         })
     }
 }
@@ -556,11 +561,13 @@ pub(crate) fn create_linux_instance(
     let base_desc = make_descriptor(false);
     let debug_or_validation = has_debug_or_validation(base_desc.flags);
     let env_override = has_override_env_process();
+    let app_power_preference = crate::gpu::power::preferred().is_some();
     let hal_hook_available = direct_vulkan::hook_available();
     let compositor = if backends.contains(wgpu::Backends::VULKAN)
         && !debug_or_validation
         && !previously_failed
         && !env_override
+        && !app_power_preference
         && hal_hook_available
     {
         crate::gpu::pick::compositor_device()
@@ -577,6 +584,7 @@ pub(crate) fn create_linux_instance(
         debug_or_validation,
         previously_failed,
         env_override,
+        app_power_preference,
         hal_hook_available,
         loader_extension_supported: true,
         compositor_driver,

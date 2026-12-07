@@ -6,7 +6,7 @@
 use super::*;
 
 /// What a press on an element and its descendants leaves as it is.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OnPress {
     /// The focused field ([`El::preserve_focus_on_press`]).
     pub(crate) focus: bool,
@@ -45,6 +45,15 @@ impl RuntimeCore {
     pub(in crate::runtime) fn press_keeps_focus(&self, i: usize) -> bool {
         let keeps = self.on_press_keeps(i);
         keeps.focus || keeps.selection
+    }
+
+    /// Whether a double-click's word on node `i` widens over trailing spaces and tabs on Windows,
+    /// from the nearest [`El::trailing_space_on_double_click`] on `i` or its ancestors (`true`
+    /// when unset).
+    pub(in crate::runtime) fn trailing_space_on_double_click_for(&self, i: usize) -> bool {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            .find_map(|p| self.tree.nodes[p].cold.trailing_space_on_double_click)
+            .unwrap_or(true)
     }
 
     /// First selectable text of the list item whose non-selectable marker covers `(x, y)`,
@@ -123,7 +132,11 @@ impl RuntimeCore {
             _ => {
                 let unit = match clicks { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Paragraph };
                 let origin = self.unit_in(i, at, unit);
-                let origin = if unit == Unit::Word { with_trailing_space(&content, origin) } else { origin };
+                let origin = if unit == Unit::Word && self.trailing_space_on_double_click_for(i) {
+                    with_trailing_space(&content, origin)
+                } else {
+                    origin
+                };
                 self.select_step(phase::Event::Press { path, content, unit, origin });
             }
         }
@@ -153,7 +166,11 @@ impl RuntimeCore {
             _ => {
                 let unit = if clicks == 2 { Unit::Word } else { Unit::Paragraph };
                 let origin = self.unit_in(i, 0, unit);
-                let origin = if unit == Unit::Word { with_trailing_space(&content, origin) } else { origin };
+                let origin = if unit == Unit::Word && self.trailing_space_on_double_click_for(i) {
+                    with_trailing_space(&content, origin)
+                } else {
+                    origin
+                };
                 self.select_step(phase::Event::Press { path, content, unit, origin });
             }
         }

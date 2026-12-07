@@ -21,6 +21,19 @@ pub(in crate::runtime) struct HitState {
     /// This frame's drop targets: (node, visible rect in points, `hits.len()` before it). Kept
     /// apart from `hits`, so a drop zone doesn't cover the context menus and help under it.
     pub(in crate::runtime) drop_hits: Vec<(NodeId, [f32; 4], usize)>,
+    /// Lazily populated list of cursor candidates outside `hits` (disabled controls and
+    /// enabled handler-less elements with an explicit `El::cursor`), stored as
+    /// `(paint_rank, node_index, is_disabled_control)` in ascending paint order so
+    /// `cursor_target` never scans the whole tree on every `CursorMoved`.
+    disabled_cursor_cache: std::cell::RefCell<DisabledCursorCache>,
+}
+
+#[derive(Default)]
+struct DisabledCursorCache {
+    stamp: Option<(u64, u64, bool, usize)>,
+    entries: Vec<(u32, u32, bool)>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 impl HitState {
@@ -35,7 +48,14 @@ impl HitState {
             help_held: None,
             drop_hits: Vec::new(),
             overlay_hits: Vec::new(),
+            disabled_cursor_cache: std::cell::RefCell::new(DisabledCursorCache::default()),
         }
+    }
+
+    pub(in crate::runtime) fn clear_disabled_cursor_cache(&mut self) {
+        let cache = self.disabled_cursor_cache.get_mut();
+        cache.stamp = None;
+        crate::runtime::rest::shrink_clear(&mut cache.entries, 32);
     }
 
     #[inline]
@@ -231,6 +251,7 @@ impl RuntimeCore {
             window_x: x,
             window_y: y,
             pressing: self.pointer.any_button_down(),
+            touch: self.pointer.is_touch_input(),
         }
     }
 
@@ -269,9 +290,16 @@ impl RuntimeCore {
     }
 
     #[inline]
+    fn slant_contains_node(&self, i: usize, x: f32, y: f32) -> bool {
+        let Some(cold) = self.tree.nodes[i].vis.cold.get() else { return true };
+        cold.slant == 0.0 || slant_contains(self.drawn_edges(i), cold.slant, x, y)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn hit_contains(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
         if self.paint.turn_scratch.is_empty() {
-            return contains(r, x, y);
+            return contains(r, x, y)
+                && self.tree.node_index.get(&id).is_none_or(|&i| self.slant_contains_node(i, x, y));
         }
         self.hit_contains_turned(id, r, x, y)
     }
@@ -281,14 +309,20 @@ impl RuntimeCore {
     fn hit_contains_turned(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
         let Some(&i) = self.tree.node_index.get(&id) else { return contains(r, x, y) };
         let Some(t) = self.turn_of(i) else {
-            return contains(r, x, y);
+            return contains(r, x, y) && self.slant_contains_node(i, x, y);
         };
         let s = self.env.scale;
         if !contains(t.outer_clip.map(|v| v / s), x, y) {
             return false;
         }
         let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
-        contains(r, ux, uy)
+        if !contains(r, ux, uy) {
+            return false;
+        }
+        let slant = self.tree.nodes[i].vis.slant;
+        if slant == 0.0 { return true; }
+        let b = self.paint.unturned_drawn.get(i).map_or_else(|| self.drawn_edges(i), |&(b, _)| b);
+        slant_contains(b, slant, ux, uy)
     }
 
     pub(in crate::runtime) fn hit_screen_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
@@ -322,12 +356,14 @@ impl RuntimeCore {
                 .map(|v| v / s);
             let shown = intersect(b, lc);
             let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
-            return contains(shown, ux, uy);
+            return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
         }
-        let r = self.drawn_edges(i);
-        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+        let s = self.env.scale;
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
+        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
-        contains(shown, x, y)
+        contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
     }
 
     pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
@@ -362,42 +398,120 @@ impl RuntimeCore {
         inputs.next().is_none().then_some(first)
     }
 
-    /// The topmost live, allowed element in `hits` under (x, y), in paint order.
+    /// The topmost live, allowed element in `hits` under (x, y), in paint order, excluding points
+    /// occluded by an active modal's isolation backdrop.
+    #[inline]
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.hit.find_hit(|id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i)).then_some(i)
-        })
+        if self.modal_blocking_point(x, y).is_some() { return None; }
+        self.top_hit_where(x, y, |_| true)
+    }
+
+    /// Whether a `Ctrl` + primary press at view point `(x, y)` stays a primary press on macOS
+    /// ([`crate::El::control_click_presses`]): true when the topmost live, allowed hit target at
+    /// `(x, y)` or an ancestor up to an enclosing modal opted in.
+    pub(crate) fn control_click_presses_at(&self, x: f32, y: f32) -> bool {
+        let (x, y) = self.locked_point(x, y);
+        let Some(mut index) = self.top_hit(x, y) else { return false };
+        loop {
+            let n = &self.tree.nodes[index];
+            if self.subtree_exiting(index) || !self.allowed(index) { return false; }
+            if n.handlers.control_click_presses { return true; }
+            if n.handlers.modal.is_some() { return false; }
+            let Some(p) = n.parent else { return false };
+            index = p;
+        }
     }
 
     /// [`Self::top_hit`] for hover: a layer that hover passes through (`El::hover_passes_below`)
     /// doesn't count, so what lies under it hovers as with no layer there.
+    #[inline]
     pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
+        self.top_hit_where(x, y, |i| !self.tree.nodes[i].focus.hover_below)
+    }
+
+    /// [`Self::top_hit`] taking only elements `accept` allows (without checking modal backdrop
+    /// occlusion; used internally by modal point queries).
+    #[inline]
+    fn top_hit_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.nodes[i].focus.hover_below).then_some(i)
+            (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
         })
     }
 
-    /// Whether `(x, y)` lies inside active modal `i` or its live modal scope: either a live,
-    /// allowed hit target contains `(x, y)`, or `(x, y)` falls inside the geometry of a live,
-    /// authored-visible modal member (covering frame 0 of a default opacity entrance fade when
-    /// `register_node_hits` has not yet registered the modal's hits).
-    pub(in crate::runtime) fn point_in_modal(&self, i: usize, x: f32, y: f32) -> bool {
-        if self.top_hit(x, y).is_some_and(|t| self.allowed(t)) {
+    /// Whether `(x, y)` lies inside modal layer `layer`'s own live surface (either a live hit
+    /// target in `layer.own`, or the geometry of a live, authored-opaque member covering frame 0
+    /// of a default opacity entrance fade).
+    fn point_in_modal_layer(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        let in_own = |j: usize| layer.own.get(j).copied().unwrap_or(false) && self.allowed(j);
+        if self.top_hit_where(x, y, in_own).is_some() {
             return true;
         }
         (0..self.tree.nodes.len()).any(|j| {
-            self.allowed(j)
+            in_own(j)
                 && !self.subtree_exiting(j)
-                && (j == i || self.tree.nodes[j].above.is_some()
+                && (j == layer.index || self.tree.nodes[j].above.is_some()
                     || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                     || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
+    }
+
+    /// Whether `(x, y)` falls inside `layer`'s isolated host container (or an overflowing child or
+    /// popover belonging to that host outside the modal).
+    fn point_in_host(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        let Some(host_nodes) = &layer.host_nodes else { return true; };
+        let Some(h) = layer.host else { return true; };
+        if self.authored_opaque(h) && self.node_contains(h, x, y) {
+            return true;
+        }
+        (0..self.tree.nodes.len()).any(|j| {
+            host_nodes.get(j).copied().unwrap_or(false)
+                && !self.subtree_exiting(j) && !self.tree.nodes[j].above.as_ref().is_some_and(|a| a.backdrop)
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    /// The innermost active modal whose isolation blocks `(x, y)`, if any: outside a whole-window
+    /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
+    pub(in crate::runtime) fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        let top_allowed = self.top_hit_where(x, y, |_| true);
+        for layer in scope.layers.iter().rev() {
+            if self.point_in_modal_layer(layer, x, y) {
+                return None;
+            }
+            let Some(host) = layer.host else {
+                return Some(layer.index);
+            };
+            // A live element painted above `host` (neither inside `host` nor an ancestor behind
+            // `host`, e.g. a global overlay overlapping the pane) is not blocked by `host`'s modal.
+            if let Some(t) = top_allowed
+                && !layer.host_nodes.as_ref().is_some_and(|hn| hn.get(t).copied().unwrap_or(false))
+                && !self.node_holds(t, host)
+            {
+                continue;
+            }
+            if self.point_in_host(layer, x, y) {
+                return Some(layer.index);
+            }
+        }
+        None
+    }
+
+    /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
+    pub(in crate::runtime) fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        scope.layers.iter().rev().find(|l| self.point_in_modal_layer(l, x, y)).map(|l| l.index)
+    }
+
+    /// Whether `(x, y)` lies inside any active modal's own live surface.
+    pub(in crate::runtime) fn point_in_any_modal(&self, x: f32, y: f32) -> bool {
+        self.modal_at_point(x, y).is_some()
     }
 
     /// Whether `(x, y)` falls inside a live, allowed, authored-opaque anchored overlay painted
@@ -407,7 +521,7 @@ impl RuntimeCore {
             self.allowed(j)
                 && !self.subtree_exiting(j)
                 && !self.subtree_unmounted(j)
-                && self.tree.nodes[j].above.is_some()
+                && self.tree.nodes[j].above.as_ref().is_some_and(|a| !a.backdrop)
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -428,6 +542,16 @@ impl RuntimeCore {
         std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent).any(|p| p == i)
     }
 
+    /// Whether node `i` is a direct [`El::line_widget`] child of a text field: presses in the
+    /// widget gap belong to the widget (or its interactive descendants), never falling through to
+    /// the enclosing text field's caret.
+    #[inline]
+    fn is_line_widget_child(&self, i: usize) -> bool {
+        self.tree.nodes[i].parent.is_some_and(|p| {
+            self.tree.nodes[p].text.as_ref().is_some_and(|t| !t.cold.line_widgets.is_empty())
+        })
+    }
+
     /// Whether node `i` is a live, allowed primary input target (selectable text included).
     fn is_primary_target(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
@@ -435,11 +559,13 @@ impl RuntimeCore {
         !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
             || (n.role == "button" && n.vis_flags.hit()) || n.window_drag != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_selectable(i)
+            || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
     }
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
     pub(in crate::runtime) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -449,27 +575,138 @@ impl RuntimeCore {
 
     /// The element under (x, y) that chooses the pointer's cursor: the topmost live, allowed hit
     /// target painted above any primary target that sets a cursor (itself or on an ancestor not
-    /// also enclosing the primary target), else the topmost primary target.
+    /// also enclosing the primary target), else the topmost primary target—overridden in paint
+    /// order by a live, visible disabled control (when [`Cx::disabled_cursor`] applies or the
+    /// control sets an explicit [`El::cursor`]) or, when a hit target lies beneath `(x, y)`, by an
+    /// enabled handler-less element with an explicit [`El::cursor`] painted above it.
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         let primary = self.top_target(x, y);
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
+        let mut hit_target = primary;
+        let mut base_hit: Option<usize> = None;
         for &(id, r) in self.hit.hits().iter().rev() {
             if !self.hit_contains(id, r, x, y) { continue; }
             let Some(&i) = self.tree.node_index.get(&id) else { continue };
             if self.subtree_exiting(i) || !self.allowed(i) { continue; }
-            if Some(i) == primary { return primary; }
+            if Some(i) == primary {
+                hit_target = primary;
+                break;
+            }
             if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent)
                 .take_while(|&k| !shared_ancestor(k))
-                .any(|k| {
-                    self.tree.nodes[k].handlers.cursor.is_some()
-                        && !(self.tree.nodes[k].text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
-                            && !self.is_selectable(k))
-                })
+                .any(|k| self.explicit_cursor(k).is_some())
             {
+                hit_target = Some(i);
+                break;
+            }
+            base_hit = Some(i);
+        }
+        let min_hit = hit_target.or(base_hit);
+        if (!self.tree.has_disabled && (!self.tree.has_explicit_cursor || min_hit.is_none()))
+            || !self.tree.built
+            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.paint.inh_scratch.len() != self.tree.nodes.len()
+        {
+            return hit_target;
+        }
+        let order = self.paint.layer_paint_order();
+        let has_default = self.commit.defaults.disabled_cursor.is_some();
+        let stamp = (self.tree.nodes_gen(), self.commit.commit_gen(), has_default, order.len());
+        let needs_rebuild = {
+            let cache = self.hit.disabled_cursor_cache.borrow();
+            cache.stamp != Some(stamp)
+                || (!order.is_empty()
+                    && !cache.entries.iter().all(|&(k, i, _)| order.get(k as usize).copied() == Some(i as usize)))
+        };
+        if needs_rebuild {
+            let mut cache = self.hit.disabled_cursor_cache.borrow_mut();
+            cache.entries.clear();
+            let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+            for k in 0..count {
+                let i = if order.is_empty() { k } else { order[k] };
+                if self.tree.has_disabled && self.is_disabled_control(i) {
+                    let wants_default = has_default && !self.disabled_cursor_suppressed(i);
+                    let has_cursor = !wants_default
+                        && std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+                            .filter(|&p| p == i || self.is_disabled_control(p))
+                            .any(|p| self.tree.nodes[p].handlers.cursor.is_some());
+                    if wants_default || has_cursor {
+                        cache.entries.push((k as u32, i as u32, true));
+                    }
+                } else if self.tree.has_explicit_cursor
+                    && Self::is_handlerless_explicit_cursor(&self.tree.nodes[i])
+                    && (!self.tree.has_disabled || !self.node_disabled(i))
+                {
+                    cache.entries.push((k as u32, i as u32, false));
+                }
+            }
+            cache.stamp = Some(stamp);
+            #[cfg(test)]
+            { cache.rebuilds += 1; }
+        }
+        let cache = self.hit.disabled_cursor_cache.borrow();
+        let mut ht_rank: Option<Option<usize>> = None;
+        let mut base_rank: Option<Option<usize>> = None;
+        for &(k, i, is_disabled) in cache.entries.iter().rev() {
+            let (k, i) = (k as usize, i as usize);
+            if Some(i) == hit_target { break; }
+            if order.is_empty() && hit_target.is_some_and(|ht| i <= ht) { break; }
+            if !is_disabled {
+                let Some(base) = min_hit else { continue };
+                if i == base || (order.is_empty() && i <= base) { continue; }
+            }
+            if self.subtree_exiting(i) || !self.allowed(i) {
+                continue;
+            }
+            if is_disabled {
+                let wants_default = has_default && !self.disabled_cursor_suppressed(i);
+                if !wants_default && self.disabled_control_explicit_cursor(i).is_none() {
+                    continue;
+                }
+            } else if self.explicit_cursor(i).is_none() {
+                continue;
+            }
+            if self.cursor_node_visible_at(i, x, y) {
+                if let Some(ht) = hit_target && !order.is_empty() {
+                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == ht));
+                    if rank.is_some_and(|r| k <= r) {
+                        break;
+                    }
+                }
+                if !is_disabled
+                    && hit_target.is_none()
+                    && let Some(base) = base_hit
+                    && !order.is_empty()
+                {
+                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == base));
+                    if rank.is_some_and(|r| k <= r) {
+                        continue;
+                    }
+                }
                 return Some(i);
             }
         }
-        primary
+        hit_target
+    }
+
+    /// Whether node `i` is drawn, visible (or hover-group-revealed at `(x, y)`), and contains
+    /// window point `(x, y)` after ancestor clips and turned layers.
+    fn cursor_node_visible_at(&self, i: usize, x: f32, y: f32) -> bool {
+        let Some(h) = self.paint.inh_scratch.get(i) else { return false };
+        if h.anchor_hidden() {
+            return false;
+        }
+        if h.opacity <= 0.001 {
+            if h.hit_opacity <= 0.001 {
+                return false;
+            }
+            let c = self.paint.inh_cold_of(h);
+            if c.group_hidden && !contains(c.group_rect, x, y) {
+                return false;
+            }
+        }
+        self.node_contains(i, x, y)
     }
 
     /// The element a press, hover or drag at (x, y) goes to. Selectable text passes them to the
@@ -483,7 +720,16 @@ impl RuntimeCore {
         let mut p = n.parent;
         while let Some(a) = p {
             if self.subtree_exiting(a) || !self.allowed(a) || self.tree.nodes[a].handlers.modal.is_some() { break; }
-            if handles(&self.tree.nodes[a]) { return a; }
+            if handles(&self.tree.nodes[a]) {
+                // A `claims_drag_axis` container leaves selectable text to select under a mouse
+                // and only claims a finger past touch slop.
+                if self.tree.nodes[a].handlers.claims_drag_axis.is_some()
+                    && self.drags_with(a, crate::PointerButton::Primary)
+                {
+                    break;
+                }
+                return a;
+            }
             p = self.tree.nodes[a].parent;
         }
         i
@@ -512,7 +758,9 @@ impl RuntimeCore {
     /// A focusable scroll region, which a press on plain content inside it focuses, as a web
     /// page focuses a `tabIndex` scroller.
     pub(in crate::runtime) fn focuses_on_click(&self, i: usize) -> bool {
-        self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].focus.enabled && !self.tree.nodes[i].focus.keyboard_only
+        self.tree.nodes[i].scroll.is_some()
+            && self.tree.nodes[i].focus.enabled
+            && self.allows_press_focus(&self.tree.nodes[i])
     }
 
     /// The focusable scroll region a press at (x, y) lands in beneath `layer`
@@ -556,6 +804,7 @@ impl RuntimeCore {
         if (n.vis_flags.hit() || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role == "textbox" || n.window_drag != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
+            || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && self.allowed(i) && effective_opacity > 0.001 && visible
@@ -570,6 +819,8 @@ impl RuntimeCore {
                 [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
                     rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
             } else { rect_pt };
+            let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+            let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
             let cr = [
                 rect_pt[0].max(c[0] / s),
                 rect_pt[1].max(c[1] / s),
@@ -615,16 +866,33 @@ impl RuntimeCore {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_link_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
+        if self.tree.has_text_help && self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.get()).is_some_and(|c| !c.helps.is_empty()) && !self.tree.nodes[i].is_secure() && !self.is_text_hidden(i) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
+            self.push_text_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
+        }
         if self.tree.has_icon_help && self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.get()).is_some_and(|c| c.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_icon_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some() || h.app_drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);
         }
     }
+}
+
+/// Whether `(x, y)` lies inside the horizontal parallelogram inscribed in `box_edges`
+/// (`[x0, y0, x1, y1]`) for `slant = tan(radians)` (positive leans top right; narrow boxes clamp
+/// the lean to the box's width, matching `clip.wgsl` `sd_slanted`).
+#[inline]
+fn slant_contains(box_edges: [f32; 4], slant: f32, x: f32, y: f32) -> bool {
+    if slant == 0.0 { return true; }
+    let (hx, hy) = ((box_edges[2] - box_edges[0]) * 0.5, (box_edges[3] - box_edges[1]) * 0.5);
+    if hx <= 0.0 || hy <= 0.0 { return false; }
+    let t = slant.clamp(-(hx / hy), hx / hy);
+    let inner_hx = (hx - t.abs() * hy).max(0.0);
+    ((x - (box_edges[0] + hx)) + t * (y - (box_edges[1] + hy))).abs() <= inner_hx
 }
 
 #[cfg(test)]

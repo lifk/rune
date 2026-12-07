@@ -175,14 +175,17 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         ev: &KeyEvent,
         focused: usize,
+        layer_scope: Option<usize>,
         tx: &mut Tx,
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
-        let modal = self.active_modal();
         let mut target = None;
         let mut anc = self.tree.nodes[focused].parent;
         while let Some(scope) = anc {
-            if !self.allowed(scope) || self.subtree_exiting(scope) {
+            if !self.allowed(scope)
+                || self.subtree_exiting(scope)
+                || layer_scope.is_some_and(|l| !self.node_inside_layer(scope, l))
+            {
                 break;
             }
             if self.tree.nodes[scope].focus.directional
@@ -191,7 +194,7 @@ impl RuntimeCore {
                 target = Some(found);
                 break;
             }
-            if modal == Some(scope) {
+            if self.is_active_modal(scope) {
                 break;
             }
             anc = self.tree.nodes[scope].parent;
@@ -200,12 +203,7 @@ impl RuntimeCore {
             target = self.directional_enter(focused, dir);
         }
         let Some(target) = target else { return false };
-        let path = self.tree.nodes[target].path.clone();
-        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        self.set_focus(app, Some(path.clone()), true);
-        if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-        }
+        self.focus_and_reveal(app, target, tx);
         self.edit.enter_links(&self.tree.nodes[target], !dir.is_forward());
         true
     }

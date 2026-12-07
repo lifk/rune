@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use super::present_drain::{PresentDrain, TickDecision};
 use crate::frame::surface_stats::Pacing;
 use crate::machine::Effects;
 use crate::time::Instant;
@@ -416,6 +417,20 @@ pub(crate) fn permits(
     permits_paced(last, last_target, target, now, period, period)
 }
 
+/// Whether a CoreVideo tick that fired `tick_age` ago is still fresh enough to drive a frame
+/// right now. While `LinkState::Coasting`, CoreVideo updates `target` on every vsync without
+/// waking the main thread; because `output.hostTime` sits 1.4-2 refreshes ahead of `now`, an
+/// input arriving 8-15 ms after a coasting tick still satisfies `now < target`. Drawing on
+/// that stale tick submits out of phase with vsync, causing back-to-back double frames and
+/// skipped next refreshes. Rejecting stale coasting ticks older than `hw_period / 4` (or active
+/// ticks older than `hw_period / 2`) lets the already-resumed `Active` link lock cleanly onto
+/// the upcoming vsync.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn tick_is_fresh(tick_age: Duration, hw_period: Duration, was_coasting: bool) -> bool {
+    let limit = if was_coasting { hw_period / 4 } else { hw_period / 2 };
+    tick_age <= limit
+}
+
 fn permits_paced(
     last: Option<Instant>,
     last_target: Option<Instant>,
@@ -424,7 +439,15 @@ fn permits_paced(
     period: Duration,
     hw_period: Duration,
 ) -> bool {
-    let half = period / 2;
+    // Reject back-to-back burst submissions right after a very late present or idle restart
+    // without halving 60 Hz to a 30 Hz cliff when a frame takes 13-14.5 ms (> 75% of 16.67 ms).
+    // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
+    // the next refresh arrives while `last_target` is still in the future. `min_gap` on `target`
+    // enforces the refresh-rate cadence (including ambient/thermal caps), while `min_present_gap`
+    // (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards only against duplicate
+    // or burst fires immediately after a present.
+    const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
+    let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
     let min_gap = if period == hw_period {
         period * 3 / 4
     } else {
@@ -432,7 +455,7 @@ fn permits_paced(
     };
     now < target
         && last_target.is_none_or(|last| target >= last + min_gap)
-        && last.is_none_or(|last| now.saturating_duration_since(last) >= half)
+        && last.is_none_or(|last| now.saturating_duration_since(last) > min_present_gap)
 }
 
 fn opportunity_paced(
@@ -499,6 +522,7 @@ pub(crate) struct DisplayLinkCore {
     focused: bool,
     steering: Steering,
     urgent: UrgentAdmission,
+    drain: PresentDrain,
 }
 
 impl DisplayLinkCore {
@@ -515,12 +539,15 @@ impl DisplayLinkCore {
             focused: true,
             steering: Steering::Ambient,
             urgent: UrgentAdmission::Idle,
+            drain: PresentDrain::new(),
         }
     }
 
     pub(crate) fn state(&self) -> LinkState { self.state }
     pub(crate) fn paced(&self) -> bool { self.state.active() }
     pub(crate) fn hardware_running(&self) -> bool { self.state.hardware_running() }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hw_period(&self) -> Duration { self.period }
 
     pub(crate) fn frame_period(&self) -> Duration {
         let mut period = self.period;
@@ -533,32 +560,50 @@ impl DisplayLinkCore {
         period
     }
 
+    /// Longest active pacing cap at `now` (Low Power Mode, thermal pressure, and—when
+    /// unsteered—opt-in `ambient_period` and `unfocused_period`), or `None` when uncapped.
+    pub(crate) fn cap_period_at(&self, now: Instant) -> Option<Duration> {
+        let mut cap: Option<Duration> = None;
+        let mut apply = |d: Duration| cap = Some(cap.map_or(d, |cur| cur.max(d)));
+        if self.capped {
+            apply(LOW_POWER_FRAME);
+        }
+        if let Some(thermal) = self.thermal.steered_period() {
+            apply(thermal);
+        }
+        if !self.steering.is_steered(now) {
+            if let Some(thermal) = self.thermal.ambient_period() {
+                apply(thermal);
+            }
+            if let Some(ambient) = self.ambient_period {
+                apply(ambient);
+            }
+            if !self.focused
+                && let Some(unfocused) = self.unfocused_period
+            {
+                apply(unfocused);
+            }
+        }
+        cap
+    }
+
     /// Effective frame period at `now`: steered frames use [`Self::frame_period`], while
     /// unsteered frames compose monotonically with thermal ambient caps, opt-in
     /// `ambient_period`, and (when unfocused) opt-in `unfocused_period` so the lowest active
     /// rate (longest frame period) wins.
     pub(crate) fn frame_period_at(&self, now: Instant) -> Duration {
-        let mut period = self.frame_period();
-        if !self.steering.is_steered(now) {
-            if let Some(thermal) = self.thermal.ambient_period() {
-                period = period.max(thermal);
-            }
-            if let Some(ambient) = self.ambient_period {
-                period = period.max(ambient);
-            }
-            if !self.focused
-                && let Some(unfocused) = self.unfocused_period
-            {
-                period = period.max(unfocused);
-            }
-        }
-        period
+        self.cap_period_at(now).map_or(self.period, |cap| self.period.max(cap))
     }
 
     pub(crate) fn refresh_hz(&self) -> f64 { 1.0 / self.frame_period().as_secs_f64() }
 
     pub(crate) fn set_period(&mut self, period: Duration) {
-        if !period.is_zero() { self.period = period; }
+        if !period.is_zero() {
+            if self.period.abs_diff(period) > Duration::from_millis(1) {
+                self.drain.reset_for_display();
+            }
+            self.period = period;
+        }
     }
 
     pub(crate) fn set_capped(&mut self, capped: bool) { self.capped = capped; }
@@ -645,13 +690,54 @@ impl DisplayLinkCore {
 
     pub(crate) fn stop(&mut self) -> Effects<LinkEffect> {
         let _ = self.take_urgent();
+        self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
+
+    pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
+        self.drain.record_submitted(drawable_seq, target, cpu_work, self.period);
+    }
+
+    pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
+        self.drain.record_presented(drawable_seq, presented_at, self.period);
+    }
+
+    pub(crate) fn note_transactional_frame(&mut self) {
+        self.drain.cancel_pending_skip();
+    }
+
+    pub(crate) fn reset_drain(&mut self) {
+        self.drain.reset_queue();
+    }
+
+    pub(crate) fn reset_display_drain(&mut self) {
+        self.drain.reset_for_display();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> &PresentDrain { &self.drain }
 
     pub(crate) fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
         let next = match opportunity_paced(tick, self.last_present, self.last_target, now, period, self.period) {
+            Opportunity::Tick(target) => {
+                let was_rested = rested(self.last_present, self.last_target, now, self.period);
+                match self.drain.on_tick_opportunity(self.last_target, target, self.period, was_rested, urgent) {
+                    TickDecision::Draw => Opportunity::Tick(target),
+                    TickDecision::Skip => {
+                        // Reserve this skipped vsync slot for the queued drawable draining out of
+                        // CAMetalLayer's FIFO so a mid-refresh wake cannot slip Opportunity::Now
+                        // into the gap before the next tick.
+                        self.last_target = Some(target);
+                        return Opportunity::Wait;
+                    }
+                }
+            }
+            Opportunity::Now => {
+                self.drain.on_gap();
+                Opportunity::Now
+            }
             Opportunity::Wait if urgent => Opportunity::UrgentNow,
             other => other,
         };
@@ -671,6 +757,13 @@ impl DisplayLinkCore {
 
     pub(crate) fn presented(&mut self, at: Instant) {
         self.last_present = Some(at);
+        // A frame submitted after its target cannot scan out before `at`; advance `last_target`
+        // so a stale tick cannot immediately stack a second drawable behind a late frame.
+        if let Some(target) = &mut self.last_target
+            && at > *target
+        {
+            *target = at;
+        }
         let _ = step_steering(&mut self.steering, SteeringEvent::Presented { at });
     }
 }

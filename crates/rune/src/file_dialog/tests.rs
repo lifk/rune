@@ -1,5 +1,86 @@
 use super::*;
 #[test]
+fn options_default_to_add_to_recent_true_and_builder_toggles_it() {
+    let default_opts = FileDialogOptions::default();
+    assert!(default_opts.add_to_recent);
+
+    let spread_opts = FileDialogOptions { title: "Subtitles".into(), ..Default::default() };
+    assert!(spread_opts.add_to_recent);
+
+    let private_opts = spread_opts.add_to_recent(false);
+    assert!(!private_opts.add_to_recent);
+    assert_eq!(private_opts.title, "Subtitles");
+
+    let reenabled = private_opts.add_to_recent(true);
+    assert!(reenabled.add_to_recent);
+}
+
+#[test]
+fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
+    fn view(_: &Import, _: &mut Cx<Import>) -> El {
+        el().key("private").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Pick Subtitle".into(), ..Default::default() }
+                .add_to_recent(false);
+            tx.open_file(options, |s: &mut Import, result, _| s.answers.push(result.map_err(|e| e.0)));
+        })
+    }
+    let mut rt = Runtime::new(Import::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt);
+    let (_, opts) = rt.file_dialog().expect("dialog should be open");
+    assert!(!opts.add_to_recent);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
+    );
+}
+
+#[test]
+fn options_default_to_allow_directories_false_and_builder_toggles_it() {
+    let default_opts = FileDialogOptions::default();
+    assert!(!default_opts.allow_directories);
+    assert!(!FileDialogOptions::new().allow_directories);
+
+    let spread_opts = FileDialogOptions { title: "Attach".into(), ..Default::default() };
+    assert!(!spread_opts.allow_directories);
+
+    let mixed_opts = spread_opts.allow_directories(true);
+    assert!(mixed_opts.allow_directories);
+    assert_eq!(mixed_opts.title, "Attach");
+
+    let disabled_again = mixed_opts.allow_directories(false);
+    assert!(!disabled_again.allow_directories);
+}
+
+#[test]
+fn headless_tree_json_records_allow_directories_only_when_enabled() {
+    fn view(_: &MultiImport, _: &mut Cx<MultiImport>) -> El {
+        el().key("attach").size(80.0, 20.0).on_press_tx(|_: &mut MultiImport, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Attach".into(), ..Default::default() }
+                .allow_directories(true);
+            tx.open_files(options, |s: &mut MultiImport, result, _| {
+                s.answers.push(result.map_err(|e| e.0));
+            });
+        })
+    }
+    let mut rt = Runtime::new(MultiImport::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press_multi(&mut rt);
+    let (_, opts) = rt.file_dialog().expect("dialog should be open");
+    assert!(opts.allow_directories);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({
+            "kind": "open",
+            "multiple": true,
+            "title": "Attach",
+            "filters": [],
+            "allowDirectories": true
+        })
+    );
+}
+
+#[test]
 fn scripted_dialogs_preserve_order_unicode_paths_and_cancellation() {
     let path = PathBuf::from("/fixture/录音.wav");
     let dialogs = FileDialogs::scripted([
@@ -284,4 +365,252 @@ fn concurrent_host_overlay_and_cancel_paths_work_for_open_files() {
     assert!(ov.file_dialog().is_none());
     ov.frame(2.0 / 60.0);
     assert_eq!(ov.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
+}
+
+#[test]
+fn options_new_and_filter_patterns_handle_mime_and_extensions() {
+    let options = FileDialogOptions::new().filter("Images", &["image/*"]);
+    assert_eq!(options.title, "");
+    assert!(options.add_to_recent);
+    assert_eq!(options.filters, vec![("Images".to_owned(), vec!["image/*".to_owned()])]);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use super::filter::{FilterPattern, extension_only_filter, parse_filter_pattern};
+
+        assert_eq!(parse_filter_pattern("image/*"), Some(FilterPattern::Mime("image/*".into())));
+        assert_eq!(parse_filter_pattern("IMAGE/PNG"), Some(FilterPattern::Mime("image/png".into())));
+        assert_eq!(
+            parse_filter_pattern("image/svg+xml"),
+            Some(FilterPattern::Mime("image/svg+xml".into()))
+        );
+        assert_eq!(parse_filter_pattern("png"), Some(FilterPattern::Extension("png".into())));
+        assert_eq!(parse_filter_pattern("*.jpg"), Some(FilterPattern::Extension("jpg".into())));
+        assert_eq!(parse_filter_pattern("*"), Some(FilterPattern::Wildcard));
+        assert_eq!(parse_filter_pattern("*/*"), Some(FilterPattern::Wildcard));
+        assert_eq!(parse_filter_pattern(""), None);
+        assert_eq!(parse_filter_pattern("image/"), None);
+        assert_eq!(parse_filter_pattern("/png"), None);
+        assert_eq!(parse_filter_pattern("a/b/c"), None);
+        assert_eq!(parse_filter_pattern("text/plain; charset=utf-8"), None);
+        assert_eq!(parse_filter_pattern("png\0txt"), None);
+
+        // macOS extension-only filtering strips MIME entries and preserves plain extensions.
+        assert!(extension_only_filter(&["image/*".into()]).is_empty());
+        assert_eq!(
+            extension_only_filter(&["image/*".into(), "png".into(), ".jpg".into(), "*.webp".into()]),
+            vec!["png".to_owned(), "jpg".to_owned(), "webp".to_owned()]
+        );
+        assert_eq!(extension_only_filter(&["*".into()]), vec!["*".to_owned()]);
+    }
+}
+
+#[test]
+fn filter_label_option_defaults_none_and_serializes_when_set() {
+    let default_opts = FileDialogOptions::default();
+    assert_eq!(default_opts.filter_label, None);
+    let labeled = FileDialogOptions::new()
+        .filter("HRT", &["hrt"])
+        .filter_label("Export format:");
+    assert_eq!(labeled.filter_label.as_deref(), Some("Export format:"));
+
+    fn view(_: &Import, _: &mut Cx<Import>) -> El {
+        el().key("save").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Export".into(), ..Default::default() }
+                .filter("HRT", &["hrt"])
+                .filter("DXF", &["dxf"])
+                .filter_label("Output format:");
+            tx.save_file_with_filter(options, |_: &mut Import, _, _| {});
+        })
+    }
+    let mut rt = Runtime::new(Import::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({
+            "kind": "save",
+            "title": "Export",
+            "filters": [
+                { "name": "HRT", "extensions": ["hrt"] },
+                { "name": "DXF", "extensions": ["dxf"] }
+            ],
+            "filterLabel": "Output format:"
+        })
+    );
+}
+
+#[test]
+fn scripted_saves_deliver_filter_index_normalize_oob_and_check_kind() {
+    let options = FileDialogOptions::new()
+        .filter("HRT", &["hrt"])
+        .filter("NCZ", &["ncz"])
+        .filter("DXF", &["dxf"]);
+
+    let dialogs = FileDialogs::scripted_saves([
+        Some(SaveFileChoice { path: PathBuf::from("/out/plan.ncz"), filter_index: Some(1) }),
+        Some(SaveFileChoice { path: PathBuf::from("/out/plan.dxf"), filter_index: Some(99) }),
+        Some(SaveFileChoice { path: PathBuf::from("/out/plain"), filter_index: None }),
+        None,
+        Some(SaveFileChoice { path: PathBuf::from("/out/compat.hrt"), filter_index: Some(0) }),
+    ]);
+
+    assert!(pollster::block_on(dialogs.open(options.clone())).is_err(), "wrong kind must not pop");
+    assert_eq!(
+        pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
+        Some(SaveFileChoice { path: PathBuf::from("/out/plan.ncz"), filter_index: Some(1) })
+    );
+    assert_eq!(
+        pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
+        Some(SaveFileChoice { path: PathBuf::from("/out/plan.dxf"), filter_index: None }),
+        "out-of-range filter_index normalizes to None"
+    );
+    assert_eq!(
+        pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
+        Some(SaveFileChoice { path: PathBuf::from("/out/plain"), filter_index: None })
+    );
+    assert_eq!(pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(), None);
+    assert_eq!(
+        pollster::block_on(dialogs.save(options.clone())).unwrap(),
+        Some(PathBuf::from("/out/compat.hrt")),
+        "existing FileDialogs::save reads scripted_saves seamlessly"
+    );
+    assert!(pollster::block_on(dialogs.save_with_filter(options.clone())).is_err(), "exhausted");
+
+    // Empty options.filters normalizes any index to None.
+    let no_filters = FileDialogs::scripted_saves([Some(SaveFileChoice {
+        path: PathBuf::from("/out/a"),
+        filter_index: Some(0),
+    })]);
+    assert_eq!(
+        pollster::block_on(no_filters.save_with_filter(FileDialogOptions::default())).unwrap(),
+        Some(SaveFileChoice { path: PathBuf::from("/out/a"), filter_index: None })
+    );
+
+    // Existing FileDialogs::scripted works with save_with_filter (filter_index = None).
+    let legacy = FileDialogs::scripted([
+        ScriptedFileDialog { kind: FileDialogKind::Open, path: Some("/in/a".into()) },
+        ScriptedFileDialog { kind: FileDialogKind::Save, path: Some("/out/legacy.hrt".into()) },
+    ]);
+    assert!(pollster::block_on(legacy.save_with_filter(options.clone())).is_err());
+    assert_eq!(pollster::block_on(legacy.open(options.clone())).unwrap(), Some(PathBuf::from("/in/a")));
+    assert_eq!(
+        pollster::block_on(legacy.save_with_filter(options)).unwrap(),
+        Some(SaveFileChoice { path: PathBuf::from("/out/legacy.hrt"), filter_index: None })
+    );
+}
+
+#[test]
+fn tx_save_file_with_filter_and_headless_resolver_cover_index_oob_and_cancel() {
+    #[derive(Default)]
+    struct Export {
+        answers: Vec<Result<Option<SaveFileChoice>, String>>,
+        legacy: Vec<Result<Option<PathBuf>, String>>,
+    }
+
+    fn view(_: &Export, _: &mut Cx<Export>) -> El {
+        el().key("export").size(80.0, 20.0).on_press_tx(|_: &mut Export, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Save As".into(), ..Default::default() }
+                .filter("HRT", &["hrt"])
+                .filter("NCZ", &["ncz"])
+                .filter("DXF", &["dxf"]);
+            tx.save_file_with_filter(options, |s: &mut Export, result, _| {
+                s.answers.push(result.map_err(|e| e.0));
+            });
+        })
+    }
+
+    let mut rt = Runtime::new(Export::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.resolve_save_file_dialog(None).is_err(), "no dialog open");
+
+    // 1. Valid filter index.
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]).filter("NCZ", &["ncz"]).filter("DXF", &["dxf"]);
+        tx.save_file_with_filter(opts, |s: &mut Export, r, _| s.answers.push(r.map_err(|e| e.0)));
+    });
+    assert_eq!(rt.file_dialog().map(|(k, _)| k), Some(FileDialogKind::Save));
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: PathBuf::from("/exports/part"),
+        filter_index: Some(2),
+    })).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.answers[0],
+        Ok(Some(SaveFileChoice { path: PathBuf::from("/exports/part"), filter_index: Some(2) }))
+    );
+
+    // 2. Out-of-range filter index normalizes to None.
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]).filter("NCZ", &["ncz"]);
+        tx.save_file_with_filter(opts, |s: &mut Export, r, _| s.answers.push(r.map_err(|e| e.0)));
+    });
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: PathBuf::from("/exports/oob"),
+        filter_index: Some(5),
+    })).unwrap();
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.state.answers[1],
+        Ok(Some(SaveFileChoice { path: PathBuf::from("/exports/oob"), filter_index: None }))
+    );
+
+    // 3. Cancellation via resolve_save_file_dialog(None).
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]);
+        tx.save_file_with_filter(opts, |s: &mut Export, r, _| s.answers.push(r.map_err(|e| e.0)));
+    });
+    rt.resolve_save_file_dialog(None).unwrap();
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.answers[2], Ok(None));
+
+    // 4. Legacy resolve_file_dialog yields filter_index: None for save_file_with_filter.
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]);
+        tx.save_file_with_filter(opts, |s: &mut Export, r, _| s.answers.push(r.map_err(|e| e.0)));
+    });
+    rt.resolve_file_dialog(Some(PathBuf::from("/exports/plain.hrt"))).unwrap();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(
+        rt.state.answers[3],
+        Ok(Some(SaveFileChoice { path: PathBuf::from("/exports/plain.hrt"), filter_index: None }))
+    );
+
+    // 5. resolve_save_file_dialog works with legacy tx.save_file (delivers path only).
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]).filter("DXF", &["dxf"]);
+        tx.save_file(opts, |s: &mut Export, r, _| s.legacy.push(r.map_err(|e| e.0)));
+    });
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: PathBuf::from("/exports/legacy.dxf"),
+        filter_index: Some(1),
+    })).unwrap();
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.legacy, [Ok(Some(PathBuf::from("/exports/legacy.dxf")))]);
+
+    // 6. Error propagation (refuse) and window cancellation.
+    rt.update(|_, tx| {
+        tx.save_file_with_filter(FileDialogOptions::new(), |s: &mut Export, r, _| s.answers.push(r.map_err(|e| e.0)));
+    });
+    rt.refuse_file_dialog("unsupported");
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.answers[4], Err("unsupported".to_owned()));
+
+    rt.update(|_, tx| {
+        tx.save_file_with_filter(FileDialogOptions::new(), |s: &mut Export, r, _| s.answers.push(r.map_err(|e| e.0)));
+    });
+    rt.cancel_file_dialogs();
+    assert_eq!(rt.state.answers[5], Ok(None));
+
+    // 7. DialogAnswer::Saved cross-conversions preserve path and presence.
+    let saved = DialogAnswer::Saved(Some(SaveFileChoice {
+        path: PathBuf::from("/tmp/x.dxf"),
+        filter_index: Some(1),
+    }));
+    assert!(saved.is_some());
+    assert_eq!(saved.clone().into_single(), Some(PathBuf::from("/tmp/x.dxf")));
+    assert_eq!(saved.clone().into_many(), Some(vec![PathBuf::from("/tmp/x.dxf")]));
+    assert_eq!(saved.clone().into_handle().and_then(|h| h.path().map(PathBuf::from)), Some(PathBuf::from("/tmp/x.dxf")));
+    assert_eq!(saved.into_handles().map(|v| v.len()), Some(1));
+    assert!(!DialogAnswer::Saved(None).is_some());
 }

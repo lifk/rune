@@ -54,8 +54,12 @@ impl Tree<'_> {
         if n.role() != Role::Label && let Some(value) = n.value() { v["value"] = value.into(); }
         if let Some(d) = n.description() { v["description"] = d.into(); }
         if let Some(p) = n.placeholder() { v["placeholder"] = p.into(); }
-        if let Some(x) = n.numeric_value() {
-            v["range"] = json!([x, n.min_numeric_value(), n.max_numeric_value(), n.numeric_value_step()]);
+        if n.numeric_value().is_some()
+            || n.min_numeric_value().is_some()
+            || n.max_numeric_value().is_some()
+            || n.numeric_value_step().is_some()
+        {
+            v["range"] = json!([n.numeric_value(), n.min_numeric_value(), n.max_numeric_value(), n.numeric_value_step()]);
         }
         if let Some(l) = n.level() { v["level"] = (l + 1).into(); }
         if let Some(p) = n.position_in_set() { v["position"] = (p + 1).into(); }
@@ -74,6 +78,8 @@ impl Tree<'_> {
         if let Some(c) = n.column_count() { v["columnCount"] = c.into(); }
         if let Some(r) = n.row_index() { v["rowIndex"] = (r + 1).into(); }
         if let Some(c) = n.column_index() { v["columnIndex"] = (c + 1).into(); }
+        if let Some(r) = n.row_span() { v["rowSpan"] = r.into(); }
+        if let Some(c) = n.column_span() { v["columnSpan"] = c.into(); }
         if let Some(k) = n.keyboard_shortcut() { v["shortcut"] = k.into(); }
         if let Some(url) = n.url() { v["url"] = url.into(); }
         if let Some(a) = n.active_descendant().and_then(|a| self.nodes.get(&a.0)) {
@@ -142,6 +148,7 @@ impl Tree<'_> {
         if n.is_multiselectable() { states.push("multiselectable"); }
         if n.invalid().is_some() { states.push("invalid"); }
         if n.is_modal() { states.push("modal"); }
+        if n.is_busy() { states.push("busy"); }
         match n.toggled() {
             Some(Toggled::True) => states.push("checked"),
             Some(Toggled::False) => states.push("unchecked"),

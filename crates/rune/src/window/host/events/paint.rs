@@ -6,7 +6,9 @@ impl Host {
     #[cfg(target_os = "macos")]
     pub(super) fn sync_macos_full_screen_if_changed(&mut self) {
         if self.win.as_ref().is_some_and(|l| l.native.full_screen.take()) {
-            if let Some(l) = self.win.as_ref() {
+            if let Some(l) = self.win.as_mut() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
                 sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
             }
             self.record_live_window_state();
@@ -59,6 +61,7 @@ impl Host {
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                rt.set_system_caret_blink(crate::platform::caret_blink::current());
             }
             if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
                 rt.set_system_dark(dark);
@@ -72,9 +75,9 @@ impl Host {
         // `RedrawRequested` in winit's queue. Skip it while resting with nothing changed so it
         // cannot bump a coasting display link back to `Active` for a duplicate frame.
         #[cfg(target_os = "macos")]
-        if satisfied && self.win.as_ref().is_some_and(|l| l.presented.is_some() && !l.has_urgent_admission()) {
+        if satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
             let rt = self.app.rt();
-            if !rt.stale() && !rt.live_pending() && !rt.has_pending_input() && rt.host.window_frame.is_none() {
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && rt.host.window_frame.is_none() {
                 return;
             }
         }
@@ -82,17 +85,32 @@ impl Host {
         // press changes.
         #[cfg(target_os = "windows")]
         if let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
-        // A Linux frame of Rune's own takes the desktop's button layout, which the settings
-        // portal asks for this paint to show, and whether the window is maximized.
+        // Wayland windows refresh chrome, desktop button layout, and configure state (decoration
+        // mode, tiled edges, allowed actions, full screen, maximize) from winit's cached state
+        // with no IPC.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if crate::titlebar::linux::chosen() && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
+        if self.wayland && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
-        // `RedrawRequested`; sync chrome only when that flag fired (zero IPC on ordinary redraws).
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
+        // `RedrawRequested`; sync chrome only when that flag fired, or refresh the caption without
+        // an X11 round trip when the desktop's button layout changed (zero IPC on ordinary redraws).
+        #[cfg(all(x11, feature = "wayland-csd-corners"))]
+        if !self.wayland && let Some(l) = &self.win {
+            if winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window) {
+                sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            } else if l.native.own_frame
+                && l.native.desktop_layout_gen.get() != crate::titlebar::linux::desktop_layout_generation()
+            {
+                chrome::sync_chrome_without_wm_query(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            }
+        }
+        // Without Rune's vendored winit there is no WM-state flag to read; the caption still
+        // follows the desktop's button layout.
+        #[cfg(all(x11, not(feature = "wayland-csd-corners")))]
         if !self.wayland && let Some(l) = &self.win
-            && winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window)
+            && l.native.own_frame
+            && l.native.desktop_layout_gen.get() != crate::titlebar::linux::desktop_layout_generation()
         {
-            sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            chrome::sync_chrome_without_wm_query(self.app.rt_mut(), l, self.chrome, self.titlebar);
         }
         self.redraw();
         self.shell(event_loop);

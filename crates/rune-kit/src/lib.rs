@@ -16,14 +16,14 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+mod chart;
+pub mod code_editor;
 mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
-mod grip;
 pub mod image_zoom;
 pub mod line_selection;
-mod list_nav;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "math")]
@@ -36,59 +36,136 @@ mod overlays;
 mod scroll_bar;
 pub mod search;
 pub mod shell;
+pub mod sortable;
+pub mod swipe_row;
 pub mod syntax;
 mod tokens;
 mod tree;
 pub mod zoom_pan;
 
+pub use chart::BarChart;
+pub use chart::LineChart;
+pub use code_editor::CodeEditor;
+pub use code_editor::CodeView;
+pub use code_editor::IndentStyle;
+pub use code_editor::LineNumberGutter;
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
 pub use containers::badge::Badge;
 pub use containers::badge::BadgeVariant;
 pub use containers::badge::Divider;
+pub use containers::callout::Callout;
+pub use containers::callout::CalloutVariant;
 pub use containers::card::Card;
 pub use containers::collapsible::Collapsible;
+pub use containers::description_list::DescriptionList;
+pub use containers::description_list::DescriptionListLayout;
 pub use containers::keybind::Keybind;
 pub use containers::keybind::KeybindVariant;
 pub use containers::list::List;
 pub use containers::list::ListItem;
-pub use containers::rolling_text::RollingText;
+pub use containers::list_row::ListRow;
+pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
 pub use containers::table::SortDir;
 pub use containers::table::Table;
 pub use containers::table::TableColumn;
+pub use containers::table::TableRowNesting;
 pub use containers::table::TableState;
 pub use containers::table::TableStyle;
 pub use controls::actions::Button;
 #[allow(deprecated)]
 pub use controls::actions::ButtonSize;
+pub use controls::actions::ButtonSkin;
 pub use controls::actions::ButtonVariant;
 pub use controls::actions::IconButton;
 pub use controls::actions::IconButtonVariant;
 pub use controls::checkbox::Checkbox;
+pub use controls::color_picker::ColorFormat;
+pub use controls::color_picker::ColorInputState;
 pub use controls::color_picker::ColorPicker;
+pub use controls::color_picker::ColorPickerLabel;
 pub use controls::color_picker::Hsv;
+pub use controls::date_picker::CalendarDay;
+pub use controls::date_picker::CalendarMonth;
+pub use controls::date_picker::DateField;
+pub use controls::date_picker::DateFieldState;
+pub use controls::date_picker::DatePicker;
+pub use controls::date_picker::DatePickerEffect;
+pub use controls::date_picker::DatePickerEvent;
+pub use controls::date_picker::DatePickerPhase;
+pub use controls::date_picker::DatePickerState;
+pub use controls::date_picker::DatePopoverPhase;
+pub use controls::date_picker::MonthGrid;
 pub use controls::field::Field;
+pub use controls::find_bar::FindBar;
+pub use controls::find_bar::FindBarAppearance;
+pub use controls::link::Link;
+pub use controls::link::LinkUnderline;
+pub use controls::link::LinkVariant;
+pub use controls::number_field::CodecDraft;
+pub use controls::number_field::FixedDecimalCodec;
+pub use controls::number_field::Int64Codec;
 pub use controls::number_field::NumberField;
+pub use controls::number_field::NumberFieldCodec;
+pub use controls::number_field::NumberFieldScrubTextHandler;
 pub use controls::number_field::NumberFieldState;
+pub use controls::number_field::NumberFieldTextHandler;
+pub use controls::number_field::ScrubPhase;
+pub use controls::number_field::Uint64Codec;
 pub use controls::radio::RadioGroup;
 pub use controls::radio::RadioItem;
 pub use controls::radio::RadioSurface;
+pub use controls::range_slider::RangeHandle;
+pub use controls::range_slider::RangeSlider;
 pub use controls::segmented::SegmentedControl;
 pub use controls::shortcut_recorder::ShortcutRecorder;
 pub use controls::shortcut_recorder::ShortcutRecorderState;
+pub use controls::shortcut_recorder::ShortcutRejection;
 pub use controls::shortcut_recorder::shortcut_error_message;
+pub use controls::shortcut_recorder::shortcut_rejection_message;
 pub use controls::slider::Slider;
 pub use controls::switch::Switch;
 pub use controls::text_input::TextArea;
 pub use controls::text_input::TextField;
 pub use controls::text_input::TextInput;
+pub use controls::time_field::DateOrder;
+pub use controls::time_field::DateTimeField;
+pub use controls::time_field::DateTimeFieldState;
+pub use controls::time_field::DateTimeValue;
+pub use controls::time_field::DateValue;
+pub use controls::time_field::HourCycle;
+pub use controls::time_field::ParseDateTimeError;
+pub use controls::time_field::TimeField;
+pub use controls::time_field::TimeFieldState;
+pub use controls::time_field::TimeValue;
+pub use controls::time_field::Weekday;
 pub use feedback::Loader;
 pub use feedback::Progress;
 pub use feedback::ProgressCircle;
+pub use feedback::Skeleton;
 pub use feedback::Spinner;
+pub use rune_headless as headless;
+pub use rune_headless::Acts;
+pub use rune_headless::Grip;
+pub use rune_headless::grip;
+pub use rune_headless::list_nav;
+pub use rune_headless::root;
+pub(crate) use rune_headless::nonblank;
+pub use headless::DisclosureEffect;
+pub use headless::DisclosureEvent;
+pub use headless::DisclosurePhase;
+pub use headless::DisclosureState;
+pub use headless::Dismiss;
+pub use headless::FloatingPlacement;
+pub use headless::FloatingRect;
+pub use headless::ListNav;
+pub use headless::RovingAxis;
+pub use headless::RovingFocus;
+pub use headless::RovingOutcome;
 pub use image_zoom::ImageZoom;
 pub use image_zoom::Preview;
+pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
 #[cfg(feature = "markdown")]
@@ -108,11 +185,15 @@ pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 pub use markdown::MarkdownStyle;
 #[cfg(feature = "markdown")]
+pub use markdown::MissingImage;
+#[cfg(feature = "markdown")]
 pub use markdown::QuoteFrame;
 #[cfg(feature = "markdown")]
 pub use markdown::TableShrink;
 #[cfg(feature = "markdown")]
 pub use markdown::TaskActiveMark;
+#[cfg(feature = "markdown")]
+pub use markdown::TextLink;
 #[cfg(feature = "markdown")]
 pub use notes::Note;
 pub use overlays::combobox::Combobox;
@@ -126,6 +207,8 @@ pub use overlays::hover_card::HoverCard;
 pub use overlays::menu::Menu;
 pub use overlays::menu::MenuEntry;
 pub use overlays::menu::MenuItem;
+pub use overlays::menu::Menubar;
+pub use overlays::menu::MenubarMenu;
 pub use overlays::menu::context_menu;
 pub use overlays::overlay::Placement;
 pub use overlays::overlay::Popover;
@@ -141,6 +224,21 @@ pub use overlays::popup_list::PopupItem;
 pub use overlays::popup_list::PopupList;
 pub use overlays::select::Select;
 pub use overlays::select::SelectAppearance;
+pub use overlays::select::SelectEvent;
+pub use overlays::select::SelectOption;
+pub use overlays::select::SelectPhase;
+pub use overlays::select::SelectState;
+pub use overlays::sheet::Sheet;
+pub use overlays::sheet::SheetConfig;
+pub use overlays::sheet::SheetDesktopPresentation;
+pub use overlays::sheet::SheetDetent;
+pub use overlays::sheet::SheetEffect;
+pub use overlays::sheet::SheetEvent;
+pub use overlays::sheet::SheetLayout;
+pub use overlays::sheet::SheetMetrics;
+pub use overlays::sheet::SheetPhase;
+pub use overlays::sheet::SheetPresentation;
+pub use overlays::sheet::SheetState;
 pub use overlays::toast::Toast;
 pub use overlays::toast::ToastRegion;
 pub use overlays::toast::stack as toast_stack;
@@ -155,6 +253,29 @@ pub use overlays::toast::stack::ToastTimer;
 pub use scroll_bar::ScrollBar;
 pub use scroll_bar::ScrollBarStyle;
 pub use scroll_bar::scroll_bar;
+pub use shell::Dock;
+pub use shell::DockAxis;
+pub use shell::DockBranch;
+pub use shell::DockDropPreview;
+pub use shell::DockDropTarget;
+pub use shell::DockEdge;
+pub use shell::DockLayout;
+pub use shell::DockNode;
+pub use shell::DockOutcome;
+pub use shell::DockPath;
+pub use shell::DockZoneConfig;
+pub use shell::MinApplies;
+pub use shell::NAV_BAR_HEIGHT;
+pub use shell::NavigationDirection;
+pub use shell::NavigationEffect;
+pub use shell::NavigationEvent;
+pub use shell::NavigationKeyAction;
+pub use shell::NavigationOffsets;
+pub use shell::NavigationPage;
+pub use shell::NavigationPhase;
+pub use shell::NavigationStack;
+pub use shell::NavigationStackState;
+pub use shell::NavigationSwipeConfig;
 pub use shell::Page;
 pub use shell::PaneState;
 pub use shell::Reorder;
@@ -169,6 +290,41 @@ pub use shell::SplitView;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
+pub use sortable::AutoScrollConfig;
+pub use sortable::AutoScrollStep;
+pub use sortable::KeyboardStep;
+pub use sortable::SortableDragPresentation;
+pub use sortable::SortableDropOnto;
+pub use sortable::SortableEffect;
+pub use sortable::SortableEvent;
+pub use sortable::SortableGroup;
+pub use sortable::SortableGroupLayout;
+pub use sortable::SortableItem;
+pub use sortable::SortableItemLayout;
+pub use sortable::SortableKeyboardMode;
+pub use sortable::SortableLabel;
+pub use sortable::SortableLayout;
+pub use sortable::SortableList;
+pub use sortable::SortableMove;
+pub use sortable::SortableMultiMove;
+pub use sortable::SortablePhase;
+pub use sortable::SortableReveal;
+pub use sortable::SortableState;
+pub use sortable::SortableTarget;
+pub use sortable::watch_scroll_viewport;
+pub use swipe_row::SwipeAction;
+pub use swipe_row::SwipeActionTone;
+pub use swipe_row::SwipeActions;
+pub use swipe_row::SwipeConfig;
+pub use swipe_row::SwipeContextMenu;
+pub use swipe_row::SwipeEffect;
+pub use swipe_row::SwipeEvent;
+pub use swipe_row::SwipePhase;
+pub use swipe_row::SwipeRow;
+pub use swipe_row::SwipeRowBounds;
+pub use swipe_row::SwipeSide;
+pub use swipe_row::SwipeState;
+pub use swipe_row::swipe_context_menu;
 pub use tokens::css;
 pub use tokens::glyphs;
 pub use tokens::kit;
@@ -179,6 +335,8 @@ pub use tokens::kit::Motion;
 pub use tokens::kit::Palette;
 pub use tokens::kit::Radius;
 pub use tokens::kit::StateColors;
+pub use tokens::kit::TextRole;
+pub use tokens::kit::TextRoles;
 pub use tokens::kit::Type;
 pub use tokens::metrics::ButtonMetrics;
 pub use tokens::metrics::BySize;
@@ -201,6 +359,10 @@ pub use tokens::metrics::SwitchMetrics;
 pub use tokens::metrics::TextAreaMetrics;
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;
+pub use tokens::text_scale::TEXT_SCALES;
+pub use tokens::theme::KitCx;
+pub use tokens::theme::KitEnv;
+pub use tokens::theme::KitTheme;
 pub use tree::FileNode;
 pub use tree::FileTree;
 pub use tree::Tree;
@@ -214,7 +376,7 @@ pub use tree::natural_cmp;
 pub use zoom_pan::Canvas;
 pub use zoom_pan::ZoomPan;
 
-use rune::{Color, El, Shadow, Tx};
+use rune::{Color, El, Shadow};
 
 /// A forced visual state (Storybook's `data-state`). `Rest` lets the runtime drive hover/press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -240,29 +402,6 @@ pub enum ControlSize {
     ExtraLarge,
 }
 
-type Apply = Box<dyn FnOnce(El) -> El>;
-
-/// Handlers collected by a builder and attached to its root once built (unless disabled).
-#[derive(Default)]
-pub(crate) struct Acts(Vec<Apply>);
-
-impl Acts {
-    pub(crate) fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press(f)));
-    }
-    pub(crate) fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
-    }
-    pub(crate) fn apply(self, mut e: El, enabled: bool) -> El {
-        if enabled {
-            for f in self.0 {
-                e = f(e);
-            }
-        }
-        e
-    }
-}
-
 /// Paints a list of box-shadow layers on `e`.
 pub(crate) fn shadows(k: &Kit, mut e: El, list: &[Shadow]) -> El {
     for s in k.shadow_layers(list) {
@@ -273,7 +412,7 @@ pub(crate) fn shadows(k: &Kit, mut e: El, list: &[Shadow]) -> El {
 
 /// The press overlay that, composited over the hover overlay the runtime already shows, gives
 /// `pressed` over the fill (the web swaps hover for pressed rather than stacking them).
-pub(crate) fn press_over(hover: Color, pressed: Color) -> Color {
+pub fn press_over(hover: Color, pressed: Color) -> Color {
     if hover.a >= 0.999 {
         return pressed;
     }
@@ -285,7 +424,7 @@ pub(crate) fn press_over(hover: Color, pressed: Color) -> Color {
 /// Source-over of straight-alpha colours (for forced states and static layering), mixed as the
 /// window blends the same layers: in sRGB, as a browser does, in a window that blends in sRGB
 /// (the default), else in linear light.
-pub(crate) fn over(top: Color, bottom: Color) -> Color {
+pub fn over(top: Color, bottom: Color) -> Color {
     let a = top.a + bottom.a * (1.0 - top.a);
     if a <= 0.0 {
         return Color::TRANSPARENT;
@@ -298,13 +437,6 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }
 }
 
-/// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint
-/// and hit order. Place dialog/popover/menu/select/tooltip contents and toast regions here.
-pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {
-    let within = base.hover_within_curves();
-    let root = rune::el().key("kit-root").w_full().h_full().child(base.w_full().h_full()).children(overlays);
-    match within {
-        Some((enter, exit)) => root.hover_motion_within(enter, exit),
-        None => root,
-    }
-}
+#[cfg(test)]
+#[path = "headless_parity_tests.rs"]
+mod headless_parity_tests;

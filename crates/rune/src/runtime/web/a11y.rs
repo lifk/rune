@@ -36,6 +36,7 @@ pub(crate) struct A11yMirror {
     viewport: (u32, u32),
     zoom: u32,
     scroll_digest: u64,
+    positioned_digest: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.
@@ -53,7 +54,7 @@ pub(crate) struct A11yMirror {
     focus_json: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yItem {
     pub kind: &'static str,
     pub path: String,
@@ -90,7 +91,7 @@ pub(crate) struct A11yItem {
     pub pressed: Option<&'static str>,
     pub selected: Option<bool>,
     pub checked: Option<&'static str>,
-    pub set: Option<(usize, usize)>,
+    pub set: Option<(usize, Option<usize>)>,
     /// Effective live-region politeness (`aria-live`: `"polite"`, `"assertive"` or `"off"`).
     pub live: Option<&'static str>,
     /// Numeric range (`[min, max, value]` -> `aria-valuemin`, `aria-valuemax`, `aria-valuenow`).
@@ -111,6 +112,10 @@ pub(crate) struct A11yItem {
     pub dir: Option<&'static str>,
     /// Custom accessibility action id (`El::a11y_action`) when this button mirrors a custom action.
     pub custom_action: Option<String>,
+    /// Test selector identifier (`El::test_id`).
+    pub test_id: Option<String>,
+    /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
+    pub secure: bool,
 }
 
 /// Extra WAI-ARIA states and relations mirrored onto a web DOM item.
@@ -165,15 +170,18 @@ pub(crate) struct A11yRun {
     pub path: Option<String>,
     pub link: Option<usize>,
     pub description: Option<String>,
+    /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
+    /// (set for `rune::positioned_text` lines and inline links).
+    pub rect: Option<[f32; 4]>,
 }
 
 impl A11yRun {
     fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None }
     }
 
     fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none()
     }
 }
 
@@ -181,42 +189,11 @@ impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None }
+            live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
     }
 
     fn to_json(&self) -> Value {
-        Value::Object(patch::item_json_fields(
-            self.kind,
-            &self.path,
-            self.rect,
-            self.font_size,
-            self.level,
-            self.expanded,
-            &self.text,
-            &self.runs,
-            self.tag,
-            self.role,
-            self.parent,
-            self.id.as_deref(),
-            self.href.as_deref(),
-            self.font.as_ref(),
-            self.selectable,
-            &self.description,
-            &self.value,
-            self.pressed,
-            self.selected,
-            self.checked,
-            self.set,
-            self.live,
-            self.range,
-            &self.value_text,
-            self.disabled,
-            self.busy,
-            self.scroll,
-            &self.aria,
-            self.dir,
-            self.custom_action.as_deref(),
-        ))
+        Value::Object(patch::item_json_fields(self, self.parent))
     }
 }
 
@@ -336,3 +313,12 @@ mod role_none_tests;
 #[cfg(test)]
 #[path = "a11y/text_transform_tests.rs"]
 mod text_transform_tests;
+#[cfg(test)]
+#[path = "a11y/test_id_tests.rs"]
+mod test_id_tests;
+#[cfg(test)]
+#[path = "a11y/automation_tests.rs"]
+mod automation_tests;
+#[cfg(test)]
+#[path = "a11y/positioned_tests.rs"]
+mod positioned_tests;

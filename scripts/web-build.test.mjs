@@ -56,6 +56,7 @@ JSON
     exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then
+    printf '%s\\n' "$@" >> "${join(dir, 'cargo-args')}"
     profile=release
     for ((i = 1; i <= $#; i++)); do
         if [[ "\${!i}" == "--profile" ]]; then
@@ -199,6 +200,24 @@ test('generated index.html starts wasm without navigator.gpu so WebGL2 and CPU-f
     }
 });
 
+test('--features and --no-default-features reach the app\'s cargo build', () => {
+    const ws = makeStubWorkspace();
+    try {
+        execFileSync('bash', [SCRIPT, 'demo', '--no-default-features', '--features', 'web extra', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const args = readFileSync(join(ws.dir, 'cargo-args'), 'utf8').trim().split('\n');
+        assert.ok(args.includes('--no-default-features'));
+        const at = args.indexOf('--features');
+        assert.ok(at >= 0 && args[at + 1] === 'web extra', `one argument, as cargo takes it: ${args.join(' | ')}`);
+        // Without them the build passes neither, as before.
+        rmSync(join(ws.dir, 'cargo-args'));
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const plain = readFileSync(join(ws.dir, 'cargo-args'), 'utf8');
+        assert.ok(!plain.includes('--features') && !plain.includes('--no-default-features'), plain);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
 test('generated index.html in --watch mode starts wasm without navigator.gpu', async () => {
     const ws = makeStubWorkspace();
     let child = null;
@@ -224,6 +243,52 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
 
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
         assert.ok(html.includes('<script src="reload.js"></script>'));
+
+        // reload.js must call window.__runeDevSave() right before location.reload(), and still
+        // reload when __runeDevSave is absent or throws.
+        const reloadJs = readFileSync(join(ws.out, 'reload.js'), 'utf8');
+        const runReload = async (makeDevSave) => {
+            const events = [];
+            let tick = null;
+            let cleared = false;
+            const stamps = ['100-1', '101-2'];
+            const fn = new Function(
+                'document',
+                'location',
+                'window',
+                'fetch',
+                'setInterval',
+                'clearInterval',
+                reloadJs,
+            );
+            const devSave = makeDevSave ? makeDevSave(events) : undefined;
+            fn(
+                { currentScript: { src: 'http://localhost:8000/reload.js' } },
+                { href: 'http://localhost:8000/', reload() { events.push('reload'); } },
+                devSave === undefined ? {} : { __runeDevSave: devSave },
+                async () => ({ text: async () => stamps.shift() ?? '101-2' }),
+                (cb) => { tick = cb; return 42; },
+                (id) => { if (id === 42) cleared = true; },
+            );
+            assert.equal(typeof tick, 'function');
+            await tick();
+            assert.deepEqual(events, []);
+            await tick();
+            return { events, cleared };
+        };
+
+        const withHook = await runReload((events) => () => { events.push('save'); });
+        assert.deepEqual(withHook.events, ['save', 'reload']);
+        assert.equal(withHook.cleared, true);
+
+        const noHook = await runReload(null);
+        assert.deepEqual(noHook.events, ['reload']);
+
+        const throwingHook = await runReload((events) => () => {
+            events.push('save-throw');
+            throw new Error('save failed');
+        });
+        assert.deepEqual(throwingHook.events, ['save-throw', 'reload']);
 
         const imported = [];
         const initArgs = [];

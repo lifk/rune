@@ -175,9 +175,109 @@ fn fast_updates_do_not_probe_the_run_queue() {
     assert!(runq::take_probe_calls() <= slow, "updates within STALL_MS must not probe the run queue");
 
     if let Some(mark) = crate::frame::profile::thread_cpu_mark() {
-        end_slow(STALL_MS, mark, &mut || ("test-slow-probe".into(), "`update`".into()));
+        end_slow(STALL_MS, mark, None, &mut || ("test-slow-probe".into(), "`update`".into()));
         assert_eq!(runq::take_probe_calls(), 1, "judging a slow callback consults the load probe");
     }
+}
+
+#[test]
+fn a_callback_delayed_by_major_page_faults_does_not_warn_as_app_io() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    for (site, name, wall, cpu, faults) in [
+        ("test-majflt-key", "`on_key`", 12.0, 1.0, 1),
+        ("test-majflt-press", "`on_press` on \"#0/btn\"", 18.0, 2.0, 3),
+        ("test-majflt-wheel", "`on_wheel`", 9.5, 0.5, 1),
+    ] {
+        let stall = Stall::start();
+        FakeStallClock::advance_with_major_faults(wall, cpu, Some(0.0), faults);
+        stall.end(|| (site.into(), name.into()));
+    }
+    assert_eq!(take_log(), Vec::<String>::new());
+
+    fn view(_: &u32, _: &mut Cx<u32>) -> El { col() }
+    let mut rt = Runtime::new(0u32, view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(|n, _, _| {
+        *n += 1;
+        if *n == 1 {
+            FakeStallClock::advance_with_major_faults(16.0, 1.0, Some(0.0), 2);
+        } else {
+            FakeStallClock::advance(25.0, 0.0, Some(0.0));
+        }
+        false
+    });
+    rt.frame(0.0);
+    assert_eq!(take_log(), Vec::<String>::new(), "poll delayed by major page faults must stay quiet");
+    rt.frame(1.0 / 60.0);
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].starts_with("rune: `poll` blocked 25 ms (CPU 0 ms) on the main thread: move IO off it"),
+        "{}",
+        log[0]
+    );
+}
+
+#[test]
+fn major_page_fault_suppression_does_not_silence_later_real_blocking_at_same_site() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    let faulted = Stall::start();
+    FakeStallClock::advance_with_major_faults(15.0, 1.0, Some(0.0), 2);
+    faulted.end(|| ("test-fault-then-io".into(), "`on_press` on \"#0/save\"".into()));
+    assert_eq!(take_log(), Vec::<String>::new());
+
+    // Once code pages are resident, genuine blocking at the same site still warns once.
+    for _ in 0..2 {
+        let blocked = Stall::start();
+        FakeStallClock::advance(30.0, 0.0, Some(0.0));
+        blocked.end(|| ("test-fault-then-io".into(), "`on_press` on \"#0/save\"".into()));
+    }
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].starts_with("rune: `on_press` on \"#0/save\" blocked 30 ms (CPU 0 ms) on the main thread: move IO off it with `rune::Latest` or a thread"),
+        "{}",
+        log[0]
+    );
+}
+
+#[test]
+fn prior_major_page_faults_and_missing_counters_still_warn_on_real_blocking() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    // Faults accumulated before the callback starts must not suppress a fault-free stall.
+    FakeStallClock::advance_with_major_faults(2.0, 0.5, Some(0.0), 10);
+    let after_prior = Stall::start();
+    FakeStallClock::advance(25.0, 0.0, Some(0.0));
+    after_prior.end(|| ("test-prior-majflt".into(), "`on_drag`".into()));
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("rune: `on_drag` blocked 25 ms"), "{}", log[0]);
+
+    // Missing major-fault reading (e.g. failed getrusage or unsupported OS) preserves warnings.
+    let unmeasured = Stall::start();
+    FakeStallClock::advance_without_major_faults(28.0, 0.0, Some(0.0));
+    unmeasured.end(|| ("test-no-majflt-counter".into(), "`on_press`".into()));
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("rune: `on_press` blocked 28 ms"), "{}", log[0]);
+}
+
+#[test]
+fn nested_stalls_track_independent_major_page_fault_windows() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    let outer = Stall::start();
+    FakeStallClock::advance_with_major_faults(12.0, 1.0, Some(0.0), 1);
+    let inner = Stall::start();
+    FakeStallClock::advance(24.0, 0.0, Some(0.0));
+    inner.end(|| ("test-nested-inner".into(), "`on_key`".into()));
+    outer.end(|| ("test-nested-outer".into(), "`update`".into()));
+
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("rune: `on_key` blocked 24 ms"), "{}", log[0]);
 }
 
 #[test]
@@ -326,6 +426,146 @@ fn a_slow_launch_names_its_slowest_part_and_rune_s_own_time_stays_quiet() {
     assert_eq!(message, "first frame took 260 ms (setup 10 ms, init 180 ms, first view 12 ms, window and GPU 58 ms); \
         the slowest is `init`: start slow work from `on_ready`");
     assert!(launch::report(150.0, 0.0, 0.0, 200.0).unwrap().contains("the slowest is setup in `main` before `run`"));
+}
+
+#[test]
+fn linux_process_age_excludes_inherited_pre_execve_time() {
+    // Repro from #4079: cargo forked at 1000.00 s, built for ~110.8 s, then execvp'd the binary.
+    // `.init_array` ran 2 ms after execvp, and `App::run` ran 1.5 ms after `.init_array`.
+    let start_ticks = 100_000.0; // 1000.00 s at 100 Hz
+    let ticks = 100.0;
+    let image_start_ns = 1_110_822_000_000;
+    let now_ns = 1_110_823_500_000;
+    let age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(42.0),
+        false,
+        now_ns,
+        Some(image_start_ns),
+    )
+    .expect("age from image entry");
+    assert_eq!(age, Duration::from_micros(1_500));
+    let setup_ms = age.as_secs_f64() * 1000.0;
+    assert_eq!(launch::report(setup_ms, 0.0, 5.0, setup_ms + 415.0), None);
+
+    // Real slow setup inside `main` after `cargo run` execve is still reported accurately.
+    let slow_main_now_ns = image_start_ns + 250_000_000;
+    let slow_age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(42.0),
+        false,
+        slow_main_now_ns,
+        Some(image_start_ns),
+    )
+    .expect("age includes slow main setup");
+    assert_eq!(slow_age, Duration::from_millis(250));
+    assert!(launch::report(250.0, 0.0, 5.0, 400.0)
+        .expect("slow main warns")
+        .contains("setup in `main` before `run`"));
+
+    // Fast no-op `cargo run` (120 ms before execve) also switches to image entry time.
+    let noop_init_ns = 1_000_120_000_000;
+    let noop_age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(0.08),
+        false,
+        noop_init_ns + 3_000_000,
+        Some(noop_init_ns),
+    )
+    .expect("age from fast execve");
+    assert_eq!(noop_age, Duration::from_millis(3));
+}
+
+#[test]
+fn linux_process_age_preserves_sub_ms_proc_estimate_on_direct_launch() {
+    // Direct fork+execve at 1000.00 s: `.init_array` ran 1.2 ms later, `main` 0.3 ms after that.
+    let start_ticks = 100_000.0;
+    let ticks = 100.0;
+    let image_start_ns = 1_000_001_200_000;
+    let now_ns = 1_000_001_500_000;
+    let age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(0.001_43),
+        true,
+        now_ns,
+        Some(image_start_ns),
+    )
+    .expect("sub-ms schedstat age");
+    assert!((age.as_secs_f64() - 0.001_43).abs() < 1e-9, "got {age:?}");
+
+    // Cold direct launch still below MAX_DIRECT_PRE_INIT_SECS keeps /proc loader time.
+    let cold_init_ns = 1_000_040_000_000; // tick end is 1000.01 s -> earliest gap 30 ms < 50 ms
+    let cold_now_ns = 1_000_042_000_000;
+    let cold_age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        None,
+        false,
+        cold_now_ns,
+        Some(cold_init_ns),
+    )
+    .expect("midpoint age within tick");
+    assert!((cold_age.as_secs_f64() - 0.037).abs() < 1e-9, "got {cold_age:?}");
+
+    // Without `.init_array` timestamp, falls back to the /proc estimate unchanged.
+    let fallback = launch::linux_process_age(Some((start_ticks, ticks)), Some(0.001_43), true, now_ns, None)
+        .expect("fallback proc age");
+    assert!((fallback.as_secs_f64() - 0.001_43).abs() < 1e-9, "got {fallback:?}");
+}
+
+#[test]
+fn linux_process_age_handles_missing_stat_boundary_and_edge_inputs() {
+    let start_ticks = 100_000.0; // tick end = 1000.01 s
+    let ticks = 100.0;
+
+    // Missing or invalid /proc/self/stat falls back to image_start_ns when available.
+    assert_eq!(
+        launch::linux_process_age(None, None, false, 5_000_000, Some(2_000_000)),
+        Some(Duration::from_millis(3))
+    );
+    assert_eq!(
+        launch::linux_process_age(Some((start_ticks, 0.0)), None, false, 5_000_000, Some(2_000_000)),
+        Some(Duration::from_millis(3))
+    );
+    assert_eq!(launch::linux_process_age(None, None, false, 5_000_000, None), None);
+
+    // Non-monotonic clock / image_start after now saturates cleanly at zero.
+    assert_eq!(
+        launch::linux_process_age(None, None, false, 1_000_000, Some(2_000_000)),
+        Some(Duration::ZERO)
+    );
+
+    // Just below vs just above MAX_DIRECT_PRE_INIT_SECS past the tick end (1000.01 s).
+    let tick_end_ns = 1_000_010_000_000u64;
+    let threshold_ns = (launch::MAX_DIRECT_PRE_INIT_SECS * 1e9) as u64;
+    let below_init = tick_end_ns + threshold_ns - 1_000_000;
+    let below = launch::linux_process_age(Some((start_ticks, ticks)), None, false, below_init + 2_000_000, Some(below_init))
+        .expect("below threshold uses /proc");
+    assert!(below > Duration::from_millis(50), "expected /proc age, got {below:?}");
+
+    let above_init = tick_end_ns + threshold_ns + 1_000_000;
+    let above = launch::linux_process_age(Some((start_ticks, ticks)), None, false, above_init + 2_000_000, Some(above_init))
+        .expect("above threshold uses image start");
+    assert_eq!(above, Duration::from_millis(2));
+
+    // Non-finite schedstat is ignored safely; parser tolerates spaces and `)` inside comm.
+    let stat_line = "1234 (my (app) name) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20";
+    assert_eq!(launch::parse_linux_stat_start_ticks(stat_line), Some(987_654.0));
+    assert_eq!(launch::parse_linux_stat_start_ticks("1234 (short) R 1 2"), None);
+    let with_nan_ran = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(f64::NAN),
+        true,
+        1_000_004_000_000,
+        Some(1_000_001_000_000),
+    );
+    assert_eq!(with_nan_ran, Some(Duration::from_millis(2)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_init_array_records_image_start_boottime() {
+    assert!(launch::image_start_boottime_ns().is_some(), ".init_array constructor should record CLOCK_BOOTTIME");
+    assert!(launch::process_age().is_some(), "process_age should return Some on Linux");
 }
 
 #[test]
@@ -500,4 +740,166 @@ fn memo_with_hash_and_region_id_reuse_warn_at_caller_sites() {
         "{}",
         log[1]
     );
+}
+
+#[test]
+fn live_text_ignored_warns_once_per_site_with_caller_location_and_reason() {
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    struct State {
+        tick: u32,
+        live: crate::LiveText,
+        edit: crate::TextEdit,
+        positioned: crate::PositionedText,
+        run: crate::text::Run,
+    }
+
+    let base = line!();
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0);
+        let hi = crate::Color { r: 0.9, g: 0.8, b: 0.1, a: 1.0 };
+        col()
+            .size(300.0, 300.0)
+            .child(
+                crate::text("spanned").key("spanned")
+                    .spans(vec![crate::Span { start: 0, end: 4, weight: Some(700.0), ..Default::default() }])
+                    .live_text(&s.live),
+            )
+            .child(crate::text("link").key("link").link(crate::Link::new(0..4, "https://example.com")).live_text(&s.live))
+            .child(crate::text("pill").key("pill").pill(0..4, crate::PillStyle::default()).live_text(&s.live))
+            .child(crate::text("hi").key("hi").text_highlight(crate::TextHighlight::new(0..2, hi)).live_text(&s.live))
+            .child(crate::text("rev").key("rev").reveal(0.2).live_text(&s.live))
+            .child(crate::text("sec1").key("sec1").secure().live_text(&s.live))
+            .child(crate::text("sec2").key("sec2").live_text(&s.live).secure())
+            .child(crate::positioned_text(&s.positioned).key("pos").size(60.0, 20.0).live_text(&s.live))
+            .child(crate::text("fam").key("fam").span_family(0..3, "monospace").live_text(&s.live))
+            .child(crate::text("adv").key("adv").advance_in(&s.run, 0).live_text(&s.live))
+            .child(crate::text_input(&s.edit, style).key("input").live_text(&s.live))
+            .child(crate::el().key("box").size(20.0, 20.0).live_text(&s.live))
+    }
+
+    let state = State {
+        tick: 0,
+        live: crate::LiveText::new("updated"),
+        edit: crate::TextEdit::new("hello"),
+        positioned: crate::PositionedText::new("ab", vec![[0.0, 0.0, 8.0, 12.0], [8.0, 0.0, 8.0, 12.0]]),
+        run: crate::text::Run::new("adv"),
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let log = take_log();
+
+    let expected: &[(u32, &str)] = &[
+        (base + 10, "rich `.spans(..)`"),
+        (base + 12, "inline `.link(..)`"),
+        (base + 13, "inline `.pill(..)`"),
+        (base + 14, "`.text_highlight(..)`"),
+        (base + 15, "streaming `.reveal(..)`"),
+        (base + 16, "marked `.secure()`"),
+        (base + 17, "marked `.secure()`"),
+        (base + 18, "`positioned_text`"),
+        (base + 19, "`.span_family(..)`"),
+        (base + 20, "`.advance_in(..)`"),
+        (base + 21, "editable text field"),
+        (base + 22, "not a text element"),
+    ];
+    assert_eq!(log.len(), expected.len(), "expected {} warnings, got {log:?}", expected.len());
+    for &(line, reason) in expected {
+        let loc = format!("{}:{line}:", file!());
+        assert!(
+            log.iter().any(|entry| {
+                entry.contains(&loc)
+                    && entry.contains(reason)
+                    && entry.contains("bind a plain `text(..)`")
+                    && !entry.contains("el/text.rs")
+                    && !entry.contains("el\\text.rs")
+                    && !entry.contains("flatten.rs")
+            }),
+            "missing warning for {loc} ({reason}) in {log:?}"
+        );
+    }
+
+    // Rebuilding across subsequent frames must stay silent (deduplicated per call site).
+    for step in 1..=5 {
+        rt.update(|s, _| s.tick = step);
+        rt.frame(step as f64 / 60.0);
+    }
+    assert_eq!(take_log(), Vec::<String>::new(), "repeat commits must not re-warn");
+}
+
+#[test]
+fn live_text_supported_modifiers_do_not_warn() {
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    struct State {
+        live: crate::LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(crate::text("00:00").key("plain").live_text(&s.live))
+            .child(crate::text("wrap").key("wrap").size(100.0, 40.0).wrap().live_text(&s.live))
+            .child(crate::text("clamp").key("clamp").size(100.0, 40.0).max_lines(2).live_text(&s.live))
+            .child(crate::text("trunc").key("trunc").size(80.0, 20.0).truncate().live_text(&s.live))
+            .child(crate::text("mid").key("mid").size(80.0, 20.0).truncate_middle().live_text(&s.live))
+            .child(crate::text("head").key("head").size(80.0, 20.0).truncate_head().live_text(&s.live))
+            .child(crate::text("fade").key("fade").size(80.0, 20.0).truncate_fade().live_text(&s.live))
+            .child(crate::text("case").key("case").text_case(crate::TextCase::Uppercase).live_text(&s.live))
+            .child(crate::text("feat").key("feat").font_features([(*b"tnum", 1)]).live_text(&s.live))
+            .child(crate::text("chip ").key("chip").inline(5, crate::text::InlineBox::new(10.0, 10.0), crate::el().size(10.0, 10.0)).live_text(&s.live))
+    }
+
+    let mut rt = Runtime::new(State { live: crate::LiveText::new("initial") }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.state.live.set("updated live content that is longer than eighty points");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(take_log(), Vec::<String>::new(), "supported live_text modifiers must stay silent");
+}
+
+#[test]
+fn live_text_ignored_respects_rune_perf_warn_zero() {
+    use std::ffi::OsStr;
+
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    struct State {
+        tick: u32,
+        live: crate::LiveText,
+        edit: crate::TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0);
+        col()
+            .size(200.0, 200.0)
+            .child(
+                crate::text("spanned").key("spanned")
+                    .spans(vec![crate::Span { start: 0, end: 4, weight: Some(700.0), ..Default::default() }])
+                    .live_text(&s.live),
+            )
+            .child(crate::text_input(&s.edit, style).key("input").live_text(&s.live))
+            .child(crate::el().key("box").size(10.0, 10.0).live_text(&s.live))
+    }
+
+    let state = State {
+        tick: 0,
+        live: crate::LiveText::new("next"),
+        edit: crate::TextEdit::new("hello"),
+    };
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
+    {
+        let _off = FakeEnabled::new(enabled_for(Some(OsStr::new("0"))));
+        rt.frame(0.0);
+        assert_eq!(take_log(), Vec::<String>::new(), "RUNE_PERF_WARN=0 silences live_text_ignored");
+    }
+    {
+        let _on = FakeEnabled::new(true);
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        let log = take_log();
+        assert_eq!(log.len(), 3, "re-enabling after suppression still warns once per site: {log:?}");
+    }
 }

@@ -8,7 +8,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 #[cfg(feature = "windows-system-material")]
@@ -58,21 +58,13 @@ pub(crate) const fn menu_theme_for_window(
     backdrop_dark: Option<bool>,
     system_dark: bool,
 ) -> MenuTheme {
-    match effective_scheme {
-        crate::ColorScheme::System => match backdrop_dark {
-            Some(dark) if dark != system_dark => {
-                if dark { MenuTheme::Dark } else { MenuTheme::Light }
-            }
-            _ => MenuTheme::System,
-        },
-        crate::ColorScheme::Dark => match backdrop_dark {
-            Some(false) => MenuTheme::Light,
-            _ => MenuTheme::Dark,
-        },
-        crate::ColorScheme::Light => match backdrop_dark {
-            Some(true) => MenuTheme::Dark,
-            _ => MenuTheme::Light,
-        },
+    let dark = effective_scheme.surface_dark(backdrop_dark, system_dark);
+    if matches!(effective_scheme, crate::ColorScheme::System) && dark == system_dark {
+        MenuTheme::System
+    } else if dark {
+        MenuTheme::Dark
+    } else {
+        MenuTheme::Light
     }
 }
 
@@ -295,7 +287,6 @@ fn uxtheme() -> Option<&'static Uxtheme> {
             let set = GetProcAddress(module, 135 as *const u8);
             let flush = GetProcAddress(module, 136 as *const u8);
             let (Some(set), Some(flush)) = (set, flush) else {
-                FreeLibrary(module);
                 return None;
             };
             Some(Uxtheme {
@@ -341,17 +332,7 @@ fn query_build() -> Option<u32> {
 /// refresh: matches `"ImmersiveColorSet"` (case-insensitive, broadcast by Windows Settings on
 /// Light/Dark and accent switches) or `None` (`lParam == 0`, generic settings broadcast).
 pub(crate) fn should_refresh_color_policy_area(area: Option<&[u16]>) -> bool {
-    const TARGET: &[u8] = b"ImmersiveColorSet";
-    match area {
-        None => true,
-        Some(units) => {
-            units.len() == TARGET.len()
-                && units
-                    .iter()
-                    .zip(TARGET)
-                    .all(|(&u, &b)| u <= 0x7f && (u as u8).eq_ignore_ascii_case(&b))
-        }
-    }
+    crate::platform::accent::is_immersive_color_set_area(area)
 }
 
 /// Pure decision helper behind [`refresh_color_policy`] for off-screen tests.
@@ -400,7 +381,6 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
             let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
             let Some(f) = GetProcAddress(module, 104 as *const u8) else {
-                FreeLibrary(module);
                 return None;
             };
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))
@@ -430,14 +410,21 @@ unsafe extern "system" fn theme_subclass(
         // SAFETY: removes this subclass from the window being destroyed.
         unsafe { RemoveWindowSubclass(hwnd, Some(theme_subclass), THEME_SUBCLASS); }
     }
+    if message == WM_SETTINGCHANGE {
+        crate::platform::scroll_bars::notify_wm_setting_change();
+    }
     #[cfg(feature = "windows-system-material")]
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
         crate::system_material::windows::notify_wm_setting_change();
     }
-    // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
     if refresh_theme {
-        with_system_theme_query_and_flush(|| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
+        with_system_theme_query_and_flush(|| {
+            crate::platform::accent::on_windows_setting_change();
+            // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        })
     } else {
+        // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }

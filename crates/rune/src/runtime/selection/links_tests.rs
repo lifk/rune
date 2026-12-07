@@ -382,7 +382,7 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
             let start = src.len() as u32;
             src.push('p');
             let end = src.len() as u32;
-            pills.push(crate::text::PillChip { start, end, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
+            pills.push(crate::text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -558,7 +558,7 @@ fn link_fx_decos_bg_and_underline_scans_scale_linearly_with_boxes() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(crate::text::PillChip { start: ps, end: pe, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
+            pills.push(crate::text::PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -958,4 +958,23 @@ fn a_selectable_texts_link_shows_the_hand_unless_link_cursor_names_another_shape
         rt.pointer_move(x - 40.0, y);
         assert_eq!(rt.cursor(), Cursor::Text, "beside the link, link_cursor set: {plain}");
     }
+}
+
+#[test]
+fn link_decorations_follow_shifted_superscript_baseline() {
+    let mut ts = crate::text::TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let styles = [crate::SpanStyle::new(1, 2).baseline_offset(4.0)];
+    let layout = ts.layout_rich_styled("x2", &[], &styles, style, 1.0, None, crate::text::RichLayoutOptions::default());
+    let bg = Color { r: 0.2, g: 0.4, b: 0.8, a: 0.2 };
+    let paint = crate::text::LinkPaint::new().bg(bg).underline(Color::BLACK);
+    let fx = LinkFx(vec![(0, 1, paint, 0.0, false), (1, 2, paint, 0.0, false)]);
+    let mut decos = Vec::new();
+    fx.decos(&layout, 2, 1.0, [0.0, 0.0], &mut decos);
+    let uls: Vec<[f32; 4]> = decos.iter().filter(|d| d.deco.color == Color::BLACK).map(|d| d.deco.rect).collect();
+    let bgs: Vec<[f32; 4]> = decos.iter().filter(|d| d.deco.color == bg).map(|d| d.deco.rect).collect();
+    assert_eq!(uls.len(), 2, "expected 2 link underlines: {uls:?}");
+    assert_eq!(bgs.len(), 2, "expected 2 link backgrounds: {bgs:?}");
+    assert!((uls[0][1] - uls[1][1] - 4.0).abs() <= 1.0, "link underline y shift: {uls:?}");
+    assert!((bgs[0][1] - bgs[1][1] - 4.0).abs() <= 1.0, "link bg y shift: {bgs:?}");
 }

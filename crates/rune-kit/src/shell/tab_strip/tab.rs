@@ -13,14 +13,60 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 /// The pill's corner radius (`rounded-[6px]`).
 const RADIUS: f32 = 6.0;
-/// The status and close slot (`tab-close`, 20 points, 4 in from the tab's end).
-const SLOT: f32 = 20.0;
+/// 4 points in from the tab's end.
 const SLOT_END: f32 = 4.0;
+
+/// The status and close slot (`tab-close`): 20 points, growing with the small close button.
+fn slot_side(k: &Kit) -> f32 {
+    k.icon_slot(ControlSize::Small, 20.0)
+}
+
+/// Horizontal pill padding (`px(6.0)`), leading scaled 16 pt mark, and 6 pt gap before the title.
+fn lead_chrome(k: &Kit) -> f32 {
+    6.0 + k.text_size(16.0) + 6.0 + 6.0
+}
+/// Trailing title margin on a horizontal tab with no close button or status mark.
+const PLAIN_END: f32 = 4.0;
 /// Status dots: 7 points in the slot, 6 on an icon-only tab's avatar corner.
 const DOT: f32 = 7.0;
 const BADGE: f32 = 6.0;
 /// The title fades out over its last 16 points (`tab-nav.css`'s mask).
 const FADE: f32 = 16.0;
+
+/// Whether the tab's title is omitted or hides under the pointer (so automatic tooltips attach
+/// to the tab slot instead of the inner title label).
+fn title_hides_on_hover(at: &Place, has_slot: bool, room: f32, k: &Kit) -> bool {
+    match at.density {
+        TabDensity::IconOnly => true,
+        TabDensity::Compact => {
+            has_slot && (!at.content_width || at.width.is_some_and(|w| w - lead_chrome(k) - room <= 0.0))
+        }
+        TabDensity::Full => false,
+    }
+}
+
+/// The title font: `text-[13px] font-medium` with zero tracking (compact UI type has -0.04).
+pub(super) fn title_font(k: &Kit) -> rune::TextStyle {
+    rune::TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact }
+}
+
+/// Trailing title margin for a horizontal content-sized tab: reserves the close/status slot at
+/// rest so hovering a short tab neither covers its label nor shifts neighbours.
+fn horizontal_trailing_margin(has_slot: bool, touch_status: bool, k: &Kit) -> f32 {
+    if !has_slot {
+        PLAIN_END
+    } else {
+        SLOT_END + slot_side(k) * if touch_status { 2.0 } else { 1.0 }
+    }
+}
+
+/// Intrinsic width in points of an unpinned horizontal tab from its shaped label and reserved
+/// trailing slot, before clamping to the strip's min/max bounds.
+pub(super) fn intrinsic_width(title: &str, has_slot: bool, touch_status: bool, font: rune::TextStyle, k: &Kit) -> f32 {
+    let raw = rune::text::measure(title, &[], font, None).0;
+    let label_w = if raw.is_finite() { raw.max(0.0).ceil() } else { 0.0 };
+    lead_chrome(k) + label_w + horizontal_trailing_margin(has_slot, touch_status, k)
+}
 
 /// A prompt arriving in a background tab rings it once: in over 180 ms, out by 900 ms.
 static PULSE: [Beat; 3] = [
@@ -33,8 +79,16 @@ static PULSE: [Beat; 3] = [
 pub(super) struct Place {
     pub index: usize,
     pub lane: Lane,
+    /// Its unpinned strip unit index (shared by a group header and its member tabs).
+    pub unit: Option<usize>,
+    /// Whether this tab belongs to a [`TabGroup`](super::TabGroup).
+    pub in_group: bool,
+    /// Optional accent colour from the owning [`TabGroup`](super::TabGroup).
+    pub group_accent: Option<Color>,
     /// Its width across a horizontal strip; `None` fills a vertical one.
     pub width: Option<f32>,
+    /// Sized to its intrinsic label width (`TabOverflow::Scroll` in horizontal orientation).
+    pub content_width: bool,
     pub density: TabDensity,
     pub active: bool,
     /// A separator stands before it: neither it nor the tab before it is active. Either one's
@@ -60,8 +114,11 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let c = &k.c;
     let id = item.id.into_owned();
     let vertical = at.width.is_none();
-    let lifted = st.drag.dragging() == Some(at.index);
+    let tab_lifted = st.drag.dragging() == Some(at.index);
+    let group_lifted = at.in_group && at.unit.is_some() && st.drag.dragging_group_unit() == at.unit;
+    let lifted = tab_lifted || group_lifted;
     let torn = lifted && st.drag.torn_out();
+    let group_torn = group_lifted && st.drag.torn_out();
     let editing = item.editor.is_some();
     let status = item.status;
     // Emphasized whatever the pointer does; a hover emphasizes the rest (`title`, `status_slot`).
@@ -104,18 +161,28 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
 
     // A busy icon-only tab spins in its avatar's place.
     let lead = match icon_only && busy {
-        true => row().key("avatar").size(16.0, 16.0),
+        true => row().key("avatar").size(k.text_size(16.0), k.text_size(16.0)),
         false => lead(item.avatar, item.icon, at.active, icon_only && dotted, status, k),
     };
     // Without hover every closable tab shows its slot: the title fades 24 before the tab's end, 44 with a status mark beside the close button.
     let touch = st.hover_none && closable && !icon_only;
-    let room = if touch && status.is_some() { 44.0 } else { 24.0 };
-    let title = (!icon_only).then(|| title(&item.title, item.editor, &at, vertical, emphasized || touch, room, k));
+    let has_slot = closable || status.is_some();
+    let room = SLOT_END + slot_side(k) * if touch && status.is_some() { 2.0 } else { 1.0 };
+    let auto_help = st.help_when_truncated && item.help.is_none() && !editing;
+    let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
+    let auto_label_help = auto_help && !slot_auto_title;
+    let title = (!icon_only).then(|| {
+        title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room, help_when_truncated: auto_label_help }, k)
+    });
     pill = match (item.subtitle, title) {
         (Some(sub), Some(t)) if vertical => {
-            let sub = text(sub.into_owned()).key("subtitle").font(k.ty.ui_compact).color(c.text_muted).truncate_fade_width(FADE / k.ty.ui_compact.size).a11y_hidden();
+            let sub_text = sub.into_owned();
+            let mut sub = text(sub_text.clone()).key("subtitle").font(k.ty.ui_compact).color(c.text_muted).truncate_fade_width(k.text_size(FADE) / k.ty.ui_compact.size).a11y_hidden();
+            if auto_label_help && !sub_text.is_empty() {
+                sub = sub.help_when_truncated(sub_text);
+            }
             let first = row().key("line1").w_full().gap(6.0).center_y().child(lead).child(t);
-            pill.child(col().key("lines").grow(1.0).shrink().min_w(0.0).child(first).child(row().key("line2").w_full().pl(16.0 + 6.0).pr(SLOT_END + SLOT).child(sub)))
+            pill.child(col().key("lines").grow(1.0).shrink().min_w(0.0).child(first).child(row().key("line2").w_full().pl(k.text_size(16.0) + 6.0).pr(SLOT_END + slot_side(k)).child(sub)))
         }
         (_, Some(t)) => pill.child(lead).child(t),
         (_, None) => pill.child(lead),
@@ -125,6 +192,14 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let look = SlotLook { status, active: at.active, vertical, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
     if let Some(slot) = status_slot(look, st, bind, &id, k) {
         pill = pill.child(slot);
+    }
+    if let Some(accent) = at.group_accent {
+        let bar = if vertical {
+            el().key("group-accent").pin(Some(0.0), Some(4.0), None, Some(4.0)).w(2.0).radius(1.0).fill(accent).a11y_hidden()
+        } else {
+            el().key("group-accent").pin(Some(4.0), None, Some(4.0), Some(0.0)).h(2.0).radius(1.0).fill(accent).a11y_hidden()
+        };
+        pill = pill.child(bar);
     }
     if item.pulse_seq > 0 && !at.active {
         pill = pill.child(
@@ -143,11 +218,16 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         true => (if at.reach[0] { st.gap / 2.0 } else { 0.0 }, if at.reach[1] { st.gap / 2.0 } else { 0.0 }),
         false => (0.0, 0.0),
     };
-    let shift = st.drag.shift(at.index, vertical);
-    let reordering = st.drag.gap_open() || matches!(st.drag.phase(), super::TabDragPhase::Pressed { .. } | super::TabDragPhase::Dragging(super::TabDragMode::Reorder { .. }));
-    let mut slot = el()
-        .key(format!("t-{id}"))
-        .label(item.title.into_owned());
+    let shift = st.drag.tab_shift(at.index, at.unit, vertical);
+    let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
+    let mut slot = el().key(format!("t-{id}"));
+    match item.help {
+        Some(h) if !h.is_empty() => slot = slot.help(h),
+        Some(_) => {}
+        None if slot_auto_title && !item.title.is_empty() => slot = slot.help(item.title.as_ref()),
+        None => {}
+    }
+    slot = slot.label(item.title.into_owned());
     slot = match status {
         Some(s) => slot.description(status_words(st.words, s)),
         None => slot.description_static(""),
@@ -158,9 +238,6 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // The separator after it hides with it.
         .hover_group_shared(hover_key(&st.list_key, &id))
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .position_in_set(at.index + 1, st.count)
-        .focusable(!editing)
-        .focus_selected(at.active)
         // Tabs step aside for a drag on the reorder spring; everything else (a drop, a tab opening,
         // closing or moving because another view reordered them) reflows.
         .motion(if reordering { st.spring } else { rune_motion::motion::REFLOW })
@@ -175,8 +252,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // It comes and goes at once, as `display: none` does, while the pointer crosses tabs:
         // this tab's hover hides the empty element around it, and the tab before it hides the
         // line, through the hover group that element shares with it.
-        let line = hidden(el().key("line").absolute(0.0, 0.0).size(1.5, 12.0).radius(0.75).fill(st.separator).group_opacity(1.0, 0.0));
-        let mut around = el().key("separator").absolute(-st.gap / 2.0 - 0.75, (h - 12.0) / 2.0).size(0.0, 0.0).a11y_hidden()
+        let line = hidden(el().key("line").absolute(0.0, 0.0).size(1.5, k.text_size(12.0)).radius(0.75).fill(st.separator).group_opacity(1.0, 0.0));
+        let mut around = el().key("separator").absolute(-st.gap / 2.0 - 0.75, (h - k.text_size(12.0)) / 2.0).size(0.0, 0.0).a11y_hidden()
             .hover_motion(Anim::INSTANT, Anim::INSTANT).group_opacity(1.0, 0.0);
         if let Some(prev) = prev {
             around = around.hover_group_shared(hover_key(&st.list_key, prev));
@@ -185,13 +262,19 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     }
     // Lifted off the strip: a touch larger, floating. The one bounce in the strip.
     let lift = |e: El| k.elevate(e.radius(RADIUS).scale(1.03).scale_motion(rune_motion::motion::MORPH).motion_intent(MotionIntent::OVERSHOOT), &k.elevation.floating);
-    let ghost = (torn && st.layered && !st.drag.handed_off()).then(|| {
-        let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or(224.0);
-        let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
-        // Over the tab's own place, then wherever the pointer takes it.
-        let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
-        lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT))
-    });
+    let ghost = if torn && st.layered && !st.drag.handed_off() {
+        let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or_else(|| k.text_size(224.0));
+        if group_torn {
+            Some(el().key(format!("gm-{id}")).size(w, h).child(pill.clone()).a11y_hidden())
+        } else {
+            let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
+            // Over the tab's own place, then wherever the pointer takes it.
+            let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
+            Some(lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT)))
+        }
+    } else {
+        None
+    };
     // While its copy flies, the tab keeps only its place.
     slot = slot.child(if ghost.is_some() { el().key("pill").w_full().h(h).motion(rune::Spring::NONE) } else { pill });
     if vertical {
@@ -199,7 +282,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // tab lines up with, as a web hover card's `right-start` does with its trigger.
         slot = slot.child(el().key(format!("t-{id}-pill")).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
     }
-    if torn && bind.has_access() {
+    if tab_lifted && torn && bind.has_access() {
         // The pill's place, under a key no other strip uses: the floating copy's anchor, and,
         // mounted as the tab tears out, where it reports its width for the copy.
         let place = el().key(format!("{}-anchor", st.list_key)).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden();
@@ -232,6 +315,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
             select_early: st.select_on_drag_start,
             active: at.active,
             window_drag: item.window_drag,
+            drag_out: item.drag_out,
             scroll_key: &st.scroll_key,
             auto: &st.auto,
         });
@@ -240,33 +324,42 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         slot = f(slot, at.density);
     }
     // After the handlers, which would make it a button.
-    (slot.role("tab"), ghost)
+    (rune_headless::tab_strip::aria_tab(slot, at.index, st.count, at.active, !editing), ghost)
 }
 
 /// The 16 point avatar, icon or empty mark, with an icon-only tab's status badge on its corner.
 fn lead(avatar: Option<El>, glyph: Option<&'static rune::Icon>, active: bool, badge: bool, status: Option<TabItemStatus>, k: &Kit) -> El {
     let c = &k.c;
+    let a = k.text_size(16.0);
     let mark = match (avatar, glyph) {
-        (Some(a), _) => a,
-        (None, Some(i)) => icon(i, 16.0).key("icon").color(if active { c.icon_base } else { c.icon_muted }),
-        (None, None) => el().size(16.0, 16.0).radius(3.0).border(1.0, c.border_muted),
+        (Some(avatar), _) => avatar,
+        (None, Some(i)) => icon(i, a).key("icon").color(if active { c.icon_base } else { c.icon_muted }),
+        (None, None) => el().size(a, a).radius(3.0).border(1.0, c.border_muted),
     };
     if !badge {
-        return row().key("avatar").size(16.0, 16.0).center().child(mark).a11y_hidden();
+        return row().key("avatar").size(a, a).center().child(mark).a11y_hidden();
     }
     // The dot sits on the avatar's corner, which is cut clear 4.5 around it (`tab-nav.css`:
     // `radial-gradient(circle 4.5px at 100% 0, transparent 4px, black 5px)`).
-    let mark = row().key("mark").size(16.0, 16.0).center().cutout_circle([16.0, 0.0], 4.0, 5.0).child(mark);
-    row().key("avatar").size(16.0, 16.0).center().child(mark).a11y_hidden().child(
-        el().key("badge").absolute(16.0 - BADGE / 2.0, -BADGE / 2.0).size(BADGE, BADGE).radius(BADGE / 2.0).fill(dot_color(status, k)),
+    let mark = row().key("mark").size(a, a).center().cutout_circle([a, 0.0], 4.0, 5.0).child(mark);
+    row().key("avatar").size(a, a).center().child(mark).a11y_hidden().child(
+        el().key("badge").absolute(a - BADGE / 2.0, -BADGE / 2.0).size(BADGE, BADGE).radius(BADGE / 2.0).fill(dot_color(status, k)),
     )
 }
 
+struct TitleLook {
+    vertical: bool,
+    emphasized: bool,
+    has_slot: bool,
+    room: f32,
+    help_when_truncated: bool,
+}
+
 /// The title: clipped, never ellipsised, fading out before the status and close slot.
-fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized: bool, room: f32, k: &Kit) -> El {
+fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) -> El {
+    let TitleLook { vertical, emphasized, has_slot, room, help_when_truncated } = look;
     let c = &k.c;
-    // `text-[13px] font-medium` with no tracking, where the kit's compact UI type has -0.04.
-    let font = rune::TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact };
+    let font = title_font(k);
     let ink = if at.active || editor.is_some() { c.text_base } else { c.text_faint };
     if let Some(field) = editor {
         return row().key("title").grow(1.0).shrink().min_w(0.0).mr(SLOT_END).child(field);
@@ -275,9 +368,30 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
     // fading row (`wrap` or `hovered`) the row itself carries `Direction::Auto` so `label`
     // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
     // lands at the end of the title's own text, whether the strip runs LTR or RTL.
-    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
+    let mut label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
+    if help_when_truncated && !title.is_empty() {
+        label = label.help_when_truncated(title.to_owned());
+    }
+    let fade = k.text_size(FADE);
+    let compact = at.density == TabDensity::Compact && has_slot;
+    let open = at.density == TabDensity::Compact && !has_slot;
+    let end = if vertical { 0.0 } else { PLAIN_END };
+    if at.content_width {
+        // Content-width tabs reserve the close/status slot at rest so hovering never covers a
+        // short label or shifts neighbours. Fade only when the label overflows its clamped box.
+        let margin = if has_slot { room } else { PLAIN_END };
+        if title_hides_on_hover(at, has_slot, room, k) {
+            if emphasized {
+                let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+                return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
+            }
+            let rest = label.dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
+            return row().key("title").grow(1.0).shrink().min_w(0.0).mr(PLAIN_END).child(hidden(rest.group_opacity(1.0, 0.0)));
+        }
+        let fitted = label.dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
+        return row().key("title").grow(1.0).shrink().min_w(0.0).mr(margin).child(fitted);
+    }
     // A compact tab hides its title while the status or close slot would cover it.
-    let compact = at.density == TabDensity::Compact;
     if compact && emphasized {
         // Hidden in place and in the rest colour, so nothing about it animates unseen.
         let label = text(title.to_owned()).key("label").font(font).color(c.text_faint).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
@@ -288,23 +402,25 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
     if emphasized {
         // `mr(room)` is mirrored by the tab's flow (staying clear of the slot), while `wrap`'s
         // own `Direction::Auto` makes `clip_fade_linear` fade at the title's logical end.
-        return wrap.mr(room).dir(rune::Direction::Auto).clip_fade_linear(0.0, 0.0, FADE, 0.0).child(clipped(label));
+        return wrap.mr(if open { end } else { room }).dir(rune::Direction::Auto).clip_fade_linear(0.0, 0.0, fade, 0.0).child(clipped(label));
     }
     // At rest it fades only an overflowing title, 4 points from a horizontal tab's end. A compact
     // tab's hover hides it; a wider tab's hover shows it faded clear of the slot instead, in the
     // same place.
-    let end = if vertical { 0.0 } else { 4.0 };
-    let rest = label.clone().dir(rune::Direction::Auto).truncate_fade_width(FADE / font.size);
+    let rest = label.clone().dir(rune::Direction::Auto).truncate_fade_width(fade / font.size);
     if compact {
         return wrap.mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
+    }
+    if open {
+        return wrap.mr(end).child(rest);
     }
     let rest = row().key("rest").grow(1.0).shrink().min_w(0.0).mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
     let hovered = hidden(
         row()
             .key("hovered")
-            .pin(Some(0.0), Some(0.0), Some(24.0), Some(0.0))
+            .pin(Some(0.0), Some(0.0), Some(SLOT_END + slot_side(k)), Some(0.0))
             .dir(rune::Direction::Auto)
-            .clip_fade_linear(0.0, 0.0, FADE, 0.0)
+            .clip_fade_linear(0.0, 0.0, fade, 0.0)
             .group_opacity(0.0, 1.0)
             .child(clipped(label)),
     );
@@ -350,8 +466,9 @@ fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit
     // A vertical tab's slot is clear unless the pointer or a status is on it.
     // Under the pointer it's always painted, in the hover's overlay where the tab has none.
     let painted = touch || ((status.is_some() || (active && !vertical)) && !(icon_only && !busy));
-    let top = (h - SLOT) / 2.0;
-    let mut slot = row().key("status").size(SLOT, SLOT).center();
+    let side = slot_side(k);
+    let top = (h - side) / 2.0;
+    let mut slot = row().key("status").size(side, side).center();
     let ground = |key: &'static str, fill: Color| hidden(el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(fill).group_opacity(0.0, 1.0));
     if painted {
         slot = grounded(slot, composite, 0.0);
@@ -365,7 +482,7 @@ fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit
         slot = slot.child(ground("ground-hover", over));
     }
     slot = match (icon_only, width) {
-        (true, Some(w)) => slot.absolute((w - SLOT) / 2.0, top),
+        (true, Some(w)) => slot.absolute((w - side) / 2.0, top),
         _ => slot.pin(None, Some(top), Some(SLOT_END), None),
     };
     // An icon-only tab's slot shows only under the pointer, or while it spins.
@@ -374,9 +491,9 @@ fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit
     }
     if let Some(m) = mark {
         let keep = icon_only && busy && !active;
-        let m = row().key("status-mark").size(SLOT, SLOT).absolute(0.0, 0.0).center().child(m).a11y_hidden();
+        let m = row().key("status-mark").size(side, side).absolute(0.0, 0.0).center().child(m).a11y_hidden();
         // Without hover the mark stays, beside the close button (`tab-status`'s `inset-inline-end: 20px`).
-        slot = slot.child(if touch { m.absolute(-16.0, 0.0) } else if close && !keep { hidden(m.group_opacity(1.0, 0.0)) } else { m });
+        slot = slot.child(if touch { m.absolute(4.0 - side, 0.0) } else if close && !keep { hidden(m.group_opacity(1.0, 0.0)) } else { m });
     }
     if close {
         let lock = width.filter(|_| st.horizontal_lock).unwrap_or(0.0);

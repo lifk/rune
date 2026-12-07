@@ -1,13 +1,17 @@
 //! A window's memory at rest. Between frames the renderer keeps what the next one may reuse:
-//! spare layer targets (`render::layers`, up to 32 MiB) and `El::cache` textures no layer drew
+//! spare layer targets (`render::layers`, up to 16 MiB) and `El::cache` textures no layer drew
 //! last frame (up to the cache budget), which the screen on show doesn't use; and the scratch
 //! targets of its layers, its backdrop copies and blur pyramid, and returned staging chunks (up to
 //! 4 MiB), which each of its frames uses again.
 //!
+//! A window drawing continuously past [`SUSTAINED_TRIM_AFTER`] issues a periodic soft
+//! [`RestEffect::TrimUnused`] on active wakes: it releases unused runtime caches and oversized
+//! scratch buffers (`RuntimeCore::trim_unused`), drops unshown `El::cache` textures past a short
+//! frame grace, prunes emptied GPU image atlas pages, and trims spare layer targets down to
+//! a 4 MiB warm pool so menus and hovers stay instant without hoarding 16 MiB forever.
+//!
 //! A window that has drawn nothing for [`REST_AFTER`] (or [`PRESSED_AFTER`] while the system says
-//! memory is low) gives back the first kind, keeping the most recently used 8 MiB of spare targets
-//! for the menus and hovers of the screen on show: making a target costs the frame that takes it a
-//! few ms on an integrated GPU.
+//! memory is low) gives back all of the first kind (including every spare target).
 //!
 //! A window that can't be seen (hidden, minimised, covered whole) gives back both: the frame that
 //! shows it again makes its targets afresh.
@@ -27,6 +31,9 @@ use crate::time::Instant;
 pub(crate) const REST_AFTER: Duration = Duration::from_secs(10);
 /// The same while the system says memory is low.
 pub(crate) const PRESSED_AFTER: Duration = Duration::from_secs(1);
+/// How long continuous drawing may keep pushing [`REST_AFTER`] out before issuing one periodic
+/// soft [`RestEffect::TrimUnused`] trim (aligned with `heap_trim::TRIM_MIN_GAP`).
+pub(crate) const SUSTAINED_TRIM_AFTER: Duration = Duration::from_secs(30);
 
 /// What the renderer may hold that a rest gives back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,8 +41,9 @@ pub(crate) enum Rest {
     /// Nothing: nothing drawn since the surface opened, or since it went out of sight.
     #[default]
     Rested,
-    /// Drew; gives back what the screen doesn't use at `due`, unless it draws again first.
-    Drawing { due: Instant },
+    /// Drew; gives back what the screen doesn't use at `due` (unless it draws again first), or
+    /// performs a soft unused-cache trim at `soft_due` during sustained animation.
+    Drawing { due: Instant, soft_due: Instant },
     /// Gave that back; holds only what the screen on show draws into.
     Idle,
 }
@@ -51,10 +59,15 @@ pub(crate) enum RestEvent {
     Woke { now: Instant },
 }
 
-/// What a transition asks for (`Host::give_back` / `OverlayCore::give_back`).
+/// What a transition asks for (`Host::trim_unused` / `Host::give_back` and `OverlayCore::trim_unused` / `OverlayCore::give_back`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestEffect {
-    /// What the screen on show doesn't use.
+    /// Periodic soft trim during sustained active drawing (`RuntimeCore::trim_unused`,
+    /// `Renderer::trim_unused` keeping a 4 MiB warm spare layer pool, and guarded heap trim);
+    /// preserves warm-switch caches, skips thread-local rest hooks, rewind-tape compaction, and
+    /// `App::on_rest` so animations keep running smoothly.
+    TrimUnused,
+    /// What the screen on show doesn't use (runtime caches, `App::on_rest`, and renderer pools).
     GiveBackUnused,
     /// Everything the renderer keeps between frames.
     GiveBackAll,
@@ -64,23 +77,40 @@ impl Rest {
     /// When the loop must wake to give back.
     pub(crate) fn deadline(self) -> Option<Instant> {
         match self {
-            Rest::Drawing { due } => Some(due),
+            Rest::Drawing { due, .. } => Some(due),
             Rest::Rested | Rest::Idle => None,
         }
     }
 }
 
-/// The one transition. A drawn frame sets the deadline afresh; the deadline passing gives back
-/// what the screen doesn't use, once; going out of sight gives back everything, once.
+/// The one transition. A drawn frame sets the idle deadline afresh while keeping the sustained
+/// animation trim deadline; the idle deadline passing gives back what the screen doesn't use and
+/// rests; the sustained deadline passing on an active loop wake trims unused caches once and
+/// re-arms for another [`SUSTAINED_TRIM_AFTER`]; going out of sight gives back everything, once.
 pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
     use RestEvent as E;
     match (*state, event) {
-        (_, E::Drew { now, low }) => {
-            *state = Rest::Drawing { due: now + if low { PRESSED_AFTER } else { REST_AFTER } };
+        (prev, E::Drew { now, low }) => {
+            let due = now + if low { PRESSED_AFTER } else { REST_AFTER };
+            let soft_due = match prev {
+                Rest::Drawing { soft_due, .. } => soft_due,
+                Rest::Rested | Rest::Idle => now + SUSTAINED_TRIM_AFTER,
+            };
+            *state = Rest::Drawing { due, soft_due };
             Effects::none()
         }
-        (Rest::Drawing { due }, E::Woke { now }) if now >= due => { *state = Rest::Idle; Effects::one(RestEffect::GiveBackUnused) }
-        (Rest::Drawing { .. } | Rest::Idle, E::Unseen) => { *state = Rest::Rested; Effects::one(RestEffect::GiveBackAll) }
+        (Rest::Drawing { due, .. }, E::Woke { now }) if now >= due => {
+            *state = Rest::Idle;
+            Effects::one(RestEffect::GiveBackUnused)
+        }
+        (Rest::Drawing { due, soft_due }, E::Woke { now }) if now >= soft_due => {
+            *state = Rest::Drawing { due, soft_due: now + SUSTAINED_TRIM_AFTER };
+            Effects::one(RestEffect::TrimUnused)
+        }
+        (Rest::Drawing { .. } | Rest::Idle, E::Unseen) => {
+            *state = Rest::Rested;
+            Effects::one(RestEffect::GiveBackAll)
+        }
         (Rest::Drawing { .. } | Rest::Idle | Rest::Rested, E::Woke { .. }) | (Rest::Rested, E::Unseen) => Effects::none(),
     }
 }
@@ -116,3 +146,162 @@ pub(crate) use super::heap_trim::{
     maybe_trim_heap, set_trim_c_heap as set_c_heap_trim_enabled,
     set_trim_enabled as set_heap_trim_enabled,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER, step};
+
+    #[test]
+    fn sustained_animation_emits_periodic_soft_give_back_every_30s() {
+        let t0 = crate::time::now();
+        let mut state = Rest::default();
+        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
+
+        // Continuous drawing every 5 s keeps resetting the 10 s idle timer, never going Idle.
+        let mut trims = Vec::new();
+        for sec in (5..=95).step_by(5) {
+            let now = t0 + Duration::from_secs(sec);
+            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
+            if !eff.is_empty() {
+                assert_eq!(eff, vec![RestEffect::TrimUnused], "sustained trim must emit TrimUnused, not GiveBackUnused");
+                assert!(matches!(state, Rest::Drawing { .. }), "soft trim stays Drawing");
+                trims.push(sec);
+            }
+            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
+        }
+        assert_eq!(trims, vec![30, 60, 90], "soft trim fires once every SUSTAINED_TRIM_AFTER");
+
+        // Stopping animation transitions to Idle after REST_AFTER with no periodic idle timer.
+        let idle_at = t0 + Duration::from_secs(95) + REST_AFTER;
+        assert_eq!(
+            step(&mut state, RestEvent::Woke { now: idle_at }).into_iter().collect::<Vec<_>>(),
+            vec![RestEffect::GiveBackUnused],
+        );
+        assert_eq!(state, Rest::Idle);
+        assert_eq!(state.deadline(), None);
+        assert!(step(&mut state, RestEvent::Woke { now: idle_at + SUSTAINED_TRIM_AFTER * 2 }).is_empty());
+    }
+
+    #[test]
+    fn unseen_and_sleep_jump_reset_sustained_trim_cleanly() {
+        let t0 = crate::time::now();
+        let mut state = Rest::default();
+        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
+        assert!(step(&mut state, RestEvent::Drew { now: t0 + Duration::from_secs(20), low: false }).is_empty());
+
+        // Going unseen drops everything and clears the sustained clock.
+        assert_eq!(
+            step(&mut state, RestEvent::Unseen).into_iter().collect::<Vec<_>>(),
+            vec![RestEffect::GiveBackAll],
+        );
+        let resume = t0 + Duration::from_secs(25);
+        assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
+        assert!(step(&mut state, RestEvent::Woke { now: t0 + SUSTAINED_TRIM_AFTER }).is_empty());
+
+        // Jumping past both due and soft_due transitions directly to Idle with one effect.
+        assert_eq!(
+            step(&mut state, RestEvent::Woke { now: resume + SUSTAINED_TRIM_AFTER + REST_AFTER })
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![RestEffect::GiveBackUnused],
+        );
+        assert_eq!(state, Rest::Idle);
+    }
+
+    #[test]
+    fn continuous_120hz_drawing_emits_trim_unused_on_interval_and_respects_min_gap() {
+        let t0 = crate::time::now();
+        let mut state = Rest::default();
+        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
+
+        let frame_step = Duration::from_micros(8_333);
+        let total = SUSTAINED_TRIM_AFTER * 3 + Duration::from_secs(5);
+        let mut elapsed = Duration::ZERO;
+        let mut trim_times = Vec::new();
+        while elapsed < total {
+            elapsed += frame_step;
+            let now = t0 + elapsed;
+            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
+            if !eff.is_empty() {
+                assert_eq!(eff, vec![RestEffect::TrimUnused]);
+                assert!(matches!(state, Rest::Drawing { .. }));
+                if let Some(&prev) = trim_times.last() {
+                    assert!(
+                        now.saturating_duration_since(prev) >= SUSTAINED_TRIM_AFTER,
+                        "consecutive active trims must respect SUSTAINED_TRIM_AFTER gap",
+                    );
+                }
+                trim_times.push(now);
+                // Extra sub-frame wakes right after a trim must not re-fire.
+                assert!(step(&mut state, RestEvent::Woke { now: now + Duration::from_millis(1) }).is_empty());
+            }
+            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
+        }
+        assert_eq!(trim_times.len(), 3, "expected 3 soft trims across 95 s at 120 Hz");
+
+        // Stopping animation triggers a single real idle rest and resets the sustained timer.
+        let idle_at = t0 + elapsed + REST_AFTER;
+        assert_eq!(
+            step(&mut state, RestEvent::Woke { now: idle_at }).into_iter().collect::<Vec<_>>(),
+            vec![RestEffect::GiveBackUnused],
+        );
+        assert_eq!(state, Rest::Idle);
+        assert_eq!(state.deadline(), None);
+
+        // Resuming starts a fresh SUSTAINED_TRIM_AFTER window while drawing keeps due sliding.
+        let resume = idle_at + Duration::from_secs(10);
+        assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
+        for sec in [8, 16, 24] {
+            let t = resume + Duration::from_secs(sec);
+            assert!(step(&mut state, RestEvent::Woke { now: t }).is_empty());
+            assert!(step(&mut state, RestEvent::Drew { now: t, low: false }).is_empty());
+        }
+        assert!(
+            step(&mut state, RestEvent::Woke { now: resume + SUSTAINED_TRIM_AFTER - Duration::from_millis(1) })
+                .is_empty()
+        );
+        assert_eq!(
+            step(&mut state, RestEvent::Woke { now: resume + SUSTAINED_TRIM_AFTER })
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![RestEffect::TrimUnused],
+        );
+    }
+
+    #[test]
+    fn low_memory_continuous_drawing_keeps_sustained_trim_cadence_and_rests_at_pressed_after() {
+        use super::PRESSED_AFTER;
+
+        let t0 = crate::time::now();
+        let mut state = Rest::default();
+        assert!(step(&mut state, RestEvent::Drew { now: t0, low: true }).is_empty());
+
+        // Drawing every 200 ms under low-memory pressure keeps pushing the 1 s deadline out
+        // without thrashing trims every PRESSED_AFTER.
+        let mut trims = 0usize;
+        let mut elapsed = Duration::ZERO;
+        while elapsed < Duration::from_secs(65) {
+            elapsed += Duration::from_millis(200);
+            let now = t0 + elapsed;
+            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
+            if !eff.is_empty() {
+                assert_eq!(eff, vec![RestEffect::TrimUnused]);
+                trims += 1;
+            }
+            assert!(step(&mut state, RestEvent::Drew { now, low: true }).is_empty());
+        }
+        assert_eq!(trims, 2, "low memory during sustained drawing still trims every 30 s");
+
+        // Once drawing stops under low memory, idle rest fires at PRESSED_AFTER.
+        let last = t0 + elapsed;
+        assert_eq!(state.deadline(), Some(last + PRESSED_AFTER));
+        assert_eq!(
+            step(&mut state, RestEvent::Woke { now: last + PRESSED_AFTER }).into_iter().collect::<Vec<_>>(),
+            vec![RestEffect::GiveBackUnused],
+        );
+        assert_eq!(state, Rest::Idle);
+        assert_eq!(state.deadline(), None);
+    }
+}

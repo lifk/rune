@@ -238,3 +238,349 @@ fn downsample_rgb_to_rgba_and_decode_scaled_avoid_full_size_rgba_allocation() {
         assert_eq!(from_rgb.mips[0].pixels, from_rgba.mips[0].pixels);
     }
 }
+
+#[test]
+fn u16_srgb_lut_matches_exact_f32_across_all_65536_values_and_alpha_caps() {
+    for v in 0..=u16::MAX {
+        let got = mips::srgb_encode_u16(v, 255);
+        let want = byte(srgb_encode(v as f32 / 65535.0));
+        assert_eq!(got, want, "u16 encode mismatch at linear {v}");
+        assert_eq!(mips::srgb_encode_u16(v, 0), 0, "alpha 0 must emit 0 at linear {v}");
+    }
+    assert_eq!(mips::srgb_decode_u16(0), 0);
+    assert_eq!(mips::srgb_decode_u16(255), u16::MAX);
+    for b in 0..=255u8 {
+        assert_eq!(mips::srgb_encode_u16(mips::srgb_decode_u16(b), 255), b, "sRGB byte {b} must round-trip");
+        assert_eq!(
+            mips::srgb_encode_u16(u16::MAX, b),
+            mips::srgb_encode_u16(u16::from(b) * 257, 255),
+            "alpha cap at a={b} must match exact u16 alpha",
+        );
+    }
+}
+
+/// Byte-per-level `f32` mip-chain reference (the exact `f32` algorithm the `u16` 2×2 path
+/// replaces): premultiplies mip 0, filters mip 1 from straight source, and filters each later
+/// level from the quantized bytes of the level above it.
+fn reference_f32_per_level(width: u32, height: u32, bytes: &[u8]) -> Vec<Mip> {
+    let encode_premul = |r: f32, g: f32, b: f32, a_f: f32| -> [u8; 4] {
+        let a = byte(a_f);
+        let cap = a as f32 / 255.0;
+        [
+            byte(srgb_encode(r.clamp(0.0, cap))),
+            byte(srgb_encode(g.clamp(0.0, cap))),
+            byte(srgb_encode(b.clamp(0.0, cap))),
+            a,
+        ]
+    };
+    let top: Vec<u8> = bytes.as_chunks::<4>().0.iter().flat_map(|p| {
+        if p[3] == 255 { return *p; }
+        let a = p[3] as f32 / 255.0;
+        encode_premul(
+            srgb_decode(p[0] as f32 / 255.0) * a,
+            srgb_decode(p[1] as f32 / 255.0) * a,
+            srgb_decode(p[2] as f32 / 255.0) * a,
+            a,
+        )
+    }).collect();
+    let mut mips = vec![Mip { width, height, pixels: top }];
+    loop {
+        let last = mips.last().unwrap();
+        let (w, h) = (last.width, last.height);
+        if w == 1 && h == 1 { break; }
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let is_mip1 = mips.len() == 1;
+        let src = if is_mip1 { bytes } else { &last.pixels }.as_chunks::<4>().0;
+        let linear = |p: &[u8; 4]| -> [f32; 4] {
+            let a = p[3] as f32 / 255.0;
+            if is_mip1 {
+                [srgb_decode(p[0] as f32 / 255.0) * a, srgb_decode(p[1] as f32 / 255.0) * a, srgb_decode(p[2] as f32 / 255.0) * a, a]
+            } else {
+                [srgb_decode(p[0] as f32 / 255.0), srgb_decode(p[1] as f32 / 255.0), srgb_decode(p[2] as f32 / 255.0), a]
+            }
+        };
+        let mut pixels = Vec::with_capacity((nw * nh * 4) as usize);
+        for y in 0..nh { for x in 0..nw {
+            let (x0, x1) = (x as f32 * w as f32 / nw as f32, (x + 1) as f32 * w as f32 / nw as f32);
+            let (y0, y1) = (y as f32 * h as f32 / nh as f32, (y + 1) as f32 * h as f32 / nh as f32);
+            let mut sum = [0.0; 4];
+            for sy in y0.floor() as u32..(y1.ceil() as u32).min(h) {
+                for sx in x0.floor() as u32..(x1.ceil() as u32).min(w) {
+                    let weight = (((sx + 1) as f32).min(x1) - (sx as f32).max(x0))
+                        * (((sy + 1) as f32).min(y1) - (sy as f32).max(y0));
+                    let p = linear(&src[(sy * w + sx) as usize]);
+                    for c in 0..4 { sum[c] += p[c] * weight; }
+                }
+            }
+            let area = (x1 - x0) * (y1 - y0);
+            pixels.extend_from_slice(&encode_premul(sum[0] / area, sum[1] / area, sum[2] / area, sum[3] / area));
+        }}
+        mips.push(Mip { width: nw, height: nh, pixels });
+    }
+    mips
+}
+
+#[test]
+fn u16_even_2x2_mip_chain_matches_f32_reference_for_power_of_two_and_mixed_chains() {
+    for (w, h) in [(2, 2), (4, 4), (12, 12), (20, 12), (128, 64), (256, 256)] {
+        let src = synthetic(w, h);
+        let got = mip_chain(w, h, &src).unwrap().mips;
+        let want = reference_f32_per_level(w, h, &src);
+        assert_eq!(got.len(), want.len(), "{w}x{h}: mip count");
+        for (level, (g, r)) in got.iter().zip(&want).enumerate() {
+            assert_eq!((g.width, g.height), (r.width, r.height), "{w}x{h} mip {level}: size");
+            let worst = g.pixels.iter().zip(&r.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 1, "{w}x{h} mip {level}: off by {worst} vs f32 per-level reference");
+            for (i, p) in g.pixels.as_chunks::<4>().0.iter().enumerate() {
+                assert!(
+                    p[3] > 0 || p[..3] == [0, 0, 0],
+                    "{w}x{h} mip {level} pixel {i}: clear pixel emitted light {p:?}",
+                );
+            }
+        }
+    }
+    // Sliced execution through the u16 fast path produces byte-identical mips.
+    for (w, h) in [(12, 12), (64, 64)] {
+        let src = synthetic(w, h);
+        let whole = mip_chain(w, h, &src).unwrap().mips;
+        for budget in [1, 17] {
+            let mut steps = mips::MipSteps::new(w, h, &src).unwrap();
+            while !steps.step(budget) {}
+            let sliced = steps.finish().mips;
+            for (level, (s, o)) in sliced.iter().zip(&whole).enumerate() {
+                assert_eq!((s.width, s.height, &s.pixels), (o.width, o.height, &o.pixels), "{w}x{h} budget {budget} mip {level}");
+            }
+        }
+    }
+}
+
+#[test]
+fn u16_2x2_premultiplied_and_straight_alpha_edge_cases() {
+    // Opaque black/white 2×2 checkerboard averages in linear light (~0.5 -> sRGB 188, not 128).
+    let checker = [
+        0, 0, 0, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 0, 0, 0, 255,
+    ];
+    let mips = mip_chain(2, 2, &checker).unwrap().mips;
+    assert_eq!(mips[1].pixels, [188, 188, 188, 255]);
+
+    // Straight-alpha mip 1 premultiplies once: transparent green pixels cannot bleed green.
+    let edge = [
+        255, 0, 0, 255, 0, 255, 0, 0,
+        0, 255, 0, 0, 0, 255, 0, 0,
+    ];
+    let edge_mips = mip_chain(2, 2, &edge).unwrap().mips;
+    assert_eq!(edge_mips[1].pixels[3], 64);
+    assert_eq!(edge_mips[1].pixels[1], 0);
+    assert_eq!(edge_mips[1].pixels[2], 0);
+    assert!(edge_mips[1].pixels[0].abs_diff(byte(srgb_encode(0.25))) <= 1);
+
+    // Alpha rounding to 0 (sum_a = 1 -> (1 + 2) >> 2 = 0) must emit [0, 0, 0, 0].
+    let sub_alpha = [
+        255, 255, 255, 1, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let sub_mips = mip_chain(2, 2, &sub_alpha).unwrap().mips;
+    assert_eq!(sub_mips[1].pixels, [0, 0, 0, 0]);
+
+    // Multi-level 4×4 -> 2×2 -> 1×1 exercises both straight (mip 1) and premul (mip 2) u16 paths.
+    let mut quad = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u8 {
+        for x in 0..4u8 {
+            let px = match (x < 2, y < 2) {
+                (true, true) => [240, 60, 20, 255],
+                (false, true) => [20, 180, 250, 128],
+                (true, false) => [255, 255, 255, 2],
+                (false, false) => [0, 255, 0, 0],
+            };
+            quad.extend_from_slice(&px);
+        }
+    }
+    let got = mip_chain(4, 4, &quad).unwrap().mips;
+    let want = reference(4, 4, &quad);
+    assert_eq!(got.len(), 3);
+    for (level, (g, r)) in got.iter().zip(&want).enumerate() {
+        let worst = g.pixels.iter().zip(&r.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "4x4 quad mip {level}: off by {worst}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
+    use std::sync::mpsc;
+    use crate::pixels::ImageAtlas;
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Pending image reports 0 mips and None for all mip accessors.
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let pending = cache.request(
+        [0x61; 32],
+        Input::Gated(Box::new(Input::Rgba(4, 4, Arc::from(vec![255u8; 4 * 4 * 4]))), gate_rx),
+    );
+    assert_eq!(pending.mip_count(), 0);
+    assert_eq!(pending.mip_level_for([4.0, 4.0]), None);
+    assert_eq!(pending.with_mip(0, |w, h, _| (w, h)), None);
+    assert_eq!(pending.mip_to_rgba(0), None);
+    gate_tx.send(()).unwrap();
+    assert_eq!(pending.wait(), Ok([4, 4]));
+    assert_eq!(pending.mip_count(), 3);
+
+    // Failed image also reports 0 mips and None.
+    let broken = cache.load(b"not an image".as_slice());
+    assert!(broken.wait().is_err());
+    assert_eq!(broken.mip_count(), 0);
+    assert_eq!(broken.mip_level_for([1.0, 1.0]), None);
+    assert_eq!(broken.with_mip(0, |w, h, _| (w, h)), None);
+    assert_eq!(broken.mip_to_rgba(0), None);
+
+    // Rectangular 16x8 image: levels 16x8, 8x4, 4x2, 2x1, 1x1; zero-copy pointer stability;
+    // exact byte sum matches decoded_bytes(); selection matches ImageAtlas::place.
+    let rect = cache.rgba(16, 8, [120u8, 180, 240, 255].repeat(16 * 8));
+    assert_eq!(rect.wait(), Ok([16, 8]));
+    assert_eq!(rect.mip_count(), 5);
+    let expected_dims = [(16, 8), (8, 4), (4, 2), (2, 1), (1, 1)];
+    let mut byte_sum = 0usize;
+    let raw_decoded = rect.decoded().unwrap().unwrap();
+    for (level, &(ew, eh)) in expected_dims.iter().enumerate() {
+        let (w, h, len, ptr) = rect.with_mip(level, |w, h, b| (w, h, b.len(), b.as_ptr())).unwrap();
+        assert_eq!((w, h), (ew, eh));
+        assert_eq!(len, (ew * eh * 4) as usize);
+        assert_eq!(ptr, raw_decoded.mips[level].pixels.as_ptr(), "with_mip must borrow zero-copy");
+        byte_sum += len;
+    }
+    assert_eq!(byte_sum, rect.decoded_bytes());
+    assert_eq!(rect.with_mip(5, |w, h, _| (w, h)), None);
+    assert_eq!(rect.mip_to_rgba(5), None);
+
+    let mut atlas = ImageAtlas::default();
+    let probes = [
+        [32.0, 16.0],
+        [16.0, 8.0],
+        [9.0, 4.0],
+        [8.0, 4.1],
+        [8.0, 4.0],
+        [4.0, 2.0],
+        [4.0, 1.0],
+        [2.0, 1.0],
+        [1.0, 1.0],
+        [0.0, 0.0],
+        [-5.0, 0.25],
+        [f32::INFINITY, f32::INFINITY],
+        [f32::NEG_INFINITY, 0.0],
+        [f32::NAN, f32::NAN],
+        [f32::NAN, 4.0],
+    ];
+    for drawn in probes {
+        let level = rect.mip_level_for(drawn).unwrap();
+        let mip_dims = rect.with_mip(level, |w, h, _| [w, h]).unwrap();
+        let placed = atlas.place(rect.pixels(), drawn).unwrap();
+        assert_eq!([placed.rect[2], placed.rect[3]], mip_dims, "drawn = {drawn:?}");
+    }
+    assert_eq!(rect.mip_level_for([32.0, 16.0]), Some(0));
+    assert_eq!(rect.mip_level_for([9.0, 4.0]), Some(0));
+    assert_eq!(rect.mip_level_for([8.0, 4.0]), Some(1));
+    assert_eq!(rect.mip_level_for([4.0, 1.0]), Some(2));
+    assert_eq!(rect.mip_level_for([2.0, 1.0]), Some(3));
+    assert_eq!(rect.mip_level_for([1.0, 1.0]), Some(4));
+    assert_eq!(rect.mip_level_for([0.0, 0.0]), Some(4));
+    assert_eq!(rect.mip_level_for([f32::NAN, f32::NAN]), Some(4));
+    assert_eq!(rect.mip_level_for([f32::NAN, 4.0]), Some(1));
+
+    // Odd 7x5 and 1x1 dimensions.
+    let odd = cache.rgba(7, 5, [200u8, 100, 50, 255].repeat(7 * 5));
+    assert_eq!(odd.wait(), Ok([7, 5]));
+    assert_eq!(odd.mip_count(), 3);
+    assert_eq!(odd.with_mip(1, |w, h, _| (w, h)), Some((3, 2)));
+    assert_eq!(odd.mip_level_for([4.0, 2.0]), Some(0));
+    assert_eq!(odd.mip_level_for([3.0, 2.0]), Some(1));
+    assert_eq!(odd.mip_level_for([1.0, 1.0]), Some(2));
+    let one = cache.rgba(1, 1, vec![10, 20, 30, 255]);
+    assert_eq!(one.wait(), Ok([1, 1]));
+    assert_eq!(one.mip_count(), 1);
+    assert_eq!(one.mip_level_for([100.0, 100.0]), Some(0));
+
+    // Linear-premultiplied encoding in with_mip vs straight-alpha sRGB in mip_to_rgba.
+    let translucent = cache.rgba(2, 2, [255u8, 255, 255, 128].repeat(4));
+    assert_eq!(translucent.wait(), Ok([2, 2]));
+    assert_eq!(translucent.with_mip(0, |_, _, b| [b[0], b[1], b[2], b[3]]), Some([188, 188, 188, 128]));
+    assert_eq!(translucent.with_mip(1, |w, h, b| (w, h, b.to_vec())), Some((1, 1, vec![188, 188, 188, 128])));
+    assert_eq!(translucent.mip_to_rgba(0), translucent.to_rgba());
+    assert_eq!(translucent.mip_to_rgba(1), Some((1, 1, vec![255, 255, 255, 128])));
+
+    let transparent = cache.rgba(2, 2, [255u8, 128, 64, 0].repeat(4));
+    assert_eq!(transparent.wait(), Ok([2, 2]));
+    assert_eq!(transparent.with_mip(1, |_, _, b| b.to_vec()), Some(vec![0, 0, 0, 0]));
+    assert_eq!(transparent.mip_to_rgba(1), Some((1, 1, vec![0, 0, 0, 0])));
+
+    // Display P3 cICP PNG: with_mip preserves raw P3 primaries, mip_to_rgba converts to clamped sRGB.
+    let p3_pixel = [200u8, 120, 60, 255];
+    let mut png = Vec::new();
+    ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba(p3_pixel))
+        .write_to(&mut std::io::Cursor::new(&mut png), ::image::ImageFormat::Png)
+        .unwrap();
+    let ihdr_len = u32::from_be_bytes(png[8..12].try_into().unwrap()) as usize;
+    let split = 8 + 12 + ihdr_len;
+    let cicp = [12u8, 13, 0, 1];
+    let mut crc = !0u32;
+    for &b in b"cICP".iter().chain(cicp.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    let mut p3_png = Vec::with_capacity(png.len() + 16);
+    p3_png.extend_from_slice(&png[..split]);
+    p3_png.extend_from_slice(&4u32.to_be_bytes());
+    p3_png.extend_from_slice(b"cICP");
+    p3_png.extend_from_slice(&cicp);
+    p3_png.extend_from_slice(&(!crc).to_be_bytes());
+    p3_png.extend_from_slice(&png[split..]);
+
+    let p3_img = cache.load(p3_png);
+    assert_eq!(p3_img.wait(), Ok([4, 4]));
+    assert_eq!(p3_img.gamut(), ColorGamut::DisplayP3);
+    assert_eq!(p3_img.with_mip(0, |_, _, b| [b[0], b[1], b[2], b[3]]), Some(p3_pixel));
+    assert_eq!(p3_img.with_mip(2, |w, h, b| (w, h, b.to_vec())), Some((1, 1, p3_pixel.to_vec())));
+    assert_eq!(p3_img.mip_to_rgba(0), p3_img.to_rgba());
+    let expected_srgb = mips::straight_rgba_for_gamut(&p3_pixel, ColorGamut::DisplayP3);
+    assert_ne!(expected_srgb, p3_pixel, "fixture color should shift under P3 -> sRGB");
+    assert_eq!(p3_img.mip_to_rgba(2), Some((1, 1, expected_srgb)));
+
+    // 2x-supersampled SVG: mip 0 is the decoded raster (32x16), unlike to_rgba() (16x8).
+    #[cfg(feature = "svg")]
+    {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
+        let svg_img = cache.load(&svg[..]);
+        assert_eq!(svg_img.wait(), Ok([32, 16]));
+        assert_eq!(svg_img.to_rgba().map(|(w, h, _)| (w, h)), Some((16, 8)));
+        assert_eq!(svg_img.with_mip(0, |w, h, _| (w, h)), Some((32, 16)));
+        assert_eq!(svg_img.mip_to_rgba(0).map(|(w, h, _)| (w, h)), Some((32, 16)));
+        assert_eq!(svg_img.mip_to_rgba(1).map(|(w, h, _)| (w, h)), Some((16, 8)));
+    }
+
+    // Animated GIF: mip accessors inspect frame 0's mip chain.
+    let mut gif = Vec::new();
+    {
+        let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif);
+        let delay = ::image::Delay::from_numer_denom_ms(100, 1);
+        enc.encode_frame(::image::Frame::from_parts(
+            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([255, 0, 0, 255])),
+            0, 0, delay,
+        )).unwrap();
+        enc.encode_frame(::image::Frame::from_parts(
+            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([0, 0, 255, 255])),
+            0, 0, delay,
+        )).unwrap();
+    }
+    let anim = cache.load(gif);
+    assert_eq!(anim.wait(), Ok([4, 4]));
+    assert!(anim.is_animated());
+    assert_eq!(anim.mip_count(), 3);
+    assert_eq!(anim.with_mip(2, |w, h, b| (w, h, b.to_vec())), Some((1, 1, vec![255, 0, 0, 255])));
+    assert_eq!(anim.mip_to_rgba(2), Some((1, 1, vec![255, 0, 0, 255])));
+    let f0_bytes: usize = (0..anim.mip_count()).map(|l| anim.with_mip(l, |_, _, b| b.len()).unwrap()).sum();
+    assert_eq!(anim.decoded_bytes(), f0_bytes * 2);
+}
+

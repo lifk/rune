@@ -1320,6 +1320,12 @@ pub struct CommandEncoder {
         Direct3D12::ID3D12GraphicsCommandList,
         Option<Direct3D12::ID3D12GraphicsCommandList2>,
     )>,
+    /// Rune: optional debug label re-applied when `allocator` is recreated after cooldown.
+    allocator_label: Option<String>,
+    /// Rune: spike-cooldown state machine that recreates bloated `ID3D12CommandAllocator`s.
+    allocator_trim: command::AllocatorTrimState,
+    /// Rune: recorded command-list and command counts for the current submission cycle.
+    current_submission: command::SubmissionStats,
     pass: PassState,
     temp: Temp,
 
@@ -2124,6 +2130,26 @@ impl crate::Surface for Surface {
     }
 }
 
+/// Rune: retained `Queue::temp_lists` slot capacity floor after a burst submit.
+/// Normal frames submit a handful of command lists; a spike above this ceiling shrinks
+/// with hysteresis once usage drops below a quarter of allocated capacity.
+const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
+
+/// Rune: clears `Queue::temp_lists` immediately after `ExecuteCommandLists` returns so no
+/// cloned `ID3D12CommandList` COM reference stays pinned across an idle pause (which would
+/// otherwise retain a recreated `ID3D12CommandAllocator` until the next submit), and shrinks
+/// oversized capacity with 4x/2x hysteresis to avoid realloc churn on workloads near the floor.
+fn clear_temp_lists(temp_lists: &mut Vec<Option<Direct3D12::ID3D12CommandList>>) {
+    let used = temp_lists.len();
+    temp_lists.clear();
+    let shrink_trigger = used
+        .saturating_mul(4)
+        .max(TEMP_LISTS_RETAIN_CAPACITY);
+    if temp_lists.capacity() > shrink_trigger {
+        temp_lists.shrink_to(used.saturating_mul(2).max(TEMP_LISTS_RETAIN_CAPACITY));
+    }
+}
+
 impl Queue {
     fn device_removed(&self) -> bool {
         let mut device: Option<Direct3D12::ID3D12Device> = None;
@@ -2154,10 +2180,6 @@ impl crate::Queue for Queue {
         }
 
         let mut temp_lists = self.temp_lists.lock();
-        temp_lists.clear();
-        for cmd_buf in command_buffers {
-            temp_lists.push(Some(cmd_buf.raw.clone().into()));
-        }
 
         // Drain caller-staged waits before ExecuteCommandLists so the
         // GPU queue blocks on each foreign signal before running our
@@ -2181,10 +2203,30 @@ impl crate::Queue for Queue {
             return Err(crate::DeviceError::Lost);
         }
 
+        // Rune: populate after wait/drain checks so early `DeviceError::Lost` returns never
+        // clone or retain `ID3D12CommandList` COM refs in `temp_lists`.
+        temp_lists.clear();
+        temp_lists.extend(
+            command_buffers
+                .iter()
+                .map(|cmd_buf| Some(cmd_buf.raw.clone().into())),
+        );
+
         {
             profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
+            // SAFETY: every entry in `temp_lists` is a live, closed `ID3D12CommandList` cloned
+            // from `command_buffers`, and `ExecuteCommandLists` reads the pointer array
+            // synchronously during the call.
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
         }
+
+        // Rune: `ExecuteCommandLists` reads the pointer array synchronously during the call;
+        // `command_buffers` holds a live `CommandBuffer::raw` reference across `submit()` (so
+        // dropping the `temp_lists` clones only steps refcount `>= 2 -> >= 1`, safe even on a
+        // removed WARP device), and `wgpu-hal`'s lifetime contract keeps the lists and allocator
+        // alive until GPU fence completion. Clearing here prevents pinning a recreated
+        // `ID3D12CommandAllocator` across idle pauses.
+        clear_temp_lists(&mut temp_lists);
 
         if let Err(err) =
             unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }.into_device_result("Signal fence")
@@ -2237,22 +2279,24 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        let dirty = core::mem::take(&mut sc.dirty);
-        if dirty.is_empty() {
+        let res = if sc.dirty.is_empty() {
             unsafe { sc.raw.Present(interval, flags) }
                 .ok()
-                .into_device_result("Present")?;
+                .into_device_result("Present")
         } else {
             let params = Dxgi::DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: dirty.len() as u32,
-                pDirtyRects: dirty.as_ptr().cast_mut(),
+                DirtyRectsCount: sc.dirty.len() as u32,
+                pDirtyRects: sc.dirty.as_ptr().cast_mut(),
                 pScrollRect: core::ptr::null_mut(),
                 pScrollOffset: core::ptr::null_mut(),
             };
-            unsafe { sc.raw.Present1(interval, flags, &params) }
+            let r = unsafe { sc.raw.Present1(interval, flags, &params) }
                 .ok()
-                .into_device_result("Present1")?;
-        }
+                .into_device_result("Present1");
+            sc.dirty.clear();
+            r
+        };
+        res?;
 
         Ok(())
     }

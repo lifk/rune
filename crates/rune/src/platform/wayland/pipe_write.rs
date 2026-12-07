@@ -106,95 +106,23 @@ pub(crate) fn write_bounded(
 
 #[cfg(unix)]
 pub(crate) mod unix {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    use crate::platform::wayland::pipe::unix::{
+        CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded,
+    };
 
     use super::{Driver, Poll, Write, WriteOutcome, write_bounded};
 
-    /// Cancellation token that wakes `poll(2)` immediately without waiting for timeout.
-    pub(crate) struct WriteCancel {
-        cancelled: AtomicBool,
-        #[cfg(target_os = "linux")]
-        fd: OwnedFd,
-        #[cfg(not(target_os = "linux"))]
-        read: OwnedFd,
-        #[cfg(not(target_os = "linux"))]
-        write: OwnedFd,
-    }
-
-    impl WriteCancel {
-        #[allow(unsafe_code)]
-        pub(crate) fn new() -> Option<Self> {
-            #[cfg(target_os = "linux")]
-            {
-                // SAFETY: creates a fresh close-on-exec, non-blocking eventfd.
-                let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-                if fd < 0 {
-                    return None;
-                }
-                // SAFETY: `fd` is owned exclusively by this `WriteCancel`.
-                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-                Some(Self {
-                    cancelled: AtomicBool::new(false),
-                    fd,
-                })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let mut fds = [0 as RawFd; 2];
-                // SAFETY: creates a fresh pipe pair; flags are applied immediately below.
-                if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-                    return None;
-                }
-                for fd in fds {
-                    // SAFETY: `fd` was just returned by `pipe`.
-                    unsafe {
-                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                        libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
-                    }
-                }
-                // SAFETY: both descriptors are newly created and owned by `WriteCancel`.
-                let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-                Some(Self {
-                    cancelled: AtomicBool::new(false),
-                    read,
-                    write,
-                })
-            }
-        }
-
-        fn poll_fd(&self) -> RawFd {
-            #[cfg(target_os = "linux")]
-            { self.fd.as_raw_fd() }
-            #[cfg(not(target_os = "linux"))]
-            { self.read.as_raw_fd() }
-        }
-
-        #[allow(unsafe_code)]
-        pub(crate) fn cancel(&self) {
-            self.cancelled.store(true, Ordering::Release);
-            #[cfg(target_os = "linux")]
-            let (fd, buf) = (self.fd.as_raw_fd(), 1u64.to_ne_bytes());
-            #[cfg(not(target_os = "linux"))]
-            let (fd, buf) = (self.write.as_raw_fd(), [1u8]);
-            loop {
-                // SAFETY: `fd` is an open non-blocking descriptor owned by `self`.
-                let ret = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
-                if ret >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    break;
-                }
-            }
-        }
-
-        fn is_cancelled(&self) -> bool {
-            self.cancelled.load(Ordering::Acquire)
-        }
-    }
+    /// The pipe writer shares the pipe reader's cancellation token (its eventfd/pipe wakes
+    /// `poll(2)` the same way), so there is one cancel implementation in this platform.
+    pub(crate) type WriteCancel = CancelToken;
 
     struct FdWriteDriver<'a> {
         fd: RawFd,
-        cancel: &'a WriteCancel,
+        cancel: &'a CancelToken,
     }
 
     impl Driver for FdWriteDriver<'_> {
@@ -280,6 +208,90 @@ pub(crate) mod unix {
         let outcome = write_bounded(&mut driver, payload, max_bytes, timeout);
         drop(fd);
         outcome
+    }
+
+    /// Running bounded pipe-writer worker thread paired with its cancellation token and
+    /// completion signal.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) struct ActiveWriter {
+        cancel: Arc<WriteCancel>,
+        done: DoneFlag,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    impl ActiveWriter {
+        /// Spawns a named background writer thread writing `payload` to `fd` up to `max_bytes`
+        /// within `timeout`, invoking `on_done` once `write_fd_bounded` returns.
+        pub(crate) fn spawn<B>(
+            name: &str,
+            fd: OwnedFd,
+            payload: B,
+            max_bytes: usize,
+            timeout: Duration,
+            on_done: impl FnOnce() + Send + 'static,
+        ) -> Option<Self>
+        where
+            B: AsRef<[u8]> + Send + 'static,
+        {
+            let cancel = Arc::new(WriteCancel::new()?);
+            let worker_cancel = Arc::clone(&cancel);
+            let (done, signal_done) = DoneFlag::new();
+            let thread = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    {
+                        let _signal = SignalOnDrop(signal_done);
+                        let _ = write_fd_bounded(fd, payload.as_ref(), &worker_cancel, max_bytes, timeout);
+                    }
+                    on_done();
+                })
+                .ok()?;
+            Some(Self {
+                cancel,
+                done,
+                thread: Some(thread),
+            })
+        }
+
+        pub(crate) fn cancel_and_join(self) {
+            self.cancel.cancel();
+            self.join();
+        }
+
+        pub(crate) fn join(mut self) {
+            if let Some(thread) = self.thread.take() {
+                let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
+            }
+        }
+
+        pub(crate) fn cancel_and_join_all(writers: &mut Vec<Self>) {
+            for writer in writers.iter() {
+                writer.cancel.cancel();
+            }
+            for writer in writers.drain(..) {
+                writer.join();
+            }
+        }
+
+        pub(crate) fn reap_done(writers: &mut Vec<Self>) {
+            let mut i = 0;
+            while i < writers.len() {
+                if writers[i].done.is_done() {
+                    writers.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    impl Drop for ActiveWriter {
+        fn drop(&mut self) {
+            if self.thread.is_some() {
+                self.cancel.cancel();
+            }
+        }
     }
 }
 

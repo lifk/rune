@@ -9,7 +9,7 @@
 use super::{MediaSource, WakerSlot};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lock::lock;
-use rune_image::Pixels;
+use rune_image::{ColorGamut, Pixels};
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -149,9 +149,7 @@ impl ThumbnailRequest {
     /// Adds an HTTP request header sent when opening a URL source. A repeated name replaces the
     /// earlier value. Values are redacted from `Debug` output.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        let (name, value) = (name.into(), value.into());
-        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
-        self.headers.push((name, value));
+        super::source::set_header(&mut self.headers, name, value);
         self
     }
 
@@ -402,6 +400,13 @@ impl Thumbnail {
         self.is_ready().then(|| self.pixels.size())
     }
 
+    /// Colour gamut of the decoded frame (`ColorGamut::DisplayP3` for wide-gamut frames preserved
+    /// on macOS; `ColorGamut::Srgb` before decoding finishes, on failure, or for sRGB/Rec.709
+    /// frames).
+    pub fn gamut(&self) -> ColorGamut {
+        self.pixels.gamut()
+    }
+
     /// Whether this frame has decoded into [`pixels`](Self::pixels).
     pub fn is_ready(&self) -> bool {
         matches!(self.outcome.get(), Some(Ok(_)))
@@ -431,6 +436,7 @@ pub(crate) struct DecodedFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
+    pub(crate) gamut: ColorGamut,
     pub(crate) actual_time: f64,
 }
 
@@ -522,7 +528,7 @@ impl BatchState {
 
     #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
     fn settle_ok(&self, slots: &[usize], frame: DecodedFrame) {
-        let DecodedFrame { width, height, rgba, actual_time } = frame;
+        let DecodedFrame { width, height, rgba, gamut, actual_time } = frame;
         let last = slots.len().saturating_sub(1);
         let mut rgba = Some(rgba);
         let mut any = false;
@@ -537,8 +543,8 @@ impl BatchState {
                 rgba.as_ref().cloned().unwrap_or_default()
             };
             // Store pixels before publishing the outcome so any observer seeing `is_ready()`
-            // already observes the populated pixel buffer and dimensions.
-            slot.pixels.set(width, height, buf);
+            // already observes the populated pixel buffer, dimensions, and gamut.
+            slot.pixels.set_gamut(width, height, buf, gamut);
             if slot.outcome.set(Ok(actual_time)).is_ok() {
                 self.completed.fetch_add(1, Ordering::AcqRel);
                 any = true;
@@ -709,18 +715,69 @@ struct Queue {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), workers: 0 });
+impl Queue {
+    const fn new() -> Self {
+        Self { jobs: VecDeque::new(), workers: 0 }
+    }
+
+    fn push(&mut self, state: Arc<BatchState>, pruned: &mut Vec<Arc<BatchState>>) {
+        self.jobs.retain(|j| {
+            if j.is_cancelled() {
+                pruned.push(j.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.jobs.push_back(state);
+    }
+
+    fn pop_front(&mut self) -> Option<Arc<BatchState>> {
+        let job = self.jobs.pop_front();
+        if job.is_none() && self.jobs.capacity() > 64 {
+            self.jobs.shrink_to(16);
+        }
+        job
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn shrink_oversized_empty_queue_sample(burst: usize) -> (usize, usize) {
+    let mut q = Queue::new();
+    let mut pruned = Vec::new();
+    for i in 0..burst {
+        let state = BatchState::new_settled(
+            MediaSource::from(format!("burst-{i}.mp4")),
+            Vec::new(),
+            DEFAULT_MAX_SIZE,
+            ThumbnailPrecision::Exact,
+            Vec::new(),
+            None,
+        );
+        q.push(state, &mut pruned);
+    }
+    let peak_cap = q.jobs.capacity();
+    while q.pop_front().is_some() {}
+    (peak_cap, q.jobs.capacity())
+}
 
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 fn enqueue(state: Arc<BatchState>) -> bool {
+    let mut pruned = Vec::new();
     let mut q = lock(&QUEUE);
-    q.jobs.push_back(state);
+    q.push(state, &mut pruned);
     let most = MAX_WORKERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     if q.workers >= most {
+        drop(q);
+        drop(pruned);
         return true;
     }
     q.workers += 1;
     drop(q);
+    drop(pruned);
     if rune_core::task::spawn("rune-thumbnails", worker_loop).is_ok() {
         return true;
     }
@@ -729,7 +786,9 @@ fn enqueue(state: Arc<BatchState>) -> bool {
     if q.workers > 0 {
         return true;
     }
-    let _ = q.jobs.pop_back();
+    let popped = q.jobs.pop_back();
+    drop(q);
+    drop(popped);
     false
 }
 
@@ -746,6 +805,9 @@ fn worker_loop() {
             let respawn = {
                 let mut q = lock(&QUEUE);
                 if q.jobs.is_empty() {
+                    if q.jobs.capacity() > 64 {
+                        q.jobs.shrink_to(16);
+                    }
                     q.workers -= 1;
                     false
                 } else {
@@ -769,7 +831,7 @@ fn worker_loop() {
     loop {
         let job = {
             let mut q = lock(&QUEUE);
-            let Some(job) = q.jobs.pop_front() else {
+            let Some(job) = q.pop_front() else {
                 q.workers -= 1;
                 guard.active = false;
                 return;
@@ -815,7 +877,7 @@ mod unwind_tests {
         struct OkDec;
         impl TestDecoder for OkDec {
             fn decode(&mut self, at: f64, _: u32, _: ThumbnailPrecision) -> Result<DecodedFrame, String> {
-                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![1, 2, 3, 255], actual_time: at })
+                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![1, 2, 3, 255], gamut: ColorGamut::Srgb, actual_time: at })
             }
         }
         let healthy = Thumbnails::request("healthy.mp4")
@@ -840,7 +902,7 @@ mod unwind_tests {
                 if at > 0.0 {
                     panic!("mid-batch decode panic");
                 }
-                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![9, 8, 7, 255], actual_time: at })
+                Ok(DecodedFrame { width: 1, height: 1, rgba: vec![9, 8, 7, 255], gamut: ColorGamut::Srgb, actual_time: at })
             }
         }
         let mid = Thumbnails::request("mid-panic.mp4")

@@ -27,7 +27,7 @@ thread_local! {
 }
 
 /// Forgets the previous run's windows and displays, at the start of a run.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
 pub(crate) fn reset() {
     WINDOWS.with(|windows| windows.borrow_mut().clear());
     LAST.with(|last| last.borrow_mut().clear());
@@ -45,6 +45,30 @@ pub(crate) fn track(window: &Arc<Window>) {
 /// Keeps `displays` as the displays last read (the headless run's virtual desktop).
 pub(crate) fn remember(displays: &[Display]) {
     LAST.with(|last| *last.borrow_mut() = displays.to_vec());
+}
+
+/// Saves and restores the thread-local `LAST` display list on drop (including during unwind) so
+/// scoped headless `try_run*` calls never leak virtual displays into later calls on the same
+/// thread.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[must_use = "hold the guard for the duration of the scoped headless run"]
+pub(crate) struct DisplaysGuard {
+    prev: Vec<Display>,
+}
+
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+impl DisplaysGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = LAST.with(|last| last.borrow().clone());
+        Self { prev }
+    }
+}
+
+impl Drop for DisplaysGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        LAST.with(|last| *last.borrow_mut() = prev);
+    }
 }
 
 /// The displays connected now, with the fields a `run_windows` factory gets: native id, name,
@@ -114,6 +138,7 @@ fn platform_primary_display_scale() -> Option<f32> {
     // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` is a predefined handle; `prev` is
     // restored immediately after the query if non-null.
     let prev = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: queries the primary monitor handle and its effective DPI into local stack variables.
     let dpi = unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut x = 0u32;
@@ -173,7 +198,7 @@ pub(crate) fn collect(source: &impl Monitors) -> Vec<Display> {
 /// metadata when `native_id` is [`NativeDisplayId::Wayland`](crate::NativeDisplayId::Wayland),
 /// and returns `fallback` unchanged on other backends.
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-pub(super) fn resolve_monitor_geometry(
+pub(crate) fn resolve_monitor_geometry(
     native_id: Option<crate::NativeDisplayId>,
     fallback: ((i32, i32), (u32, u32), f64),
     wayland_raw: Option<&crate::platform::wayland::output::RawOutput>,

@@ -8,6 +8,8 @@
 //! the newest buffer what it missed (`Slots`). winit keeps the surface's scale and viewport; a
 //! frame is always the window's size in device pixels, so every buffer attached is.
 
+#![allow(unsafe_code)]
+
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
 use wayland_backend::client::{Backend, ObjectId};
@@ -61,6 +63,8 @@ struct Pool {
     slots: Slots,
     /// The slot `begin` handed out, until `present`.
     painting: Option<usize>,
+    /// Set by `Frames::drop` when the foreign display connection has already failed.
+    dead: bool,
 }
 
 /// Which of a pool's buffers the compositor holds, and what each lacks of the newest frame.
@@ -232,6 +236,7 @@ impl Frames {
             buffers: Vec::new(),
             slots: Slots::default(),
             painting: None,
+            dead: false,
         })
     }
 
@@ -335,10 +340,12 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // A buffer the compositor still shows may go: its memory is the compositor's own
-        // mapping of the file, which nothing writes again.
-        for buffer in &self.buffers { buffer.destroy(); }
-        self.pool.destroy();
+        if !self.dead {
+            // A buffer the compositor still shows may go: its memory is the compositor's own
+            // mapping of the file, which nothing writes again.
+            for buffer in &self.buffers { buffer.destroy(); }
+            self.pool.destroy();
+        }
         // SAFETY: the mapping made in `new_pool`; no slice of it outlives a `&mut Frames`.
         unsafe { libc::munmap(self.map.cast(), self.len) };
     }
@@ -346,6 +353,12 @@ impl Drop for Pool {
 
 impl Drop for Frames {
     fn drop(&mut self) {
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            if let Some(pool) = self.pool.as_mut() { pool.dead = true; }
+            self.pool = None;
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         self.pool = None;
         self.conn.flush().ok();
     }

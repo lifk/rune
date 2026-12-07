@@ -8,9 +8,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc};
 use crate::{OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 mod aspect_ratio;
@@ -36,9 +36,10 @@ pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
 mod window_options;
+pub(crate) mod winrt;
 
 pub(crate) use aspect_ratio::AspectRatio;
-pub(crate) use cloak::Cloak;
+pub(crate) use cloak::{Cloak, set_cloaked};
 #[cfg(test)]
 pub(crate) use dpi_drag::{
     MODAL_TICK_INTERVAL_MS, ModalTickEffect, ModalTickEvent, ModalTickState, step_modal_tick,
@@ -58,10 +59,13 @@ pub(crate) use frame::has_window_menu;
 pub(crate) use frame::request_inner_size;
 pub(crate) use frame::window_menu;
 pub(crate) use hide_now::hide_now;
-pub(crate) use placement::{apply_window_frame, restore_frame};
+pub(crate) use placement::{
+    apply_window_frame, is_minimized_from_maximized, outer_size, restore_frame, restore_minimized,
+    set_outer_frame, window_placement_rects,
+};
 pub(crate) use window_options::{
-    apply_hwnd_styles, apply_window_styles, configure_window, set_exclude_from_capture,
-    set_hwnd_exclude_from_capture,
+    apply_hwnd_skip_taskbar, apply_hwnd_styles, apply_window_skip_taskbar, apply_window_styles,
+    configure_window, set_exclude_from_capture, set_hwnd_exclude_from_capture,
 };
 
 /// Whether this process is running under Wine or Proton (`ntdll.dll` exports `wine_get_version`).
@@ -92,6 +96,60 @@ pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMO
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
     Some(h.hwnd.get() as HWND)
+}
+
+/// Whether `hwnd` currently identifies an existing Win32 window (`IsWindow != 0`).
+#[allow(unsafe_code)]
+pub(crate) fn is_live_hwnd(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` is a read-only Win32 query that safely accepts any `HWND` (including
+    // null or already-destroyed handles) without sending messages or dereferencing pointers.
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+}
+
+/// Whether `window`'s native Win32 handle still identifies a live window (`IsWindow != 0`).
+pub(crate) fn is_live_window(window: &winit::window::Window) -> bool {
+    hwnd(window).is_some_and(is_live_hwnd)
+}
+
+/// Whether `window`'s native Win32 handle currently has `WS_VISIBLE` set.
+#[allow(unsafe_code)]
+pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
+    // SAFETY: `IsWindowVisible` is a read-only Win32 query on a live top-level window.
+    hwnd(window).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 })
+}
+
+/// Brings a visible `window` to the top of its z-order band without activating it or stealing
+/// keyboard focus (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
+#[allow(unsafe_code)]
+pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
+    let Some(hwnd) = hwnd(window) else { return false };
+    // SAFETY: `hwnd` is a live top-level window owned by this thread; `IsWindowVisible` is a
+    // read-only query and `SetWindowPos` with `HWND_TOP` + `SWP_NOACTIVATE` raises without
+    // moving, resizing, showing, or activating the window.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != 0
+    }
+}
+
+/// Top-level `HWND` visually frontmost at desktop physical pixel `(sx, sy)` via
+/// `WindowFromPoint` + `GetAncestor(..., GA_ROOT)`, or `None` when no interactive window lies
+/// under the point.
+#[allow(unsafe_code)]
+pub(crate) fn top_window_at(sx: i32, sy: i32) -> Option<u64> {
+    // SAFETY: `WindowFromPoint` and `GetAncestor` are read-only Win32 queries called on the UI
+    // thread with a by-value `POINT` and a handle returned by the OS.
+    unsafe {
+        let hit = WindowFromPoint(POINT { x: sx, y: sy });
+        if hit.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let top = if root.is_null() { hit } else { root };
+        (!top.is_null()).then_some(top as usize as u64)
+    }
 }
 
 /// Atomically updates an overlay window's physical desktop origin and size in one `SetWindowPos`.
@@ -390,14 +448,21 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         _ => {}
     }
     let refresh_theme = message == WM_SETTINGCHANGE && dark_mode::should_refresh_color_policy(lparam);
+    if message == WM_SETTINGCHANGE {
+        crate::platform::scroll_bars::notify_wm_setting_change();
+    }
     #[cfg(feature = "windows-system-material")]
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
         crate::system_material::windows::notify_wm_setting_change();
     }
-    // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
     if refresh_theme {
-        dark_mode::with_system_theme_query_and_flush(|| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
+        dark_mode::with_system_theme_query_and_flush(|| {
+            crate::platform::accent::on_windows_setting_change();
+            // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        })
     } else {
+        // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }
@@ -439,6 +504,7 @@ impl OverlayWindow {
             unsafe { drop(Rc::from_raw(data)); }
             return Err(format!("SetWindowSubclass failed: {}", last_error()));
         }
+        press_point::install_hwnd(hwnd);
         touch_input::install_hwnd(hwnd);
         Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu })
     }

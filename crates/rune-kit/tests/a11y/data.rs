@@ -125,6 +125,60 @@ fn a_card_is_a_group_named_by_its_title() {
     golden("card", &tree);
 }
 
+#[test]
+fn a_callout_reads_its_role_title_body_actions_and_live_overrides() {
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        let k = kit();
+        col()
+            .gap(8.0)
+            .child(
+                Callout::warning()
+                    .title("Unsaved changes")
+                    .description("Save before closing.")
+                    .action(Button::new("Save").on_press(|s: &mut App| s.presses += 1).build(&k))
+                    .on_close(|s: &mut App| s.open = true)
+                    .build(&k)
+                    .key("warn-callout"),
+            )
+            .child(
+                Callout::danger()
+                    .role("alert")
+                    .title("Save failed")
+                    .description("Disk full.")
+                    .build(&k)
+                    .key("alert-callout"),
+            )
+            .child(
+                Callout::success()
+                    .role("status")
+                    .description("All checks passed.")
+                    .build(&k)
+                    .key("status-callout"),
+            )
+    }
+
+    let mut rt = mount(App::default(), view);
+    let tree = rt.accessibility_json();
+
+    let warn = node(&tree, "warn-callout");
+    assert_eq!(said(warn), ("note", "Unsaved changes"));
+    assert!(find(warn, "icon").is_none() && with_role(warn, "image").is_empty(), "callout icon is decoration");
+    assert_eq!(said(node(warn, "description")), ("label", "Save before closing."));
+    assert_eq!(named(warn, "Save")[0]["role"], "button");
+    assert_eq!(said(node(warn, "close")), ("button", "Close"));
+
+    let alert = node(&tree, "alert-callout");
+    assert_eq!(said(alert), ("alert", "Save failed"));
+    assert!(has(alert, "live-assertive"));
+
+    let status = node(&tree, "status-callout");
+    assert_eq!(said(status).0, "status");
+    assert!(has(status, "live-polite"));
+
+    assert!(act(&mut rt, "close", Action::Click));
+    assert!(rt.state.open, "callout close button responds to assistive click");
+}
+
 fn diff(s: &App, _: &mut Cx<App>) -> El {
     let k = kit();
     col().w_full().h(400.0).child(DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff).build(s, &k)).child(text("end"))
@@ -381,4 +435,49 @@ fn diff_view_and_scroll_bars_xy_hide_bar_chrome_from_a11y() {
     assert!(find(&xy_tree, "thumb").is_none());
     assert_eq!(node(&xy_tree, "cell")["name"], "Board cell");
     no_echo(&xy_tree);
+}
+
+fn charts(_: &App, _: &mut Cx<App>) -> El {
+    let k = kit();
+    col()
+        .w(400.0)
+        .gap(16.0)
+        .child(
+            LineChart::new("usage")
+                .label("Usage")
+                .labels(["Mon", "Tue", "Wed"])
+                .series("CPU", [12.0, f32::NAN, 41.0])
+                .series("Memory", [40.0, 42.0, 45.0])
+                .format(|v| format!("{v:.0}%"))
+                .build(&k),
+        )
+        .child(BarChart::new("files").label("Files").bar("Rust", 412.0).bar("Docs", f32::NAN).build(&k))
+        .child(BarChart::new("langs").label("Languages").bar("Rust", 3.0).bar("Lua", 1.0).horizontal().build(&k))
+}
+
+#[test]
+fn charts_read_each_band_as_a_list_item_with_its_values() {
+    let rt = mount(App::default(), charts);
+    let tree = rt.accessibility_json();
+    let items = |key: &str| -> Vec<(String, String, u64)> {
+        let chart = node(&tree, key);
+        assert_eq!(said(chart).0, "group");
+        let list = node(chart, "bands");
+        assert_eq!(said(list).0, "list");
+        with_role(list, "list-item")
+            .into_iter()
+            .map(|n| (said(n).0.to_owned(), said(n).1.to_owned(), n["position"].as_u64().unwrap_or(0)))
+            .collect()
+    };
+    let li = |name: &str, at: u64| ("list-item".to_owned(), name.to_owned(), at);
+    assert_eq!(said(node(&tree, "usage")).1, "Usage");
+    assert_eq!(
+        items("usage"),
+        vec![li("Mon: CPU 12%, Memory 40%", 1), li("Tue: CPU –, Memory 42%", 2), li("Wed: CPU 41%, Memory 45%", 3)],
+        "a gap reads as a dash, not through the app's format"
+    );
+    assert_eq!(items("files"), vec![li("Rust: 412", 1), li("Docs: –", 2)]);
+    assert_eq!(items("langs"), vec![li("Rust: 3", 1), li("Lua: 1", 2)]);
+    no_echo(&tree);
+    golden("charts", &tree);
 }

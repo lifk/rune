@@ -349,7 +349,7 @@ fn decode_entities(s: &str) -> String {
 /// offsets (`StartHTML`, `EndHTML`, `StartFragment`, `EndFragment`) are UTF-8 byte offsets
 /// from the start of the payload, including the header. arboard writes Windows copies itself;
 /// this builds payloads for [`unpack_cf_html`]'s tests.
-#[cfg(test)]
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn pack_cf_html(fragment: &str) -> String {
     const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
     const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";
@@ -413,6 +413,17 @@ pub(crate) fn unpack_cf_html(raw: &[u8]) -> Option<String> {
     }
     let body = if saw_header { &text[header_end..] } else { text }.trim();
     (!body.is_empty()).then(|| body.to_owned())
+}
+
+/// Browsers and WebKit read pasteboard HTML without a charset declaration as Latin-1; prepend
+/// `<meta charset="utf-8">` when absent in the first 1 KiB.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios")), allow(dead_code))]
+pub(crate) fn declare_utf8(html: &str) -> Cow<'_, str> {
+    let head = &html.as_bytes()[..html.len().min(1024)];
+    if head.windows(7).any(|w| w.eq_ignore_ascii_case(b"charset")) {
+        return Cow::Borrowed(html);
+    }
+    Cow::Owned(format!("<meta charset=\"utf-8\">{html}"))
 }
 
 #[cfg(test)]

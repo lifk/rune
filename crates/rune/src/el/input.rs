@@ -153,6 +153,84 @@ impl InputModelFlags {
     }
 }
 
+/// A line of a field's text as the app lays it out and draws it ([`El::text_geometry`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGeometryLine {
+    /// Its bytes in the field's shown text: the value, with an input method's composition at the
+    /// caret. The lines cover it in order, each keeping the space or line break it ends at.
+    pub range: std::ops::Range<usize>,
+    /// Its box `[x, y, w, h]`, in points from the field's top-left.
+    pub rect: [f32; 4],
+    /// Where the caret goes before each of its characters and after the last, in points from the
+    /// field's left: one more than its characters.
+    pub carets: Vec<f32>,
+}
+
+impl TextGeometryLine {
+    /// The caret before byte `at` of `content` in `lines`: `[x, y, h]` in the field's points. A
+    /// byte where one line ends and the next begins is the next line's start; the text's end is
+    /// the last line's.
+    pub(crate) fn caret(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let l = lines.iter().find(|l| at >= l.range.start && at < l.range.end).or_else(|| lines.iter().rev().find(|l| at >= l.range.start && at <= l.range.end))?;
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+
+    /// The caret after a run of text ending at byte `at`: where a line ends and the next begins,
+    /// the end of the line the run is on, not the next line's start.
+    pub(crate) fn caret_end(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let Some(l) = lines.iter().find(|l| at > l.range.start && at <= l.range.end) else { return Self::caret(lines, content, at) };
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+
+    /// 0-based visual line `(line, total)` holding display byte `at` with `side` affinity.
+    /// At a soft-wrap boundary (preceding line does not end with `\n`), `Affinity::Upstream`
+    /// resolves to the preceding line and `Affinity::Downstream` to the following line.
+    pub(crate) fn visual_line(
+        lines: &[TextGeometryLine],
+        content: &str,
+        at: usize,
+        side: crate::text::parley::Affinity,
+    ) -> Option<(usize, usize)> {
+        use crate::text::parley::Affinity;
+        let n = lines.len();
+        if n == 0 {
+            return None;
+        }
+        let ends_explicit = |l: &TextGeometryLine| {
+            content.get(l.range.clone()).is_some_and(|s| s.ends_with('\n'))
+        };
+        for (li, l) in lines.iter().enumerate() {
+            if l.range.start > l.range.end {
+                continue;
+            }
+            if at < l.range.end {
+                if at == l.range.start
+                    && li > 0
+                    && side == Affinity::Upstream
+                    && !ends_explicit(&lines[li - 1])
+                {
+                    return Some((li - 1, n));
+                }
+                return Some((li, n));
+            }
+            if at == l.range.end {
+                if li + 1 < n {
+                    if !ends_explicit(l) && side == Affinity::Upstream {
+                        return Some((li, n));
+                    }
+                    continue;
+                }
+                return Some((li, n));
+            }
+        }
+        Some((n - 1, n))
+    }
+}
+
 /// A text field bound to a [`TextEdit`] in app state.
 #[derive(Clone)]
 pub struct InputSpec {
@@ -167,23 +245,41 @@ pub struct InputSpec {
     pub selection: Color,
     /// One unwrapped line that scrolls sideways to keep the caret visible, like `<input>`.
     pub single_line: bool,
+    /// [`El::max_len`] / [`El::input_budget`]: optional length budget override for the field.
+    pub(crate) input_budget: Option<crate::edit::InputBudget>,
     /// `placeholder_color`, `caret` and `selection` came from [`El::placeholder`], [`El::caret`]
     /// and [`El::selection_color`]; otherwise they follow the field's text colour ([`El::color`],
     /// else [`Cx::foreground`](crate::Cx::foreground), else white).
     pub(crate) placeholder_inked: bool,
     pub(crate) caret_inked: bool,
+    /// [`El::caret_blink`]: whether the focused caret blinks (on by default).
+    pub(crate) caret_blink: bool,
+    pub(crate) caret_style: Option<CaretStyle>,
     pub(crate) selection_inked: bool,
     pub(crate) model_flags: InputModelFlags,
     pub(crate) revealed_override: Option<bool>,
     pub(crate) line_home_end_override: Option<bool>,
+    pub(crate) return_inserts_newline_override: Option<bool>,
+    pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
+    pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
+    pub(crate) byte_order_override: Option<bool>,
     pub(crate) decorations: Vec<Span>,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
+    /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
+    pub(crate) decoration_double_strikes: Vec<(u32, u32, Option<Color>)>,
+    /// [`El::double_underline`] ranges over `edit.text`, mapped onto the drawn text with the spans.
+    pub(crate) decoration_double_underlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::overline`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
+    /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
+    pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
+    /// [`El::line_layouts`] committed per-source-line overrides, remapped across IME preedit.
+    pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     pub(crate) rich_style: crate::edit::RichStyle,
+    pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
     pub(crate) pill_image: Option<PillImageFn>,
     pub(crate) pill_inline_image: Option<PillInlineImageFn>,
@@ -191,6 +287,7 @@ pub struct InputSpec {
     pub(crate) pill_copy_text: Option<PillCopyTextFn>,
     pub(crate) on_pill_press: Option<PillPressFn>,
     pub(crate) on_pill_secondary: Option<PillSecondaryFn>,
+    pub(crate) on_input_press: Option<InputPressFn>,
     pub(crate) access: Option<EditFn>,
     pub(crate) submit: Option<PressFn>,
     pub(crate) key: Option<InputKeyFn>,
@@ -199,18 +296,37 @@ pub struct InputSpec {
     pub(crate) paste: Option<InputPasteFn>,
     pub(crate) copy: Option<InputCopyFn>,
     pub(crate) field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
+    /// [`El::without_field_menu`]: suppress the built-in context menu while keeping secondary-click editing.
+    pub(crate) field_menu_disabled: bool,
     /// `El::spellcheck`: the platform's checker marks misspelled words.
     pub(crate) spellcheck: bool,
     /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
     pub(crate) reveal_caret_on_focus: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
+    /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
+    pub(crate) local_only: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
     pub(crate) input_mode: InputMode,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_geometry`]: where the app draws the field's characters.
+    pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
+}
+
+impl InputSpec {
+    #[inline]
+    pub(crate) fn has_pixel_closures(&self) -> bool {
+        self.pill_image.is_some() || self.pill_inline_image.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn clear_pixel_closures(&mut self) {
+        self.pill_image = None;
+        self.pill_inline_image = None;
+    }
 }
 
 impl std::fmt::Debug for InputSpec {
@@ -231,8 +347,8 @@ impl std::fmt::Debug for InputSpec {
 ///
 /// Multi-line by default (see [`El::single_line`]). Plain Return in a paragraph submits (calling
 /// [`El::on_submit`], or pressing the [`El::default_button`] when none is set) while Shift+Return
-/// and Option+Return insert a line break; a document editor that wants plain Return to break
-/// paragraphs attaches `.on_submit(|s, _| s.field.insert("\n"))`.
+/// and Option+Return insert a line break; pass [`.return_inserts_newline(true)`](El::return_inserts_newline)
+/// for document-style editing where plain Return breaks paragraphs and primary+Return submits.
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
@@ -247,6 +363,9 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         t.wrap = true;
         t.wrap_anywhere = edit.is_secure();
         t.redacted = edit.is_secure();
+        if edit.is_byte_order() {
+            t.dir = TextDir::ByteOrder;
+        }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
         animate_layout: false,
@@ -257,17 +376,29 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         caret: Color::WHITE,
         selection: DEFAULT_SELECTION,
         single_line: false,
+        input_budget: None,
         placeholder_inked: false,
         caret_inked: false,
+        caret_blink: true,
+        caret_style: None,
         selection_inked: false,
         model_flags,
         revealed_override: None,
         line_home_end_override: None,
+        return_inserts_newline_override: None,
+        concealed_override: None,
+        replacements_override: None,
+        byte_order_override: None,
         decorations: Vec::new(),
         decoration_strikes: Vec::new(),
+        decoration_double_strikes: Vec::new(),
+        decoration_double_underlines: Vec::new(),
         decoration_overlines: Vec::new(),
         line_fills: Vec::new(),
+        line_widgets: Vec::new(),
+        line_layouts: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
         pill_image: None,
         pill_inline_image: None,
@@ -275,6 +406,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         pill_copy_text: None,
         on_pill_press: None,
         on_pill_secondary: None,
+        on_input_press: None,
         access: None,
         submit: None,
         key: None,
@@ -283,12 +415,15 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         paste: None,
         copy: None,
         field_menu: None,
+        field_menu_disabled: false,
         spellcheck: false,
         reveal_caret_on_focus: false,
         read_only: false,
+        local_only: false,
         selection_style: None,
         input_mode: InputMode::Text,
         autofill: None,
+        geometry: None,
     }));
     e.sync_input_pills();
     e.sync_input_rich();
@@ -315,6 +450,30 @@ pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
 }
 
 impl El {
+    /// The most characters this text field takes (Unicode scalar values, as PDF's `MaxLen`
+    /// counts them), kept by the field itself as HTML's `maxlength`: typing past it does
+    /// nothing, and a paste or an input method's commit is cut to fit, at a grapheme's edge. A
+    /// composition shows in full while it's composed; only what's committed is cut. Rich paste
+    /// takes the plain text. Text the app sets longer stays, only kept from growing.
+    pub fn max_len(mut self, n: usize) -> Self {
+        self.input_budget(crate::edit::InputBudget::chars(n))
+    }
+
+    /// Configure a length budget on this text field (counting unit and enforcement scope).
+    ///
+    /// Use [`InputBudget::utf16_user`](crate::InputBudget::utf16_user) for browser HTML
+    /// `maxlength` / JS `String.length` parity: UTF-16 code units (surrogate pairs such as emoji
+    /// count as 2) enforced on user typing, paste, and IME commits with a shared budget across
+    /// multi-caret insertions, while programmatic [`TextEdit::insert`](crate::TextEdit::insert)
+    /// and active [`Ime::Preedit`](crate::Ime::Preedit) stay unrestricted.
+    pub fn input_budget(mut self, budget: crate::edit::InputBudget) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.input_budget = Some(budget);
+            i.edit.set_input_budget(Some(budget));
+        }
+        self
+    }
+
     /// On the root or around text fields: the app's spell checking setting, `on`, which the
     /// fields' menus show as a Spellcheck item with a check mark, as a browser's do. Picking it
     /// calls `f` with the setting flipped; the app keeps it and passes it to its fields'
@@ -344,13 +503,19 @@ impl El {
         self.cold_mut().a11y.secure = true;
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.edit.set_secure(true);
+            input.concealed_override = None;
+            input.replacements_override = None;
             let single = input.single_line;
+            let dropped: Vec<usize> = input.line_widgets.drain(..).map(|w| w.child as usize).collect();
             if let Some(text) = &mut self.text {
                 text.replace_content(input.edit.display().0);
                 text.redacted = true;
                 if !single {
                     text.wrap_anywhere = true;
                 }
+            }
+            if !dropped.is_empty() {
+                self.drop_widget_children(dropped);
             }
             self.sync_input_pills();
             self.sync_input_rich();
@@ -402,6 +567,18 @@ impl El {
         }
         self
     }
+    /// Insert a newline on plain `Return` (`Key::Enter`) in a multi-line text field instead of
+    /// submitting, and submit on the platform's primary shortcut modifier plus `Return`
+    /// (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere). Single-line fields still submit on
+    /// `Return`, and active IME compositions keep `Return` to commit composition. Off by default
+    /// (`false`, chat-composer semantics); applies as a view override without mutating app state.
+    pub fn return_inserts_newline(mut self, on: bool) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.edit.set_return_inserts_newline(on);
+            input.return_inserts_newline_override = Some(on);
+        }
+        self
+    }
     /// Scroll enclosing scroll viewports to bring this text field's caret into view when it gains
     /// focus (via Tab, F6, [`Tx::focus`](crate::Tx::focus), `TextEdit::focused`, modal focus, a
     /// click on a clipped line, or assistive technology), matching Chrome's focus scroll for
@@ -426,6 +603,8 @@ impl El {
         self
     }
     /// Called after a focused field's text changes, with the updated model available.
+    /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
+    /// edited text while keeping the field's undo history, active IME composition, and caret.
     pub fn on_input_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.change = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
@@ -532,38 +711,45 @@ impl El {
         }
         self
     }
-    /// Primary press (left-click or tap) on a [`Mark::Pill`](crate::Mark::Pill) chip inside
-    /// this [`text_input`], invoked before caret placement. Called with the
-    /// pill's id and the press point in window points; return `true` to consume the press
-    /// without moving the caret or starting a text-selection drag, or `false` to fall through to
-    /// normal caret placement. Skipped while `Shift` is held so `Shift+click` continues to
-    /// extend the selection. While hovering a pill in a field with this handler, the cursor
-    /// shows [`Cursor::Pointer`].
-    ///
-    /// ```no_run
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// # struct App { edit: TextEdit, picked: Option<String> }
-    /// # let s = App { edit: TextEdit::new("").rich(), picked: None };
-    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
-    ///     .on_edit(|s: &mut App| &mut s.edit)
-    ///     .on_pill_press(|s: &mut App, id, _press, _tx| {
-    ///         s.picked = Some(id.to_owned());
-    ///         true
-    ///     });
-    /// ```
-    pub fn on_pill_press<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &str, PointerPress, &mut Tx) -> bool + 'static,
-    ) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.on_pill_press = Some(Rc::new(move |s, id, press, tx| f(downcast::<S>(s), id, press, tx)));
-        }
-        self
-    }
     /// Handle a focused text field's key before the editor. Return true to consume it.
     pub fn on_input_key<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.key = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
+        }
+        self
+    }
+    /// Like [`El::on_input_key`], preserving any previously installed input-key handler instead of
+    /// overwriting it. No-op when this element is not a [`text_input`].
+    ///
+    /// Runs existing-first with short-circuiting on `true`, clearing any declined [`Tx::live_only`]
+    /// or [`Tx::local_only`] flags before calling `f`. Zero extra `Rc` indirection when empty.
+    pub fn chain_on_input_key<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.key = Some(match input.key.take() {
+                Some(prev) => Rc::new(move |mut s, key, tx| {
+                    Tx::took(prev(s.reborrow(), key, tx), tx) || f(downcast::<S>(s), key, tx)
+                }),
+                None => Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)),
+            });
+        }
+        self
+    }
+    /// Like [`El::on_submit`], preserving any previously installed submit handler instead of
+    /// overwriting it. No-op when this element is not a [`text_input`].
+    ///
+    /// Runs existing-first, reborrowing state across layers and meeting [`Tx::live_only`] /
+    /// [`Tx::local_only`] flags. Zero extra `Rc` indirection when empty.
+    pub fn chain_on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.submit = Some(match input.submit.take() {
+                Some(prev) => Rc::new(move |mut s, tx| {
+                    prev(s.reborrow(), tx);
+                    let flags = super::handlers::take_chain_flags(tx);
+                    f(downcast::<S>(s), tx);
+                    super::handlers::merge_chain_flags(tx, flags);
+                }),
+                None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+            });
         }
         self
     }

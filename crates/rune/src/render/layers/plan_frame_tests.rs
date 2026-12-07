@@ -50,9 +50,10 @@ fn one_layer_left_of_a_burst_reads_no_spare() {
     let burst = burst();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst, (256, 256));
     let visits = renderer.layers.planner.parked.visits;
+    let spare_cap = (SPARE_BYTES / (64 * 64 * 8)) as usize;
     for frame in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst[..3], (256, 256));
-        assert_eq!(renderer.layers.spare.len(), 1023, "the burst's other targets are parked");
+        assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's other targets park up to SPARE_BYTES");
         assert_eq!(renderer.layers.planner.parked.visits, visits, "frame {frame} read a spare");
         assert!(warm_sized(&renderer), "a burst's planning buffers go once it ends");
     }
@@ -128,9 +129,10 @@ fn a_menu_after_a_burst_opens_and_closes_without_allocating() {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (256, 256));
     }
     let (warm, allocations) = (renderer.layers.planner.capacities(), renderer.layer_stats().allocations);
+    let spare_cap = (SPARE_BYTES / (64 * 64 * 8)) as usize;
     for toggle in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
-        assert_eq!(renderer.layers.spare.len(), 1024, "the burst's targets are all parked");
+        assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's targets park up to SPARE_BYTES");
         assert_eq!(renderer.layers.planner.capacities(), warm, "closing {toggle}");
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, menu, (256, 256));
         assert_eq!(renderer.layers.planner.capacities(), warm, "opening {toggle}");
@@ -265,3 +267,170 @@ fn unbalanced_layer_scopes_draw_what_is_outside_them() {
     assert!(matches!(renderer.layers.planner.dispositions[..], [Disposition::Render { .. }]), "a balanced frame after them isolates");
     assert!(right[2] > 0 && right[2] < 255 && right[3] == 255, "at half opacity: {right:?}");
 }
+
+/// Layers whose 64-pixel bucket exceeds twice their drawn area must reclaim their own parked target
+/// on reopen instead of allocating a fresh target every cycle and piling up spares.
+#[test]
+fn reopened_layers_whose_bucket_exceeds_double_area_reuse_parked_target() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    for (w, h) in [(130.0, 130.0), (70.0, 70.0), (200.0, 70.0), (66.0, 600.0)] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let layer = group([0.0, 0.0, w, h], 0.0);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer, (512, 768));
+        let initial = renderer.layer_stats().allocations;
+        for cycle in 0..8 {
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 768));
+            assert_eq!(renderer.spare_layers(), 1, "{w}x{h} cycle {cycle}: closed layer parks one target");
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer, (512, 768));
+            assert_eq!(renderer.spare_layers(), 0, "{w}x{h} cycle {cycle}: reopened layer takes its target back");
+            assert_eq!(renderer.layer_stats().allocations, initial, "{w}x{h} cycle {cycle}: no new target allocated");
+        }
+    }
+}
+
+/// A tiny layer reopened beside a wider sibling may claim the wider spare and must keep it on the
+/// next frame, so repeated open/redraw/close cycles settle without allocating.
+#[test]
+fn tiny_and_wider_sibling_layers_settle_without_allocating() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let mut pair = group([0.0, 0.0, 10.0, 10.0], 0.0);
+    pair.extend(group([0.0, 20.0, 120.0, 40.0], 0.0));
+
+    let mut per_cycle = Vec::new();
+    for _ in 0..6 {
+        let before = renderer.layer_stats().allocations;
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &pair, (256, 256));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &pair, (256, 256));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
+        per_cycle.push(renderer.layer_stats().allocations - before);
+    }
+    assert_eq!(&per_cycle[2..], &[0; 4], "allocations per open/redraw/close cycle: {per_cycle:?}");
+}
+
+#[test]
+fn spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep() {
+    use crate::el::ShaderSpec;
+    use crate::render::element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
+
+    let bounds = [0.0, 0.0, 32.0, 32.0];
+    assert!(!spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(true, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, true, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 0.8, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::PlusLighter, false, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, true, 0.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 2.0, [0; 4], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0, 0, 0, 1], NO_CLIP, false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], [0.0, 0.0, 8.0, 8.0], false, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, true, [0.0; 4]));
+    assert!(spec_isolates(false, false, 1.0, Blend::SourceOver, false, 0.0, [0; 4], NO_CLIP, false, [8.0, 8.0, 2.0, 4.0]));
+
+    let mut shader_layer = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+    shader_layer.params[3] = LAYER_SHADER_PARAM;
+    assert_eq!(
+        needed_layer_features(&[shader_layer, rect(bounds, [1.0; 4]), Instance::end_layer()]),
+        (true, false, false),
+    );
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(!renderer.layers.has_targets());
+
+    // Inline-only layer populates `layers.targets` with `[None]`: `has_targets()` stays false so
+    // `add_format` does not compile an unused layer composite pipeline.
+    let inline_only = [
+        Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default()),
+        rect(bounds, [1.0; 4]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &inline_only, (64, 64));
+    assert_eq!(renderer.layer_stats().targets, 0);
+    assert!(!renderer.layers.has_targets());
+    renderer.add_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    assert!(!renderer.layers.pipelines.iter().any(|(f, _)| *f == wgpu::TextureFormat::Bgra8Unorm));
+
+    // Cached parent hit marks nested child layers `Covered` in O(1), and `has_targets()` turns
+    // true so `try_set_format` registers the dependent layer format.
+    let mut cached_open = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+    cached_open.params[3] = 1.0;
+    cached_open.radii = pack_u64_f32(101);
+    cached_open.uv = pack_u64_f32(202);
+    let child_open = Instance::begin_layer([4.0, 4.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let cached_scene = [
+        cached_open,
+        child_open,
+        rect([4.0, 4.0, 16.0, 16.0], [1.0; 4]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &cached_scene, (64, 64));
+    assert!(renderer.layers.has_targets());
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &cached_scene, (64, 64));
+    assert!(renderer.layers.plan[0].cached_hit);
+    assert_eq!(renderer.layers.plan[1].planned, Planned::Covered);
+
+    renderer.try_set_format(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb).expect("set format");
+    assert!(renderer.layers.pipelines.iter().any(|(f, _)| *f == wgpu::TextureFormat::Rgba8UnormSrgb));
+
+    // Unsorted `set_element_shaders` sorts once and resolves `layer_instance` via binary search.
+    let wgsl = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }";
+    let d_late = ElementShaderDraw::new(3, ShaderSpec::new(wgsl), [16.0, 16.0], [0.0, 0.0, 16.0, 16.0], 1.0, 0.0, [[0.0; 4]; 16], 0);
+    let d_early = ElementShaderDraw::new(0, ShaderSpec::new(wgsl), [16.0, 16.0], [16.0, 0.0, 16.0, 16.0], 1.0, 0.0, [[0.0; 4]; 16], 0);
+    renderer.set_element_shaders(&[d_late, d_early]);
+    let shader_scene = [
+        shader_layer,
+        rect([16.0, 0.0, 16.0, 16.0], [1.0; 4]),
+        Instance::end_layer(),
+        shader_layer,
+        rect([0.0, 0.0, 16.0, 16.0], [1.0; 4]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &shader_scene, (64, 64));
+    assert_eq!(renderer.layers.plan[0].shader, Some(0));
+    assert_eq!(renderer.layers.plan[1].shader, Some(1));
+}
+
+/// High-layer-count headroom regression test: a 1,280-layer burst (25% above the 1,024-layer
+/// burst, ~12,800 non-sampler descriptors on Windfoil across `base` + `composite` bind groups)
+/// prepares, draws, and submits cleanly without descriptor-heap exhaustion or device loss under
+/// the `16_384` `MAX_VIEWS` cap (especially on Windows D3D12's static shader-visible heap).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn high_layer_count_burst_fits_within_16384_descriptor_limit_with_headroom() {
+    const LAYERS: usize = 1_280;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let limit = gpu.device.limits().max_non_sampler_bindings;
+    assert!(
+        limit <= super::super::device::MAX_VIEWS,
+        "device must enforce MAX_VIEWS (16_384), got {limit}",
+    );
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 320, 256);
+    let scene: Vec<Instance> = (0..LAYERS)
+        .flat_map(|index| {
+            let x = (index % 40) as f32 * 8.0;
+            let y = (index / 40) as f32 * 8.0;
+            group([x, y, 8.0, 8.0], 0.0)
+        })
+        .collect();
+
+    let (poll_res, errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, (320, 256));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, encoder);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())
+    });
+    assert!(poll_res.is_ok(), "device poll failed after 1,280-layer burst: {poll_res:?}");
+
+    assert_eq!(renderer.layer_stats().targets, LAYERS);
+    assert!(errors.validation.is_none(), "unexpected validation error: {:?}", errors.validation);
+    assert!(errors.memory.is_none(), "unexpected OOM error: {:?}", errors.memory);
+    assert!(errors.internal.is_none(), "unexpected internal error: {:?}", errors.internal);
+    assert!(!gpu.is_lost(), "high-layer-count burst must not trigger D3D12 device loss");
+}
+

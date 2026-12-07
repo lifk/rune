@@ -231,3 +231,69 @@ fn a_copied_link_goes_where_its_href_says_and_never_to_a_file() {
     assert_eq!(html(Link::new(4..8, "mailto:hi@example.com")), "see <a href=\"mailto:hi@example.com\">docs</a>");
     assert_eq!(html(Link::new(4..8, "doc-7")), "see docs");
 }
+
+#[test]
+fn an_element_that_copies_its_own_text_gives_its_html_its_text_alone_or_by_default_the_drawn_html() {
+    // 0: its own text and HTML; 1: its own text alone; 2: no provider (the drawn text); 3: its own
+    // text with no HTML of its own (the drawn HTML, as before).
+    fn view(s: &u8, _: &mut Cx<u8>) -> El {
+        let texts = || [crate::text("Alpha").selectable(true), crate::text("Beta").selectable(true)];
+        let group = col().key("doc").size(200.0, 200.0).selection_group(true).children(texts());
+        match *s {
+            0 => group.selection_copy(|_| Some("own".to_owned())).selection_copy_html(|sel| Some(format!("<table><tr><td>{}</td></tr></table>", sel.texts().len()))),
+            1 => group.selection_copy(|_| Some("own".to_owned())).selection_copy_html(|_| None),
+            3 => group.selection_copy(|_| Some("own".to_owned())),
+            _ => group,
+        }
+    }
+    let copy = |which: u8| {
+        let mut rt = Runtime::new(which, view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("doc"));
+        rt.frame(0.0);
+        rt.copy_content()
+    };
+    assert_eq!(copy(0), Some(("own".to_owned(), Some("<table><tr><td>2</td></tr></table>".to_owned()))));
+    assert_eq!(copy(1), Some(("own".to_owned(), None)), "its text alone, as it asks");
+    let (text, html) = copy(3).unwrap();
+    assert_eq!(text, "own");
+    assert!(html.is_some_and(|h| h.contains("Alpha") && h.contains("Beta")), "no HTML of its own: the drawn HTML, as before");
+    let (text, html) = copy(2).unwrap();
+    assert_eq!(text, "Alpha\nBeta");
+    assert!(html.is_some_and(|h| h.contains("Alpha") && h.contains("Beta")), "no provider: the drawn text and its HTML, as before");
+}
+
+#[test]
+fn double_strike_emits_s_tag_and_double_underline_keeps_plain_and_html_clean() {
+    let mut spec = TextSpec::new("old total ok".to_owned());
+    spec.spans = vec![Span::new(0, 3).bold(), Span::new(4, 9).italic()];
+    spec.cold.double_strikes = vec![(0, 3, Some(Color::BLACK))];
+    spec.cold.double_underlines = vec![(4, 9, Some(Color::WHITE))];
+    assert_eq!(
+        inline_html(&spec, 0, spec.content.len()),
+        "<strong><s>old</s></strong> <em>total</em> ok",
+    );
+    // Partial selection inside double-struck bold range retains both outer marks.
+    assert_eq!(inline_html(&spec, 1, 6), "<strong><s>ld</s></strong> <em>to</em>");
+    // Plain text copy is untouched.
+    assert_eq!(spec.copy_slice(0, spec.content.len() as u32).as_deref(), Some("old total ok"));
+
+    // End-to-end runtime copy with text_case + bidi isolate + single & double strikes.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("doc").size(300.0, 100.0).selection_group(true).child(
+            rich("İ old total", vec![Span::new(3, 6).italic()])
+                .selectable(true)
+                .text_case(crate::TextCase::Lowercase)
+                .isolate(7..12, crate::Direction::Ltr)
+                .double_strike(3, 6, None)
+                .double_underline(7, 12, None),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("doc"));
+    rt.frame(0.0);
+    let (plain, html) = rt.copy_content().expect("selection copied");
+    assert_eq!(plain, "İ old total");
+    assert_eq!(html.as_deref(), Some("<p>İ <em><s>old</s></em> total</p>"));
+}

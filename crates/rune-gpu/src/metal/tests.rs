@@ -256,6 +256,7 @@ fn immediates_match_wgpus_pixel_for_pixel() {
     let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
     assert!(adapter.features().contains(wgpu::Features::IMMEDIATES));
     assert_eq!(adapter.limits().max_immediate_size, 4096, "what setVertexBytes takes");
+    assert_eq!(adapter.limits().max_texture_array_layers, 2048, "Metal Apple/Mac 2 family array layer limit");
     let (device, queue) = gpu();
     let pixels = immediate_scene(&device, &queue);
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -342,7 +343,7 @@ fn resources_stay_alive_until_command_buffer_completes() {
     // Gate the queue so both the zeroing upload CB and the render CB stay in flight while we
     // grab handles to them and drop the caller's own texture and view handles.
     let gate = sh.device.newSharedEvent().unwrap();
-    let wait = sh.command_buffer();
+    let wait = sh.command_buffer().unwrap();
     wait.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*gate), 1);
     wait.commit();
 
@@ -607,7 +608,7 @@ fn an_encoder_waits_for_and_signals_events_across_queues() {
     cb.encodeSignalEvent_value(event(&seen), 1);
     cb.commit();
     assert!(seen.waitUntilSignaledValue_timeoutMS(1, 2000), "the encoder's signal came");
-    let raw = dst.as_custom::<MetalBuffer>().unwrap().store.current();
+    let raw = dst.as_custom::<MetalBuffer>().unwrap().store.current().unwrap();
     // SAFETY: shared storage of 16 bytes, which the GPU finished writing (`read` reached 1).
     let bytes = unsafe { std::slice::from_raw_parts(raw.raw.contents().as_ptr() as *const u8, 16) };
     assert_eq!(bytes, [7; 16], "the signal came after the copy");
@@ -640,7 +641,7 @@ fn failed_command_buffer_orders_loss_mappings_and_work_done() {
     let (before, after) = (buffer("before"), buffer("after"));
     // A wait for an event nothing signals: Metal times it out after about 5 s, an error.
     let never = sh.device.newSharedEvent().unwrap();
-    let cb = sh.command_buffer();
+    let cb = sh.command_buffer().unwrap();
     cb.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*never), 1);
     sh.commit(cb);
     let map = |b: &wgpu::Buffer, name: &'static str| {
@@ -864,3 +865,32 @@ fn an_empty_metallib_is_refused() {
     let (device, _queue) = gpu();
     assert_eq!(super::shader::library(&shared(&device), &[]).err().as_deref(), Some("an empty metallib"));
 }
+
+#[test]
+fn record_lost_is_idempotent_and_enqueues_lost_callback_ahead_of_pending_work() {
+    let (device, _queue) = gpu();
+    let order = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let o_lost = order.clone();
+    device.set_device_lost_callback(move |reason, msg| {
+        o_lost.lock().push(format!("lost:{reason:?}:{msg}"));
+    });
+    let sh = shared(&device);
+    {
+        let mut st = sh.state.lock();
+        let o_work = order.clone();
+        st.callbacks.push_back((0, super::submit::Callback::Done(Box::new(move || {
+            o_work.lock().push("work".into());
+        }))));
+        assert!(sh.record_lost(&mut st, wgpu::DeviceLostReason::Destroyed, "first-loss".into()));
+        assert!(!sh.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "second-loss".into()));
+    }
+    sh.dispatch();
+    assert_eq!(
+        *order.lock(),
+        vec!["lost:Destroyed:first-loss".to_owned(), "work".to_owned()],
+    );
+    let lost = sh.lost.lock();
+    assert_eq!(lost.reason, wgpu::DeviceLostReason::Destroyed);
+    assert_eq!(lost.message.as_deref(), Some("first-loss"));
+}
+

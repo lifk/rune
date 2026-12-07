@@ -15,6 +15,8 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
+            || self.paint.shader_clocks_active()
+            || self.edit.caret_blink.is_pulsing()
             || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
     }
 
@@ -45,7 +47,7 @@ impl RuntimeCore {
 
     /// Wakes for a paced animated SVG icon without marking `cycles.mixed`, so icon-only wakes take
     /// the zero-paint-walk `loop_step` / `arm_loop` fast path.
-    fn wake_for_icon_anim(&mut self, at: f64) {
+    pub(in crate::runtime) fn wake_for_icon_anim(&mut self, at: f64) {
         if !self.frame.live.visible() || self.time_scale <= 0.0 { return; }
         let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
         self.motion.arm_loop_wake(wake, at);
@@ -84,8 +86,8 @@ impl RuntimeCore {
         self.motion.step_loops_into_scene(&self.tree.nodes, &self.tree.node_index, &mut self.scene, self.reduced_motion);
         self.end_unseen_exits();
         let out = self.scene.frame();
-        let (mut animating, exited) = (out.animating, !out.exited.is_empty());
-        self.paint.begin_frame();
+        let (out_animating, exited) = (out.animating, !out.exited.is_empty());
+        let mut animating = out_animating;
         // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
@@ -95,12 +97,26 @@ impl RuntimeCore {
             self.prune_exited();
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
-        if self.motion.prune_landed_flights(&self.scene) {
+        let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
+        let (pruned, prune_flipped) = self.motion.prune_landed_flights(&self.scene, self.tracing());
+        gate_flipped |= prune_flipped;
+        if pruned {
             self.update_layer_paint_order();
         }
+        if gate_flipped {
+            let took = self.take_live_wake();
+            if self.latch_live(took) {
+                sources |= AnimSource::LIVE;
+                animating = true;
+                waits = None;
+            }
+            self.scene.present();
+        }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
-        animating |= source(self.step_growth(step as f32), AnimSource::GROWTH);
-        animating |= source(self.step_scroll(step as f32), AnimSource::SCROLL);
+        let growth_anim = self.step_growth(step as f32);
+        let scroll_anim = self.step_scroll(step as f32);
+        animating |= source(growth_anim, AnimSource::GROWTH);
+        animating |= source(scroll_anim, AnimSource::SCROLL);
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
         let hold_wake = self.step_nudges();
         for stack in self.motion.stacks.values_mut() { stack.grown = 0.0; }
@@ -109,7 +125,8 @@ impl RuntimeCore {
             animating |= source(reveals, AnimSource::REVEAL);
         }
         // Values set from `on_scroll_offset` show in the frame that scrolled.
-        if self.tell_scroll_offsets(instant_scroll) {
+        let told_scroll = self.tell_scroll_offsets(instant_scroll);
+        if told_scroll {
             let took = self.take_live_wake();
             let live = self.latch_live(took);
             if live { sources |= AnimSource::LIVE; }
@@ -120,22 +137,39 @@ impl RuntimeCore {
             self.scene.present();
         }
         self.paint.record_moved(self.scene.changed().iter().map(|p| p.node));
-        if self.fill_text() { animating = true; sources |= AnimSource::TEXT_FILL; }
+        let filled_text = self.fill_text();
+        if filled_text { animating = true; sources |= AnimSource::TEXT_FILL; }
+        if self.caret_blink_eligible() {
+            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+        }
+        let motion_clean = !out_animating && !exited && !gate_flipped && !pruned
+            && waits.is_none() && !growth_anim && !scroll_anim && hold_wake.is_none()
+            && !reveals && !told_scroll && !filled_text;
+        if self.try_skip_idle_build(motion_clean) {
+            return false;
+        }
+        self.paint.begin_frame();
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
-        animating |= self.build();
+        let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         for _ in 0..3 {
             if !self.follow_keeps() { break; }
-            animating |= self.build();
+            build_anim |= self.build();
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
-        animating |= self.paint.drawn_rect_wrote;
+        self.motion.launches_mut().update_placeholder_clearance(&self.tree.node_index, &self.paint.drawn, self.t);
+        animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
-        if edge.repaint { animating |= self.build(); }
+        if edge.repaint {
+            let repaint_anim = self.build();
+            build_anim |= repaint_anim;
+            animating |= repaint_anim;
+        }
         animating |= edge.queued;
+        animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
         self.report_at_bottom();
         animating |= self.report_visible_rows();
@@ -144,11 +178,26 @@ impl RuntimeCore {
         // A report waits for the next frame: draw one to deliver it.
         animating |= self.report_drawn() | self.report_visible() | lock_changed;
         self.end_exit_mask();
+        // A track that `build` itself started (such as a hover let go by landing layout) is in the
+        // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
+        // traces, `reveal_fps`, and `loop_step` see it before the next frame.
+        if self.scene.store().running() {
+            waits = self.scene.store().waiting_until();
+            if waits.is_none() {
+                animating |= source(true, AnimSource::TRACKS);
+            }
+        } else if build_anim {
+            // `build` changed an interaction track immediately (e.g. `scene.set`) or queued work
+            // after painting: the next frame must repaint instead of taking a loop-only step.
+            self.paint.note_cycle_other_deadline();
+        }
         self.motion.record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
         animating |= source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
         animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
+        animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
+        animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
@@ -177,6 +226,7 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
+        self.record_idle_paint_stamp(animating, build_anim);
         animating
     }
 
@@ -185,9 +235,11 @@ impl RuntimeCore {
     /// rows it's stuck over.
     #[inline]
     pub(in crate::runtime) fn update_layer_paint_order(&mut self) {
-        let Self { paint, tree, motion, scroll, scene, .. } = self;
+        let Self { paint, tree, commit, motion, scroll, scene, .. } = self;
+        let key_index = tree.key_index_for(&tree.nodes, commit.commit_gen());
         paint.update_layer_paint_order(
             tree,
+            key_index,
             &motion.flying,
             |id| motion.launches().launched(id),
             |i| {

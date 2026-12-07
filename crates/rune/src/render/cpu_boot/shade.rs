@@ -35,6 +35,18 @@ pub(super) fn sd_rounded(p: [f32; 2], half: [f32; 2], radii: [f32; 4]) -> f32 {
     q[0].max(q[1]).min(0.0) + (a * a + b * b).sqrt() - r
 }
 
+/// `sd_slanted`: matches `clip.wgsl`'s `sd_slanted`.
+pub(super) fn sd_slanted(p: [f32; 2], half: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
+    if slant == 0.0 || !slant.is_finite() || half[1] <= 0.0 {
+        return sd_rounded(p, half, radii);
+    }
+    let max_t = half[0] / half[1];
+    let t = slant.clamp(-max_t, max_t);
+    let hx = (half[0] - t.abs() * half[1]).max(0.0);
+    let c = 1.0 / (1.0 + t * t).sqrt();
+    sd_rounded([(p[0] + t * p[1]) * c, p[1]], [hx * c, half[1]], radii)
+}
+
 /// `ramp`.
 fn ramp(d: f32, fade: f32) -> f32 {
     if fade == 0.0 { return clamp01(d + 0.5); }
@@ -445,9 +457,14 @@ pub(super) fn sides_inner(i: &Instance, center: [f32; 2], half: [f32; 2]) -> ([f
     (ic, ih, std::array::from_fn(|n| (r[n].abs() - cut[n]).max(0.0).copysign(r[n])))
 }
 
+/// Whether a `KIND_RECT` carries a horizontal box slant (`uv = [tan, 0, 0, -1]`).
+pub(super) fn is_slanted(i: &Instance) -> bool {
+    i.uv[2] == 0.0 && i.uv[3] < 0.0
+}
+
 /// Whether a `KIND_RECT` border has per-side widths.
 pub(super) fn has_sides(i: &Instance) -> bool {
-    i.uv[2] >= 0.0 && i.uv != [0.0; 4]
+    !is_slanted(i) && i.uv[2] >= 0.0 && i.uv != [0.0; 4]
 }
 
 /// The colour (premultiplied, before the clip) of one of the box kinds (`KIND_RECT`,
@@ -461,7 +478,8 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
     let t_y = || clamp01((p[1] - i.rect[1]) / i.rect[3].max(1.0));
     match kind {
         Kind::Rect => {
-            let d = sd_rounded(q, half, i.radii);
+            let slanted = is_slanted(i);
+            let d = if slanted { sd_slanted(q, half, i.radii, i.uv[0]) } else { sd_rounded(q, half, i.radii) };
             let bw = i.params[0];
             if bw <= 0.0 { return scale4(i.fill, clamp01(0.5 - d / (soft * 2.0))); }
             let sides = has_sides(i);
@@ -471,7 +489,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
             } else {
                 d + bw
             };
-            border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && i.radii != [0.0; 4])
+            border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && (slanted || i.radii != [0.0; 4]))
         }
         Kind::Shadow => {
             let sigma = i.params[2].max(shader_consts::SHADOW_MIN_SIGMA);
@@ -519,7 +537,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
     }
 }
 
-/// `KIND_RADIAL` at `p`: a radial or angled linear stop segment. `inside` says `p` is where the
+/// `KIND_RADIAL` at `p`: a radial, conic or angled linear stop segment. `inside` says `p` is where the
 /// rounded rect covers the pixel whole, so its distance needn't be taken (its coverage is 1).
 pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
@@ -535,12 +553,26 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     let t = if i.uv[2] > 0.0 {
         let (dx, dy) = ((p[0] - i.rect[0] - i.uv[0]) / i.uv[2], (p[1] - i.rect[1] - i.uv[1]) / i.uv[3]);
         (dx * dx + dy * dy).sqrt()
+    } else if i.uv[2] < 0.0 {
+        let (dx, dy) = (p[0] - i.rect[0] - i.uv[0], p[1] - i.rect[1] - i.uv[1]);
+        let a = if dx != 0.0 || dy != 0.0 { dx.atan2(-dy) } else { 0.0 } - i.uv[3];
+        let turn = a * (1.0 / std::f32::consts::TAU);
+        turn - turn.floor()
     } else {
         0.5 + (q[0] * i.uv[0] + q[1] * i.uv[1])
     };
     // Outside its stops a segment draws nothing, whatever its coverage: decided first.
     if (lower_open && t < t0) || (upper_open && t >= t1) { return [0.0; 4]; }
-    let cov = if inside { 1.0 } else { clamp01(0.5 - sd_rounded(q, half, i.radii) / (soft * 2.0)) };
+    let cov = if inside {
+        1.0
+    } else {
+        let d = if i.uv[2] == 0.0 && i.uv[3] != 0.0 {
+            sd_slanted(q, half, i.radii, i.uv[3])
+        } else {
+            sd_rounded(q, half, i.radii)
+        };
+        clamp01(0.5 - d / (soft * 2.0))
+    };
     let u = if t1 <= t0 + shader_consts::RADIAL_STOP_EPSILON { if t >= t0 { 1.0 } else { 0.0 } } else { clamp01((t - t0) / (t1 - t0)) };
     scale4(mix4(i.fill, i.border, u), cov)
 }
@@ -549,7 +581,7 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
 /// segment's open stops: `t` is linear along the row, so both ends on one side means every
 /// pixel between is.
 pub(super) fn linear_row_outside(i: &Instance, py: f32, x0: f32, x1: f32) -> bool {
-    if i.uv[2] > 0.0 { return false; }
+    if i.uv[2] != 0.0 { return false; }
     let (cx, cy) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
     let t = |px: f32| 0.5 + ((px - cx) * i.uv[0] + (py - cy) * i.uv[1]);
     let (ta, tb) = (t(x0), t(x1));
@@ -559,8 +591,10 @@ pub(super) fn linear_row_outside(i: &Instance, py: f32, x0: f32, x1: f32) -> boo
 }
 
 /// `image_texel` in an sRGB-blending frame: one texel of an `Rgba8UnormSrgb` image page,
-/// premultiplied in sRGB encoding. The page holds straight alpha unless `premultiplied`.
-pub(super) fn image_texel(page: &super::Image<'_>, t: [i32; 2], premultiplied: bool) -> [f32; 4] {
+/// premultiplied in sRGB encoding. The page holds straight alpha unless `premultiplied`. When
+/// `display_p3` is set, converts linear Display P3 to linear sRGB and clamps to `[0, 1]` before
+/// sRGB encoding, matching `shader.wgsl`'s `g.flags.x > 0.5` path.
+pub(super) fn image_texel(page: &super::Image<'_>, t: [i32; 2], premultiplied: bool, display_p3: bool) -> [f32; 4] {
     if t[0] < 0 || t[1] < 0 || t[0] as u32 >= page.width { return [0.0; 4]; }
     let Some(at) = (t[1] as usize)
         .checked_mul(page.width as usize)
@@ -571,6 +605,16 @@ pub(super) fn image_texel(page: &super::Image<'_>, t: [i32; 2], premultiplied: b
     let a = c[3] as f32 / 255.0;
     if a <= 0.0 { return [0.0; 4]; }
     let (decoded, round_trip) = srgb_tables();
+    if display_p3 {
+        let lin = if premultiplied && c[3] != 255 {
+            [decoded[c[0] as usize] / a, decoded[c[1] as usize] / a, decoded[c[2] as usize] / a]
+        } else {
+            [decoded[c[0] as usize], decoded[c[1] as usize], decoded[c[2] as usize]]
+        };
+        let [r, g, b] = crate::color::linear_p3_to_srgb(lin);
+        let enc = |v: f32| crate::color::srgb_encode(v.clamp(0.0, 1.0)) * a;
+        return [enc(r), enc(g), enc(b), a];
+    }
     if !premultiplied {
         // The texture decodes sRGB to linear and the shader encodes it back: a round trip per
         // byte value, taken from a table.
@@ -578,7 +622,7 @@ pub(super) fn image_texel(page: &super::Image<'_>, t: [i32; 2], premultiplied: b
     }
     // Opaque, the texel divides by exactly 1: the round trip again.
     if c[3] == 255 { return [round_trip[c[0] as usize], round_trip[c[1] as usize], round_trip[c[2] as usize], 1.0]; }
-    let e = |v: u8| crate::color::srgb_encode(decoded[v as usize] / a) * a;
+    let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
     [e(c[0]), e(c[1]), e(c[2]), a]
 }
 
@@ -632,6 +676,7 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
     let pm = (flags & shader_consts::IMAGE_FLAG_PREMULTIPLIED) != 0;
     let tinted = (flags & shader_consts::IMAGE_FLAG_TINT) != 0;
     let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0;
+    let display_p3 = (flags & shader_consts::IMAGE_FLAG_DISPLAY_P3) != 0;
     let wrap = if i.params[3].is_finite() { (i.params[3].max(0.0) + 0.5) as u32 } else { 0 };
     let c = if wrap <= 1 {
         let uv_pos = [(p[0] - i.rect[0]) * i.uv[2] / i.rect[2], (p[1] - i.rect[1]) * i.uv[3] / i.rect[3]];
@@ -641,7 +686,7 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
                 lo[0].saturating_add(uv_pos[0].floor() as i32).clamp(lo[0], hi[0]),
                 lo[1].saturating_add(uv_pos[1].floor() as i32).clamp(lo[1], hi[1]),
             ];
-            image_texel(page, t, pm)
+            image_texel(page, t, pm, display_p3)
         } else {
             let local = [uv_pos[0] - 0.5, uv_pos[1] - 0.5];
             let base = [local[0].floor(), local[1].floor()];
@@ -650,8 +695,8 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
             let by = lo[1].saturating_add(base[1] as i32);
             let t0 = [bx.clamp(lo[0], hi[0]), by.clamp(lo[1], hi[1])];
             let t1 = [bx.saturating_add(1).clamp(lo[0], hi[0]), by.saturating_add(1).clamp(lo[1], hi[1])];
-            let top = mix4(image_texel(page, t0, pm), image_texel(page, [t1[0], t0[1]], pm), f[0]);
-            let bottom = mix4(image_texel(page, [t0[0], t1[1]], pm), image_texel(page, t1, pm), f[0]);
+            let top = mix4(image_texel(page, t0, pm, display_p3), image_texel(page, [t1[0], t0[1]], pm, display_p3), f[0]);
+            let bottom = mix4(image_texel(page, [t0[0], t1[1]], pm, display_p3), image_texel(page, t1, pm, display_p3), f[0]);
             mix4(top, bottom, f[1])
         }
     } else if i.border[2] > 0.0 && i.border[3] > 0.0 && i.border.iter().all(|v| v.is_finite()) {
@@ -675,7 +720,7 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
             let bx = uv_pos[0].floor() as i32;
             let by = uv_pos[1].floor() as i32;
             let t = [lo[0] + wrap_texel(bx, dim[0], wrap), lo[1] + wrap_texel(by, dim[1], wrap)];
-            image_texel(page, t, pm)
+            image_texel(page, t, pm, display_p3)
         } else {
             let local = [uv_pos[0] - 0.5, uv_pos[1] - 0.5];
             let base = [local[0].floor(), local[1].floor()];
@@ -686,8 +731,8 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
             let ty0 = lo[1] + wrap_texel(by, dim[1], wrap);
             let tx1 = lo[0] + wrap_texel(bx.saturating_add(1), dim[0], wrap);
             let ty1 = lo[1] + wrap_texel(by.saturating_add(1), dim[1], wrap);
-            let top = mix4(image_texel(page, [tx0, ty0], pm), image_texel(page, [tx1, ty0], pm), f[0]);
-            let bottom = mix4(image_texel(page, [tx0, ty1], pm), image_texel(page, [tx1, ty1], pm), f[0]);
+            let top = mix4(image_texel(page, [tx0, ty0], pm, display_p3), image_texel(page, [tx1, ty0], pm, display_p3), f[0]);
+            let bottom = mix4(image_texel(page, [tx0, ty1], pm, display_p3), image_texel(page, [tx1, ty1], pm, display_p3), f[0]);
             mix4(top, bottom, f[1])
         }
     } else {

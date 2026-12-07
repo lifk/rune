@@ -10,7 +10,11 @@
 
 #![allow(unsafe_code)]
 
-use super::{assign, visual_effect_config, MaterialDraw, Mode, PresentFlag, SystemMaterial, MAX_NATIVE_MATERIALS_CAP};
+use super::{
+    assign, material_sync_flag, materials_require_sync, slots_match_draws_by,
+    visual_effect_config, MaterialDraw, MaterialSlotState, Mode, PresentFlag, SystemMaterial,
+    MAX_NATIVE_MATERIALS_CAP,
+};
 use rune_motion::NodeId;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2::rc::Retained;
@@ -83,15 +87,54 @@ pub(crate) struct Materials {
     flag: Rc<Cell<PresentFlag>>,
     live_end: Option<Retained<AnyObject>>,
     slots: Vec<Slot>,
+    /// Consecutive frames where every shown native material kept the exact same geometry, corner
+    /// radius/curve, alpha, and owner.
+    static_frames: u8,
 }
 
 impl Materials {
     pub(crate) fn new() -> Self {
-        Materials { mode: Mode::from_env(), active: false, view: None, host: None, metal: None, flag: Rc::default(), live_end: None, slots: Vec::new() }
+        Materials { mode: Mode::from_env(), active: false, view: None, host: None, metal: None, flag: Rc::default(), live_end: None, slots: Vec::new(), static_frames: 0 }
+    }
+
+    fn matches(&self, draws: &[MaterialDraw], scale: f32) -> bool {
+        if self.host.is_none() {
+            return false;
+        }
+        let mode = self.mode;
+        let has_glass = glass_effect_class().is_some();
+        slots_match_draws_by(
+            self.slots.len(),
+            |i| {
+                let s = &self.slots[i];
+                MaterialSlotState { material: s.material, owner: s.owner, shape: s.shape, shown: s.shown }
+            },
+            draws,
+            scale,
+            |m| mode.resolve_with(m, has_glass),
+        )
     }
 
     /// Whether this frame's elements should leave their interior to native views.
     pub(crate) fn native(&self) -> bool { self.active }
+
+    /// Whether native materials currently require a synchronous full frame (blocking
+    /// `only_loops` and `Gate::QuietTimer`): false once active synced/legacy materials have
+    /// settled for `STATIC_SETTLE_FRAMES` unchanged frames and dropped `presentsWithTransaction`.
+    pub(crate) fn requires_sync(&self) -> bool {
+        materials_require_sync(
+            self.mode,
+            self.active,
+            self.host.is_some(),
+            self.slots.iter().any(|s| s.shown.is_some()),
+            self.static_frames,
+            self.flag.get(),
+        )
+    }
+
+    /// Whether the Metal layer currently presents inside Core Animation transactions
+    /// (`presentsWithTransaction = YES`).
+    pub(crate) fn presents_with_transaction(&self) -> bool { self.flag.get().written() }
 
     /// Whether `present` would only present: no material views to move with the drawable, and
     /// the layer presents without transactions, so the present can happen on another thread.
@@ -110,6 +153,13 @@ impl Materials {
     /// moves, and native materials keep them on after it lands.
     pub(crate) fn set_moving(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.moving(on)) { crate::platform::macos::present_with_transaction(surface, on); }
+    }
+
+    /// A newly created window's first frame presents inside the order-in Core Animation
+    /// transaction so the window comes on screen with its first drawable; turning it off right
+    /// after restores async presentation unless materials, a move, or live resize need it.
+    pub(crate) fn set_launch(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+        if let Some(on) = self.update_flag(|f| f.launch(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// The user started or stopped dragging the window's edge: each frame of the drag presents
@@ -132,6 +182,7 @@ impl Materials {
         if self.active && !found {
             // `present` hides the views in this frame's transaction; they stay for the next activation.
             self.active = false;
+            self.static_frames = 0;
             if let Some(on) = self.update_flag(|f| f.materials(false)) { crate::platform::macos::present_with_transaction(surface, on); }
             return false;
         }
@@ -146,14 +197,75 @@ impl Materials {
         self.view = Some(view);
         self.metal = Some(metal);
         self.active = true;
+        self.static_frames = 0;
         true
     }
 
+    /// Like [`Self::update`], also toggling `presentsWithTransaction` off once every shown
+    /// native material has stayed static for `STATIC_SETTLE_FRAMES` frames (avoiding a main-thread
+    /// `waitUntilScheduled` stall on unrelated scroll/animation frames) and re-enabling it with a
+    /// drawable reacquire on the first frame a material changes or hides.
+    pub(crate) fn update_draws(
+        &mut self,
+        transparent: bool,
+        draws: &[MaterialDraw],
+        scale: f32,
+        window: &winit::window::Window,
+        surface: &wgpu::Surface<'_>,
+    ) -> bool {
+        if !self.active {
+            return self.update(transparent, !draws.is_empty(), window, surface);
+        }
+        if draws.is_empty() {
+            self.active = false;
+            self.static_frames = 0;
+            let has_shown = self.slots.iter().any(|s| s.shown.is_some());
+            if self.mode != Mode::Unsynced && has_shown && !self.flag.get().written() {
+                if let Some(on) = self.update_flag(|f| f.materials(true)) {
+                    crate::platform::macos::present_with_transaction(surface, on);
+                }
+                return true;
+            }
+            // When synced views are still shown and transactions are already active, keep them
+            // armed until `present()` finishes committing the hiding `CATransaction`.
+            if (!has_shown || self.mode == Mode::Unsynced)
+                && let Some(on) = self.update_flag(|f| f.materials(false))
+            {
+                crate::platform::macos::present_with_transaction(surface, on);
+            }
+            return false;
+        }
+        if self.mode == Mode::Unsynced {
+            return false;
+        }
+        let changed = !self.matches(draws, scale);
+        match material_sync_flag(changed, &mut self.static_frames) {
+            Some(true) => {
+                if let Some(on) = self.update_flag(|f| f.materials(true)) {
+                    crate::platform::macos::present_with_transaction(surface, on);
+                    return on;
+                }
+                false
+            }
+            Some(false) => {
+                if let Some(on) = self.update_flag(|f| f.materials(false)) {
+                    crate::platform::macos::present_with_transaction(surface, on);
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Presents the frame with the material views matching `draws`: in one transaction with
-    /// the drawable when synced, or just before it otherwise.
+    /// the drawable when synced, or just before it otherwise. Skips opening a `CATransaction`
+    /// and mutating AppKit views when every shown material already matches `draws`.
     pub(crate) fn present(&mut self, draws: &[MaterialDraw], scale: f32, present: impl FnOnce()) {
         if !self.active && self.slots.iter().all(|s| s.shown.is_none()) { return present(); }
         let draws = if self.active { draws } else { &[] };
+        if self.matches(draws, scale) {
+            return present();
+        }
         let transaction = AnyClass::get(c"CATransaction");
         let synced = self.mode != Mode::Unsynced && transaction.is_some();
         let mut open = Transaction::begin(transaction);
@@ -162,6 +274,15 @@ impl Materials {
         present();
         // With the drawable inside it when synced.
         open.commit();
+        // When `update_draws` re-armed transactions purely to hide static views on unmount, drop
+        // `materials` right after the hiding transaction commits so the next frame is async.
+        if !self.active
+            && let Some(on) = self.update_flag(|f| f.materials(false))
+            && let Some(metal) = self.metal.as_deref()
+        {
+            // SAFETY: a live CAMetalLayer on the main thread.
+            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(on)]; }
+        }
     }
 
     fn sync(&mut self, draws: &[MaterialDraw], scale: f32) {
@@ -341,18 +462,24 @@ pub(super) fn unwatch_live_end(token: &AnyObject) {
     }
 }
 
+/// Cached lookup of AppKit's `NSGlassEffectView` class (present on macOS 26+).
+fn glass_effect_class() -> Option<&'static AnyClass> {
+    static CLASS: std::sync::OnceLock<Option<&'static AnyClass>> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| AnyClass::get(c"NSGlassEffectView"))
+}
+
 impl Mode {
     /// The material actually shown: `Glass` falls back to the popover effect view before
     /// macOS 26 and in legacy mode; `Popover` and `Sidebar` stay as requested.
     pub(super) fn resolve(self, material: SystemMaterial) -> SystemMaterial {
-        self.resolve_with(material, AnyClass::get(c"NSGlassEffectView").is_some())
+        self.resolve_with(material, glass_effect_class().is_some())
     }
 }
 
 /// A transparent material view in `host`.
 pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
     let glass = material == SystemMaterial::Glass;
-    let class = AnyClass::get(if glass { c"NSGlassEffectView" } else { c"NSVisualEffectView" })?;
+    let class = if glass { glass_effect_class() } else { AnyClass::get(c"NSVisualEffectView") }?;
     // SAFETY: AppKit initializers and setters on the main thread; the view is retained by its slot.
     unsafe {
         let alloc: *mut AnyObject = msg_send![class, alloc];

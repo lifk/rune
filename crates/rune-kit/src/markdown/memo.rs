@@ -3,42 +3,17 @@
 //! out only what is still arriving.
 //!
 //! Each parsed block, list item and table row carries a pre-computed 128-bit content digest
-//! (`PreBlock` / `PreItem` / `PreRow`), seeded per process from [`RandomState`] and carried across
+//! (`PreBlock` / `PreItem` / `PreRow`), seeded per process by [`PairHasher`] and carried across
 //! [`super::cache`]'s `extend` (and invalidated along the trailing spine on `extend_eof_deep_tail`),
 //! so settled blocks do not re-hash their text on later tokens.
 
-use std::collections::hash_map::{DefaultHasher, RandomState};
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::LazyLock;
+use std::hash::{Hash, Hasher};
+
+pub(super) use rune::memo::PairHasher;
 
 use super::parser::{BlockMap, Source, SpanMap};
 use super::render::{Flow, Lead, Renderer};
 use super::*;
-
-static SEEDS: LazyLock<(RandomState, RandomState)> = LazyLock::new(|| (RandomState::new(), RandomState::new()));
-
-/// Two independent 128-bit-keyed SipHash-1-3 lanes fed directly from the hashed inputs, with no
-/// intermediate 64-bit reduction.
-pub(super) struct PairHasher {
-    a: DefaultHasher,
-    b: DefaultHasher,
-}
-
-impl PairHasher {
-    pub(super) fn new() -> Self {
-        let (sa, sb) = &*SEEDS;
-        Self { a: sa.build_hasher(), b: sb.build_hasher() }
-    }
-    pub(super) fn finish128(&self) -> (u64, u64) { (self.a.finish(), self.b.finish()) }
-}
-
-impl Hasher for PairHasher {
-    fn finish(&self) -> u64 { self.a.finish() }
-    fn write(&mut self, bytes: &[u8]) {
-        self.a.write(bytes);
-        self.b.write(bytes);
-    }
-}
 
 pub(super) struct HashFmt<'a, H>(pub(super) &'a mut H);
 
@@ -76,8 +51,10 @@ pub(super) struct PreTable {
 pub(super) struct PreItem {
     pub(super) digest: (u64, u64),
     pub(super) flags: u8,
+    pub(super) dir: Option<rune::Direction>,
     pub(super) links: Box<[Rc<str>]>,
     pub(super) src_n: u32,
+    pub(super) diff_n: u32,
     pub(super) task_n: u32,
     pub(super) inner: Box<[Rc<PreBlock>]>,
 }
@@ -85,8 +62,10 @@ pub(super) struct PreItem {
 pub(super) struct PreBlock {
     pub(super) digest: (u64, u64),
     pub(super) flags: u8,
+    pub(super) dir: Option<rune::Direction>,
     pub(super) links: Box<[Rc<str>]>,
     pub(super) src_n: u32,
+    pub(super) diff_n: u32,
     pub(super) task_n: u32,
     pub(super) items: Box<[PreItem]>,
     pub(super) inner: Box<[Rc<PreBlock>]>,
@@ -107,6 +86,10 @@ impl PreBlock {
     pub(super) fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         const RC_HEADER: usize = 2 * size_of::<usize>();
+        if self.items.is_empty() && self.inner.is_empty() && self.table.is_none() {
+            return self.links.len() * size_of::<Rc<str>>()
+                + self.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>();
+        }
         let mut total = 0usize;
         let mut stack: Vec<(&Self, bool)> = vec![(self, false)];
         while let Some((pb, count_rc)) = stack.pop() {
@@ -141,6 +124,19 @@ pub(super) fn source_count(root: &Block) -> usize {
     n
 }
 
+pub(super) fn diff_count(root: &Block) -> usize {
+    let (mut n, mut stack) = (0usize, vec![root]);
+    while let Some(b) = stack.pop() {
+        match b {
+            Block::Diff(_) => n += 1,
+            Block::List { items, .. } => stack.extend(items.iter().flatten()),
+            Block::Quote(inner) => stack.extend(inner.iter()),
+            _ => {}
+        }
+    }
+    n
+}
+
 pub(super) fn task_count(root: &Block) -> usize {
     let (mut n, mut stack) = (0usize, vec![root]);
     while let Some(b) = stack.pop() {
@@ -153,61 +149,99 @@ pub(super) fn task_count(root: &Block) -> usize {
     n
 }
 
-fn scan_inline(inl: &Inline, h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
+fn scan_inline(inl: &Inline, images: &[(usize, usize)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
     (0u8, inl).hash(h);
+    if !images.is_empty() { (1u8, images).hash(h); }
     if inl.spans.iter().any(|s| matches!(s.2, Style::Code)) { *flags |= HAS_INLINE_CODE; }
     if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { *flags |= HAS_MATH; }
     for (_, _, url) in &inl.links { links.push(Rc::from(url.as_str())); }
 }
 
-fn precompute_row(cells: &[Inline]) -> PreRow {
+pub(super) fn precompute_row(cells: &[Inline], maps: &[SpanMap]) -> PreRow {
     let mut h = PairHasher::new();
     cells.len().hash(&mut h);
     let (mut flags, mut links) = (0u8, Vec::new());
-    for c in cells { scan_inline(c, &mut h, &mut flags, &mut links); }
+    for (j, c) in cells.iter().enumerate() {
+        let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+        scan_inline(c, images, &mut h, &mut flags, &mut links);
+    }
     PreRow { digest: h.finish128(), flags, links: links.into_boxed_slice() }
+}
+
+pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Box<[PreRow]>) -> Rc<PreBlock> {
+    let mut h = PairHasher::new();
+    let mut flags = if t.open { HAS_OPEN_TABLE } else { 0u8 };
+    let mut links = Vec::new();
+    (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(&mut h);
+    for a in &t.align { hash_align(*a, &mut h); }
+    head.digest.hash(&mut h);
+    flags |= head.flags;
+    links.extend_from_slice(&head.links);
+    for pr in &rows {
+        pr.digest.hash(&mut h);
+        flags |= pr.flags;
+        links.extend_from_slice(&pr.links);
+    }
+    Rc::new(PreBlock {
+        digest: h.finish128(),
+        flags,
+        dir: bidi::table_dir(t),
+        links: links.into_boxed_slice(),
+        src_n: 0,
+        diff_n: 0,
+        task_n: 0,
+        items: Box::default(),
+        inner: Box::default(),
+        table: Some(Box::new(PreTable { head, rows })),
+    })
 }
 
 pub(super) fn rebuild_quote_meta(inner: Box<[Rc<PreBlock>]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (8u8, inner.len()).hash(&mut h);
-    let (mut flags, mut links, mut src_n, mut task_n) = (HAS_QUOTE, Vec::new(), 0u32, 0u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (HAS_QUOTE, None, Vec::new(), 0u32, 0u32, 0u32);
     for cp in &inner {
         cp.digest.hash(&mut h);
         flags |= cp.flags;
+        dir = dir.or(cp.dir);
         links.extend_from_slice(&cp.links);
         src_n += cp.src_n;
+        diff_n += cp.diff_n;
         task_n += cp.task_n;
     }
-    Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n, items: Box::default(), inner, table: None })
+    Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, items: Box::default(), inner, table: None })
 }
 
 pub(super) fn rebuild_item_meta(children: Box<[Rc<PreBlock>]>) -> PreItem {
     let mut ih = PairHasher::new();
     children.len().hash(&mut ih);
-    let (mut flags, mut links, mut src_n, mut task_n) = (0u8, Vec::new(), 0u32, 0u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (0u8, None, Vec::new(), 0u32, 0u32, 0u32);
     for cp in &children {
         cp.digest.hash(&mut ih);
         flags |= cp.flags;
+        dir = dir.or(cp.dir);
         links.extend_from_slice(&cp.links);
         src_n += cp.src_n;
+        diff_n += cp.diff_n;
         task_n += cp.task_n;
     }
-    PreItem { digest: ih.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n, inner: children }
+    PreItem { digest: ih.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, inner: children }
 }
 
 pub(super) fn rebuild_list_meta(start: Option<u64>, items: Box<[PreItem]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (9u8, start, items.len()).hash(&mut h);
-    let (mut flags, mut links, mut src_n, mut task_n) = (0u8, Vec::new(), 0u32, items.len() as u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (0u8, None, Vec::new(), 0u32, 0u32, items.len() as u32);
     for it in &items {
         it.digest.hash(&mut h);
         flags |= it.flags;
+        dir = dir.or(it.dir);
         links.extend_from_slice(&it.links);
         src_n += it.src_n;
+        diff_n += it.diff_n;
         task_n += it.task_n;
     }
-    Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n, items, inner: Box::default(), table: None })
+    Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, items, inner: Box::default(), table: None })
 }
 
 /// Precomputes `root_b`'s 128-bit digest tree iteratively (`O(1)` call stack at up to `511` nested
@@ -238,37 +272,44 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                     }
                 }
                 _ => {
-                    let (mut h, mut flags, mut links, mut table, mut src_n) = (PairHasher::new(), 0u8, Vec::new(), None, 0u32);
+                    if let Block::Table(t) = b {
+                        let (head_maps, row_maps) = match map {
+                            Some(BlockMap::Table { head, rows }) => (head.as_slice(), rows.as_slice()),
+                            _ => (&[][..], &[][..]),
+                        };
+                        let head = precompute_row(&t.head, head_maps);
+                        let rows: Box<[PreRow]> = t
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| precompute_row(r, row_maps.get(i).map_or(&[][..], Vec::as_slice)))
+                            .collect();
+                        vals.push(rebuild_table_meta(t, head, rows));
+                        continue;
+                    }
+                    let (mut h, mut flags, mut dir, mut links, mut src_n, mut diff_n) = (PairHasher::new(), 0u8, None, Vec::new(), 0u32, 0u32);
                     match (b, map) {
-                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(&mut h),
-                        (Block::Para(inl), _) => { 1u8.hash(&mut h); scan_inline(inl, &mut h, &mut flags, &mut links); }
-                        (Block::Heading(level, inl), _) => { (2u8, *level).hash(&mut h); scan_inline(inl, &mut h, &mut flags, &mut links); }
+                        (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => { dir = bidi::inline_dir(inl); (11u8, *lines, &inl.text).hash(&mut h); }
+                        (Block::Para(inl), map_opt) => {
+                            let images = match map_opt { Some(BlockMap::Inline(m)) => &*m.1, _ => &[][..] };
+                            dir = bidi::inline_dir(inl);
+                            1u8.hash(&mut h);
+                            scan_inline(inl, images, &mut h, &mut flags, &mut links);
+                        }
+                        (Block::Heading(level, inl), map_opt) => {
+                            let images = match map_opt { Some(BlockMap::Inline(m)) => &*m.1, _ => &[][..] };
+                            dir = bidi::inline_dir(inl);
+                            (2u8, *level).hash(&mut h);
+                            scan_inline(inl, images, &mut h, &mut flags, &mut links);
+                        }
                         (Block::Code(code), _) => { flags |= HAS_CODE; src_n = 1; (3u8, code).hash(&mut h); }
-                        (Block::Diff(src), map_opt) => { flags |= HAS_DIFF; let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(&mut h); }
+                        (Block::Diff(src), map_opt) => { flags |= HAS_DIFF; diff_n = 1; let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(&mut h); }
                         (Block::Mermaid(src), _) => { flags |= HAS_MERMAID; src_n = 1; (5u8, src).hash(&mut h); }
                         (Block::Rule, _) => 6u8.hash(&mut h),
                         (Block::Image { src, alt, title }, _) => { flags |= HAS_IMAGE; (7u8, src, alt, title).hash(&mut h); }
-                        (Block::Table(t), _) => {
-                            if t.open { flags |= HAS_OPEN_TABLE; }
-                            (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(&mut h);
-                            for a in &t.align { hash_align(*a, &mut h); }
-                            let head = precompute_row(&t.head);
-                            head.digest.hash(&mut h);
-                            flags |= head.flags;
-                            links.extend_from_slice(&head.links);
-                            let mut rows = Vec::with_capacity(t.rows.len());
-                            for r in &t.rows {
-                                let pr = precompute_row(r);
-                                pr.digest.hash(&mut h);
-                                flags |= pr.flags;
-                                links.extend_from_slice(&pr.links);
-                                rows.push(pr);
-                            }
-                            table = Some(Box::new(PreTable { head, rows: rows.into_boxed_slice() }));
-                        }
-                        (Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
+                        (Block::Table(_) | Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
                     }
-                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, links: links.into_boxed_slice(), src_n, task_n: 0, items: Box::default(), inner: Box::default(), table }));
+                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n: 0, items: Box::default(), inner: Box::default(), table: None }));
                 }
             },
             Step::FinishQuote(n) => { let inner = vals.split_off(vals.len() - n).into_boxed_slice(); vals.push(rebuild_quote_meta(inner)); }
@@ -289,34 +330,43 @@ pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
 #[cfg(test)]
 pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
 pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
+pub(super) fn note_block_builds(n: usize) { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + n); }
 
-pub(super) fn with_renderer<R>(r: &Renderer, f: impl FnOnce() -> R) -> R {
+pub(super) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<(usize, (u64, u64))>);
     impl Drop for Reset { fn drop(&mut self) { BASE.set(self.0); } }
     let _reset = Reset(BASE.replace(Some((std::ptr::from_ref(r).addr(), compute_base(r)))));
     f()
 }
 
-/// Compiler-checked destructuring of every [`Renderer`] field: adding a field to `Renderer` fails
+/// Compiler-checked destructuring of every [`Renderer`] and [`Markdown`] field: adding one fails
 /// to compile here until it is either hashed in the base or guarded per block/link below.
-fn compute_base(r: &Renderer) -> (u64, u64) {
+fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
-        s, highlights, reveal, streaming, tasks_read_only, selectable, scroll_wide, wrap_anywhere, hard_breaks, on_link, on_link_secondary, on_link_hover, link_menu,
-        link_look: _, link_help: _, link_ring: _, link_favicon: _, emoji: _, code_link: _,
-        highlighter: _, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _, on_task: _,
+        cfg, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
+        current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
+    } = r;
+    let Markdown {
+        src: _, style: _, block_keys: _, highlights, dialect, reveal, streaming,
+        on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
+        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
+        scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
-        code_frame: _, diff_frame: _, quote_frame: _, images: _, on_image: _,
-        tentative: _, current_block_key: _, flow: _,
-    } = r;
+        #[cfg(feature = "mermaid")]
+        diagram_frame_key: _,
+        code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
+        quote_frame: _, link_favicon: _, emoji: _, images: _, on_image: _, missing_image,
+        trailing_last_line: _, justify, reveal_lines,
+    } = *cfg;
     let mut h = PairHasher::new();
-    (s, highlights, reveal.to_bits(), [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *hard_breaks, *link_menu],
+    (s, highlights, reveal.to_bits(), *dialect, [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image,
         on_link.as_ref().map(|w| w.1), on_link_secondary.as_ref().map(|w| w.1), on_link_hover.as_ref().map(|w| w.1)).hash(&mut h);
     h.finish128()
 }
 
-impl Renderer {
-    fn base_hash(&self) -> (u64, u64) {
+impl Renderer<'_> {
+    pub(super) fn base_hash(&self) -> (u64, u64) {
         let addr = std::ptr::from_ref(self).addr();
         match BASE.get() {
             Some((a, d)) if a == addr => d,
@@ -336,8 +386,8 @@ fn hash_align(a: Align, h: &mut impl Hasher) {
 }
 
 fn hash_flow(f: Flow, h: &mut impl Hasher) {
-    let Flow { lists, ink, inset, cols, lead } = f;
-    (lists, ink, inset.to_bits(), cols).hash(h);
+    let Flow { lists, ink, inset, cols, lead, quoted } = f;
+    (lists, ink, inset.to_bits(), cols, quoted).hash(h);
     match lead {
         None => 0u8.hash(h),
         Some((cols, lead, before)) => {
@@ -390,20 +440,25 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
     }
 }
 
-impl Renderer {
-    fn can_memo_links(&self, has_links: bool) -> bool {
+impl Renderer<'_> {
+    pub(super) fn can_memo_links(&self, has_links: bool) -> bool {
         !has_links
             || (!self.on_link.as_ref().is_some_and(|w| w.1.is_none())
                 && !self.on_link_secondary.as_ref().is_some_and(|w| w.1.is_none())
                 && !self.on_link_hover.as_ref().is_some_and(|w| w.1.is_none()))
     }
 
-    fn can_memo_flags(&self, flags: u8) -> bool {
+    pub(super) fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
-        if flags & HAS_CODE != 0 && (!self.highlighter.is_builtin() || self.code_frame.as_ref().is_some_and(|w| w.frame.is_some() || w.wrap.is_some())) { return false; }
+        if flags & HAS_CODE != 0
+            && (!self.highlighter.is_builtin()
+                || self.code_frame.as_ref().is_some_and(|w| (w.frame.is_some() && w.frame_key.is_none()) || (w.wrap.is_some() && w.wrap_key.is_none())))
+        {
+            return false;
+        }
         if flags & HAS_MERMAID != 0 {
             #[cfg(feature = "mermaid")]
-            if self.diagram_frame.is_some() { return false; }
+            if self.diagram_frame.is_some() && self.diagram_frame_key.is_none() { return false; }
             if !self.highlighter.is_builtin() { return false; }
         }
         if flags & HAS_IMAGE != 0 && (self.images.is_some() || self.on_image.is_some()) { return false; }
@@ -440,7 +495,7 @@ impl Renderer {
 
     pub(super) fn hash_inline_direct(&self, inl: &Inline, h: &mut PairHasher) -> bool {
         if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { return false; }
-        let resolved = self.with_code_links(inl);
+        let resolved = self.resolve_links(inl);
         if !self.can_memo_links(!resolved.links.is_empty()) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
@@ -462,9 +517,18 @@ impl Renderer {
                     (Block::Para(inl), Some(BlockMap::DeepTail { lines, .. })) => (11u8, *lines, &inl.text).hash(h),
                     (Block::Para(inl), _) => { 1u8.hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
                     (Block::Heading(level, inl), _) => { (2u8, *level).hash(h); if !self.hash_inline_direct(inl, h) { return false; } }
-                    (Block::Code(code), _) => { if !self.can_memo_flags(HAS_CODE) { return false; } (3u8, self.wrap_code_default(), code).hash(h); }
+                    (Block::Code(code), _) => {
+                        if !self.can_memo_flags(HAS_CODE) { return false; }
+                        let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                        (3u8, self.wrap_code_default(), keys, code).hash(h);
+                    }
                     (Block::Diff(src), map_opt) => { if !self.can_memo_flags(HAS_DIFF) { return false; } let open = matches!(map_opt, Some(BlockMap::Diff { open: true, .. })); (4u8, open, src).hash(h); }
-                    (Block::Mermaid(src), _) => { if !self.can_memo_flags(HAS_MERMAID) { return false; } (5u8, src).hash(h); }
+                    (Block::Mermaid(src), _) => {
+                        if !self.can_memo_flags(HAS_MERMAID) { return false; }
+                        #[cfg(feature = "mermaid")]
+                        self.diagram_frame_key.hash(h);
+                        (5u8, src).hash(h);
+                    }
                     (Block::Rule, _) => 6u8.hash(h),
                     (Block::Image { src, alt, title }, _) => { if !self.can_memo_flags(HAS_IMAGE) { return false; } (7u8, src, alt, title).hash(h); }
                     (Block::Quote(inner), map_opt) => {
@@ -503,59 +567,91 @@ impl Renderer {
         &self, b: &Block, pre: Option<&PreBlock>, map: &BlockMap, key: &str, top: f32,
         dir: Option<rune::Direction>, cap_prose: bool, (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
-        let srcs = self.sources.get(src_at..src_at + src_n)?;
-        if srcs.iter().any(|s| s.open) { return None; }
-        let tasks = self.tasks.get(task_at..task_at + task_n)?;
-        if self.on_task.is_some() && !self.tasks_read_only && tasks.iter().any(Option::is_some) { return None; }
-        let mut h = PairHasher::new();
-        (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(&mut h);
-        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
-            Some(p) => {
-                if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
-                p.digest.hash(&mut h);
-                if p.flags & HAS_CODE != 0 { self.wrap_code_default().hash(&mut h); }
-                for url in &p.links { self.hash_link_url(url, &mut h); }
-            }
-            None => if !self.hash_block_direct(b, Some(map), &mut h) { return None; },
-        }
-        hash_flow(self.flow.get(), &mut h);
-        for s in srcs { (&s.lang, s.len, s.coloured, s.open).hash(&mut h); }
-        // A block with display math builds every time its document does: each build asks the math
-        // cache, so a host's row notes what is still rendering (`math::collect`). The equation's
-        // own element stays memoised (`settled_math_card_digest`).
-        #[cfg(feature = "math")]
-        if srcs.iter().any(|s| crate::math::is_math_fence(s.lang.as_deref())) {
-            return None;
-        }
-        tasks.hash(&mut h);
-        if !self.highlights.is_empty() { hash_block_map(map, &mut h); }
-        Some(h.finish128())
+        self.settled_common_digest(
+            |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
+            |h| {
+                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
+                    Some(p) => {
+                        if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return false; }
+                        p.digest.hash(h);
+                        if p.flags & HAS_CODE != 0 {
+                            let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                            (self.wrap_code_default(), keys).hash(h);
+                        }
+                        #[cfg(feature = "mermaid")]
+                        if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
+                        for url in &p.links { self.hash_link_url(url, h); }
+                    }
+                    None => if !self.hash_block_direct(b, Some(map), h) { return false; },
+                }
+                true
+            },
+            |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
+            (src_at, src_n),
+            (task_at, task_n),
+        )
     }
 
     pub(super) fn settled_item_digest(
         &self, item: &[Block], pre: Option<&PreItem>, imap: &[BlockMap],
         (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
+        self.settled_common_digest(
+            |h| (2u8, self.base_hash()).hash(h),
+            |h| {
+                match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
+                    Some(p) => {
+                        if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return false; }
+                        p.digest.hash(h);
+                        if p.flags & HAS_CODE != 0 {
+                            let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
+                            (self.wrap_code_default(), keys).hash(h);
+                        }
+                        #[cfg(feature = "mermaid")]
+                        if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
+                        for url in &p.links { self.hash_link_url(url, h); }
+                    }
+                    None => {
+                        item.len().hash(h);
+                        for (j, b) in item.iter().enumerate() {
+                            if !self.hash_block_direct(b, imap.get(j), h) { return false; }
+                        }
+                    }
+                }
+                true
+            },
+            |h| if !self.highlights.is_empty() {
+                imap.len().hash(h);
+                for m in imap { hash_block_map(m, h); }
+            },
+            (src_at, src_n),
+            (task_at, task_n),
+        )
+    }
+
+    /// Hashes everything a settled block and a settled list item share: source/task guards,
+    /// seeded hasher, content, flow, source language/colour, math-fence invalidation, task
+    /// state, and highlights. The callers supply the two parts that differ.
+    fn settled_common_digest<Seed, Content, Highlights>(
+        &self,
+        seed: Seed,
+        content: Content,
+        highlights: Highlights,
+        (src_at, src_n): (usize, usize),
+        (task_at, task_n): (usize, usize),
+    ) -> Option<(u64, u64)>
+    where
+        Seed: FnOnce(&mut PairHasher),
+        Content: FnOnce(&mut PairHasher) -> bool,
+        Highlights: FnOnce(&mut PairHasher),
+    {
         let srcs = self.sources.get(src_at..src_at + src_n)?;
         if srcs.iter().any(|s| s.open) { return None; }
         let tasks = self.tasks.get(task_at..task_at + task_n)?;
         if self.on_task.is_some() && !self.tasks_read_only && tasks.iter().any(Option::is_some) { return None; }
         let mut h = PairHasher::new();
-        (2u8, self.base_hash()).hash(&mut h);
-        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
-            Some(p) => {
-                if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
-                p.digest.hash(&mut h);
-                if p.flags & HAS_CODE != 0 { self.wrap_code_default().hash(&mut h); }
-                for url in &p.links { self.hash_link_url(url, &mut h); }
-            }
-            None => {
-                item.len().hash(&mut h);
-                for (j, b) in item.iter().enumerate() {
-                    if !self.hash_block_direct(b, imap.get(j), &mut h) { return None; }
-                }
-            }
-        }
+        seed(&mut h);
+        if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
         for s in srcs { (&s.lang, s.len, s.coloured, s.open).hash(&mut h); }
         // A block with display math builds every time its document does: each build asks the math
@@ -566,10 +662,7 @@ impl Renderer {
             return None;
         }
         tasks.hash(&mut h);
-        if !self.highlights.is_empty() {
-            imap.len().hash(&mut h);
-            for m in imap { hash_block_map(m, &mut h); }
-        }
+        highlights(&mut h);
         Some(h.finish128())
     }
 
@@ -608,7 +701,7 @@ impl Renderer {
     ) -> Option<(u64, u64)> {
         let mut h = PairHasher::new();
         (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
-        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+        match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
                 p.digest.hash(&mut h);
@@ -640,7 +733,7 @@ impl Renderer {
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (n, fkey, inline_code_key, epoch, cells.len().min(n)).hash(&mut h);
-        match pre.filter(|p| cells.len() <= n && self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0)) {
+        match pre.filter(|p| cells.len() <= n && self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
             Some(p) => {
                 p.digest.hash(&mut h);
                 if let Some(look) = &self.link_look {
@@ -651,7 +744,7 @@ impl Renderer {
             }
             None => {
                 for inl in cells.iter().take(n) {
-                    let resolved = self.with_code_links(inl);
+                    let resolved = self.resolve_links(inl);
                     resolved.hash(&mut h);
                     self.hash_emoji(inl, &mut h);
                     if let Some(look) = &self.link_look {

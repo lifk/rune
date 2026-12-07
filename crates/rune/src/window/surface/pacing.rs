@@ -160,8 +160,13 @@ pub(crate) fn timer_wants_frame<S>(rt: &Runtime<S>, next_frame: Option<Instant>)
     timer_wants_frame_core(rt.core(), next_frame)
 }
 
+/// Sub-millisecond tolerance so display-rate timers (such as 60 fps loops computed in f32 as
+/// `1.0 / 60.0 = 16.666668 ms` against a `16.666666 ms` display period, or 59.94 Hz panels)
+/// stay locked to the display link instead of coasting into coalesced OS timers.
+const TIMER_TICK_SLACK: Duration = Duration::from_micros(500);
+
 pub(crate) fn timer_wants_frame_core(rt: &RuntimeCore, next_frame: Option<Instant>) -> bool {
-    next_frame.is_some_and(|next| wall_wake_deadline_core(rt).is_some_and(|due| due <= next))
+    next_frame.is_some_and(|next| wall_wake_deadline_core(rt).is_some_and(|due| due <= next + TIMER_TICK_SLACK))
 }
 
 /// How long a frame a due timer asked for may wait for the window to draw it. Wayland withholds
@@ -366,10 +371,17 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+    // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
+    // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     #[cfg(target_os = "macos")]
-    let occluded = check_occlusion && crate::platform::macos::surface_occluded(surface);
+    let native_metal = crate::gpu::native(&gpu.queue);
     #[cfg(not(target_os = "macos"))]
-    let occluded = { let _ = check_occlusion; false };
+    let native_metal = false;
+    #[cfg(target_os = "macos")]
+    let occluded = check_occlusion && !native_metal && crate::platform::macos::surface_occluded(surface);
+    #[cfg(not(target_os = "macos"))]
+    let occluded = false;
+    let skip_occluded_failure = check_occlusion && native_metal;
     acquire_checked_with(
         gpu.is_lost(),
         config,
@@ -377,6 +389,7 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
         reconfigures,
         meter,
         occluded,
+        skip_occluded_failure,
         || Missed::of(surface.get_current_texture()),
         || super::configure(surface, gpu, config),
     )
@@ -391,6 +404,7 @@ fn acquire_checked_with<T>(
     mut reconfigures: u32,
     meter: &mut SurfaceMeter,
     occluded: bool,
+    skip_occluded_failure: bool,
     mut get_texture: impl FnMut() -> Result<T, Missed>,
     mut reconfigure: impl FnMut() -> Result<(), String>,
 ) -> Result<T, Missed> {
@@ -413,7 +427,13 @@ fn acquire_checked_with<T>(
     }
     loop {
         let status = get_texture();
-        if let Err(missed) = status { meter.failed(missed); }
+        if let Err(missed) = status {
+            if skip_occluded_failure && missed == Missed::Occluded {
+                meter.skipped();
+            } else {
+                meter.failed(missed);
+            }
+        }
         match status {
             // A surface that won't take its configuration again is reported rather than
             // panicking in wgpu's default error handler.
@@ -422,13 +442,17 @@ fn acquire_checked_with<T>(
                     eprintln!("rune: a surface refused its configuration: {error}");
                     return Err(Missed::Unconfigured);
                 }
+                meter.configured();
                 reconfigures -= 1;
                 #[cfg(feature = "frame-profile")]
                 crate::frame::live_log::reconfigured();
             }
             Err(Missed::Outdated) => {
                 return Err(match reconfigure() {
-                    Ok(()) => Missed::Outdated,
+                    Ok(()) => {
+                        meter.configured();
+                        Missed::Outdated
+                    }
                     Err(error) => {
                         eprintln!("rune: a surface refused its configuration: {error}");
                         Missed::Unconfigured

@@ -83,3 +83,306 @@ fn overlay_update_urgent_latches_and_consumes_urgent_frame() {
     assert!(overlay.rt.core_mut().take_urgent_frame());
     assert!(!overlay.rt.core_mut().take_urgent_frame());
 }
+
+fn poison_mutex<T>(m: &Mutex<T>) {
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = m.lock().unwrap();
+        panic!("poison");
+    })).is_err());
+    assert!(m.is_poisoned());
+}
+
+#[test]
+fn overlay_handle_and_core_tolerate_poisoned_shared_mutexes() {
+    let mut overlay = width_overlay("poisoned overlay");
+    let handle = OverlayHandle { shared: overlay.shared.clone() };
+    {
+        let core = &overlay.shared.core;
+        *core.native.lock().unwrap() = (
+            Some(77),
+            crate::OverlayCapabilities::placed(
+                OverlaySupport::Supported,
+                OverlaySupport::Supported,
+                OverlaySupport::Supported,
+            ),
+        );
+        *core.failure.lock().unwrap() = Some("prior error".into());
+        *core.surface.lock().unwrap() = Some("Metal on M3".into());
+        poison_mutex(&core.native);
+        poison_mutex(&core.requests);
+        poison_mutex(&core.failure);
+        poison_mutex(&core.surface);
+        poison_mutex(&core.wake);
+    }
+
+    assert_eq!(handle.window_number(), Some(77));
+    assert_eq!(handle.capture_exclusion(), OverlaySupport::Supported);
+    assert_eq!(handle.failure().as_deref(), Some("prior error"));
+    assert_eq!(handle.surface_description().as_deref(), Some("Metal on M3"));
+
+    handle.show();
+    overlay.fail("second error".into());
+    assert_eq!(handle.failure().as_deref(), Some("second error"));
+    overlay.ready(false);
+    assert_eq!(handle.failure(), None);
+    overlay.core.park();
+    assert_eq!(handle.surface_description(), None);
+    drop(overlay);
+    assert_eq!(handle.window_number(), None);
+}
+
+#[test]
+fn generic_request_queue_preserves_open_take_and_closed_rejection() {
+    let mut q: requests::Queue<u32> = requests::Queue::default();
+    assert!(q.is_empty());
+    assert_eq!(q.push(10), None);
+    assert_eq!(q.push(20), None);
+    assert!(!q.is_empty() && q.len() == 2);
+
+    assert_eq!(q.take(), vec![10, 20]);
+    assert!(q.is_empty());
+    assert_eq!(q.push(30), None);
+    assert_eq!(q.len(), 1);
+
+    assert_eq!(q.close(), vec![30]);
+    assert!(q.is_empty());
+    assert_eq!(q.push(40), Some(40));
+    assert!(q.take().is_empty());
+    assert!(q.close().is_empty());
+}
+
+#[test]
+fn inhibit_idle_handle_reflects_option_coalesces_requests_and_respects_close() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+    let app = AppSpec {
+        title: "idle inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+
+    // Default option starts false with Unknown capability until a surface is created.
+    let default_spec = OverlaySpec::new("default", app.size, view).options(OverlayOptions::default());
+    let (_overlay, default_handle) = Overlay::new(default_spec, (), &app);
+    assert!(!default_handle.inhibits_idle());
+    assert_eq!(default_handle.capabilities().idle_inhibit, OverlaySupport::Unknown);
+
+    // Option enabled at build is visible immediately via inhibits_idle() before any turn.
+    let awake_spec = OverlaySpec::new("awake", app.size, view)
+        .options(OverlayOptions { inhibit_idle: true, ..Default::default() });
+    let (overlay, handle) = Overlay::new(awake_spec, (), &app);
+    assert!(handle.inhibits_idle());
+
+    // Latest call in one turn wins and is immediately observable.
+    handle.set_inhibit_idle(false);
+    assert!(!handle.inhibits_idle());
+    handle.set_inhibit_idle(true);
+    assert!(handle.inhibits_idle());
+    handle.set_inhibit_idle(false);
+    assert!(!handle.inhibits_idle());
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.inhibit_idle, Some(false));
+
+    // After close, further calls neither queue nor mutate inhibits_idle().
+    handle.close();
+    handle.set_inhibit_idle(true);
+    assert!(!handle.inhibits_idle());
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.inhibit_idle, None);
+}
+
+#[test]
+fn pending_overlay_preserves_pre_build_set_inhibit_idle_override() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+    let app = AppSpec {
+        title: "pending idle inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+    let defaults = app::OverlayDefaults::from_spec(
+        &app,
+        app::AppOverlayDefaults::default(),
+        None,
+        crate::PrewarmEffects::NONE,
+        None,
+    );
+
+    // Pre-build call overrides the option built later.
+    let (builder, handle) = make_pending_overlay(move || {
+        let spec = OverlaySpec::new("pending", (100.0, 100.0), view)
+            .options(OverlayOptions { inhibit_idle: true, ..Default::default() });
+        (spec, ())
+    });
+    handle.set_inhibit_idle(false);
+    assert!(!handle.inhibits_idle());
+    let _host = builder(&defaults).expect("built overlay host");
+    assert!(!handle.inhibits_idle(), "deferred builder must not clobber pre-build set_inhibit_idle");
+
+    // Without a pre-build call, the deferred builder seeds inhibits_idle() from options.
+    let (builder2, handle2) = make_pending_overlay(move || {
+        let spec = OverlaySpec::new("pending-2", (100.0, 100.0), view)
+            .options(OverlayOptions { inhibit_idle: true, ..Default::default() });
+        (spec, ())
+    });
+    assert!(!handle2.inhibits_idle());
+    let _host2 = builder2(&defaults).expect("built overlay host 2");
+    assert!(handle2.inhibits_idle());
+}
+
+#[test]
+fn inhibit_shortcuts_handle_reflects_option_coalesces_requests_and_respects_close() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+    let app = AppSpec {
+        title: "shortcuts inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+
+    let default_spec = OverlaySpec::new("default", app.size, view).options(OverlayOptions::default());
+    let (_default_overlay, default_handle) = Overlay::new(default_spec, (), &app);
+    assert!(!default_handle.inhibits_shortcuts());
+    assert_eq!(default_handle.capabilities().shortcuts_inhibit, OverlaySupport::Unknown);
+
+    let spec = OverlaySpec::new("grab", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, inhibit_shortcuts: true, ..Default::default() });
+    let (overlay, handle) = Overlay::new(spec, (), &app);
+    assert!(handle.inhibits_shortcuts());
+    assert_eq!(handle.capabilities().shortcuts_inhibit, OverlaySupport::Unknown);
+
+    // Latest call in one turn wins and is immediately observable.
+    handle.set_inhibit_shortcuts(false);
+    assert!(!handle.inhibits_shortcuts());
+    handle.set_inhibit_shortcuts(true);
+    assert!(handle.inhibits_shortcuts());
+    handle.set_inhibit_shortcuts(false);
+    assert!(!handle.inhibits_shortcuts());
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.inhibit_shortcuts, Some(false));
+
+    // After close, further calls neither queue nor mutate inhibits_shortcuts().
+    handle.close();
+    handle.set_inhibit_shortcuts(true);
+    assert!(!handle.inhibits_shortcuts());
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.inhibit_shortcuts, None);
+}
+
+#[test]
+fn pending_overlay_preserves_pre_build_set_inhibit_shortcuts_override() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
+    let app = AppSpec {
+        title: "pending shortcuts inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+    let defaults = app::OverlayDefaults::from_spec(
+        &app,
+        app::AppOverlayDefaults::default(),
+        None,
+        crate::PrewarmEffects::NONE,
+        None,
+    );
+
+    // Pre-build call overrides the option built later.
+    let (builder, handle) = make_pending_overlay(move || {
+        let spec = OverlaySpec::new("pending", (100.0, 100.0), view)
+            .options(OverlayOptions { keys: KeyPolicy::Exclusive, inhibit_shortcuts: true, ..Default::default() });
+        (spec, ())
+    });
+    handle.set_inhibit_shortcuts(false);
+    assert!(!handle.inhibits_shortcuts());
+    let _host = builder(&defaults).expect("built overlay host");
+    assert!(!handle.inhibits_shortcuts(), "deferred builder must not clobber pre-build set_inhibit_shortcuts");
+
+    // Without a pre-build call, the deferred builder seeds inhibits_shortcuts() from options.
+    let (builder2, handle2) = make_pending_overlay(move || {
+        let spec = OverlaySpec::new("pending-2", (100.0, 100.0), view)
+            .options(OverlayOptions { keys: KeyPolicy::Exclusive, inhibit_shortcuts: true, ..Default::default() });
+        (spec, ())
+    });
+    assert!(!handle2.inhibits_shortcuts());
+    let _host2 = builder2(&defaults).expect("built overlay host 2");
+    assert!(handle2.inhibits_shortcuts());
+}
+
+#[test]
+fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callback() {
+    #[derive(Default)]
+    struct State {
+        buttons: Vec<crate::PointerButton>,
+        close_on_press: bool,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el() }
+    fn on_outside(state: &mut State, button: crate::PointerButton, tx: &mut crate::Tx) {
+        state.buttons.push(button);
+        if state.close_on_press {
+            tx.close_window();
+        }
+    }
+    let app = AppSpec {
+        title: "outside", size: (100.0, 100.0), min_size: None, init: || (), view: |_: &(), _| crate::el(),
+        scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
+    };
+
+    let spec = OverlaySpec::new("popover", (320.0, 240.0), view)
+        .options(OverlayOptions::default())
+        .outside("popover-catcher", on_outside);
+    let (mut overlay, handle) = Overlay::new(spec, State::default(), &app);
+    assert_eq!(overlay.outside_namespace.as_deref(), Some("popover-catcher"));
+    assert!(!overlay.outside_all_outputs);
+    assert_eq!(overlay.outside_layer, None);
+    assert_eq!(overlay.outside_hole_frame, crate::OutsideHoleFrame::Catcher);
+    assert_eq!(handle.capabilities().outside, OverlaySupport::Unknown);
+
+    // Latest set_outside call in one turn wins (Some -> Some -> None).
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[10.0, 10.0, 100.0, 100.0]], bands: [0.0; 4] }));
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]], bands: [1.0, 2.0, 10.0, 4.0] }));
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(
+        q.outside,
+        Some(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]], bands: [1.0, 2.0, 10.0, 4.0] }))
+    );
+
+    handle.set_outside(None);
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.outside, Some(None));
+
+    // Delivering an outside press invokes the callback and honors tx.close().
+    overlay.mark_shown_for_test();
+    assert!(overlay.presence.shown());
+    overlay.deliver_outside_press(crate::PointerButton::Secondary);
+    assert_eq!(overlay.rt.state.buttons, vec![crate::PointerButton::Secondary]);
+    assert!(overlay.presence.shown());
+
+    overlay.rt.state.close_on_press = true;
+    overlay.deliver_outside_press(crate::PointerButton::Primary);
+    assert_eq!(overlay.rt.state.buttons, vec![crate::PointerButton::Secondary, crate::PointerButton::Primary]);
+    assert!(!overlay.presence.shown(), "tx.close() from on_outside_press must hide the overlay");
+
+    // After close, set_outside queues nothing.
+    handle.close();
+    handle.set_outside(Some(crate::OutsideArea::default()));
+    let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert_eq!(q.outside, None);
+
+    // outside_all_outputs and outside_layer builders work regardless of call order.
+    let all_top = OverlaySpec::new("card", (320.0, 240.0), view)
+        .options(OverlayOptions::default())
+        .outside_all_outputs(true)
+        .outside_layer(crate::WaylandLayer::Top)
+        .outside_hole_frame(crate::OutsideHoleFrame::Overlay)
+        .outside("card-catcher", on_outside);
+    let (card, _) = Overlay::new(all_top, State::default(), &app);
+    assert_eq!(card.outside_namespace.as_deref(), Some("card-catcher"));
+    assert!(card.outside_all_outputs);
+    assert_eq!(card.outside_layer, Some(crate::WaylandLayer::Top));
+    assert_eq!(card.outside_hole_frame, crate::OutsideHoleFrame::Overlay);
+
+    let reset_single = OverlaySpec::new("card2", (320.0, 240.0), view)
+        .options(OverlayOptions::default())
+        .outside("card2-catcher", on_outside)
+        .outside_all_outputs(true)
+        .outside_all_outputs(false)
+        .outside_layer(crate::WaylandLayer::Bottom)
+        .outside_hole_frame(crate::OutsideHoleFrame::Overlay)
+        .outside_hole_frame(crate::OutsideHoleFrame::Catcher);
+    let (card2, _) = Overlay::new(reset_single, State::default(), &app);
+    assert!(!card2.outside_all_outputs);
+    assert_eq!(card2.outside_layer, Some(crate::WaylandLayer::Bottom));
+    assert_eq!(card2.outside_hole_frame, crate::OutsideHoleFrame::Catcher);
+}

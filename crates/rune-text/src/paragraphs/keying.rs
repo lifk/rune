@@ -119,7 +119,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let fits = if near || has_span || words.is_empty() || printable == Some(false) || (spec.by_line && flow == Flow::Rtl) {
                 None
             } else if r.ascii.narrow(r.max_width) {
-                r.ascii.narrowest(words, floor)
+                spec.hanging_indent.is_none().then(|| r.ascii.narrowest(words, floor)).flatten()
             } else {
                 r.ascii.one_line(words, r.max_width, floor, printable == Some(true))
             };
@@ -143,8 +143,13 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         }
         let isolates: Box<[(u32, u32)]> = spec.pills.iter().filter(|p| inside(p, a, b)).map(|p| (p.start - a as u32, p.end - a as u32)).collect();
         let flow = forced.or_else(|| flow_of(words, &isolates)).unwrap_or(last_flow);
+        let blk = spec.blocks.get(k).copied().unwrap_or(Block::Paragraph);
         let mut h = hash::KeyHasher::default();
-        (words, style_key, flow == Flow::Rtl, spec.blocks.get(k).copied().unwrap_or(Block::Paragraph)).hash(&mut h);
+        (words, style_key, flow == Flow::Rtl, blk).hash(&mut h);
+        if blk == Block::Code && !spec.code_block.is_default() {
+            let digits = if spec.code_block.line_numbers { crate::code_run_digits(spec.blocks, k) } else { 0 };
+            (spec.code_block.pad_x_bits(), spec.code_block.line_numbers, digits).hash(&mut h);
+        }
         hash_layout_spans(layout_spans, a, b, &isolates, disjoint_spans, &mut h);
         for p in pills_in(spec.pills, a, b, &isolates) {
             hash::hash_pill_layout(&p, &mut h);
@@ -152,6 +157,22 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         for sb in span_boxes_in(spec.span_boxes, a, b, &isolates) {
             if sb.style.has_padding() {
                 (sb.start, sb.end, sb.style.pad_left().to_bits(), sb.style.pad_right().to_bits()).hash(&mut h);
+            }
+        }
+        for r in no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates) {
+            (0x6e6f_7772_6170_0001u64, r.0, r.1).hash(&mut h);
+        }
+        for ss in span_styles_in(spec.span_styles, a, b, &isolates) {
+            (0x7370_616e_7374_7901u64, ss).hash(&mut h);
+        }
+        if !spec.line_widgets.is_empty() {
+            let next_a = if start <= z { Some(start) } else { None };
+            for w in spec.line_widgets {
+                let at = w.at as usize;
+                let in_para = at >= a && next_a.map_or(at <= b, |na| at < na);
+                if in_para {
+                    (0x6c69_6e65_7769_6467u64, at.min(b) - a, w.height.to_bits()).hash(&mut h);
+                }
             }
         }
         found.push((a, b, flow, h.finish(), isolates, None));

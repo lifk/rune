@@ -1,9 +1,12 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
-mod clip;
-mod icon;
+pub(in crate::runtime) mod clip;
+pub(in crate::runtime::paint) mod icon;
 mod shape;
+pub(in crate::runtime) mod shape_patch;
 mod text;
+
+pub(in crate::runtime) use text::GradientGlyphCache;
 
 use super::*;
 
@@ -20,6 +23,9 @@ pub(in crate::runtime) struct LeafBox {
     pub origin_pt: [f32; 2],
     /// Laid-out `[width, height]` in points (with growth-row height), passed to `El::shape_with`.
     pub shape_size: [f32; 2],
+    /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
+    /// `open_turned_layer`.
+    pub direct_turn: Option<(f32, [f32; 2])>,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
     /// Whether pixel snapping is active for this node.
@@ -39,7 +45,22 @@ pub(in crate::runtime) struct LeafBox {
     pub scale_motion: ScaleMotion,
     /// The scale of the nearest still ancestor, which moving text rasterizes at.
     pub rest: f32,
+    /// Resting exact box in device px where a `moving_to_one` leaf lands at scale `1.0`,
+    /// shared by text, icons and shapes so resting grid alignment scales continuously to `Still`.
+    pub still_exact: Option<[f32; 4]>,
+    /// Resting text box in device px where a `moving_to_one` text lands at scale `1.0`, so
+    /// moving glyphs rasterize at their resting baseline and subpixel phase and meet the
+    /// `ScaleMotion::Still` frame without a jump.
+    pub still_r: Option<[f32; 4]>,
+    /// True while a `ScaleMotion::Moving` animation settles back to scale `1.0`.
+    pub moving_to_one: bool,
     pub gliding: bool,
+    /// True while position/size tracks are gliding (excluding pure `!unscaled` scale motion).
+    pub pos_gliding: bool,
+    /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
+    pub rot_in_layer: bool,
+    /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
+    pub rot_eligible: bool,
     pub caret: Option<[f32; 4]>,
     /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
     /// window's unless it draws into a layer turned or cached first. A long text draws its
@@ -81,9 +102,10 @@ impl RuntimeCore {
             .map(|c| self.color(node_id, P_TEXT, c));
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
-            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
+            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
-        self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.gliding, b.shown);
+        self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.moving_to_one, b.gliding, b.shown);
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
         self.paint_box_shape_and_pixels(i, &b);
         if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon, text_color) {

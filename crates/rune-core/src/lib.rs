@@ -6,9 +6,14 @@
 #[doc(hidden)]
 pub mod cold;
 pub mod color;
+pub mod derived;
+pub mod diagnostic;
 pub mod dirs;
 pub mod env;
+pub mod gradient;
 pub mod growth;
+#[doc(hidden)]
+pub mod languages;
 pub mod latest;
 pub mod live;
 pub mod machine;
@@ -30,17 +35,21 @@ pub use color::oklch;
 pub use color::oklch_wide;
 pub use color::oklcha;
 pub use color::oklcha_wide;
+pub use derived::Derived;
+pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
+pub use gradient::Gradient;
+pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use latest::Latest;
-pub use live::Live;
-pub use live::LiveText;
-pub use live::Tween;
+pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use shape::Area;
 pub use shape::FillRule;
+pub use shape::Gradient as ShapeGradient;
 pub use shape::LineCap;
 pub use shape::Path;
+pub use shape::RadialRadius;
 pub use shape::Shape;
 pub use theme::Theme;
 pub use time::LocalTime;
@@ -49,6 +58,7 @@ pub use tok::OpticalSize;
 pub use tok::TextStyle;
 pub use tracked::Reads;
 pub use tracked::Tracked;
+pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.

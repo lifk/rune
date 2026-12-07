@@ -2,6 +2,13 @@
 //! previous commit's `Node` buffer without walking `moved` memo spans.
 use super::*;
 
+#[inline]
+pub(in crate::runtime) fn take_cleared<T>(v: &mut Vec<T>) -> Vec<T> {
+    let mut out = std::mem::take(v);
+    out.clear();
+    out
+}
+
 #[derive(Default)]
 pub(crate) struct ApplyScratch {
     pub(in crate::runtime) culled: Vec<bool>,
@@ -10,6 +17,7 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) new_ids: Vec<NodeId>,
     pub(in crate::runtime) new_set: HashSet<NodeId>,
     pub(in crate::runtime) order: Vec<NodeId>,
+    pub(in crate::runtime) order_seen: HashSet<NodeId>,
     pub(in crate::runtime) time_scales: Vec<f32>,
     pub(in crate::runtime) arrivals: Vec<(Rc<str>, usize, bool)>,
     pub(in crate::runtime) mounted: Vec<bool>,
@@ -19,37 +27,58 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) parent_dh: Vec<f32>,
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
+    /// Per parent node: unkeyed direct child counts in the previous and current commits.
+    pub(in crate::runtime) old_unkeyed: Vec<u32>,
+    pub(in crate::runtime) new_unkeyed: Vec<u32>,
+    /// Per node: reused unkeyed `Position::Absolute` sibling whose frame must snap this commit.
+    pub(in crate::runtime) unkeyed_snap: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
+    /// `TextSystem::layout_id` of each old single-layout text released by `release_kept_layouts`,
+    /// indexed by old node index, so `apply` can check whether a rebuilt text kept the same layout.
+    pub(in crate::runtime) released_layouts: Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    /// Whether the currently committed `tree.nodes` contains any revealed secure field or
+    /// redacted text, gating `apply`'s conceal-detection scan. Retained across `rest()`.
+    pub(in crate::runtime) has_revealed: bool,
+    /// Shared lazily-built index of `self.tree.nodes` (`old_nodes`) across `apply` passes.
+    pub(in crate::runtime) old_finder: paint_tracks::Finder,
+    /// Reusable buffer for removed nodes needing `hover_pruned` notification; always cleared
+    /// before `apply` returns so no old `Node`s or references are retained between commits.
+    pub(in crate::runtime) pruned: Vec<Node>,
     /// What `unseen_before_and_after` works in.
     pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
 }
 
 impl ApplyScratch {
     pub(in crate::runtime) fn rest(&mut self) {
-        fn shrink<T>(v: &mut Vec<T>) {
-            v.clear();
-            if v.capacity() > 64 { v.shrink_to(64); }
-        }
-        shrink(&mut self.culled);
-        shrink(&mut self.concealed);
-        shrink(&mut self.rows);
-        shrink(&mut self.new_ids);
+        use crate::runtime::rest::{shrink_clear, shrink_set};
+        shrink_clear(&mut self.culled, 64);
+        shrink_clear(&mut self.concealed, 64);
+        shrink_clear(&mut self.rows, 64);
+        shrink_clear(&mut self.new_ids, 64);
         self.new_set.clear();
-        if self.new_set.capacity() > 64 { self.new_set.shrink_to(64); }
-        shrink(&mut self.order);
-        shrink(&mut self.time_scales);
-        shrink(&mut self.arrivals);
-        shrink(&mut self.mounted);
-        shrink(&mut self.slid);
-        shrink(&mut self.top_moved);
-        shrink(&mut self.rides_y);
-        shrink(&mut self.parent_dh);
-        shrink(&mut self.held);
-        shrink(&mut self.old_ids);
-        shrink(&mut self.moved_spans);
-        shrink(&mut self.remap);
+        shrink_set(&mut self.new_set, 64);
+        shrink_clear(&mut self.order, 64);
+        self.order_seen.clear();
+        shrink_set(&mut self.order_seen, 64);
+        shrink_clear(&mut self.time_scales, 64);
+        shrink_clear(&mut self.arrivals, 64);
+        shrink_clear(&mut self.mounted, 64);
+        shrink_clear(&mut self.slid, 64);
+        shrink_clear(&mut self.top_moved, 64);
+        shrink_clear(&mut self.rides_y, 64);
+        shrink_clear(&mut self.parent_dh, 64);
+        shrink_clear(&mut self.held, 64);
+        shrink_clear(&mut self.old_unkeyed, 64);
+        shrink_clear(&mut self.new_unkeyed, 64);
+        shrink_clear(&mut self.unkeyed_snap, 64);
+        shrink_clear(&mut self.old_ids, 64);
+        shrink_clear(&mut self.moved_spans, 64);
+        shrink_clear(&mut self.remap, 64);
+        shrink_clear(&mut self.released_layouts, 64);
+        self.old_finder.rest();
+        shrink_clear(&mut self.pruned, 16);
         self.unseen.rest();
     }
 }

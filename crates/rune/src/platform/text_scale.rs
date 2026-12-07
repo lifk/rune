@@ -210,7 +210,7 @@ mod win {
     /// Reads `Windows.UI.ViewManagement.UISettings::TextScaleFactor` directly.
     #[cfg(test)]
     pub(super) fn read_ui_settings() -> Option<f32> {
-        let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
         settings.TextScaleFactor().ok().and_then(from_f64)
     }
 
@@ -233,7 +233,7 @@ mod win {
         use windows::UI::ViewManagement::UISettings;
         use windows::core::IInspectable;
 
-        let Ok(settings) = UISettings::new() else { return };
+        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else { return };
         if let Ok(factor) = settings.TextScaleFactor()
             && let Some(scale) = from_f64(factor)
             && store(scale)
@@ -323,6 +323,9 @@ impl CachedTextScale {
 /// Called at most once per process, on a background worker thread.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_linux_fallback() -> Option<f32> {
+    if crate::platform::preferences::left_to_app() {
+        return None;
+    }
     // SAFETY: `gnome_text_scaling_factor` dynamically resolves GIO symbols, checks every pointer
     // for null, and releases each GLib object before returning.
     unsafe { gnome_text_scaling_factor() }

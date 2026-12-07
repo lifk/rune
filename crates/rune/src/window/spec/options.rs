@@ -8,6 +8,14 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    /// Allow the window, Android `RuneView` surface, or web canvas to composite translucent pixels
+    /// over what sits behind it (desktop windows on native, translucent Android windows/overlays,
+    /// or page backgrounds such as CSS/WebGL canvases on web). Defaults to `false` (opaque). When
+    /// `true` and the root element has no opaque fill, Rune clears to transparent black
+    /// (`[0, 0, 0, 0]`); on Android, configures `RuneView`'s `SurfaceHolder` for
+    /// `PixelFormat.TRANSLUCENT` and selects a translucent swapchain composite alpha mode; on web,
+    /// configures WebGPU with premultiplied alpha, uses WebGL2's premultiplied alpha canvas, and
+    /// enables alpha on the CPU 2D canvas.
     pub transparent: bool,
     /// A bare window without OS decorations: for HUDs, launchers, overlays and tray pop-ups.
     /// On Windows, borderless windows stay bare with no outer resize borders or edge hit-test
@@ -70,7 +78,7 @@ impl WindowOptions {
     /// Optional AppKit settings without adding fields to existing WindowOptions literals.
     /// Ignored on other platforms.
     pub fn macos(self, native: MacWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default() }
+        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default(), resize_edges: None, transient: super::TransientSpec::default() }
     }
     /// Optional Win32 settings without adding fields to existing `WindowOptions` literals.
     /// Ignored on other platforms.
@@ -83,7 +91,7 @@ impl WindowOptions {
     /// let _ = configured;
     /// ```
     pub fn windows(self, windows: WindowsWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows }
+        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows, resize_edges: None, transient: super::TransientSpec::default() }
     }
     /// One transparent, borderless, topmost, click-through overlay covering this display.
     pub fn overlay(display: &Display) -> Self {
@@ -207,6 +215,7 @@ pub struct MacWindowOptions {
     pub(crate) document_edited: bool,
     pub(crate) show_title: bool,
     pub(crate) color_space: MacColorSpace,
+    pub(crate) restorable_state: Option<Vec<u8>>,
 }
 
 impl MacWindowOptions {
@@ -349,6 +358,18 @@ impl MacWindowOptions {
         self.color_space = color_space;
         self
     }
+    /// Restores opaque AppKit state captured by
+    /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) before first
+    /// order-in so the window reopens on its saved macOS Space when it still exists. Explicit
+    /// bounds (`WindowOptions`, `App::logical_position`, `App::window_placement`, and
+    /// `on_window` adjustments) are re-applied afterward and win over archived geometry. Applied
+    /// once on initial creation; empty or invalid bytes and other platforms ignore it.
+    pub fn restorable_state(mut self, bytes: Vec<u8>) -> Self {
+        self.restorable_state = (!bytes.is_empty()).then_some(bytes);
+        self
+    }
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn has_restorable_state(&self) -> bool { self.restorable_state.as_ref().is_some_and(|b| !b.is_empty()) }
 
     /// Returns a copy with portable `exclude_from_capture` taking precedence when set, falling
     /// back to `self.exclude_from_capture` when unset.
@@ -569,7 +590,8 @@ pub(crate) fn apply_unix_app_id(
 ) -> winit::window::WindowAttributes {
     if let Some(id) = effective_app_id(window, process) {
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-        attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
+        #[cfg(x11)]
+        { attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id); }
     }
     attrs
 }
@@ -619,6 +641,7 @@ pub struct WindowsWindowOptions {
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) no_activate: bool,
     pub(crate) tool_window: bool,
+    pub(crate) skip_taskbar: bool,
     pub(crate) undecorated_shadow: Option<bool>,
     pub(crate) composition_topmost: bool,
 }
@@ -626,7 +649,7 @@ pub struct WindowsWindowOptions {
 impl WindowsWindowOptions {
     /// Requests `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (`true`) or `WDA_NONE`
     /// (`false`) before the window shows. Unset leaves Windows' default affinity unchanged.
-    /// Portable [`App::exclude_from_capture`] and
+    /// Portable [`App::exclude_from_capture`](crate::App::exclude_from_capture) and
     /// [`WindowHandle::set_exclude_from_capture`](crate::WindowHandle::set_exclude_from_capture)
     /// override this when set. Capture exclusion is native best effort, not a security boundary.
     ///
@@ -658,7 +681,8 @@ impl WindowsWindowOptions {
 
     /// Sets `WS_EX_TOOLWINDOW` (and clears `WS_EX_APPWINDOW`) so the window stays off the
     /// taskbar and Alt-Tab switcher. Reapplied after style-changing window operations and across
-    /// recreation.
+    /// recreation. To hide only the taskbar button while keeping normal window chrome and
+    /// Alt-Tab behavior, use [`Self::skip_taskbar`].
     ///
     /// ```no_run
     /// use rune::WindowsWindowOptions;
@@ -668,6 +692,25 @@ impl WindowsWindowOptions {
     /// ```
     pub fn tool_window(mut self, enabled: bool) -> Self {
         self.tool_window = enabled;
+        self
+    }
+
+    /// Hides (`true`) or keeps (`false`) the window's taskbar button via COM `ITaskbarList`
+    /// (`DeleteTab` / `AddTab`) without setting `WS_EX_TOOLWINDOW`, preserving standard window
+    /// chrome (normal caption bar and minimize/maximize buttons) and Alt-Tab behavior.
+    ///
+    /// Reapplied across show/hide cycles, style-changing operations, native window recreation,
+    /// and Explorer taskbar restarts (`TaskbarCreated` / `TaskbarButtonCreated`). Defaults to
+    /// `false` (ordinary windows incur no COM initialization). Ignored on non-Windows platforms.
+    ///
+    /// ```no_run
+    /// use rune::WindowsWindowOptions;
+    ///
+    /// let opts = WindowsWindowOptions::default().skip_taskbar(true);
+    /// let _ = opts;
+    /// ```
+    pub fn skip_taskbar(mut self, skip: bool) -> Self {
+        self.skip_taskbar = skip;
         self
     }
 
@@ -738,11 +781,13 @@ pub struct ConfiguredWindowOptions {
     pub(crate) options: WindowOptions,
     pub(crate) native: MacWindowOptions,
     pub(crate) windows: WindowsWindowOptions,
+    pub(crate) resize_edges: Option<super::ResizeEdges>,
+    pub(crate) transient: super::TransientSpec,
 }
 
 impl From<WindowOptions> for ConfiguredWindowOptions {
     fn from(options: WindowOptions) -> Self {
-        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default() }
+        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default(), resize_edges: None, transient: super::TransientSpec::default() }
     }
 }
 

@@ -21,9 +21,47 @@ impl TextSystem {
     /// [`measure::with_text`]'s thread-local measurer.
     pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        // Windows' own word dictionaries for the scripts that need one (loaded when first asked).
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, macOS `libicucore`).
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
+        #[cfg(not(test))]
+        if fonts.is_empty() {
+            return Self::finish_new_shared(super::shared_fonts::SharedDefaultFonts::global(), families);
+        }
+        Self::new_isolated(fonts, families)
+    }
+
+    /// Builds a [`TextSystem`] backed by an explicit [`super::shared_fonts::SharedDefaultFonts`]
+    /// store so unit tests can exercise multi-window sharing without cross-test interference.
+    #[cfg(test)]
+    pub(crate) fn new_with_shared_default(
+        shared: &super::shared_fonts::SharedDefaultFonts,
+        families: (&str, &str),
+    ) -> Self {
+        let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
+        crate::segmenter::install();
+        Self::finish_new_shared(shared, families)
+    }
+
+    fn finish_new_shared(
+        shared: &super::shared_fonts::SharedDefaultFonts,
+        families: (&str, &str),
+    ) -> Self {
+        let parts = shared.clone_parts();
+        Self::finish_new(
+            parts.collection,
+            parts.source_cache,
+            parts.registered,
+            parts.family_aliases,
+            parts.font_files,
+            Some(parts.state),
+            families,
+            true,
+        )
+    }
+
+    fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
         let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
@@ -52,16 +90,46 @@ impl TextSystem {
         // In a browser, the face the page draws what no other font has (`platform_face`).
         #[cfg(target_arch = "wasm32")]
         platform_face::register(&mut collection);
+        Self::finish_new(
+            collection,
+            SourceCache::default(),
+            registered,
+            family_aliases,
+            LoadedFiles::new(),
+            None,
+            families,
+            fonts.is_empty(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_new(
+        collection: Collection,
+        source_cache: SourceCache,
+        registered: Vec<FamilyId>,
+        family_aliases: fonts::aliases::FamilyAliases,
+        font_files: LoadedFiles,
+        shared_fonts: Option<std::sync::Arc<super::shared_fonts::SharedCollectionState>>,
+        families: (&str, &str),
+        is_default: bool,
+    ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
         #[cfg(target_arch = "wasm32")]
-        let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
+        let families = if is_default { ("Inter", "IBM Plex Mono") } else { families };
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
+        let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
         let mut text = TextSystem {
-            font_cx: FontContext { collection, source_cache: SourceCache::default() },
+            script_fallbacks,
+            script_fonts_epoch,
+            font_cx: FontContext { collection, source_cache },
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
             mono,
             slot_system_mono: [names_system_mono(families.0), names_system_mono(families.1)],
+            font_files,
+            shared_fonts,
             fallbacks: system_fonts::Fallbacks::new(&registered),
             family_aliases,
             atlas: Atlas::new(),
@@ -82,7 +150,6 @@ impl TextSystem {
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             layout_cx: LayoutContext::new(),
-            scale_cx: ScaleContext::new(),
             layouts: Default::default(),
             shapes: Default::default(),
             superseded: Default::default(),
@@ -96,6 +163,7 @@ impl TextSystem {
             runs: Default::default(),
             generation: 0,
             shaped_epoch: 0,
+            has_unresolved_fallback: false,
             layout_ids: LayoutIds::default(),
             families: (String::new(), String::new()),
             chosen: 0,
@@ -107,18 +175,25 @@ impl TextSystem {
             symbol_families: Vec::new(),
             emoji: None,
             preferred_emoji: None,
+            script_fallbacks: std::collections::BTreeMap::new(),
+            script_fonts_epoch: 0,
             math: None,
             mono_scripts: None,
             system_mono: None,
             slot_system_mono: [false; 2],
             scripts: 0,
             font_files: LoadedFiles::new(),
+            shared_fonts: None,
             fallbacks: system_fonts::Fallbacks::default(),
             system_faces: Default::default(),
             family_aliases: Default::default(),
             installed: Default::default(),
+            installed_lists: Default::default(),
+            #[cfg(test)]
+            installed_list_parses: 0,
             atlas: Atlas::empty(),
             color_glyphs: GlyphMap::default(),
+            color_faces: Default::default(),
             color_pixels: Vec::new(),
             color_bytes: 0,
             color_placed: 0,
@@ -140,6 +215,7 @@ impl TextSystem {
             glyph_cache: Default::default(),
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
+            glyph_effect: None,
             paths: Default::default(),
             masks: Default::default(),
             face_kinds: Default::default(),
@@ -154,6 +230,9 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
+        if self.primary_traks.len() >= 256 && !self.primary_traks.contains_key(&key) {
+            self.primary_traks.clear();
+        }
         self.primary_traks.insert(key, trak.clone());
         trak
     }
@@ -167,19 +246,24 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let axes: Rc<[parley::FontVariation]> = font
-            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index as usize).map(|r| hidden_axes(r, weight)))
+            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
+        if self.primary_axes.len() >= 256 && !self.primary_axes.contains_key(&key) {
+            self.primary_axes.clear();
+        }
         self.primary_axes.insert(key, axes.clone());
         axes
     }
 
     /// The ascent and descent per em of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_extents(&mut self, family: Family, weight: f32, italic: bool) -> Option<(f32, f32)> {
+        use skrifa::MetadataProvider;
         let font = self.primary_font(family, weight, italic)?;
-        let m = FontRef::from_index(font.blob.as_ref(), font.index as usize)?.metrics(&[]);
+        let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+        let m = face.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
         let em = f32::from(m.units_per_em.max(1));
-        Some((m.ascent / em, m.descent / em))
+        Some((m.ascent / em, -m.descent / em))
     }
 
     /// The font text in `family` at `weight` shapes with first.
@@ -200,12 +284,12 @@ impl TextSystem {
         let names = match family {
             Family::Sans => named(&self.sans),
             Family::Mono => named(&self.mono),
-            Family::Named(list) => named_list(list).into_iter().filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None }).chain(named(&self.sans)).collect(),
+            Family::Named(list) => named_list(list, system).into_iter().filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None }).chain(named(&self.sans)).collect(),
             Family::SystemMono => system.iter().cloned().chain(named(&self.mono)).collect(),
         };
         let resolved: Vec<String> = names
             .iter()
-            .map(|name| self.family_aliases.resolve_name(&mut self.font_cx.collection, name).to_owned())
+            .map(|name| self.family_aliases.resolve_name(&mut self.font_cx.collection, name).into_owned())
             .collect();
         let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
         query.set_families(resolved.iter().map(|name| parley::fontique::QueryFamily::Named(name)));

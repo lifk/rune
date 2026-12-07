@@ -28,8 +28,7 @@ fn png() -> Vec<u8> {
 }
 
 fn found(pb: &NSPasteboard) -> Vec<Item> {
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    unsafe { items(pb) }.into_iter().map(|(_, i)| i).collect()
+    items(pb).into_iter().map(|(_, i)| i).collect()
 }
 
 #[test]
@@ -120,8 +119,7 @@ fn parallel_boards_do_not_collide() {
 fn images_are_written_named_for_their_url() {
     let Some(pb) = board(&[&[("public.png", &png())], &[("public.png", &png())], &[("public.url", b"https://e.com/img/kitten.jpg?w=2"), ("public.png", &png())]]) else { return };
     let dir = drop_dir().unwrap();
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    let entries = unsafe { items(&pb) };
+    let entries = items(&pb);
     let paths: Vec<PathBuf> = entries.iter().filter_map(|(item, f)| match f {
         Item::Image(k, e) => {
             // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
@@ -157,8 +155,7 @@ fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
         &[(FILE_URL, b"file:///tmp/last.txt")],
     ]) else { return };
 
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    let raw_items = unsafe { items(&pb) };
+    let raw_items = items(&pb);
     let staged: Vec<StagedEntry> = raw_items.iter().filter_map(|(item, found)| match found {
         Item::File(path) => Some(StagedEntry::File(path.clone())),
         Item::Image(k, e) => {
@@ -414,4 +411,30 @@ fn kvo_observed_drop_subclass_in_both_orders() {
         assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
         let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
     }
+}
+
+#[test]
+fn plain_text_pasteboard_extracts_utf8_and_plain_text_and_tracks_over_text() {
+    let Some(pb) = board(&[&[(UTF8_TEXT, b"hello mac")], &[(PLAIN_TEXT, b"second line")]]) else { return };
+    assert!(has_text_item(&pb));
+    assert_eq!(text_from_pasteboard(&pb).as_deref(), Some("hello mac\nsecond line"));
+
+    let key = 0xfeed_cafeusize;
+    let guard = register(key);
+    push(key, FileStep::EnterTextWith {
+        at: (10.0, 20.0),
+        mods: crate::Mods::default(),
+        allowed: crate::DragOperations::COPY,
+        operation: None,
+    });
+    assert_eq!(drag_state(key), (true, true, None));
+    push(key, FileStep::DropTextWith {
+        text: "hello mac".into(),
+        at: (10.0, 20.0),
+        mods: crate::Mods::default(),
+        allowed: crate::DragOperations::COPY,
+        operation: Some(crate::DragOperation::Copy),
+    });
+    assert_eq!(drag_state(key), (false, false, None));
+    drop(guard);
 }

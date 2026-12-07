@@ -139,6 +139,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(super) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        if self.system_caret_blink == timing { return false; }
+        self.system_caret_blink = timing;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn system_caret_blink(&self) -> Option<crate::platform::caret_blink::CaretBlinkTiming> {
+        self.system_caret_blink
+    }
+
+    #[inline]
     pub(super) fn set_system_text_scale(&mut self, scale: f32) -> bool {
         let clean = crate::platform::text_scale::sanitize(scale)
             .unwrap_or(crate::platform::text_scale::DEFAULT);
@@ -217,6 +229,17 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn display_features(&self) -> &[crate::DisplayFeature] {
+        self.display_features.as_deref().unwrap_or_else(|| crate::runtime::cx::display_features::default_display_features())
+    }
+
+    pub(super) fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) -> bool {
+        if !crate::runtime::cx::display_features::update_slot(&mut self.display_features, features) { return false; }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(crate) fn system_scroll_bars_state(&self) -> crate::platform::scroll_bars::SystemScrollBars {
         self.scroll_bars.state
     }
@@ -277,6 +300,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
+    }
+
+    pub(super) fn set_window_key(&mut self, key: Option<&str>) -> bool {
+        if self.window_key.as_deref() == key { return false; }
+        self.window_key = key.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(super) fn set_window_manager_state(&mut self, state: crate::WindowManagerState) -> bool {
         if state == self.wm_state { return false; }
         self.wm_state = state;
@@ -293,11 +328,69 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// The key of the window hosting this runtime, reported by [`Cx::window_key`] and
+    /// [`Tx::window_key`].
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.host.window_key()
+    }
+
+    pub(crate) fn window_key_rc(&self) -> Option<Rc<str>> {
+        self.host.window_key.clone()
+    }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
+    /// and its memos.
+    #[inline]
+    pub fn set_window_key(&mut self, key: Option<&str>) {
+        if self.host.set_window_key(key) { self.commit.dirty = true; }
+    }
+
+    /// Updates [`Cx::keep_awake`] and marks the view dirty when it changes; returns `true`
+    /// when the state changed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_keep_awake(&mut self, keep_awake: bool) -> bool {
+        if self.host.keep_awake == keep_awake { return false; }
+        self.host.keep_awake = keep_awake;
+        self.commit.dirty = true;
+        true
+    }
+
     pub fn set_system_dark(&mut self, dark: bool) {
         if dark != self.env.system_dark {
             self.env.system_dark = dark;
             self.commit.dirty = true;
         }
+    }
+
+    /// Effective [`ColorScheme`](crate::ColorScheme) for this window given an app-wide `app`
+    /// scheme: a CLI `--theme` override wins, otherwise an explicit per-window `Light`/`Dark`
+    /// overrides `app`, and `System` inherits `app`.
+    #[inline]
+    pub(crate) fn effective_color_scheme_with_app(&self, app: crate::ColorScheme) -> crate::ColorScheme {
+        self.host.theme_override.unwrap_or_else(|| self.host.color_scheme.effective_for_window(app))
+    }
+
+    /// Effective [`ColorScheme`](crate::ColorScheme) for this window against the process-wide
+    /// app scheme (`AppHandle::set_color_scheme`).
+    #[inline]
+    pub(crate) fn effective_color_scheme(&self) -> crate::ColorScheme {
+        self.effective_color_scheme_with_app(crate::window::app_color_scheme())
+    }
+
+    /// Whether native pop-up menus, system tooltips, and system-styled drag labels should draw
+    /// dark for this window given an app-wide `app` scheme: matches an opaque root fill
+    /// (`backdrop_dark`) when present, otherwise honors the window's effective
+    /// [`ColorScheme`](crate::ColorScheme) before falling back to `env.system_dark`.
+    #[inline]
+    pub(crate) fn surface_dark_with_app(&self, app: crate::ColorScheme) -> bool {
+        self.effective_color_scheme_with_app(app).surface_dark(self.backdrop_dark(), self.env.system_dark)
+    }
+
+    /// Like [`Self::surface_dark_with_app`], reading the process-wide app scheme.
+    #[inline]
+    pub(crate) fn surface_dark(&self) -> bool {
+        self.surface_dark_with_app(crate::window::app_color_scheme())
     }
 
     /// What [`Cx::titlebar_inset`] reports. Native macOS windows set it from AppKit's buttons on
@@ -314,9 +407,15 @@ impl RuntimeCore {
         if self.host.set_maximized(maximized) { self.commit.dirty = true; }
     }
 
+    /// Whether the host currently confirms full screen (`Cx::is_full_screen`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_full_screen(&self) -> bool { self.host.full_screen }
+
     /// What [`Cx::is_full_screen`] reports. On macOS this flips at the start of the Space
     /// transition (`WillEnter` / `WillExit`) and reconciles on completion or failure; on Windows
-    /// and Linux it updates from confirmed OS window state. A change re-runs the view and its memos.
+    /// and Linux it updates from confirmed OS window state; on web it updates from
+    /// `fullscreenchange`. A change re-runs the view and its memos.
     #[inline]
     pub fn set_full_screen(&mut self, full_screen: bool) {
         if self.host.set_full_screen(full_screen) { self.commit.dirty = true; }
@@ -334,6 +433,13 @@ impl RuntimeCore {
     #[inline]
     pub fn set_window_backdrop(&mut self, backdrop: crate::WindowBackdrop) {
         if self.host.set_window_backdrop(backdrop) { self.commit.dirty = true; }
+    }
+
+    /// Whether `backdrop` is currently reported supported by [`Cx::window_backdrop_supported`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
+        backdrop.is_supported_in(self.host.window_backdrop_supported)
     }
 
     /// Sets whether `backdrop` is reported supported by [`Cx::window_backdrop_supported`] for
@@ -456,6 +562,21 @@ impl RuntimeCore {
         changed
     }
 
+    /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
+    #[inline]
+    pub(crate) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        let changed = self.host.set_system_caret_blink(timing);
+        if changed {
+            if timing.is_none() {
+                self.edit.caret_blink.deactivate();
+            }
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
+                self.commit.dirty = true;
+            }
+        }
+        changed
+    }
+
     /// What [`Cx::system_text_scale`] currently reports (`1.0` by default in a headless runtime).
     #[inline]
     pub(crate) fn system_text_scale(&self) -> f32 {
@@ -498,7 +619,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        self.sync_os_languages_with(crate::platform::languages::current)
+        self.sync_os_languages_with(crate::platform::languages::system_languages)
     }
 
     #[cfg(any(test, target_os = "windows"))]
@@ -545,6 +666,13 @@ impl RuntimeCore {
     }
 
     #[inline]
+    pub(crate) fn display_features(&self) -> &[crate::DisplayFeature] { self.host.display_features() }
+
+    pub fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) {
+        if self.host.set_display_features(features) { self.commit.dirty = true; }
+    }
+
+    #[inline]
     pub(crate) fn system_scroll_bars_state(&self) -> crate::platform::scroll_bars::SystemScrollBars {
         self.host.system_scroll_bars_state()
     }
@@ -555,7 +683,9 @@ impl RuntimeCore {
     }
 
     /// What [`Cx::scroll_bars`] reports. Native macOS windows set it from `AppleShowScrollBars` and
-    /// `NSPreferredScrollerStyleDidChangeNotification`; a change re-runs the view and its memos.
+    /// `NSPreferredScrollerStyleDidChangeNotification`, and native Windows windows set it from
+    /// `UISettings.AutoHideScrollBars` (`DynamicScrollbars` fallback); a change re-runs the view
+    /// and its memos.
     /// Headless runs default to [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling).
     #[inline]
     pub fn set_system_scroll_bars(&mut self, bars: crate::ScrollBars) {
@@ -641,7 +771,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn sync_windows_tablet_mode(&mut self) -> bool {
         self.host.tablet_setting_gen = crate::platform::win32::touch_input::setting_generation();
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
+        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Re-samples Windows tablet/slate posture only when `WM_SETTINGCHANGE` bumped the generation.
@@ -653,7 +783,7 @@ impl RuntimeCore {
             return false;
         }
         self.host.tablet_setting_gen = current_gen;
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
+        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Sets whether [`Cx::touch_controls`] (and [`Cx::hover_none`]) report coarse touch controls

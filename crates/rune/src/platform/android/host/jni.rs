@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use jni_sys::{
     JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jfloat, jint,
-    jlong, jobject,
+    jintArray, jlong, jobject, jstring,
 };
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
@@ -21,7 +21,7 @@ use crate::platform::android::input::{self, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
-use crate::platform::android::{a11y, document, haptics, logcat, selection_jni};
+use crate::platform::android::{a11y, document, haptics, links, logcat, presence_jni, selection_jni};
 use crate::{Key, KeyEvent};
 
 use super::emit::dispatch;
@@ -56,9 +56,12 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
             jni_method(c"nativeFrame", c"()V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
+            jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
+            jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
+            jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
             jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
@@ -67,6 +70,8 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
+            jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
+            jni_method(c"nativeOpenUrl", c"(Ljava/lang/String;)Z", native_open_url as *const () as *mut c_void),
         ];
         methods.extend(input::jni::native_methods());
         methods.extend(a11y::native_methods());
@@ -99,7 +104,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let schedule_wake_after = get_method(c"scheduleWakeAfter", c"(J)V");
         let post_wake = get_method(c"postWake", c"()V");
         let perform_haptic = get_method(c"performHaptic", c"(I)V");
-        let set_ime_state = get_method(c"setImeState", c"(ZZII)V");
+        let set_ime_state = get_method(c"setImeState", c"(ZZIILjava/lang/String;ZIIII)V");
         let update_ime_selection = get_method(c"updateImeSelection", c"(IIII)V");
         let schedule_a11y_wake_after = get_method(c"scheduleA11yWakeAfter", c"(JJ)V");
         let cancel_a11y_wake = get_method(c"cancelA11yWake", c"()V");
@@ -127,6 +132,8 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
         let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
+        let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
+        let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -149,8 +156,10 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             cancel_a11y_wake,
             api_level,
             start_document_pick,
+            start_user_presence,
             open_document_fd,
             update_selection_ui,
+            set_surface_translucent,
         })
     }
 }
@@ -162,6 +171,19 @@ pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: Pick
         }
     });
     let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_user_presence_from_jni(
+    env: *mut JNIEnv,
+    id: u64,
+    result: crate::UserPresenceResult,
+) {
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() {
+            host.stack.deliver_user_presence(id, result);
+        }
+    });
+    dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
 
 pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> bool {
@@ -214,22 +236,35 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
             eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
+        crate::open_url::incoming::prepare();
         HOST.with(|slot| {
             if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
             let mut host = Host::new(bridge);
             PENDING_SPECS.with(|pending| {
                 if let Some(specs) = pending.borrow_mut().take() {
                     host.stack.set_initial(specs);
+                    host.has_initial = true;
                 }
             });
             *slot.borrow_mut() = Some(host);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                let _ = host.stack.pump();
-            }
+        let (pending_translucent, should_settle) = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return (None, false);
+            };
+            host.stack.pump();
+            (host.take_surface_translucent_sync(env), host.has_initial)
         });
+        if should_settle {
+            crate::open_url::incoming::settle();
+        }
+        if let Some((obj, method, translucent)) = pending_translucent {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
+            // is not borrowed.
+            unsafe { bridge::call_void_bool(env, obj.obj(), method, translucent) };
+        }
     })
 }
 
@@ -296,15 +331,54 @@ unsafe extern "system" fn native_insets(
     })
 }
 
+unsafe extern "system" fn native_display_features(
+    env: *mut JNIEnv, this: jobject, packed: jintArray, density: jfloat,
+) {
+    jni_guard((), || {
+        const MAX_PACKED_INTS: usize = 256 * crate::platform::android::machine::DISPLAY_FEATURE_STRIDE;
+        let raw = if packed.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: `env` and `packed` are valid JNI handles; `GetIntArrayRegion` writes `len` ints.
+            unsafe {
+                let len = (**env).GetArrayLength.map_or(0, |f| f(env, packed));
+                if len <= 0 {
+                    Vec::new()
+                } else {
+                    let count = (len as usize).min(MAX_PACKED_INTS);
+                    let mut buf = vec![0i32; count];
+                    if let Some(get_region) = (**env).GetIntArrayRegion {
+                        get_region(env, packed, 0, count as jni_sys::jsize, buf.as_mut_ptr());
+                        if jni_clear_exception(env) {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                    buf
+                }
+            }
+        };
+        let features = crate::platform::android::machine::decode_display_features(&raw, density);
+        let _ = dispatch(env, this, Event::DisplayFeaturesChanged(features), ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_dark_mode(env: *mut JNIEnv, this: jobject, dark: jboolean) {
     jni_guard((), || {
         let _ = dispatch(env, this, Event::DarkModeChanged(dark != JNI_FALSE), ptr::null_mut());
     })
 }
 
+unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || {
+        dispatch(env, this, Event::Started, ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Resumed, ptr::null_mut());
+        dispatch(env, this, Event::Resumed, ptr::null_mut());
     })
 }
 
@@ -312,10 +386,21 @@ unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         HOST.with(|slot| {
             if let Some(host) = slot.borrow_mut().as_mut() {
-                let _ = host.stack.take_haptics();
+                drop(host.stack.take_haptics());
             }
         });
-        let _ = dispatch(env, this, Event::Paused, ptr::null_mut());
+        dispatch(env, this, Event::Paused, ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_stop(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || {
+        HOST.with(|slot| {
+            if let Some(host) = slot.borrow_mut().as_mut() {
+                drop(host.stack.take_haptics());
+            }
+        });
+        dispatch(env, this, Event::Stopped, ptr::null_mut());
     })
 }
 
@@ -360,6 +445,25 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
             unsafe { selection_jni::apply_presentation_bridge(env, &bridge, scale, p) };
         }
         let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_open_url(
+    env: *mut JNIEnv,
+    this: jobject,
+    url: jstring,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        // SAFETY: `env` and `url` (possibly null) are valid JNI handles passed from `RuneView`.
+        let Some(clean) = (unsafe { links::from_jstring_url(env, url) }) else {
+            return JNI_FALSE;
+        };
+        if crate::open_url::incoming::try_receive(clean) {
+            dispatch(env, this, Event::Wake, ptr::null_mut());
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
     })
 }
 

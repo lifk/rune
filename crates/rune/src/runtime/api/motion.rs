@@ -55,6 +55,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn paint_keep_mismatches(&self) -> usize { self.core().paint.keep_check_mismatches() }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn paint_keep_last_kept(&self) -> usize {
+        self.core().paint.keep_last_kept()
+    }
+
     #[inline(always)]
     pub(crate) fn live_wake(&self) -> &Arc<crate::live::Wake> { self.core().live_wake() }
 
@@ -63,8 +68,8 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn set_live_visible(&mut self, visible: bool) {
-        let (core, mut app) = self.split_mut();
-        core.set_live_visible(&mut app, visible);
+        self.with_scoped_driver(|core, app| core.set_live_visible(app, visible));
+        self.drain_headless_shared_windows();
     }
 
     #[inline(always)]
@@ -87,14 +92,12 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn poll_hidden(&mut self) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.poll_hidden(&mut app)
+        self.with_scoped_driver(|core, app| core.poll_hidden(app))
     }
 
     #[inline(always)]
     pub(crate) fn resting_wake(&mut self) -> Option<bool> {
-        let (core, mut app) = self.split_mut();
-        core.resting_wake(&mut app)
+        self.with_scoped_driver(|core, app| core.resting_wake(app))
     }
 
     #[inline(always)]
