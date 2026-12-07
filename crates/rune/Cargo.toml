@@ -7,20 +7,19 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-# Wayland client-side frame corners, WM state, the event-loop wake and winit's closed-window
-# reap, and X11 WM-state notifications, ask winit for extensions only Rune's vendored winit adds
-# (`WindowExtWayland::has_client_side_frame`, `content_corner_radius`, `wayland_wm_state`,
-# `ActiveEventLoopExtWayland::set_wake_on_wayland_read`, `reap_closed_wayland_windows`,
-# `WindowExtX11::take_wm_state_changed`). crates.io winit has none of them, and cargo resolves
-# this crate for external apps too, so they are opt-in: without the feature a window keeps square
-# bottom corners, reports default WM state, leaves the event-loop wake alone and syncs chrome from
-# the other paths, instead of failing to build.
+# The vendored winit extras: Wayland client-side frame corners and WM state, the event-loop wake,
+# the closed-window reap, X11 WM-state notifications and sync-request acknowledgement, and the
+# lock/level-3 modifier keys. Rune's workspace patches crates.io winit to vendor/winit, so this is
+# on by default and the tests exercise the shipped path. A downstream app that resolves crates.io
+# winit has none of them; it must build with `default-features = false` (Runefin does), and then a
+# window keeps square bottom corners, reports default WM state, leaves the event-loop wake alone,
+# skips the X11 ack and reports the four base modifiers, instead of failing to build.
 wayland-csd-corners = []
 # Rune's vendored `parley_engine` extras (UAX #9 L1, no-wrap analysis). On by default so the
 # workspace tests exercise the shipped text path; a downstream app with `default-features =
 # false` keeps stock parley, which has neither function.
 parley-patches = ["rune-text/parley-patches"]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "parley-patches", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "parley-patches", "png", "svg", "wayland-csd-corners", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
