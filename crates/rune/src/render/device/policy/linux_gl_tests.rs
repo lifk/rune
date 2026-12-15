@@ -16,6 +16,29 @@ fn linux_gl_warmup_and_lazy_probe_defer_until_display_handle_is_registered() {
     assert!(allow_linux_lazy_gl_for_display(false, 1));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn embedded_raw_display_handle_binds_gl_instance_descriptor() {
+    use super::{
+        LinuxDisplayHandle, RawLinuxDisplayHandle, base_instance_descriptor_with,
+    };
+    use crate::raw_window_handle::{
+        HasDisplayHandle, RawDisplayHandle, WaylandDisplayHandle,
+    };
+
+    let raw = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(std::ptr::NonNull::dangling()));
+    let display = LinuxDisplayHandle::Raw(RawLinuxDisplayHandle(raw));
+    let handle = display.display_handle().expect("registered raw display handle");
+    assert!(matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)));
+
+    let gl = base_instance_descriptor_with(rune_gpu::Backends::GL, Some(display.clone()));
+    assert!(gl.display.is_some());
+    let vk = base_instance_descriptor_with(rune_gpu::Backends::VULKAN, Some(display));
+    assert!(vk.display.is_none());
+    let none = base_instance_descriptor_with(rune_gpu::Backends::GL, None);
+    assert!(none.display.is_none());
+}
+
 #[test]
 fn instance_cache_keys_separate_vulkan_and_gl_across_display_generations() {
     let mut cache: Vec<((rune_gpu::Backends, u64), bool, &'static str)> = Vec::new();

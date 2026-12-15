@@ -128,7 +128,7 @@ pub use device::{
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
-pub(crate) use device::set_linux_display_handle;
+pub(crate) use device::{set_linux_display_handle, set_linux_raw_display_handle};
 pub(crate) use device::{choose_gpu_backend, discard_prewarm};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu_loss::RecoverWake;

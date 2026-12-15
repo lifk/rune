@@ -15,7 +15,7 @@ pub(crate) use policy::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdow
 #[cfg_attr(not(any(target_os = "macos", test)), allow(unused_imports))]
 pub(in crate::render) use policy::should_skip_macos_prewarm;
 #[cfg(target_os = "linux")]
-pub(crate) use policy::set_linux_display_handle;
+pub(crate) use policy::{set_linux_display_handle, set_linux_raw_display_handle};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(in crate::render) use policy::apply_pipeline_cache;
 pub(crate) use policy::{choose_gpu_backend, discard_prewarm};

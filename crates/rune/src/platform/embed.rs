@@ -20,6 +20,19 @@ use crate::window::Missed;
 /// (identical to [`crate::pacing`]).
 pub use rune_present::pacing::ios as pacing;
 
+/// Registers (or clears) the Linux Wayland/X11 display connection used by `LayerHost`'s
+/// GLES/EGL GPU instances.
+///
+/// Call with `Some(display)` before creating a `LayerHost` from raw handles when no winit
+/// `EventLoop` owns the display, and with `None` before the display connection is closed. The
+/// caller must keep the display connection alive while it is registered and while any GPU
+/// instance or surface created from it is alive. Setting `RUNE_GPU_BACKEND=gl` (or `gles`)
+/// selects the GLES/EGL backend on this path.
+#[cfg(target_os = "linux")]
+pub fn set_linux_display_handle(display: Option<crate::raw_window_handle::RawDisplayHandle>) {
+    crate::render::set_linux_raw_display_handle(display);
+}
+
 /// Warms the shared Android GPU device (without a surface) and compiles the default `Rgba8Unorm`
 /// renderer on a background thread so the first Android page or embedded `LayerHost` avoids
 /// cold pipeline-compile latency when its `ANativeWindow` arrives.

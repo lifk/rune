@@ -341,12 +341,62 @@ static MADE_INSTANCES: std::sync::Mutex<Vec<((rune_gpu::Backends, u64), bool, ru
 static MADE_DX12_HWND_INSTANCES: std::sync::Mutex<Vec<(rune_gpu::Backends, bool, rune_gpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Active Linux `winit` display handle (Wayland or X11) registered for the lifetime of an
-/// `EventLoop::run_app` call so `wgpu`'s GLES/EGL backend binds to the windowing display rather
-/// than falling back to `EGL_MESA_platform_surfaceless`.
+/// A raw Wayland/X11 display connection registered by an embedded host.
+///
+/// The host owns the connection and keeps it alive while the handle is registered and any GPU
+/// instance or surface created from it is alive.
 #[cfg(target_os = "linux")]
-static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisplayHandle>)> =
-    std::sync::Mutex::new((0, None));
+#[derive(Clone, Copy, Debug)]
+struct RawLinuxDisplayHandle(crate::raw_window_handle::RawDisplayHandle);
+
+// SAFETY: the handle is only dereferenced inside EGL/wgpu on the host's UI thread while the
+// embedded host keeps the underlying display connection alive.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+unsafe impl Send for RawLinuxDisplayHandle {}
+// SAFETY: shared references only copy the raw pointer and borrow it for surface/EGL creation.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+unsafe impl Sync for RawLinuxDisplayHandle {}
+
+#[cfg(target_os = "linux")]
+impl crate::raw_window_handle::HasDisplayHandle for RawLinuxDisplayHandle {
+    #[allow(unsafe_code)]
+    fn display_handle(
+        &self,
+    ) -> Result<crate::raw_window_handle::DisplayHandle<'_>, crate::raw_window_handle::HandleError> {
+        // SAFETY: the host guarantees the registered display connection outlives this handle and
+        // every GPU instance created from it.
+        Ok(unsafe { crate::raw_window_handle::DisplayHandle::borrow_raw(self.0) })
+    }
+}
+
+/// Active Linux display handle (Wayland or X11) registered for the lifetime of an
+/// `EventLoop::run_app` call or embedded `LayerHost`, so `wgpu`'s GLES/EGL backend binds to the
+/// windowing display rather than falling back to `EGL_MESA_platform_surfaceless`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+enum LinuxDisplayHandle {
+    Owned(winit::event_loop::OwnedDisplayHandle),
+    Raw(RawLinuxDisplayHandle),
+}
+
+#[cfg(target_os = "linux")]
+impl crate::raw_window_handle::HasDisplayHandle for LinuxDisplayHandle {
+    fn display_handle(
+        &self,
+    ) -> Result<crate::raw_window_handle::DisplayHandle<'_>, crate::raw_window_handle::HandleError> {
+        match self {
+            Self::Owned(handle) => handle.display_handle(),
+            Self::Raw(handle) => handle.display_handle(),
+        }
+    }
+}
+
+/// Active Linux display handle registered for the lifetime of an `EventLoop::run_app` call or
+/// embedded host.
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<LinuxDisplayHandle>)> = std::sync::Mutex::new((0, None));
 
 /// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
 /// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
@@ -355,6 +405,19 @@ static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisp
 /// cache mutex is released so `wgpu-hal` `log::*` callbacks never run under the lock.
 #[cfg(target_os = "linux")]
 pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
+    set_linux_display_handle_impl(handle.map(LinuxDisplayHandle::Owned));
+}
+
+/// Registers or clears a raw Wayland/X11 display handle supplied by an embedded host. The host
+/// must keep the display connection alive while registered and while GPU instances or surfaces
+/// created from it are alive, and clear it before the connection is closed.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_linux_raw_display_handle(handle: Option<crate::raw_window_handle::RawDisplayHandle>) {
+    set_linux_display_handle_impl(handle.map(|raw| LinuxDisplayHandle::Raw(RawLinuxDisplayHandle(raw))));
+}
+
+#[cfg(target_os = "linux")]
+fn set_linux_display_handle_impl(handle: Option<LinuxDisplayHandle>) {
     let prev_handle = {
         let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let next = slot.0.wrapping_add(1);
@@ -379,7 +442,7 @@ pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDi
 }
 
 #[cfg(target_os = "linux")]
-fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
+fn linux_display_handle() -> Option<LinuxDisplayHandle> {
     LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
 }
 
@@ -440,13 +503,26 @@ pub(super) const fn allow_linux_lazy_gl_for_display(presented: bool, display_gen
 #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 pub(super) fn base_instance_descriptor(backends: rune_gpu::Backends) -> rune_gpu::InstanceDescriptor {
     #[cfg(target_os = "linux")]
+    {
+        base_instance_descriptor_with(backends, linux_display_handle())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = backends;
+        rune_gpu::InstanceDescriptor::new_without_display_handle()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn base_instance_descriptor_with(
+    backends: rune_gpu::Backends,
+    display: Option<LinuxDisplayHandle>,
+) -> rune_gpu::InstanceDescriptor {
     if backends.contains(rune_gpu::Backends::GL)
-        && let Some(display) = linux_display_handle()
+        && let Some(display) = display
     {
         return rune_gpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = backends;
     rune_gpu::InstanceDescriptor::new_without_display_handle()
 }
 
