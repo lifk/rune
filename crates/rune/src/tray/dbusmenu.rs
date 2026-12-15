@@ -4,7 +4,7 @@
 //! Kept free of D-Bus handles so layout, nesting depth bounds, disabled-submenu propagation, and
 //! shortcut formatting compile and run under unit tests on every platform.
 
-use std::collections::{HashMap, HashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayItem};
 use crate::{PhysicalKeyCode, Shortcut};
@@ -28,7 +28,7 @@ pub(super) fn dbusmenu_label(label: &str) -> String {
 /// Formats `shortcut` as a `com.canonical.dbusmenu` v3 `shortcut` property value (`aas`): one
 /// keystroke array listing standard modifier tokens (`"Control"`, `"Alt"`, `"Shift"`, `"Super"`)
 /// followed by the X11 keysym name (for example `[["Control", "q"]]`).
-pub(super) fn dbusmenu_shortcut(shortcut: &Shortcut) -> Vec<Vec<String>> {
+pub(crate) fn dbusmenu_shortcut(shortcut: &Shortcut) -> Vec<Vec<String>> {
     let mods = shortcut.modifiers();
     let mut chord = Vec::with_capacity(5);
     if mods.ctrl {
@@ -116,7 +116,15 @@ fn dbusmenu_keysym(shortcut: &Shortcut) -> String {
         key if (F1..=F24).contains(&key) => {
             return format!("F{}", (key as u32) - (F1 as u32) + 1);
         }
-        _ => return shortcut.menu_keycaps().pop().unwrap_or_default().to_lowercase(),
+        _ => {
+            // Lower an ASCII keycap in place; only a non-ASCII one needs `str::to_lowercase`'s copy.
+            let mut cap = shortcut.menu_keycaps().pop().unwrap_or_default();
+            if !cap.is_ascii() {
+                return cap.to_lowercase();
+            }
+            cap.make_ascii_lowercase();
+            return cap;
+        }
     };
     static_name.to_owned()
 }
@@ -138,6 +146,7 @@ enum DbusMenuKey {
     Separator { parent: i32, occurrence: usize },
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DbusMenuNode {
     Action {
         id: String,
@@ -159,6 +168,7 @@ enum DbusMenuNode {
     Separator,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct DbusMenuEntry {
     id: i32,
     key: DbusMenuKey,
@@ -171,7 +181,7 @@ struct DbusMenuEntry {
 /// existing id's separator/action/submenu type across `LayoutUpdated`).
 pub(super) struct DbusMenu {
     entries: Vec<DbusMenuEntry>,
-    index_by_id: HashMap<i32, usize>,
+    index_by_id: FxHashMap<i32, usize>,
     root_children: Vec<i32>,
     next_id: i32,
     revision: u32,
@@ -181,7 +191,7 @@ impl DbusMenu {
     pub(super) fn new(items: Vec<TrayItem>) -> Self {
         let mut menu = Self {
             entries: Vec::new(),
-            index_by_id: HashMap::new(),
+            index_by_id: FxHashMap::default(),
             root_children: Vec::new(),
             next_id: 1,
             revision: 1,
@@ -190,13 +200,18 @@ impl DbusMenu {
         menu
     }
 
-    pub(super) fn update(&mut self, items: Vec<TrayItem>) -> u32 {
-        self.assign(&items);
+    /// Replaces the menu items and advances `revision` only when the resolved menu tree or item
+    /// properties changed. Returns `true` when `revision` advanced and callers should emit
+    /// `com.canonical.dbusmenu.LayoutUpdated`.
+    pub(super) fn update(&mut self, items: Vec<TrayItem>) -> bool {
+        if !self.assign(&items) {
+            return false;
+        }
         self.revision = self.revision.wrapping_add(1);
         if self.revision == 0 {
             self.revision = 1;
         }
-        self.revision
+        true
     }
 
     pub(super) fn revision(&self) -> u32 {
@@ -283,14 +298,20 @@ impl DbusMenu {
         self.entries.get(idx)
     }
 
-    fn assign(&mut self, items: &[TrayItem]) {
-        let mut previous: HashMap<DbusMenuKey, i32> =
-            self.entries.drain(..).map(|entry| (entry.key, entry.id)).collect();
-        self.index_by_id.clear();
-        self.root_children.clear();
-        let mut reserved: HashSet<i32> = previous.values().copied().collect();
+    fn assign(&mut self, items: &[TrayItem]) -> bool {
+        // Keys and ids are app-defined menu items and ids this menu assigned (trusted internal
+        // keys), so the maps hash with Fx and are presized; none is iterated, so order is moot.
+        let old = self.entries.len();
+        let mut previous: FxHashMap<DbusMenuKey, i32> =
+            FxHashMap::with_capacity_and_hasher(old, Default::default());
+        let mut reserved: FxHashSet<i32> =
+            FxHashSet::with_capacity_and_hasher(old, Default::default());
+        for entry in &self.entries {
+            previous.insert(entry.key.clone(), entry.id);
+            reserved.insert(entry.id);
+        }
         let mut entries = Vec::with_capacity(items.len());
-        let mut index_by_id = HashMap::with_capacity(items.len());
+        let mut index_by_id = FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
         let root_children = self.assign_level(
             DBUSMENU_ROOT,
             items,
@@ -301,9 +322,13 @@ impl DbusMenu {
             &mut entries,
             &mut index_by_id,
         );
+        if self.entries == entries && self.root_children == root_children {
+            return false;
+        }
         self.entries = entries;
         self.index_by_id = index_by_id;
         self.root_children = root_children;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -313,14 +338,14 @@ impl DbusMenu {
         items: &[TrayItem],
         depth: usize,
         ancestors_enabled: bool,
-        previous: &mut HashMap<DbusMenuKey, i32>,
-        reserved: &mut HashSet<i32>,
+        previous: &mut FxHashMap<DbusMenuKey, i32>,
+        reserved: &mut FxHashSet<i32>,
         entries: &mut Vec<DbusMenuEntry>,
-        index_by_id: &mut HashMap<i32, usize>,
+        index_by_id: &mut FxHashMap<i32, usize>,
     ) -> Vec<i32> {
-        let mut action_counts: HashMap<&str, usize> = HashMap::new();
-        let mut check_counts: HashMap<&str, usize> = HashMap::new();
-        let mut submenu_counts: HashMap<&str, usize> = HashMap::new();
+        let mut action_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut check_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut submenu_counts: FxHashMap<&str, usize> = FxHashMap::default();
         let mut separators = 0usize;
         let mut sibling_ids = Vec::with_capacity(items.len());
 
@@ -395,7 +420,7 @@ impl DbusMenu {
         sibling_ids
     }
 
-    fn alloc_id(&mut self, reserved: &mut HashSet<i32>) -> i32 {
+    fn alloc_id(&mut self, reserved: &mut FxHashSet<i32>) -> i32 {
         loop {
             let id = self.next_id;
             self.next_id = if id == i32::MAX { 1 } else { id + 1 };

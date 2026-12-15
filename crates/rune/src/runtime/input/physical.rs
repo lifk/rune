@@ -11,7 +11,24 @@ fn pair_text(event: &mut PhysicalInput, key: Option<&KeyEvent>) {
     }
 }
 
-pub(in crate::runtime) struct Fallback { key: KeyEvent, base: Option<char>, unhandled: Option<Unhandled> }
+pub(in crate::runtime) struct Fallback {
+    key: Option<KeyEvent>,
+    base: Option<char>,
+    unhandled: Option<Unhandled>,
+    commands: crate::edit::KeyCommands,
+}
+
+impl Fallback {
+    #[inline]
+    pub(in crate::runtime) fn key(&self) -> Option<&KeyEvent> {
+        self.key.as_ref()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+}
 
 /// What a window does with a logical key no handler took: close or minimize as its title-bar
 /// button would, or run a menu item. A standard ⌘W or ⌘M item, Windows' Alt+F4 close chord, or an
@@ -45,14 +62,23 @@ impl std::fmt::Debug for Unhandled {
     }
 }
 
+pub(in crate::runtime) struct HeldActivation {
+    physical: Option<PhysicalKeyCode>,
+    key: Option<crate::Key>,
+    focus: Option<Box<str>>,
+}
+
 /// Whether an activation key (Enter, Escape, Space) is held down: its physical code (native and
 /// physical input) or logical key (`Runtime::key`), and the focus its first press landed on.
 #[derive(Default)]
 pub(in crate::runtime) enum Activation {
     #[default]
     Up,
-    Held { physical: Option<PhysicalKeyCode>, key: Option<crate::Key>, focus: Option<String> },
+    Held(Box<HeldActivation>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Activation>() == 8);
 
 impl focus_machine::KeyboardState {
     /// Remember an activation key's first press and the focus it landed on; true drops a
@@ -66,12 +92,20 @@ impl focus_machine::KeyboardState {
                 | Code::CapsLock | Code::Fn)) || key.is_some_and(|k| matches!(k, Key::Modifier { .. })) { return false; }
             let activation = physical.is_some_and(|c| matches!(c, Code::Enter | Code::NumpadEnter | Code::Escape | Code::Space))
                 || key.is_some_and(|k| matches!(k, Key::Enter | Key::Escape) || matches!(k, Key::Text(t) if t == " "));
-            self.held = if activation { Activation::Held { physical, key: key.cloned(), focus: self.focus.owned() } } else { Activation::Up };
+            self.held = if activation {
+                Activation::Held(Box::new(HeldActivation {
+                    physical,
+                    key: key.cloned(),
+                    focus: self.focus.owned().map(String::into_boxed_str),
+                }))
+            } else {
+                Activation::Up
+            };
             return false;
         }
-        let Activation::Held { physical: held, key: held_key, focus } = &self.held else { return false };
-        let same = match physical { Some(code) => *held == Some(code), None => held_key.as_ref() == key };
-        same && focus.as_deref() != self.focus.path()
+        let Activation::Held(held) = &self.held else { return false };
+        let same = match physical { Some(code) => held.physical == Some(code), None => held.key.as_ref() == key };
+        same && held.focus.as_deref() != self.focus.path()
     }
 
     #[inline]
@@ -81,7 +115,7 @@ impl focus_machine::KeyboardState {
 
     #[inline]
     pub(super) fn release_held(&mut self, key: PhysicalKeyCode) {
-        if matches!(&self.held, Activation::Held { physical, .. } if *physical == Some(key)) {
+        if matches!(&self.held, Activation::Held(held) if held.physical == Some(key)) {
             self.held = Activation::Up;
         }
     }
@@ -98,8 +132,18 @@ impl RuntimeCore {
     }
 
     #[inline]
+    fn snapshot_queued_modifiers(&mut self) {
+        if !self.frame.queue.is_empty() {
+            self.frame.queue.snapshot_modifiers(self.kbd.held_mods, self.kbd.key_modifier_state);
+        }
+    }
+
+    #[inline]
     pub(crate) fn set_key_modifier_state(&mut self, state: crate::KeyModifierState) {
-        self.kbd.key_modifier_state = state;
+        if self.kbd.key_modifier_state != state {
+            self.snapshot_queued_modifiers();
+            self.kbd.key_modifier_state = state;
+        }
     }
 
     #[inline]
@@ -107,23 +151,54 @@ impl RuntimeCore {
         self.kbd.key_modifier_state
     }
 
+    #[inline]
+    pub(crate) fn held_mods(&self) -> crate::Mods {
+        self.kbd.held_mods
+    }
+
     fn cancel_drag_key(&mut self, event: &PhysicalInput) -> bool {
         matches!(event, PhysicalInput::Key { key: PhysicalKeyCode::Escape, pressed: true, .. })
             && (self.escape_drag() || self.release_pointer_lock())
     }
     /// Shift held now decides whether the next press extends a text selection, ahead of the
-    /// queue the press itself skips. A key press hides a tooltip.
+    /// queue the press itself skips. A key press hides a tooltip. Earlier queued actions keep
+    /// their arrival-time `(held_mods, key_modifier_state)` snapshot before live state mutates.
     fn observe_mods(&mut self, event: &PhysicalInput) {
         match event {
-            PhysicalInput::Modifiers(m) => { self.edit.set_shift(m.shift); self.kbd.held_mods = *m; }
+            PhysicalInput::Modifiers(m) => {
+                self.edit.set_shift(m.shift);
+                if self.kbd.held_mods != *m {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *m;
+                }
+            }
             PhysicalInput::FocusLost => {
                 self.edit.set_shift(false);
-                self.kbd.held_mods = Default::default();
-                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false).with_hyper(false).with_xkb_meta(false);
+                let next_mods = crate::Mods::default();
+                let next_state = self.kbd.key_modifier_state
+                    .with_alt_graph(false)
+                    .with_hyper(false)
+                    .with_xkb_meta(false);
+                if self.kbd.held_mods != next_mods || self.kbd.key_modifier_state != next_state {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = next_mods;
+                    self.kbd.key_modifier_state = next_state;
+                }
                 self.dismiss_help();
             }
-            PhysicalInput::Key { pressed: true, mods, .. } => { self.kbd.held_mods = *mods; self.dismiss_help(); }
-            PhysicalInput::Key { mods, .. } => self.kbd.held_mods = *mods,
+            PhysicalInput::Key { pressed: true, mods, .. } => {
+                if self.kbd.held_mods != *mods {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *mods;
+                }
+                self.dismiss_help();
+            }
+            PhysicalInput::Key { mods, .. } => {
+                if self.kbd.held_mods != *mods {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *mods;
+                }
+            }
         }
     }
     /// Queue a key press with its physical code and logical key, as a native host sends them
@@ -150,6 +225,21 @@ impl RuntimeCore {
         };
         self.physical_then(app, event, Some(key), base, Some(unhandled));
     }
+    /// Queue a physical keyboard event with an optional logical [`KeyEvent`], unmodified layout
+    /// character (`Tx::key_base`), and layout-level logical modifier override (such as
+    /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+    /// `ISO_Level3_Shift`). Returns whether the host needs to request a frame for this event.
+    pub(crate) fn physical_key_input_with_modifier(
+        &mut self,
+        app: &mut dyn AppDriver,
+        event: PhysicalInput,
+        key: Option<KeyEvent>,
+        base: Option<char>,
+        logical_modifier: Option<crate::Modifier>,
+    ) -> bool {
+        self.observe_mods(&event);
+        self.physical_then_with_modifier(app, event, key, base, None, logical_modifier)
+    }
     /// Return whether the native host needs to request a frame for this event.
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn physical_with_fallback(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>) -> bool {
@@ -163,16 +253,23 @@ impl RuntimeCore {
     /// `physical_then`, carrying a layout-level logical modifier override (such as
     /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
     /// `ISO_Level3_Shift`).
-    pub(crate) fn physical_then_with_modifier(&mut self, app: &mut dyn AppDriver, mut event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>) -> bool {
+    pub(crate) fn physical_then_with_modifier(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>) -> bool {
+        self.physical_then_with_commands(app, event, key, base, unhandled, logical_modifier, crate::edit::KeyCommands::default())
+    }
+    /// [`Self::physical_then_with_modifier`], also carrying platform text-editing selector
+    /// commands (macOS AppKit `doCommandBySelector:`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn physical_then_with_commands(&mut self, app: &mut dyn AppDriver, mut event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>, commands: crate::edit::KeyCommands) -> bool {
         pair_text(&mut event, key.as_ref());
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return true; }
         // A key ends a middle-click autoscroll, and does nothing else.
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return true; }
-        if key.is_none() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
+        if key.is_none() && commands.is_empty() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
             return self.physical_observation_with_modifier(app, event, logical_modifier);
         }
-        if !matches!(event, PhysicalInput::Key { pressed: false, .. }) { self.dismiss_help(); }
-        self.frame.queue.push(Action::Physical(event, key.map(|key| Fallback { key, base, unhandled }), logical_modifier));
+        self.observe_mods(&event);
+        let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
+        self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,
@@ -193,6 +290,7 @@ impl RuntimeCore {
         }
         let mut tx = Tx::default();
         let consumed = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_physical(app, event, None, logical_modifier, &mut tx)
             })) {
@@ -208,6 +306,9 @@ impl RuntimeCore {
         };
         let live_only = std::mem::take(&mut tx.live_only);
         let local_only = std::mem::take(&mut tx.local_only);
+        if consumed && live_only {
+            tx.strip_live_only_motion();
+        }
         self.latch_requests(app, &mut tx);
         merge(&mut self.frame.pending, tx);
         if consumed && live_only {
@@ -229,16 +330,18 @@ impl RuntimeCore {
             | Code::Hyper | Code::CapsLock | Code::Fn);
         match event {
             PhysicalInput::Key { key, pressed: true, repeat, .. } => {
-                if self.kbd.held_gate(Some(key), fallback.as_ref().map(|f| &f.key.key), repeat) {
+                let logical_key = fallback.as_ref().and_then(|f| f.key.as_ref()).map(|k| &k.key);
+                if self.kbd.held_gate(Some(key), logical_key, repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if !is_mod(key) { self.note_key_down(app, repeat); }
+                if !is_mod(key) { self.note_key_down(app, Some(key), logical_key, repeat); }
             }
             PhysicalInput::Key { key, pressed: false, .. } => {
                 self.kbd.release_held(key);
-                if fallback.is_none() && !is_mod(key) && self.composing(app) {
-                    self.kbd.composing_release();
+                if fallback.as_ref().and_then(|f| f.key.as_ref()).is_none() && !is_mod(key) {
+                    let composing = self.composing(app);
+                    self.kbd.release_unrouted_key(composing, Some(key), None);
                 }
             }
             PhysicalInput::FocusLost => {
@@ -273,27 +376,51 @@ impl RuntimeCore {
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local);
         let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
         let earlier = consumed || observed || chord;
+        let space_disarm = (matches!(event, PhysicalInput::FocusLost)
+            || (matches!(event, PhysicalInput::Key { key: Code::Space, pressed: false, .. })
+                && (earlier || fallback.as_ref().and_then(|f| f.key.as_ref()).is_none())))
+            && self.kbd.armed_space.is_held();
+        let space_disarmed = if space_disarm {
+            let mut one = Tx { by_keys: true, ..self.transaction(app) };
+            let (ran, node_local) = self.disarm_space_in_tx(app, &mut one);
+            if ran && node_local { one.local_only = true; }
+            fold_live(&mut live, ran, &one);
+            fold_local(&mut local, ran, &one);
+            if ran && one.live_only { one.strip_live_only_motion(); }
+            merge(tx, one);
+            ran
+        } else {
+            false
+        };
         let (fallback_consumed, fallback_commits) = if earlier {
+            if let PhysicalInput::Key { key, pressed: false, .. } = event
+                && let Some(logical_key) = fallback.as_ref().and_then(|fb| fb.key.as_ref()).map(|k| &k.key)
+                && !is_mod(key)
+            {
+                let composing = self.composing(app);
+                self.kbd.release_unrouted_key(composing, Some(key), Some(logical_key));
+            }
             (false, false)
         } else {
             match fallback {
                 // A release's logical key, for `on_key_up`.
-                Some(Fallback { key, base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
+                Some(Fallback { key: Some(key), base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
                     let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
                     fold_local(&mut local, ran, &one);
+                    if ran && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (ran, ran)
                 }
-                Some(Fallback { key, base, unhandled }) => {
+                Some(Fallback { key: Some(key), base, unhandled, commands }) => {
                     let mut one = Tx {
                         physical_key: code,
                         key_base: base,
                         key_fallback: pending_fallback,
                         ..self.transaction(app)
                     };
-                    let outcome = self.route_key(app, &key, repeat, &mut one);
+                    let outcome = self.route_key_with_commands(app, &key, repeat, &commands, &mut one);
                     let took = outcome.consumed();
                     let unhandled = unhandled.filter(|u| !took && u.fires_on(repeat));
                     let fell = unhandled.is_some();
@@ -307,14 +434,32 @@ impl RuntimeCore {
                     let commits = outcome.commits() || fell;
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (took || fell, commits)
                 }
-                None => (false, false),
+                Some(Fallback { key: None, base, commands, .. })
+                    if matches!(event, PhysicalInput::Key { pressed: true, .. }) && !commands.is_empty() =>
+                {
+                    let mut one = Tx {
+                        physical_key: code,
+                        key_base: base,
+                        key_repeat: repeat,
+                        ..self.transaction(app)
+                    };
+                    let outcome = self.route_commands_only(app, &commands, &mut one);
+                    let commits = outcome.commits();
+                    fold_live(&mut live, commits, &one);
+                    fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
+                    merge(tx, one);
+                    (outcome.consumed(), commits)
+                }
+                Some(Fallback { key: None, .. }) | None => (false, false),
             }
         };
         let key_consumed = earlier || modifier || access_consumed || fallback_consumed;
-        let key_commits = earlier || modifier || access_consumed || access_cues || fallback_commits;
+        let key_commits = earlier || modifier || access_consumed || access_cues || space_disarmed || fallback_commits;
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
             self.kbd.note_key_consumed(key_consumed);
         }
@@ -331,6 +476,7 @@ impl RuntimeCore {
         if !app.on_mods(mods, &mut one) { return false; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
@@ -348,6 +494,7 @@ impl RuntimeCore {
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
         fold_local(local, consumed, &one);
+        if consumed && one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         consumed
     }
@@ -361,6 +508,7 @@ impl RuntimeCore {
         if node_local { one.local_only = true; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
@@ -374,6 +522,7 @@ impl RuntimeCore {
         let mut live = None;
         let mut local = None;
         let (consumed, observed) = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local);
                 let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local);
@@ -405,3 +554,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "physical_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "modifier_batch_tests.rs"]
+mod modifier_batch_tests;

@@ -67,9 +67,21 @@ pub enum Label<'a> {
     Close,
     /// The Window menu's Bring All to Front item (macOS).
     BringAllToFront,
-    /// The Edit menu's system items (macOS).
+    /// The Edit menu's system and text-substitution items (macOS).
     StartDictation,
     EmojiAndSymbols,
+    /// The Edit menu's Spelling and Grammar submenu title (English: `"Spelling and Grammar"`).
+    SpellingAndGrammar,
+    /// The Spelling and Grammar toggle item (English: `"Check Spelling While Typing"`).
+    CheckSpellingWhileTyping,
+    /// The Edit menu's Substitutions submenu title (English: `"Substitutions"`).
+    Substitutions,
+    /// The Substitutions Smart Quotes toggle item (English: `"Smart Quotes"`).
+    SmartQuotes,
+    /// The Substitutions Smart Dashes toggle item (English: `"Smart Dashes"`).
+    SmartDashes,
+    /// The Substitutions Text Replacement toggle item (English: `"Text Replacement"`).
+    TextReplacement,
     /// The app menu's items; some carry the app's name.
     About(&'a str),
     Services,
@@ -149,6 +161,8 @@ pub enum Label<'a> {
     Unread,
     /// A failed status in a tab strip (English: `"Failed"`).
     Failed,
+    /// A saved status in a tab strip (English: `"Saved"`).
+    Saved,
     /// An indeterminate spinner or loader (English: `"Loading"`).
     Loading,
     /// A search field's placeholder or accessible name, optionally naming what it searches
@@ -175,6 +189,12 @@ pub enum Label<'a> {
     /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
     /// `total` matches (English: `"{current} of {total}"`).
     MatchCount(usize, usize),
+    /// A code gutter fold button when collapsed, for 1-based `line`
+    /// (English: `"Expand fold at line {line}"`).
+    ExpandFold(usize),
+    /// A code gutter fold button when expanded, for 1-based `line`
+    /// (English: `"Collapse fold at line {line}"`).
+    CollapseFold(usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -185,18 +205,28 @@ static RTL: AtomicBool = AtomicBool::new(false);
 
 /// Names Rune's own labels with `names`, for every window. `None` keeps a label's English.
 pub fn set_labels(names: impl Fn(Label<'_>) -> Option<String> + Send + Sync + 'static) {
-    if let Ok(mut namer) = NAMER.write() {
-        *namer = Some(Arc::new(names));
-    }
+    let next: Namer = Arc::new(names);
+    let old = {
+        let Ok(mut namer) = NAMER.write() else {
+            return;
+        };
+        namer.replace(next)
+    };
+    drop(old);
 }
 
 /// The language the app's labels are in, as a BCP 47 tag (`de`, `zh-Hant`). Rune names the
 /// spellcheck dictionaries in it when the app doesn't (`Label::Language`), as a browser's
 /// `Intl.DisplayNames(locale)` would, and sorts them as it sorts text (`localeCompare`).
 pub fn set_locale(tag: &str) {
-    if let Ok(mut locale) = LOCALE.write() {
-        *locale = Some(tag.to_owned());
-    }
+    let next = tag.to_owned();
+    let old = {
+        let Ok(mut locale) = LOCALE.write() else {
+            return;
+        };
+        locale.replace(next)
+    };
+    drop(old);
 }
 
 /// The way the app's language reads, which Rune's native menus take, as a browser's menus take
@@ -252,12 +282,18 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::BringAllToFront => "Bring All to Front".into(),
         Label::StartDictation => "Start Dictation…".into(),
         Label::EmojiAndSymbols => "Emoji & Symbols".into(),
-        Label::About(app) => format!("About {app}"),
+        Label::SpellingAndGrammar => "Spelling and Grammar".into(),
+        Label::CheckSpellingWhileTyping => "Check Spelling While Typing".into(),
+        Label::Substitutions => "Substitutions".into(),
+        Label::SmartQuotes => "Smart Quotes".into(),
+        Label::SmartDashes => "Smart Dashes".into(),
+        Label::TextReplacement => "Text Replacement".into(),
+        Label::About(app) => ["About ", app].concat(),
         Label::Services => "Services".into(),
-        Label::Hide(app) => format!("Hide {app}"),
+        Label::Hide(app) => ["Hide ", app].concat(),
         Label::HideOthers => "Hide Others".into(),
         Label::ShowAll => "Show All".into(),
-        Label::Quit(app) => format!("Quit {app}"),
+        Label::Quit(app) => ["Quit ", app].concat(),
         Label::MoreNestedLines(1) => "1 more nested line".into(),
         Label::MoreNestedLines(n) => format!("{n} more nested lines"),
         Label::OpenLink => "Open Link".into(),
@@ -272,8 +308,9 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::NeedsAttention => "Needs attention".into(),
         Label::Unread => "Unread".into(),
         Label::Failed => "Failed".into(),
+        Label::Saved => "Saved".into(),
         Label::Loading => "Loading".into(),
-        Label::Search(Some(name)) if !name.is_empty() => format!("Search {name}"),
+        Label::Search(Some(name)) if !name.is_empty() => ["Search ", name].concat(),
         Label::Search(_) => "Search".into(),
         Label::ZoomIn => "Zoom in".into(),
         Label::ZoomOut => "Zoom out".into(),
@@ -285,6 +322,8 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::NextMatch => "Next match".into(),
         Label::NoMatches => "No matches".into(),
         Label::MatchCount(current, total) => format!("{current} of {total}"),
+        Label::ExpandFold(line) => format!("Expand fold at line {line}"),
+        Label::CollapseFold(line) => format!("Collapse fold at line {line}"),
     }
 }
 
@@ -297,9 +336,14 @@ pub(crate) struct LabelsGuard {
 #[cfg(test)]
 impl Drop for LabelsGuard {
     fn drop(&mut self) {
-        if let Ok(mut namer) = NAMER.write() {
-            *namer = self.prev.take();
-        }
+        let prev = self.prev.take();
+        let old = {
+            let Ok(mut namer) = NAMER.write() else {
+                return;
+            };
+            std::mem::replace(&mut *namer, prev)
+        };
+        drop(old);
     }
 }
 

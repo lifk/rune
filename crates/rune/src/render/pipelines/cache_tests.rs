@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 
-use super::{BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, for_device, is_registered, without_cache};
+use super::{
+    BoundedList, BoundedLru, DeviceId, MAX_PIPELINES_PER_FAMILY, UberKey, for_device,
+    is_registered, windfoil_precompiled, without_cache,
+};
 use crate::render::{
     Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
-    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur, layers,
+    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur,
     surface_alpha::AlphaSurface,
 };
 
@@ -13,7 +16,7 @@ use crate::render::{
 use crate::render::csd_corners::CsdCorners;
 
 #[cfg(feature = "test-gpu-counters")]
-fn hal_counters(device: &wgpu::Device) -> (isize, isize) {
+fn hal_counters(device: &rune_gpu::Device) -> (isize, isize) {
     let c = device.get_internal_counters().hal;
     (c.shader_modules.read(), c.render_pipelines.read())
 }
@@ -48,6 +51,37 @@ fn bounded_list_evicts_oldest_entries_at_capacity() {
 }
 
 #[test]
+fn bounded_lru_refreshes_recency_and_evicts_least_recently_used() {
+    let mut lru = BoundedLru::<usize, usize, 3>::default();
+    assert_eq!(lru.insert(0, 0), None);
+    assert_eq!(lru.insert(1, 10), None);
+    assert_eq!(lru.insert(2, 20), None);
+    assert_eq!(lru.len(), 3);
+
+    // Accessing key 0 makes it MRU, so key 1 becomes the LRU victim.
+    assert_eq!(lru.get(&0), Some(0));
+    assert_eq!(lru.insert(3, 30), Some(10));
+    assert_eq!(lru.len(), 3);
+    assert_eq!(lru.get(&1), None, "least recently used key 1 must be evicted");
+    assert_eq!(lru.get(&0), Some(0));
+    assert_eq!(lru.get(&2), Some(20));
+    assert_eq!(lru.get(&3), Some(30));
+
+    // Overwriting an existing key returns its previous value and promotes it to MRU.
+    assert_eq!(lru.insert(0, 100), Some(0));
+    assert_eq!(lru.insert(4, 40), Some(20));
+    assert_eq!(lru.get(&2), None, "key 2 should be evicted after key 0 was refreshed");
+    assert_eq!(lru.get(&0), Some(100));
+    assert_eq!(lru.get(&3), Some(30));
+    assert_eq!(lru.get(&4), Some(40));
+
+    // Zero-capacity LRU rejects inserts cleanly without panicking.
+    let mut empty = BoundedLru::<usize, usize, 0>::default();
+    assert_eq!(empty.insert(7, 70), Some(70));
+    assert_eq!(empty.len(), 0);
+}
+
+#[test]
 fn two_renderers_on_same_gpu_share_uber_shaders_layouts_and_pipelines() {
     let Some(gpu) = Gpu::test_headless() else { return };
     assert!(is_registered(&gpu.device));
@@ -69,8 +103,9 @@ fn two_renderers_on_same_gpu_share_uber_shaders_layouts_and_pipelines() {
     );
 
     assert_eq!(r1.pipeline, r2.pipeline, "renderers on one device share the uber pipeline");
-    assert_eq!(r1.shader.vertex, r2.shader.vertex, "renderers share uber vertex module");
-    assert_eq!(r1.shader.fragment, r2.shader.fragment, "renderers share uber fragment module");
+    let (s1, s2) = (r1.shader.as_ref().expect("r1 shader resident"), r2.shader.as_ref().expect("r2 shader resident"));
+    assert_eq!(s1.vertex, s2.vertex, "renderers share uber vertex module");
+    assert_eq!(s1.fragment, s2.fragment, "renderers share uber fragment module");
     assert_eq!(r1.bind_layout, r2.bind_layout, "renderers share uber bind group layout");
     assert_eq!(r1.layout, r2.layout, "renderers share uber pipeline layout");
     assert_ne!(r1.globals, r2.globals, "mutable uniform buffers remain per-Renderer");
@@ -88,21 +123,13 @@ fn two_renderers_on_same_gpu_share_uber_shaders_layouts_and_pipelines() {
 }
 
 #[test]
-fn classic_and_springs_renderers_share_per_variant_without_colliding() {
+fn classic_renderers_share_pipelines_and_shaders() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let c1 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
     let c2 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
     assert_eq!(c1.pipeline, c2.pipeline);
-    assert_eq!(c1.shader.vertex, c2.shader.vertex);
+    assert_eq!(c1.shader.as_ref().expect("c1 shader").vertex, c2.shader.as_ref().expect("c2 shader").vertex);
     assert_eq!(c1.bind_layout, c2.bind_layout);
-
-    use crate::gpu::springs::{Node, Track};
-    let node = Node { x: Track::constant(0.0), y: Track::constant(0.0), opacity: Track::constant(1.0) };
-    let s1 = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0]);
-    let s2 = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0]);
-    assert_eq!(s1.pipeline, s2.pipeline);
-    assert_eq!(s1.shader.vertex, s2.shader.vertex);
-    assert_ne!(c1.pipeline, s1.pipeline, "classic and spring variants must not collide");
 }
 
 #[test]
@@ -110,6 +137,9 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    // BlurAtlasPipelines is an optional per-renderer batching pass outside DevicePipelineCache.
+    r1.breakers.blur_atlas = crate::render::breaker::Health::Broken;
+    r2.breakers.blur_atlas = crate::render::breaker::Health::Broken;
     r1.wait_pinned();
     r2.wait_pinned();
 
@@ -135,24 +165,30 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     let _ = render_one(&gpu, &mut r1, &target, &scene);
 
     // Trigger LayerBlur, AlphaSurface, CsdCorners, and BackdropBlur directly too.
-    let lb1 = layer_blur::Pipeline::new(&gpu.device, layers::FORMAT);
+    let lb1 = layer_blur::Pipeline::new(&gpu.device, r1.layer_format());
     let alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
     #[cfg(not(target_arch = "wasm32"))]
     let csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
-    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
     bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    let blit1 = r1
+        .prefer_backdrop_blit
+        .then(|| crate::render::pass::blit::BackdropBlit::new(&gpu.device, OFFSCREEN_FORMAT));
 
     #[cfg(feature = "test-gpu-counters")]
     let before = hal_counters(&gpu.device);
 
     // Second renderer and second pass instances on the same device must hit the cache.
     let _ = render_one(&gpu, &mut r2, &target, &scene);
-    let lb2 = layer_blur::Pipeline::new(&gpu.device, layers::FORMAT);
+    let lb2 = layer_blur::Pipeline::new(&gpu.device, r2.layer_format());
     let alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
     #[cfg(not(target_arch = "wasm32"))]
     let csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
-    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
     bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    let blit2 = r2
+        .prefer_backdrop_blit
+        .then(|| crate::render::pass::blit::BackdropBlit::new(&gpu.device, OFFSCREEN_FORMAT));
 
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(
@@ -165,7 +201,7 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     assert_eq!(r1.layers.additive, r2.layers.additive);
     assert!(r1.layers.additive.is_some());
     assert!(r1.layers.blur.is_some() && r2.layers.blur.is_some());
-    let _ = (lb1, lb2, alpha1, alpha2, bb1, bb2);
+    let _ = (lb1, lb2, alpha1, alpha2, bb1, bb2, blit1, blit2);
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (csd1, csd2);
 
@@ -239,7 +275,7 @@ fn cache_evicts_cleanly_on_gpu_mark_lost_and_on_gpu_drop() {
     assert_eq!(cache.total_entries(), 0, "mark_lost must drop all cached pipelines/shaders");
     cache.put_uber_pipeline(
         super::UberPipelineKey {
-            uber: super::UberKey::ClassicSprings,
+            uber: super::UberKey::Classic { precompiled: false, hdr: false },
             format: OFFSCREEN_FORMAT,
             vertex_entry: "vs",
             blend: Blend::SourceOver,
@@ -267,7 +303,7 @@ fn cache_evicts_on_device_destroy_lost_callback() {
     assert!(cache.total_entries() > 0);
 
     gpu.device.destroy();
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     assert!(gpu.is_lost(), "destroyed device triggers lost callback");
     assert!(!is_registered(&gpu.device), "lost callback must unregister the device");
     assert_eq!(cache.total_entries(), 0, "lost callback must clear all cached GPU handles");
@@ -320,7 +356,7 @@ fn live_surface_gpu_reuses_active_gpu_and_clears_on_loss_or_drop() {
 #[test]
 fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let cache = for_device(&gpu.device).expect("registered cache");
     assert_eq!(cache.total_entries(), 0);
 
@@ -336,7 +372,11 @@ fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() 
     // The real renderer built afterwards builds real pipelines and populates the cache.
     let real1 = Renderer::new(&gpu.device, format);
     assert_ne!(real1.pipeline, warm.pipeline, "real renderer must not adopt the bypassed warm pipeline");
-    assert_ne!(real1.shader.vertex, warm.shader.vertex, "real renderer must not adopt the bypassed shader");
+    assert_ne!(
+        real1.shader.as_ref().expect("real1 shader").vertex,
+        warm.shader.as_ref().expect("warm shader").vertex,
+        "real renderer must not adopt the bypassed shader",
+    );
     assert!(cache.total_entries() > 0, "real renderer must populate the device cache");
 
     // Subsequent real renderers (e.g. shared-device web islands) reuse the real cached pipeline.
@@ -359,4 +399,395 @@ fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() 
     }));
     assert!(unwound.is_err(), "simulated panic must unwind");
     assert!(for_device(&gpu.device).is_some(), "without_cache must restore cache access after unwind");
+}
+
+#[test]
+fn uber_refused_transitions_to_unavailable_and_ignores_outlines_wanted() {
+    use crate::render::variant::{Effect, Event, Uber};
+    use crate::text::outline::Support;
+
+    let mut state = Uber::Classic;
+    assert_eq!(state.support(), Support::Untried);
+
+    let build: Vec<_> = state.step(Event::OutlinesWanted).into_iter().collect();
+    assert_eq!(build, vec![Effect::Build]);
+    assert_eq!(state.support(), Support::Untried);
+
+    let refused: Vec<_> = state.step(Event::Refused("link failed".into())).into_iter().collect();
+    assert_eq!(refused, vec![Effect::Fallback("link failed".into())]);
+    assert_eq!(state.support(), Support::Unavailable);
+    assert!(state.outlines().is_none());
+
+    let retry: Vec<_> = state.step(Event::OutlinesWanted).into_iter().collect();
+    assert!(retry.is_empty(), "Unavailable must ignore subsequent OutlinesWanted events");
+    assert_eq!(state.support(), Support::Unavailable);
+}
+
+#[test]
+fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
+    use crate::render::variant::Event;
+    use crate::text::outline::{OutlineStore, Support, WIDTH};
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let format = OFFSCREEN_FORMAT;
+    let cache = for_device(&gpu.device).expect("registered cache");
+    let windfoil_key = UberKey::Windfoil { precompiled: windfoil_precompiled(), hdr: false };
+    assert_eq!(cache.total_entries(), 0);
+
+    // Simulate `platform::web::pipelines::build_deferred(device, format, false)`:
+    // unverified Windfoil shaders and pipelines must not enter `DevicePipelineCache`.
+    let unverified_windfoil = without_cache(|| {
+        let mut r = Renderer::try_new(&gpu.device, format).expect("deferred windfoil build");
+        if r.uber_shader() == "classic" {
+            // macOS starts `try_new` in Classic; drive Windfoil inside the bypass scope so
+            // every platform exercises Windfoil cache isolation.
+            let switched = r.select(&gpu.device, Event::OutlinesWanted);
+            assert!(switched || r.uber_shader() == "unavailable");
+        }
+        r
+    });
+    assert_eq!(cache.total_entries(), 0, "deferred Windfoil build must not populate cache");
+    assert!(cache.get_uber(windfoil_key).is_none(), "unverified Windfoil uber must not be cached");
+    assert!(
+        cache.get_fill_pipeline(windfoil_key).is_none(),
+        "unverified Windfoil fill pipeline must not be cached",
+    );
+    let rejected_pipeline = unverified_windfoil.pipeline.clone();
+    let rejected_vertex = unverified_windfoil.shader.as_ref().expect("unverified shader").vertex.clone();
+    drop(unverified_windfoil);
+
+    // Simulate `GlLinkEffect::BuildClassic`: bypass cache for deferred Classic and mark Windfoil
+    // permanently unavailable, while keeping plain `try_new_classic` in `Classic` (`Untried`).
+    let mut fallback = without_cache(|| Renderer::try_new_classic(&gpu.device, format))
+        .expect("deferred classic fallback");
+    assert_eq!(
+        fallback.uber_shader(),
+        "classic",
+        "try_new_classic must preserve desktop Untried default",
+    );
+    assert_eq!(fallback.uber.support(), Support::Untried);
+
+    fallback.mark_windfoil_unavailable();
+    fallback.mark_windfoil_unavailable();
+    assert_eq!(fallback.uber_shader(), "unavailable");
+    assert_eq!(fallback.uber.support(), Support::Unavailable);
+    assert!(fallback.uber.outlines().is_none());
+    assert_eq!(cache.total_entries(), 0, "deferred Classic build must not populate cache");
+
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    fallback.attach_text(&mut atlas);
+    assert_eq!(atlas.outlines.support(), Support::Unavailable);
+
+    // First frame with outline records must stay Classic without compiling or caching Windfoil.
+    atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; WIDTH as usize]);
+    assert!(atlas.outlines.has_records());
+    let classic_pipeline = fallback.pipeline.clone();
+    let classic_vertex = fallback.shader.as_ref().expect("classic shader").vertex.clone();
+    fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 32));
+    assert_eq!(fallback.uber_shader(), "unavailable");
+    assert!(fallback.uber.outlines().is_none());
+    assert_eq!(fallback.pipeline, classic_pipeline);
+    assert_eq!(fallback.shader.as_ref().expect("classic shader").vertex, classic_vertex);
+    assert_ne!(fallback.pipeline, rejected_pipeline);
+    assert_ne!(fallback.shader.as_ref().expect("classic shader").vertex, rejected_vertex);
+    assert_eq!(atlas.outlines.support(), Support::Unavailable);
+    assert!(
+        cache.get_uber(windfoil_key).is_none(),
+        "prepare on Unavailable renderer must not compile or cache Windfoil",
+    );
+
+    // Even if the device cache later holds a Windfoil entry, an `Unavailable` renderer must stay Classic.
+    let mut cached_windfoil = Renderer::try_new(&gpu.device, format).expect("cached renderer");
+    if cached_windfoil.uber_shader() == "classic" {
+        let switched = cached_windfoil.select(&gpu.device, Event::OutlinesWanted);
+        assert!(switched || cached_windfoil.uber_shader() == "unavailable");
+    }
+    fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 32));
+    assert_eq!(fallback.uber_shader(), "unavailable");
+    assert_eq!(fallback.pipeline, classic_pipeline);
+    assert_eq!(fallback.shader.as_ref().expect("classic shader").vertex, classic_vertex);
+    assert_ne!(fallback.pipeline, cached_windfoil.pipeline);
+    assert_eq!(atlas.outlines.support(), Support::Unavailable);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    // Keep startup auto-drop from releasing `r1.shader` during 2-frame priming on platforms
+    // without an async pinned worker (macOS), so `give_back` below exercises the drop path.
+    r1.effect_warm.startup_shader_drop = crate::render::effect_warm::StartupShaderDrop::Dropped;
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let rects = [rect([2.0, 2.0, 12.0, 12.0], [1.0, 0.5, 0.2, 1.0])];
+    for _ in 0..2 {
+        r1.prepare(&gpu.device, &gpu.queue, &mut atlas, &rects, (32, 32));
+        r1.arm_damage(&gpu.device, &gpu.queue, &[[2, 2, 12, 12]], [0.0; 4], (32, 32), OFFSCREEN_FORMAT, false);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r1.draw(&mut enc, &target.view, [0.0; 4]);
+        r1.submit(&gpu.queue, enc);
+    }
+    r1.wait_pinned();
+    let precompiled = super::pass_precompiled();
+    let _alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
+    bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+
+    let cache = for_device(&gpu.device).expect("live cache");
+    assert!(r1.shader.is_some());
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_damage_blit_base().and_then(|b| b.module).is_some());
+    assert!(cache.get_damage_clear_base().and_then(|b| b.module).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+
+    // Simulate idle rest: clear retained ShaderModules on the renderer and device cache.
+    r1.give_back(false, &mut atlas.resident_caches, &crate::pixels::ImageAtlas::default());
+    assert!(r1.shader.is_none(), "give_back must release Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).expect("composite base kept").composite.is_none());
+    assert!(cache.get_surface_alpha_base(precompiled).expect("alpha base kept").shaders.is_none());
+    assert!(cache.get_damage_blit_base().expect("damage blit base kept").module.is_none());
+    assert!(cache.get_damage_clear_base().expect("damage clear base kept").module.is_none());
+    assert!(cache.get_csd_corners_shader().is_none());
+    assert!(cache.get_lcd_shader(false).is_none() && cache.get_lcd_shader(true).is_none());
+
+    // Compiled RenderPipelines stay cached and serve new instances with zero shader compiles.
+    #[cfg(feature = "test-gpu-counters")]
+    let after_drop = hal_counters(&gpu.device);
+    let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r2.wait_pinned();
+    let _alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        after_drop,
+        "cached format hits after drop_shader_modules must allocate zero shaders or pipelines",
+    );
+    assert_eq!(r1.pipeline, r2.pipeline);
+    assert!(r2.shader.is_none(), "cache hit after rest must not recreate uber shader");
+    assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
+
+    // A brand-new uncached TextureFormat lazily recreates modules and renders cleanly.
+    r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r1.wait_pinned();
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    let _alpha_lin = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
+    let _csd_lin = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    assert!(r1.shader.is_some(), "new uncached format lazily refills Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+    let _ = bb1;
+    drop(bb2);
+
+    let target_lin = Offscreen::with_format(&gpu.device, 16, 16, OFFSCREEN_FORMAT_LINEAR);
+    let px = render_one(&gpu, &mut r1, &target_lin, &[rect([0.0, 0.0, 16.0, 16.0], [0.0, 1.0, 0.0, 1.0])]);
+    let center = (8 * 16 + 8) * 4;
+    assert_eq!(&px[center..center + 4], &[0, 255, 0, 255]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_keeps_shader_modules_warm_while_give_back_releases_them() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r1.attach_gpu(&gpu);
+    let precompiled = super::pass_precompiled();
+    let _alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
+    bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+
+    let cache = for_device(&gpu.device).expect("live cache");
+    assert!(r1.shader.is_some());
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+
+    // Active periodic soft trim (30 s sustained drawing) MUST keep ShaderModules and DX12
+    // shader_cache warm so active frames never stall on synchronous recompilation.
+    let mut resident = std::collections::HashMap::new();
+    r1.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    assert!(r1.shader.is_some(), "active trim_unused must keep Renderer::shader warm");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+
+    // True idle rest (give_back) releases ShaderModules and drains Windows DX12 shader_cache.
+    r1.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert!(r1.shader.is_none(), "idle give_back must release Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).expect("composite base kept").composite.is_none());
+    assert!(cache.get_surface_alpha_base(precompiled).expect("alpha base kept").shaders.is_none());
+    assert!(cache.get_csd_corners_shader().is_none());
+    #[cfg(target_os = "windows")]
+    assert_eq!(Renderer::clear_dx12_shader_cache(&gpu.device), 0, "idle give_back must drain DX12 shader_cache");
+
+    // Compiled RenderPipelines remain cached and serve new instances with zero shader compiles.
+    #[cfg(feature = "test-gpu-counters")]
+    let after_rest = hal_counters(&gpu.device);
+    let r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let _alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(hal_counters(&gpu.device), after_rest, "cached hits after give_back allocate zero shaders or pipelines");
+    assert_eq!(r1.pipeline, r2.pipeline);
+    assert!(r2.shader.is_none());
+
+    // An uncached format lazily recreates shader modules after give_back and renders cleanly.
+    r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r1.wait_pinned();
+    assert!(r1.shader.is_some(), "uncached format lazily refills Renderer::shader after give_back");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    let target_lin = Offscreen::with_format(&gpu.device, 16, 16, OFFSCREEN_FORMAT_LINEAR);
+    let px = render_one(&gpu, &mut r1, &target_lin, &[rect([0.0, 0.0, 16.0, 16.0], [0.0, 1.0, 0.0, 1.0])]);
+    let center = (8 * 16 + 8) * 4;
+    assert_eq!(&px[center..center + 4], &[0, 255, 0, 255]);
+    let _ = bb1;
+    drop(bb2);
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[test]
+fn vulkan_disk_cache_releases_on_rest_respects_borrows_and_pins_external_clones() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = for_device(&gpu.device).expect("live device cache");
+    if cache.disk_cache_handle_open().is_none() {
+        assert!(super::borrow_pipeline_cache(&gpu.device).is_none());
+        assert!(super::wgpu_pipeline_cache(&gpu.device).is_none());
+        return;
+    }
+
+    let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r.wait_pinned();
+    let mut resident = std::collections::HashMap::new();
+
+    // Active periodic trim_unused must NOT release the persistent PipelineCache handle.
+    r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "trim_unused must keep Vulkan PipelineCache open during active drawing"
+    );
+
+    // Idle rest (give_back) flushes and releases the driver handle.
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    let deadline = crate::time::now() + std::time::Duration::from_secs(2);
+    while cache.disk_cache_handle_open() == Some(true) && crate::time::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(false),
+        "give_back must release the Vulkan PipelineCache handle once flushed"
+    );
+
+    // Internal borrow lazily reopens and pins the handle while held; dropping allows release.
+    let guard = super::borrow_pipeline_cache(&gpu.device).expect("lazy reopen on internal borrow");
+    assert_eq!(cache.disk_cache_handle_open(), Some(true));
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "active PipelineCacheGuard borrow must prevent release during give_back"
+    );
+    drop(guard);
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(cache.disk_cache_handle_open(), Some(false));
+
+    // External Gpu::pipeline_cache / wgpu_pipeline_cache clone reopens and pins across give_back.
+    let _external = super::wgpu_pipeline_cache(&gpu.device).expect("lazy reopen on external clone");
+    assert_eq!(cache.disk_cache_handle_open(), Some(true));
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "external PipelineCache clone must keep store handle pinned across give_back"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drop_effect_shader_modules_releases_modules_keeps_pipelines_and_recreates_on_miss() {
+    use crate::render::BlendMode;
+    use crate::render::layers::affine::AffinePipelines;
+    use crate::render::layers::mask::MaskPipelines;
+    use crate::render::layers::motion_blur::MotionBlurPipelines;
+    use crate::render::layers::scroll_fade_blur::ScrollFadeBlurPipelines;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let device = &gpu.device;
+    let mut r = Renderer::new(device, OFFSCREEN_FORMAT);
+
+    let mut affine = AffinePipelines::new(device, &r.bind_layout, r.uber_key);
+    affine.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(affine.has_shader_module());
+    r.layers.affine = Some(affine);
+
+    let mut mask = MaskPipelines::new(device, &r.bind_layout, r.uber_key);
+    mask.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(mask.has_shader_module());
+    r.layers.mask = Some(mask);
+
+    let mut mb = MotionBlurPipelines::new(device, &r.bind_layout);
+    mb.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(mb.has_shader_module());
+    r.layers.motion_blur = Some(mb);
+
+    let mut sfb = ScrollFadeBlurPipelines::new(device, &r.bind_layout, r.uber_key);
+    sfb.ensure_pass1(device, OFFSCREEN_FORMAT);
+    sfb.ensure_pass2(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert_eq!(sfb.has_shader_modules(), (true, true));
+    r.layers.scroll_fade_blur.pipelines = Some(sfb);
+
+    // Dropping shader modules releases all four effect ShaderModules while keeping pipelines warm.
+    r.drop_shader_modules();
+    assert!(!r.layers.affine.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.affine.as_ref().unwrap().get(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+    assert!(!r.layers.mask.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.mask.as_ref().unwrap().get(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+    assert!(!r.layers.motion_blur.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.motion_blur.as_ref().unwrap().get(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+    assert_eq!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().has_shader_modules(), (false, false));
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass1(OFFSCREEN_FORMAT).is_some());
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass2(OFFSCREEN_FORMAT, BlendMode::Normal).is_some());
+
+    // Cache hits must not recreate any dropped ShaderModule.
+    r.layers.affine.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    r.layers.mask.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    r.layers.motion_blur.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass1(device, OFFSCREEN_FORMAT);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass2(device, OFFSCREEN_FORMAT, BlendMode::Normal);
+    assert!(!r.layers.affine.as_ref().unwrap().has_shader_module());
+    assert!(!r.layers.mask.as_ref().unwrap().has_shader_module());
+    assert!(!r.layers.motion_blur.as_ref().unwrap().has_shader_module());
+    assert_eq!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().has_shader_modules(), (false, false));
+
+    // Pipeline cache misses lazily recreate each effect's ShaderModule and cache the new pipeline.
+    r.layers.affine.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    r.layers.mask.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    r.layers.motion_blur.as_mut().unwrap().ensure(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass1(device, OFFSCREEN_FORMAT_LINEAR);
+    r.layers.scroll_fade_blur.pipelines.as_mut().unwrap().ensure_pass2(device, OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal);
+    assert!(r.layers.affine.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.affine.as_ref().unwrap().get(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+    assert!(r.layers.mask.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.mask.as_ref().unwrap().get(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+    assert!(r.layers.motion_blur.as_ref().unwrap().has_shader_module());
+    assert!(r.layers.motion_blur.as_ref().unwrap().get(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
+    assert_eq!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().has_shader_modules(), (true, true));
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass1(OFFSCREEN_FORMAT_LINEAR).is_some());
+    assert!(r.layers.scroll_fade_blur.pipelines.as_ref().unwrap().get_pass2(OFFSCREEN_FORMAT_LINEAR, BlendMode::Normal).is_some());
 }

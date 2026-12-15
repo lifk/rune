@@ -1,8 +1,10 @@
-//! Platforms without a player yet: every clip fails with a clear message, and video draws the
-//! neutral placeholder.
+//! Platforms without a player yet: every clip fails with a clear message, and video leaves its
+//! surface empty (transparent unless given an explicit fill).
 use crate::lock::lock;
 use super::*;
 
+#[cold]
+#[inline(never)]
 fn unsupported(kind: Kind) -> String {
     match kind {
         Kind::Video => "video playback isn't supported on this platform yet".into(),
@@ -23,7 +25,7 @@ pub(super) fn probe(_: &mut Native, _: &MediaSource, _: &[(String, String)], kin
     Err(unsupported(kind))
 }
 
-pub(super) fn decode(_: &mut Native, _: &MediaSource, _: &[(String, String)], _: f64) -> Result<(ByteFrame, f64), String> {
+pub(super) fn decode(_: &mut Native, _: &MediaSource, _: &[(String, String)], _: VirtualFrameRequest) -> Result<(VirtualPicture, f64), String> {
     Err(unsupported(Kind::Video))
 }
 

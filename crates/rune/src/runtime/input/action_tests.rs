@@ -59,7 +59,7 @@ fn view(s: &Seen, _: &mut Cx<Seen>) -> El {
         .child(
             el().key("target")
                 .size(80.0, 80.0)
-                .on_press_tx(|s: &mut Seen, tx: &mut Tx| {
+                .on_press(|s: &mut Seen, tx: &mut Tx| {
                     s.presses += 1;
                     s.handler_waiting.push(tx.input_waiting());
                     s.handler_times.push(tx.input_time());
@@ -225,7 +225,7 @@ fn headless_input_helpers_set_input_waiting_in_poll() {
     assert!(poll_step(&mut rt), "resolve_file_dialog");
 
     // Accessibility action.
-    assert!(rt.accessibility_action("target", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("target", rune_a11y::Action::Click, None));
     assert!(poll_step(&mut rt), "accessibility_action");
 
     // Every handler ran with input_waiting == false and input_time == None.

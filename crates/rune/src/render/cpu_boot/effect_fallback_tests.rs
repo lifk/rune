@@ -54,7 +54,7 @@ fn render_cpu_el<F: Fn() -> El + 'static>(build: F, size: (u32, u32), scale: f32
 
 #[test]
 fn layout_sizes_and_abi_packing_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<Instance>(), 128);
 
@@ -493,7 +493,10 @@ fn subtree_capture_paints_fallback_even_while_window_is_on_gpu() {
     rt.set_renderer_kind(RendererKind::Gpu);
     rt.frame(0.0);
 
-    let captured = subtree::paint_subtree_pixels(rt.core_mut(), "card", None).expect("subtree capture");
+    let core = rt.core_mut();
+    let capture = core.prepare_subtree_capture("card").expect("prepare subtree capture");
+    let captured = subtree::paint_prepared_subtree_pixels(&capture, "card", &mut core.text.atlas, &core.images, None)
+        .expect("subtree capture");
     let (w, h, data) = captured.to_rgba().expect("snapshot pixels");
     assert_eq!((w, h), (40, 24));
     // Subtree capture returns straight RGBA bytes.
@@ -515,6 +518,7 @@ fn effect_slot_partial_eq_tracks_fallback_and_preserves_nan_payload() {
             border_width: 1.0,
             border_color: Color::WHITE,
         }),
+        ..EffectSlot::default()
     };
     assert_eq!(base, base, "NaN-packed effect_data with same fallback stays equal");
 
@@ -713,9 +717,9 @@ fn gpu_renderer_ignores_fallback_and_renders_compositor_shader_cleanly() {
 
     // GPU compositor hook: render a 50% translucent green full-slot triangle; verify shader output
     // blends over the dark clear colour [10, 20, 30] with ZERO blue fallback showing through!
-    let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("test_effect_green"),
-        source: wgpu::ShaderSource::Wgsl(
+        source: rune_gpu::ShaderSource::Wgsl(
             "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
              let p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n\
              return vec4<f32>(p[i], 0.0, 1.0);\n\
@@ -726,17 +730,17 @@ fn gpu_renderer_ignores_fallback_and_renders_compositor_shader_cleanly() {
             .into(),
         ),
     });
-    let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = gpu.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("test_effect_green_pipe"),
         layout: None,
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-        fragment: Some(wgpu::FragmentState {
+        vertex: rune_gpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+        fragment: Some(rune_gpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format: OFFSCREEN_FORMAT,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
+                blend: Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
         }),

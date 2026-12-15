@@ -1,10 +1,10 @@
 //! Wayland wire driver for `wl_data_source` sharing `platform::wayland::drop`'s per-display
 //! `wl_data_device` per `wl_seat`.
 
-use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 
+use rune_core::fx::FxHashMap;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -42,9 +42,9 @@ pub(in crate::platform::wayland) struct DragSourceWire {
     state: machine::State,
     next_drag_id: DragId,
     next_fd_id: FdId,
-    pending_fds: HashMap<FdId, OwnedFd>,
-    pending_done: HashMap<DragId, Done>,
-    sources: HashMap<DragId, LiveSource>,
+    pending_fds: FxHashMap<FdId, OwnedFd>,
+    pending_done: FxHashMap<DragId, Done>,
+    sources: FxHashMap<DragId, LiveSource>,
     writer_done_tx: mpsc::Sender<DragId>,
     writer_done_rx: mpsc::Receiver<DragId>,
 }
@@ -58,9 +58,9 @@ impl DragSourceWire {
             state: machine::State::Idle,
             next_drag_id: 1,
             next_fd_id: 1,
-            pending_fds: HashMap::new(),
-            pending_done: HashMap::new(),
-            sources: HashMap::new(),
+            pending_fds: FxHashMap::default(),
+            pending_done: FxHashMap::default(),
+            sources: FxHashMap::default(),
             writer_done_tx,
             writer_done_rx,
         }
@@ -313,10 +313,10 @@ impl DragSourceWire {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
                 let done_tx = self.writer_done_tx.clone();
                 let wake_pool = wakers.clone();
-                if let Some(writer) = ActiveWriter::spawn(
+                if let Some(writer) = ActiveWriter::spawn_lazy(
                     "rune-wayland-drag-write",
                     fd,
-                    payload,
+                    move || payload.resolve(),
                     MAX_PIPE_WRITE_BYTES,
                     PIPE_WRITE_TIMEOUT,
                     move || {

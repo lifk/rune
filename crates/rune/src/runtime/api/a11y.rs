@@ -6,11 +6,40 @@ use super::*;
 impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn a11y_action(&mut self, request: &accesskit::ActionRequest) -> bool { self.core_mut().a11y_action(request) }
+    pub(crate) fn a11y_action(&mut self, request: &rune_a11y::ActionRequest) -> bool { self.core_mut().a11y_action(request) }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn a11y_action_fenced(&mut self, request: &rune_a11y::ActionRequest, fence: crate::a11y::SemanticActionFence) -> Result<(), crate::a11y::SemanticActionRejection> {
+        self.core_mut().a11y_action_fenced(request, fence)
+    }
 
     #[inline(always)]
-    pub fn accessibility_action(&mut self, key: &str, action: accesskit::Action, data: Option<accesskit::ActionData>) -> bool {
+    pub fn accessibility_action(&mut self, key: &str, action: rune_a11y::Action, data: Option<rune_a11y::ActionData>) -> bool {
         self.core_mut().accessibility_action(key, action, data)
+    }
+
+    #[inline(always)]
+    pub fn accessibility_action_by_role(
+        &mut self,
+        role: &str,
+        name: &str,
+        action: rune_a11y::Action,
+        data: Option<rune_a11y::ActionData>,
+    ) -> Result<bool, RoleQueryError> {
+        self.core_mut().accessibility_action_by_role(role, name, action, data)
+    }
+
+    #[inline(always)]
+    pub fn accessibility_action_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+        action: rune_a11y::Action,
+        data: Option<rune_a11y::ActionData>,
+    ) -> Result<bool, RoleQueryError> {
+        self.core_mut().accessibility_action_by_role_in(within, role, name, action, data)
     }
 
     #[cfg(test)]
@@ -23,18 +52,53 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
+    pub(crate) fn set_system_screen_reader(&mut self, active: bool) {
+        self.core_mut().set_system_screen_reader(active);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn a11y_changes(&self) -> crate::a11y::tree::Changes { self.core().a11y_changes() }
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn a11y_update(&mut self) -> Option<accesskit::TreeUpdate> { self.core_mut().a11y_update() }
+    pub(crate) fn a11y_update(&mut self) -> Option<rune_a11y::TreeUpdate> { self.core_mut().a11y_update() }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision { self.core().a11y_revision() }
+
+    /// Current window title for custom hosts and headless harnesses: seeded from
+    /// [`AppSpec`](crate::AppSpec) when constructed via
+    /// [`App::headless_runtime`](crate::App::headless_runtime) (`None` on a standalone
+    /// [`Runtime::new`](Self::new) until set), and updated immediately when a handler calls
+    /// [`Tx::set_title`](crate::Tx::set_title).
+    #[inline(always)]
+    pub fn window_title(&self) -> Option<&str> {
+        self.core().host.window_title.current()
+    }
+
+    /// Drains all undelivered live-region announcements queued by
+    /// [`Tx::announce`](crate::Tx::announce) in priority-FIFO order
+    /// ([`LiveRegion::Assertive`](crate::LiveRegion::Assertive) strictly ahead of
+    /// [`LiveRegion::Polite`](crate::LiveRegion::Polite), FIFO within each lane).
+    ///
+    /// Returns clean authored strings without the zero-width space (`\u{200B}`) parity suffix
+    /// used internally for AccessKit/DOM diffing. Calling this again before another announcement
+    /// is queued returns an empty [`Vec`].
+    #[inline(always)]
+    pub fn take_announcements(&mut self) -> Vec<(String, crate::LiveRegion)> {
+        self.core_mut().host.announcement.take_all()
+    }
 
     #[inline(always)]
-    pub fn accessibility_tree(&self) -> accesskit::TreeUpdate { self.core().accessibility_tree() }
+    pub fn accessibility_tree(&self) -> rune_a11y::TreeUpdate { self.core().accessibility_tree() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn a11y_json(&self) -> String { self.core().a11y_json() }
 
@@ -44,7 +108,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
-    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32)> { self.core().page_scroll_x() }
+    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32, bool)> { self.core().page_scroll_x() }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
@@ -64,6 +128,21 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn export_nodes(&self) -> Vec<web_export::ExportNode> { self.core().export_nodes() }
+
+    /// Captures the current laid-out frame as a static `[data-rune-static]` HTML and CSS
+    /// first-frame snapshot matching CLI `--html` output, without mutating layout, scroll, or
+    /// animations.
+    ///
+    /// Safe to call from headless [`Runtime`] tests, [`App::on_frame_drawn`](crate::App::on_frame_drawn),
+    /// or after [`Runtime::frame`]; from handlers, `poll`, or [`App::on_quit`](crate::App::on_quit)
+    /// (web `pagehide`), use [`Tx::snapshot_static_html`](crate::Tx::snapshot_static_html).
+    #[inline(always)]
+    pub fn snapshot_static_html(
+        &self,
+        opts: crate::StaticHtmlOptions,
+    ) -> Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError> {
+        self.core().snapshot_static_html(opts)
+    }
 
     #[inline(always)]
     pub(crate) fn page_mode(&mut self) { self.core_mut().page_mode(); }
@@ -120,6 +199,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn web_key(&mut self, event: &serde_json::Value) -> bool {
         self.with_scoped_driver(|core, app| core.web_key(app, event))
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
+        self.with_scoped_driver(|core, app| core.web_ime(app, event))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]

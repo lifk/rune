@@ -1,117 +1,18 @@
 //! Per-element custom WGSL fragment shaders (`El::shader`), content-keyed shader specifications
 //! (`ShaderSpec`) and static or `Live`-backed uniform blocks (`ShaderUniforms`).
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::color::Color;
 use crate::el::El;
 use crate::live::{Live, Source};
+use crate::pixels::Pixels;
+use crate::SurfaceFit;
 
-/// Maximum number of `f32` uniform scalars a custom element shader can receive (16 `vec4<f32>`
-/// slots = 256 bytes).
-pub const MAX_SHADER_UNIFORM_FLOATS: usize = 64;
-
-/// Maximum size in bytes of caller uniform data passed to a custom element shader (256 bytes).
-pub const MAX_SHADER_UNIFORM_BYTES: usize = MAX_SHADER_UNIFORM_FLOATS * 4;
-
-/// Content-addressed WGSL fragment shader specification for [`ElementShader`].
-///
-/// Construct once (for example from `include_str!("effect.wgsl")`) and clone cheaply across
-/// frames. The GPU pipeline cache keys on [`Self::content_hash`], so distinct clones or freshly
-/// constructed specs with identical WGSL source and entry point share the same compiled pipeline.
-#[derive(Clone, Debug)]
-pub struct ShaderSpec {
-    source: Arc<str>,
-    entry_point: Arc<str>,
-    hash: u64,
-}
-
-impl ShaderSpec {
-    /// Creates a shader specification from WGSL fragment source using the default `"fs_main"`
-    /// entry point.
-    pub fn new(source: impl Into<Arc<str>>) -> Self {
-        Self::with_entry_point(source, "fs_main")
-    }
-
-    /// Creates a shader specification from WGSL fragment source and a custom fragment entry point
-    /// name.
-    pub fn with_entry_point(source: impl Into<Arc<str>>, entry_point: impl Into<Arc<str>>) -> Self {
-        let source: Arc<str> = source.into();
-        let entry_point: Arc<str> = entry_point.into();
-        let hash = hash_shader_spec(&source, &entry_point);
-        Self { source, entry_point, hash }
-    }
-
-    /// WGSL fragment shader source supplied by the caller (appended after Rune's prelude).
-    #[inline]
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    /// Fragment entry point function name (defaults to `"fs_main"`).
-    #[inline]
-    pub fn entry_point(&self) -> &str {
-        &self.entry_point
-    }
-
-    /// Content hash derived from the shader source and entry point name.
-    #[inline]
-    pub fn content_hash(&self) -> u64 {
-        self.hash
-    }
-}
-
-impl PartialEq for ShaderSpec {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash
-            && (Arc::ptr_eq(&self.entry_point, &other.entry_point)
-                || self.entry_point == other.entry_point)
-            && (Arc::ptr_eq(&self.source, &other.source) || self.source == other.source)
-    }
-}
-
-impl Eq for ShaderSpec {}
-
-impl Hash for ShaderSpec {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash.hash(state);
-    }
-}
-
-impl From<&str> for ShaderSpec {
-    fn from(source: &str) -> Self {
-        Self::new(source)
-    }
-}
-
-impl From<String> for ShaderSpec {
-    fn from(source: String) -> Self {
-        Self::new(source)
-    }
-}
-
-impl From<Arc<str>> for ShaderSpec {
-    fn from(source: Arc<str>) -> Self {
-        Self::new(source)
-    }
-}
-
-impl From<&ShaderSpec> for ShaderSpec {
-    fn from(spec: &ShaderSpec) -> Self {
-        spec.clone()
-    }
-}
-
-fn hash_shader_spec(source: &str, entry_point: &str) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"rune-element-shader-v1\0");
-    hasher.update(entry_point.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(source.as_bytes());
-    let digest = hasher.finalize();
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
-}
+pub use rune_render::{
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
+    ShaderSpec, ShaderStatus,
+};
 
 #[derive(Clone)]
 enum LiveUniformSource {
@@ -363,10 +264,34 @@ impl ShaderUniforms {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ShaderTexture {
+    pixels: Pixels,
+    fit: Option<SurfaceFit>,
+}
+
+impl ShaderTexture {
+    #[inline]
+    pub(crate) fn pixels(&self) -> &Pixels {
+        &self.pixels
+    }
+
+    #[inline]
+    pub(crate) const fn fit(&self) -> Option<SurfaceFit> {
+        self.fit
+    }
+}
+
+impl PartialEq for ShaderTexture {
+    fn eq(&self, other: &Self) -> bool {
+        self.fit == other.fit && Arc::ptr_eq(&self.pixels.source, &other.pixels.source)
+    }
+}
+
 /// Custom WGSL fragment shader attachment for [`El::shader`].
 ///
-/// Isolates the element and its subtree into an offscreen premultiplied linear `Rgba16Float`
-/// texture, passes it to the fragment shader, and composites the result back with the element's
+/// Isolates the element and its subtree into an offscreen premultiplied texture
+/// (`Renderer::layer_format`: `Bgra8Unorm` / `Rgba8Unorm` / `Bgra8UnormSrgb` / `Rgba8UnormSrgb` on SDR, `Rgba16Float` on HDR), passes it to the fragment shader, and composites the result back with the element's
 /// opacity, clip, rounded corners, blur and transform.
 ///
 /// Static shaders keep the runtime clock off by default so resting windows draw nothing. Call
@@ -375,17 +300,45 @@ impl ShaderUniforms {
 pub struct ElementShader {
     spec: ShaderSpec,
     uniforms: ShaderUniforms,
+    textures: Vec<ShaderTexture>,
     clock: bool,
+    pending: ShaderPending,
 }
 
 impl ElementShader {
     /// Creates an element shader from a [`ShaderSpec`] or WGSL fragment source string.
     pub fn new(spec: impl Into<ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
         Self {
             spec: spec.into(),
             uniforms: ShaderUniforms::new(),
+            textures: Vec::new(),
             clock: false,
+            pending: ShaderPending::Unshaded,
         }
+    }
+
+    /// Appends an auxiliary [`Pixels`] texture input bound to the next available shader slot
+    /// (`t_tex0`..`t_tex3`, up to [`MAX_SHADER_TEXTURES`]), stretched across the element's `0..1`
+    /// UV space like [`El::pixels`]. Slots pushed past capacity are ignored.
+    pub fn texture(mut self, pixels: &Pixels) -> Self {
+        rune_render::upload::register_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
+            self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: None });
+        }
+        self
+    }
+
+    /// Appends an auxiliary [`Pixels`] texture input bound to the next available shader slot
+    /// (`t_tex0`..`t_tex3`, up to [`MAX_SHADER_TEXTURES`]), placed inside the element's rectangle
+    /// with `fit` matching [`El::pixels_fit`] (transparent outside the fitted box in
+    /// [`SurfaceFit::Fit`], cropped in [`SurfaceFit::Fill`], stretched in [`SurfaceFit::Stretch`])
+    /// and respecting the element's [`El::surface_anchor`], [`El::surface_unscaled`], and
+    /// [`El::image_filter`]. Slots pushed past capacity are ignored.
+    pub fn texture_fit(mut self, pixels: &Pixels, fit: SurfaceFit) -> Self {
+        rune_render::upload::register_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
+            self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: Some(fit) });
+        }
+        self
     }
 
     /// Replaces the caller uniform parameters for this shader.
@@ -404,6 +357,22 @@ impl ElementShader {
     /// Shorthand for [`Self::clock(true)`](Self::clock).
     pub fn with_clock(self) -> Self {
         self.clock(true)
+    }
+
+    /// Controls what Rune draws for this element while its GPU shader pipeline is still compiling
+    /// asynchronously (defaults to [`ShaderPending::Unshaded`]).
+    ///
+    /// Pass [`ShaderPending::Hidden`] for reveal-style shaders that mount the element masked or
+    /// cut away so the full unmasked element never flashes on screen before the first compile
+    /// settles.
+    pub fn pending(mut self, pending: ShaderPending) -> Self {
+        self.pending = pending;
+        self
+    }
+
+    /// Shorthand for [`Self::pending(ShaderPending::Hidden)`](Self::pending).
+    pub fn hide_while_compiling(self) -> Self {
+        self.pending(ShaderPending::Hidden)
     }
 
     /// Appends one static `f32` uniform parameter.
@@ -478,32 +447,62 @@ impl ElementShader {
         self.clock
     }
 
+    /// What Rune draws while this shader's GPU pipeline compiles asynchronously.
+    #[inline]
+    pub const fn pending_mode(&self) -> ShaderPending {
+        self.pending
+    }
+
+    /// Number of auxiliary [`Pixels`] texture inputs bound to this shader (`0..=4`).
+    #[inline]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// Whether any uniform parameter is backed by a [`Live`] value.
     #[inline]
     pub fn has_live(&self) -> bool {
         self.uniforms.has_live()
     }
 
+    #[inline]
+    pub(crate) fn has_textures(&self) -> bool {
+        !self.textures.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn textures(&self) -> &[ShaderTexture] {
+        &self.textures
+    }
+
     pub(crate) fn live_sources(&self) -> impl Iterator<Item = &Arc<Source>> {
         self.uniforms.live_sources()
+    }
+
+    pub(crate) fn texture_sources(&self) -> impl Iterator<Item = &Arc<Source>> {
+        self.textures.iter().map(|t| &t.pixels.source)
     }
 }
 
 impl El {
     /// Runs a custom WGSL fragment shader over this element and its rendered subtree.
     ///
-    /// Rune isolates the element's subtree into an offscreen premultiplied linear `Rgba16Float`
-    /// texture, invokes the caller's fragment entry point (default `fs_main`), and composites the
+    /// Rune isolates the element's subtree into an offscreen premultiplied texture
+    /// (`Renderer::layer_format`: `Bgra8Unorm` / `Rgba8Unorm` / `Bgra8UnormSrgb` / `Rgba8UnormSrgb` on SDR, `Rgba16Float` on HDR),
+    /// invokes the caller's fragment entry point (default `fs_main`), and composites the
     /// shaded output back with the element's clip, rounded corners, opacity, blur and transform.
     ///
     /// Rune prepends a prelude providing:
     /// - `@group(0) @binding(0) var t_src: texture_2d<f32>` (the element's isolated texture)
     /// - `@group(0) @binding(1) var s_src: sampler` (linear clamping sampler)
     /// - `@group(0) @binding(2) var<uniform> u_rune: RuneShaderUniforms` with `size`,
-    ///   `pixel_size`, `layer_offset`, `layer_size`, `scale`, `time`, `param_count`, and
-    ///   `params: array<vec4<f32>, 16>`
+    ///   `pixel_size`, `layer_offset`, `layer_size`, `scale`, `time`, `param_count`,
+    ///   `params: array<vec4<f32>, 16>`, and `tex: array<RuneShaderTex, 4>`
+    /// - `@group(0) @binding(3..=6) var t_tex0..t_tex3: texture_2d<f32>` (auxiliary `Pixels` slots)
     /// - `RuneShaderIn { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }`
     /// - Helpers: `rune_sample(uv)`, `rune_sample_srgb(uv)`, `rune_src_uv(uv)`,
+    ///   `rune_tex0(uv)`..`rune_tex3(uv)`, `rune_tex0_srgb(uv)`..`rune_tex3_srgb(uv)`,
+    ///   `rune_tex0_size()`..`rune_tex3_size()`, `rune_tex_size(index)`,
     ///   `rune_to_srgb(c)`, `rune_from_srgb(c)`, `rune_linear_to_srgb(rgb)`,
     ///   `rune_srgb_to_linear(rgb)`, and `rune_param(index)`.
     ///
@@ -524,6 +523,7 @@ impl El {
     /// # let _ = card;
     /// ```
     pub fn shader(mut self, shader: ElementShader) -> Self {
+        crate::runtime::hooks::register_shader(); rune_render::element_shader::register_element_shader_render(); rune_render::layers::register_layer_effects();
         self.vis.cold_mut().shader = Some(Rc::new(shader));
         self
     }

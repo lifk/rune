@@ -84,6 +84,7 @@ impl HelpKey {
     /// own colours for a multi-colour SVG) and reading `label` in the element tree, native
     /// tooltips, and assistive technology.
     pub fn icon(icon: &'static crate::Icon, label: impl Into<String>) -> Self {
+        crate::runtime::hooks::register_icon();
         Self { label: label.into(), icon: Some(HelpKeyIcon { icon, size: None }) }
     }
 
@@ -128,6 +129,7 @@ impl HelpKey {
     /// with [`HelpLook::keycap_icon`](crate::HelpLook::keycap_icon) so string keycaps from
     /// `Shortcut::keycaps()` or string arrays draw as font-independent icons.
     pub fn modifier_icon(label: &str) -> Option<&'static crate::Icon> {
+        crate::runtime::hooks::register_icon();
         match label {
             "⌘" => Some(&CMD_ICON),
             "⇧" => Some(&SHIFT_ICON),
@@ -292,9 +294,13 @@ impl El {
     pub fn set_help(&mut self, text: impl Into<String>) -> &mut Self {
         let text = text.into();
         if !text.is_empty() || !self.cold.is_empty() {
+            if let Some(rare) = self.cold.rare_get_mut_if_some() {
+                rare.help_icons.clear();
+                rare.help_cut_target = None;
+                rare.help_cut_rest = 0;
+            }
             let cold = self.cold_mut();
-            cold.help = (!text.is_empty()).then_some(text);
-            cold.help_icons.clear();
+            cold.help = (!text.is_empty()).then(|| text.into_boxed_str());
             cold.help_cut = false;
         }
         self
@@ -306,6 +312,45 @@ impl El {
         e.cold_mut().help_cut = true;
         e
     }
+    /// Internal companion to [`Self::help_when_truncated`] for composite controls (such as
+    /// `TabStrip`): checks the most visible live text node inside the descendant at exact relative
+    /// key path `target` (e.g. `"pill/title"`). When `detail` is `Some` and non-empty, `detail`
+    /// always shows, with `title` prepended as the first [`Self::help_row`] while `target` is cut.
+    #[doc(hidden)]
+    #[inline]
+    pub fn help_when_descendant_truncated(
+        self,
+        target: impl Into<String>,
+        title: impl Into<String>,
+        detail: Option<&str>,
+    ) -> Self {
+        self.help_when_descendant_truncated_inner(target.into(), title.into(), detail)
+    }
+
+    fn help_when_descendant_truncated_inner(
+        self,
+        target: String,
+        title: String,
+        detail: Option<&str>,
+    ) -> Self {
+        let detail = detail.filter(|d| !d.is_empty());
+        if target.is_empty() || title.is_empty() {
+            return match detail {
+                Some(d) => self.help(d),
+                None => self,
+            };
+        }
+        let rest_offset = if detail.is_some() { title.len() + HELP_ROW.len_utf8() } else { 0 };
+        let mut e = self.help(title);
+        if let Some(d) = detail {
+            e = e.help_row(d);
+        }
+        let cold = e.cold_mut();
+        cold.help_cut = true;
+        cold.help_cut_target = Some(target);
+        cold.help_cut_rest = rest_offset;
+        e
+    }
     /// Another row under this element's [`El::help`] tooltip, as a web tooltip lists two
     /// commands, each with its own keybind:
     /// `.help("Save").help_keys(["Enter"]).help_row("Send").help_keys(["Ctrl", "Enter"])`. Rows
@@ -313,12 +358,16 @@ impl El {
     /// keycaps, from the tooltip's start edge. Call it after `help`, which replaces every row.
     /// The element tree and assistive technology read the rows a line apart. Without `help`
     /// first, it sets the first row.
-    pub fn help_row(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
+    #[inline]
+    pub fn help_row(self, text: impl Into<String>) -> Self {
+        self.help_row_inner(text.into())
+    }
+
+    fn help_row_inner(mut self, text: String) -> Self {
         match self.cold.get_mut_if_some().and_then(|c| c.help.as_mut()) {
             Some(h) => {
-                h.push(HELP_ROW);
-                h.push_str(&text);
+                let mut s = String::with_capacity(h.len() + HELP_ROW.len_utf8() + text.len());
+                s.push_str(h); s.push(HELP_ROW); s.push_str(&text); *h = s.into_boxed_str();
             }
             None => {
                 self.set_help(text);
@@ -331,25 +380,37 @@ impl El {
     /// icons via [`HelpKey`]: `.help("Search").help_keys([HelpKey::cmd(), HelpKey::text("K")])`.
     /// Call it after `help`, which replaces them, or after a [`El::help_row`], for that row's
     /// keys. The element tree and assistive technology read them after the text, a space apart.
-    pub fn help_keys<K: Into<HelpKey>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+    #[inline]
+    pub fn help_keys<K: Into<HelpKey>>(self, keys: impl IntoIterator<Item = K>) -> Self {
+        let mut iter = keys.into_iter().map(Into::into);
+        self.help_keys_inner(&mut iter)
+    }
+
+    fn help_keys_inner(mut self, keys: &mut dyn Iterator<Item = HelpKey>) -> Self {
         if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
-            let mut idx = h.matches(HELP_KEY).count() as u32;
-            for k in keys.into_iter().map(Into::into) {
-                let label: Cow<'_, str> = if k.label.contains([HELP_KEY, HELP_ROW]) {
-                    k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect::<String>().into()
+            let mut s = String::from(&**h);
+            let mut idx = s.matches(HELP_KEY).count() as u32;
+            for k in keys {
+                if !k.label.contains([HELP_KEY, HELP_ROW]) {
+                    if k.icon.is_none() && k.label.is_empty() {
+                        continue;
+                    }
+                    s.push(HELP_KEY);
+                    s.push_str(&k.label);
                 } else {
-                    k.label.as_str().into()
-                };
-                if k.icon.is_none() && label.is_empty() {
-                    continue;
+                    let has_text = k.label.chars().any(|c| c != HELP_KEY && c != HELP_ROW);
+                    if k.icon.is_none() && !has_text { continue; }
+                    s.push(HELP_KEY);
+                    if has_text {
+                        s.extend(k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW));
+                    }
                 }
-                h.push(HELP_KEY);
-                h.push_str(&label);
                 if let Some(icon) = k.icon {
-                    cold.help_icons.push((idx, icon));
+                    cold.rare.help_icons.push((idx, icon));
                 }
                 idx += 1;
             }
+            *h = s.into_boxed_str();
         }
         self
     }
@@ -397,7 +458,7 @@ impl El {
     /// macOS tooltip path continues to use this element's own rect for its hover region.
     pub fn help_anchor(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
-        if !key.is_empty() || !self.cold.is_empty() {
+        if !key.is_empty() || self.cold.help_anchor.is_some() {
             self.cold_mut().help_anchor = (!key.is_empty()).then_some(key);
         }
         self
@@ -423,7 +484,13 @@ impl El {
     /// Attaches multiple range-scoped [`TextHelp`] tooltips to a [`text`](crate::text()),
     /// [`rich`](crate::rich), or [`positioned_text`](crate::positioned_text) element (see
     /// [`El::text_help`]).
-    pub fn text_helps(mut self, helps: impl IntoIterator<Item = TextHelp>) -> Self {
+    #[inline]
+    pub fn text_helps(self, helps: impl IntoIterator<Item = TextHelp>) -> Self {
+        let mut iter = helps.into_iter();
+        self.text_helps_inner(&mut iter)
+    }
+
+    fn text_helps_inner(mut self, helps: &mut dyn Iterator<Item = TextHelp>) -> Self {
         let Some(t) = self.static_text_mut() else { return self };
         for h in helps {
             let (start, end, ok) = {

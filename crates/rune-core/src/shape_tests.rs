@@ -279,6 +279,36 @@ fn self_crossing_pentagram_star_respects_nonzero_and_evenodd() {
 }
 
 #[test]
+fn self_intersecting_zero_net_area_bowtie_and_figure_eight_fill_both_lobes() {
+    let bowtie = vec![vec![[0.0, 0.0], [30.0, 30.0], [30.0, 0.0], [0.0, 30.0]]];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (verts, tris) = triangulate_compound(&bowtie, rule);
+        assert!((area(&verts, &tris) - 450.0).abs() < 1e-2, "{rule:?}: area={}", area(&verts, &tris));
+        assert_eq!(hits_at(&verts, &tris, [5.0, 15.0]), 1, "{rule:?}: left lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [25.0, 15.0]), 1, "{rule:?}: right lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [15.0, 5.0]), 0, "{rule:?}: top exterior empty");
+        assert_eq!(hits_at(&verts, &tris, [15.0, 25.0]), 0, "{rule:?}: bottom exterior empty");
+        assert_eq!(aa_edge_count(&tris), 6, "{rule:?}: 3 outer boundary edges per lobe");
+    }
+
+    // Pinched figure-eight touching at the shared center vertex (also zero net signed area).
+    let pinched = vec![vec![
+        [0.0, 0.0],
+        [15.0, 15.0],
+        [30.0, 0.0],
+        [30.0, 30.0],
+        [15.0, 15.0],
+        [0.0, 30.0],
+    ]];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (verts, tris) = triangulate_compound(&pinched, rule);
+        assert!((area(&verts, &tris) - 450.0).abs() < 1e-2, "{rule:?}: area={}", area(&verts, &tris));
+        assert_eq!(hits_at(&verts, &tris, [5.0, 15.0]), 1, "{rule:?}: left lobe filled");
+        assert_eq!(hits_at(&verts, &tris, [25.0, 15.0]), 1, "{rule:?}: right lobe filled");
+    }
+}
+
+#[test]
 fn overlapping_contours_merge_under_nonzero_and_xor_under_evenodd() {
     let contours = vec![rect_cw(0.0, 0.0, 100.0, 100.0), rect_cw(50.0, 50.0, 150.0, 150.0)];
     let (vn, tn) = triangulate_compound(&contours, FillRule::NonZero);
@@ -300,6 +330,8 @@ fn compound_edges_handle_empty_degenerate_non_finite_and_trimming() {
 
     let degenerate = vec![
         vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]],
+        vec![[0.0, 0.0], [10.0, 10.0], [20.0, 20.0]],
+        vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [10.0, 0.0]],
         vec![[f32::NAN, 0.0], [10.0, 0.0], [10.0, 10.0]],
         vec![[f32::INFINITY, 0.0], [10.0, 0.0], [10.0, 10.0]],
     ];
@@ -384,7 +416,25 @@ fn rect_ops_validate_bounds_sanitize_radii_overlap_and_trim() {
     assert!(!one.overlaps(), "single rect cannot overlap itself");
     assert_eq!(
         one.ops,
-        vec![Op::Rect { rect: [1.0, 2.0, 10.0, 20.0], radii: [3.0, 0.0, 0.0, 4.0], color: Color::WHITE }]
+        vec![Op::RectCorners(Box::new(RectCornersOp {
+            rect: [1.0, 2.0, 10.0, 20.0],
+            radii: [3.0, 0.0, 0.0, 4.0],
+            color: Color::WHITE,
+        }))]
+    );
+
+    // Uniform rect, rounded_rect, and uniform rounded_rect_corners stay inline in Op::Rect.
+    let uniform = Shape::new()
+        .rect([1.0, 2.0, 10.0, 20.0], Color::WHITE)
+        .rounded_rect([1.0, 2.0, 10.0, 20.0], 4.0, Color::WHITE)
+        .rounded_rect_corners([1.0, 2.0, 10.0, 20.0], [4.0; 4], Color::WHITE);
+    assert_eq!(
+        uniform.ops,
+        vec![
+            Op::Rect { rect: [1.0, 2.0, 10.0, 20.0], radius: 0.0, color: Color::WHITE },
+            Op::Rect { rect: [1.0, 2.0, 10.0, 20.0], radius: 4.0, color: Color::WHITE },
+            Op::Rect { rect: [1.0, 2.0, 10.0, 20.0], radius: 4.0, color: Color::WHITE },
+        ]
     );
 
     let two = one.clone().rect([4.0, 5.0, 6.0, 7.0], Color::BLACK);
@@ -393,11 +443,11 @@ fn rect_ops_validate_bounds_sanitize_radii_overlap_and_trim() {
     let half = one.drawn(0.5);
     assert_eq!(
         half.ops,
-        vec![Op::Rect {
+        vec![Op::RectCorners(Box::new(RectCornersOp {
             rect: [1.0, 2.0, 10.0, 20.0],
             radii: [3.0, 0.0, 0.0, 4.0],
             color: Color { a: 0.5, ..Color::WHITE },
-        }]
+        }))]
     );
     assert!(one.drawn(0.0).is_empty());
 }
@@ -419,10 +469,10 @@ fn triangles_op_handles_empty_short_truncation_overlap_and_trim() {
     assert!(!one.overlaps(), "single triangle mesh does not force layer isolation");
     assert_eq!(
         one.ops,
-        vec![Op::Tris {
+        vec![Op::Tris(Box::new(TrisOp {
             points: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
             colors: vec![Color::WHITE],
-        }]
+        }))]
     );
 
     // Combining triangles with another op reports overlap.
@@ -436,10 +486,10 @@ fn triangles_op_handles_empty_short_truncation_overlap_and_trim() {
     );
     assert_eq!(
         two.drawn(0.5).ops,
-        vec![Op::Tris {
+        vec![Op::Tris(Box::new(TrisOp {
             points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
             colors: vec![Color { a: 0.5, ..Color::WHITE }],
-        }]
+        }))]
     );
     assert!(two.drawn(0.0).is_empty());
 }
@@ -511,4 +561,89 @@ fn with_capacity_and_clear_preserve_op_buffer_capacity() {
     assert!(sh.is_empty());
     assert_eq!(sh.view_box, None);
     assert_eq!(sh.ops.capacity(), cap);
+}
+
+#[test]
+fn packed_op_size_retained_bytes_and_transforms_cover_all_boxed_variants() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Op>(), 48);
+
+    // 1. Uniform Op::Rect allocates zero extra heap beyond Vec<Op>; non-uniform Op::RectCorners adds RectCornersOp.
+    let uniform = Shape::new().rounded_rect([0.0, 0.0, 20.0, 10.0], 3.0, Color::WHITE);
+    assert_eq!(uniform.retained_bytes(), uniform.ops.capacity() * std::mem::size_of::<Op>());
+
+    let corners = Shape::new().rounded_rect_corners([0.0, 0.0, 20.0, 10.0], [3.0, 1.0, 0.0, 2.0], Color::WHITE);
+    assert_eq!(
+        corners.retained_bytes(),
+        corners.ops.capacity() * std::mem::size_of::<Op>() + std::mem::size_of::<RectCornersOp>()
+    );
+
+    // 2. Boxed StrokeStyled, Tris, and Gradient ops account for their Box allocations + owned buffers.
+    let style = StrokeStyle::new().with_join(LineJoin::Miter).with_dash_array([4.0, 2.0]);
+    let styled = Shape::new().stroke_styled([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], false, 2.0, style, Color::WHITE);
+    let Op::StrokeStyled(st) = &styled.ops[0] else { panic!("expected Op::StrokeStyled") };
+    assert_eq!(
+        styled.retained_bytes(),
+        styled.ops.capacity() * std::mem::size_of::<Op>()
+            + std::mem::size_of::<StyledStrokeOp>()
+            + st.points.capacity() * std::mem::size_of::<[f32; 2]>()
+            + st.style.heap_bytes()
+    );
+
+    let tris = Shape::new().triangles([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], [Color::WHITE]);
+    let Op::Tris(tr) = &tris.ops[0] else { panic!("expected Op::Tris") };
+    assert_eq!(
+        tris.retained_bytes(),
+        tris.ops.capacity() * std::mem::size_of::<Op>()
+            + std::mem::size_of::<TrisOp>()
+            + tr.points.capacity() * std::mem::size_of::<[f32; 2]>()
+            + tr.colors.capacity() * std::mem::size_of::<Color>()
+    );
+
+    let grad2 = Gradient::vertical(Color::WHITE, Color::BLACK);
+    let grad_rect = Shape::new().rounded_rect_corners_gradient([0.0, 0.0, 20.0, 10.0], [2.0, 0.0, 2.0, 0.0], grad2);
+    assert_eq!(
+        grad_rect.retained_bytes(),
+        grad_rect.ops.capacity() * std::mem::size_of::<Op>() + std::mem::size_of::<Gradient>()
+    );
+
+    let grad3 = Gradient::linear(
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [(0.0, Color::WHITE), (0.5, Color::BLACK), (1.0, Color::WHITE)],
+    );
+    let grad_fill = Shape::new().fill_gradient([[0.0, 0.0], [20.0, 0.0], [20.0, 10.0]], grad3);
+    let Op::FillGradient { points, gradient } = &grad_fill.ops[0] else { panic!("expected Op::FillGradient") };
+    assert_eq!(
+        grad_fill.retained_bytes(),
+        grad_fill.ops.capacity() * std::mem::size_of::<Op>()
+            + std::mem::size_of::<Gradient>()
+            + points.capacity() * std::mem::size_of::<[f32; 2]>()
+            + gradient.heap_bytes()
+    );
+
+    // 3. Rotation and trimming work identically across uniform Rect, non-uniform RectCorners, Tris, and Gradient ops.
+    let rot_uniform = uniform.rotated(std::f32::consts::FRAC_PI_2, [10.0, 5.0]);
+    let rot_corners = corners.rotated(std::f32::consts::FRAC_PI_2, [10.0, 5.0]);
+    assert!(matches!(rot_uniform.ops.as_slice(), [Op::Fill { anti_alias: true, .. }]));
+    assert!(matches!(rot_corners.ops.as_slice(), [Op::Fill { anti_alias: true, .. }]));
+    assert!(matches!(tris.rotated(std::f32::consts::FRAC_PI_2, [0.0, 0.0]).ops.as_slice(), [Op::Tris(..)]));
+    assert!(matches!(
+        grad_rect.rotated(std::f32::consts::FRAC_PI_2, [10.0, 5.0]).ops.as_slice(),
+        [Op::FillGradient { .. }]
+    ));
+
+    let faded_rect = uniform.drawn(0.5);
+    assert!(matches!(
+        faded_rect.ops.as_slice(),
+        [Op::Rect { radius, color, .. }] if *radius == 3.0 && (color.a - 0.5).abs() < 1e-5
+    ));
+    let faded_grad = grad_rect.drawn(0.25);
+    match faded_grad.ops.as_slice() {
+        [Op::RectGradient { gradient, .. }] => {
+            assert!((gradient.stops()[0].1.a - 0.25).abs() < 1e-5);
+            assert!((gradient.stops()[1].1.a - 0.25).abs() < 1e-5);
+        }
+        other => panic!("expected Op::RectGradient, got {other:?}"),
+    }
 }

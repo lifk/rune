@@ -52,7 +52,7 @@ fn enter_accepts_uri_list_copy_only_and_starts_eager_read() {
         Effect::StartRead { offer: 99, mime: Cow::Borrowed("text/uri-list"), max_bytes: MAX_URI_LIST_BYTES, attempt: Attempt(1), phase: ReadPhase::Enter },
         Effect::Flush,
     ]);
-    assert!(matches!(state, State::Fetching { offer: 99, pos: (42.5, 18.0), attempt: Attempt(1), .. }));
+    assert!(matches!(state, State::Fetching { ref active, attempt: Attempt(1), .. } if active.offer == 99 && active.pos == (42.5, 18.0)));
 
     // On protocol v2, set_actions is not sent.
     let mut state_v2 = State::Idle;
@@ -412,7 +412,7 @@ fn drop_while_fetching_waits_ignores_post_drop_leave_and_delivers() {
     assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
     // Compositor emits immediate post-drop leave while pipe is still being read.
     assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
-    assert!(matches!(state, State::Dropping { offer: 80, attempt: Attempt(1), fallback_available: true, .. }));
+    assert!(matches!(state, State::Dropping { ref active, attempt: Attempt(1), fallback_available: true, .. } if active.offer == 80));
 
     let effects = step_vec(&mut seq, &mut state, Event::ReadComplete {
         attempt: Attempt(1),
@@ -490,7 +490,7 @@ fn deferred_source_runs_post_drop_fallback_and_delivers() {
         attempt: Attempt(1),
         outcome: ReadOutcome::Bytes(Vec::new()),
     }).is_empty());
-    assert!(matches!(state, State::Deferred { offer: 82, .. }));
+    assert!(matches!(state, State::Deferred { ref active, .. } if active.offer == 82));
 
     // Motion updates stored drop point without emitting Move.
     assert!(step_vec(&mut seq, &mut state, Event::Motion { x: 120.0, y: 80.0 }).is_empty());
@@ -866,30 +866,37 @@ fn foreign_enter_ends_registered_window_hover_and_keeps_registered_rejection_and
     assert_eq!(state, State::Rejected { offer: 302 });
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[test]
-fn watch_drop_joins_the_reader_thread_so_a_foreign_display_can_close() -> std::io::Result<()> {
-    use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
+fn window_map_and_app_drag_step_map_report_pending_steps() {
+    use super::app_drag::{AppDragStep, AppDragStepMap};
+    use crate::app_drag::alloc_drag_id;
 
-    use wayland_client::Connection;
+    let mut windows = WindowMap::default();
+    assert!(!windows.has_pending_steps());
+    let tok = windows.register(10);
+    assert!(!windows.has_pending_steps());
+    assert!(windows.push(10, tok, FileStep::Move((4.0, 8.0))));
+    assert!(windows.has_pending_steps());
+    assert!(windows.push(10, tok, FileStep::Move((12.0, 16.0))));
+    assert!(windows.has_pending_steps());
+    assert_eq!(windows.take(10).len(), 1);
+    assert!(!windows.has_pending_steps());
+    assert!(windows.push(10, tok, FileStep::Leave));
+    assert!(windows.unregister(10, tok));
+    assert!(!windows.has_pending_steps());
 
-    use super::watch::{WakePool, WaylandWatch};
-
-    // A socketpair stands in for winit's foreign `wl_display`, the socket the watch reads. The
-    // waker holds the probe and the spawned watch owns the pool, so the count falls to 1 only
-    // once the reader thread has been joined: a detached reader would still hold its driver,
-    // and `wl_display_disconnect` would then free what it is polling.
-    let (client, _server) = UnixStream::pair()?;
-    let conn = Connection::from_socket(client).expect("socket connection");
-    let probe = Arc::new(());
-    let held = probe.clone();
-    let pool = WakePool::default();
-    pool.add(1, Arc::new(move || { let _keep = &held; }));
-    let watch = WaylandWatch::spawn(conn, pool).expect("watch thread");
-    drop(watch);
-    assert_eq!(Arc::strong_count(&probe), 1, "the reader thread must be joined before WaylandWatch::drop returns");
-    Ok(())
+    let mut steps = AppDragStepMap::default();
+    let drag_id = alloc_drag_id();
+    assert!(!steps.has_pending_steps());
+    steps.register(10, tok);
+    assert!(!steps.has_pending_steps());
+    assert!(steps.push(10, tok, AppDragStep::Hover { drag_id, at: (1.0, 2.0) }));
+    assert!(steps.has_pending_steps());
+    assert_eq!(steps.take(10).len(), 1);
+    assert!(!steps.has_pending_steps());
+    assert!(steps.push(10, tok, AppDragStep::Leave { drag_id }));
+    assert!(steps.unregister(10, tok).is_empty());
+    assert!(!steps.has_pending_steps());
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

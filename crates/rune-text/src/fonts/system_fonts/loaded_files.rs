@@ -2,21 +2,45 @@
 //! and registered at most once — either per-`TextSystem` (`new`) or across all multi-window
 //! `TextSystem`s sharing the default font collection (`new_shared`).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use parley::fontique::{Blob, Collection, FamilyId};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::{FamilyId, FontCollection as Collection};
+use rune_core::fx::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
 
+struct SharedLoadedTable {
+    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    gauge: procwatch::Lease,
+}
+
+impl SharedLoadedTable {
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = loaded_map_heap_bytes(&self.files);
+            self.gauge.set(bytes);
+        }
+    }
+}
+
+fn loaded_map_heap_bytes(map: &FxHashMap<PathBuf, Vec<FamilyId>>) -> usize {
+    let buckets = map.capacity() * (std::mem::size_of::<(PathBuf, Vec<FamilyId>)>() + 1);
+    let inner: usize = map
+        .iter()
+        .map(|(p, ids)| p.as_os_str().len() + ids.capacity() * std::mem::size_of::<FamilyId>())
+        .sum();
+    buckets + inner
+}
+
 struct SharedLoadedFiles {
     /// Lock-free mirror of `files.len()`, read on every shaping pass (`shape.rs`, `system_weight.rs`).
     count: AtomicUsize,
-    files: Mutex<HashMap<PathBuf, Vec<FamilyId>>>,
+    table: Mutex<SharedLoadedTable>,
 }
 
 /// The families each system font file added to the collection, so a file is loaded once.
@@ -27,7 +51,7 @@ pub(crate) struct LoadedFiles {
 
 #[derive(Clone)]
 enum LoadedFilesInner {
-    Private(HashMap<PathBuf, Vec<FamilyId>>),
+    Private(FxHashMap<PathBuf, Vec<FamilyId>>),
     Shared(Arc<SharedLoadedFiles>),
 }
 
@@ -40,7 +64,7 @@ impl Default for LoadedFiles {
 impl LoadedFiles {
     /// An isolated per-`TextSystem` file map (for custom fonts, `TextSystem::empty()`, and tests).
     pub(crate) fn new() -> Self {
-        Self { inner: LoadedFilesInner::Private(HashMap::new()) }
+        Self { inner: LoadedFilesInner::Private(FxHashMap::default()) }
     }
 
     /// A process-wide shared file map backed by an `Arc<Mutex<...>>` so multi-window `TextSystem`s
@@ -49,8 +73,34 @@ impl LoadedFiles {
         Self {
             inner: LoadedFilesInner::Shared(Arc::new(SharedLoadedFiles {
                 count: AtomicUsize::new(0),
-                files: Mutex::new(HashMap::new()),
+                table: Mutex::new(SharedLoadedTable {
+                    files: FxHashMap::default(),
+                    gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
+                }),
             })),
+        }
+    }
+
+    /// Heap bytes owned privately by this instance (`0` when shared, since `SharedLoadedFiles`
+    /// reports its own table once on `rune.text.fonts`).
+    pub(crate) fn private_heap_bytes(&self) -> usize {
+        match &self.inner {
+            LoadedFilesInner::Private(map) => loaded_map_heap_bytes(map),
+            LoadedFilesInner::Shared(_) => 0,
+        }
+    }
+
+    /// Heap bytes owned by the shared loaded-files table (`0` when private).
+    pub(crate) fn shared_heap_bytes(&self) -> usize {
+        match &self.inner {
+            LoadedFilesInner::Private(_) => 0,
+            LoadedFilesInner::Shared(shared) => {
+                if shared.count.load(Ordering::Acquire) == 0 {
+                    return 0;
+                }
+                let guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                loaded_map_heap_bytes(&guard.files)
+            }
         }
     }
 
@@ -75,8 +125,8 @@ impl LoadedFiles {
                 if shared.count.load(Ordering::Acquire) == 0 {
                     return Vec::new();
                 }
-                let guard = shared.files.lock().unwrap_or_else(|e| e.into_inner());
-                guard.values().flatten().copied().collect()
+                let guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                guard.files.values().flatten().copied().collect()
             }
         };
         ids.sort_unstable();
@@ -89,7 +139,7 @@ impl LoadedFiles {
         match &self.inner {
             LoadedFilesInner::Private(map) => map.contains_key(path),
             LoadedFilesInner::Shared(shared) => {
-                shared.files.lock().unwrap_or_else(|e| e.into_inner()).contains_key(path)
+                shared.table.lock().unwrap_or_else(|e| e.into_inner()).files.contains_key(path)
             }
         }
     }
@@ -132,16 +182,16 @@ impl LoadedFiles {
             LoadedFilesInner::Shared(shared) => {
                 for path in paths {
                     if let Some(ids) = {
-                        let guard = shared.files.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.get(&path).cloned()
+                        let guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.files.get(&path).cloned()
                     } {
                         push_unique_families(&mut families, &ids);
                         continue;
                     }
                     // Map outside the lock so I/O never stalls other windows or threads.
                     let blob = blobs::load_blob(&path);
-                    let mut guard = shared.files.lock().unwrap_or_else(|e| e.into_inner());
-                    match guard.entry(path) {
+                    let mut guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.files.entry(path) {
                         Entry::Occupied(entry) => {
                             push_unique_families(&mut families, entry.get());
                         }
@@ -151,7 +201,8 @@ impl LoadedFiles {
                             });
                             push_unique_families(&mut families, &ids);
                             entry.insert(ids);
-                            shared.count.store(guard.len(), Ordering::Release);
+                            shared.count.store(guard.files.len(), Ordering::Release);
+                            guard.sync_gauge();
                         }
                     }
                 }
@@ -166,7 +217,7 @@ impl LoadedFiles {
         &mut self,
         collection: &mut Collection,
         aliases: &mut FamilyAliases,
-        entries: impl IntoIterator<Item = (PathBuf, Blob<u8>)>,
+        entries: impl IntoIterator<Item = (PathBuf, FontBlob)>,
     ) -> Vec<FamilyId> {
         let mut families: Vec<FamilyId> = Vec::new();
         if !system_fonts_enabled() {
@@ -182,10 +233,10 @@ impl LoadedFiles {
                 }
             }
             LoadedFilesInner::Shared(shared) => {
-                let mut guard = shared.files.lock().unwrap_or_else(|e| e.into_inner());
-                let before = guard.len();
+                let mut guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                let before = guard.files.len();
                 for (path, blob) in entries {
-                    match guard.entry(path) {
+                    match guard.files.entry(path) {
                         Entry::Occupied(entry) => {
                             push_unique_families(&mut families, entry.get());
                         }
@@ -196,8 +247,9 @@ impl LoadedFiles {
                         }
                     }
                 }
-                if guard.len() != before {
-                    shared.count.store(guard.len(), Ordering::Release);
+                if guard.files.len() != before {
+                    shared.count.store(guard.files.len(), Ordering::Release);
+                    guard.sync_gauge();
                 }
             }
         }

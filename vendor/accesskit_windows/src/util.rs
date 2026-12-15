@@ -77,6 +77,26 @@ impl<'a> WideString<'a> {
         buffer.clear();
         Self(buffer)
     }
+
+    pub(crate) fn as_slice(&self) -> &[u16] {
+        self.0.as_slice()
+    }
+}
+
+// Rune (vendor/accesskit_windows.patch): strip leading/trailing whitespace and
+// zero-width space (`U+200B`, used by Rune's `Announcement` to force a name delta
+// on repeated identical announcements) before sending `displayString` to UIA.
+pub(crate) fn trim_notification_wide(wide: &[u16]) -> &[u16] {
+    const ZERO_WIDTH_SPACE: u16 = 0x200B;
+    let is_trim = |&u: &u16| {
+        u == ZERO_WIDTH_SPACE || char::from_u32(u as u32).is_some_and(char::is_whitespace)
+    };
+    let start = wide.iter().position(|u| !is_trim(u)).unwrap_or(wide.len());
+    let end = wide[start..]
+        .iter()
+        .rposition(|u| !is_trim(u))
+        .map_or(start, |i| start + i + 1);
+    &wide[start..end]
 }
 
 impl Write for WideString<'_> {
@@ -279,6 +299,28 @@ impl<T: Into<Variant> + std::fmt::Debug + PartialEq> From<TextRangePropertyValue
     }
 }
 
+// Rune (vendor/accesskit_windows.patch): UIA `UIA_AnnotationTypesAttributeId`
+// carries a `SAFEARRAY` of `VT_I4` annotation type IDs (e.g. `AnnotationType_SpellingError`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AnnotationTypes(pub(crate) i32);
+
+impl From<AnnotationTypes> for Variant {
+    fn from(value: AnnotationTypes) -> Self {
+        let parray = safe_array_from_i32_slice(&[value.0]);
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_ARRAY | VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { parray },
+                }),
+            },
+        })
+    }
+}
+
 impl From<Vec<IUnknown>> for Variant {
     fn from(value: Vec<IUnknown>) -> Self {
         if value.is_empty() {
@@ -342,6 +384,13 @@ pub(crate) enum QueuedEvent {
         property_id: UIA_PROPERTY_ID,
         old_value: VARIANT,
         new_value: VARIANT,
+    },
+    Notification {
+        element: IRawElementProviderSimple,
+        kind: NotificationKind,
+        processing: NotificationProcessing,
+        display_string: BSTR,
+        activity_id: BSTR,
     },
 }
 

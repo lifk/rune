@@ -34,7 +34,7 @@ impl El {
 }
 
 fn count_inputs(el: &El) -> usize {
-    if el.cold.a11y.hidden || el.memo.is_some() {
+    if el.cold.a11y.hidden || el.cold.has_memo() {
         return 0;
     }
     if el.cold.input.is_some() {
@@ -53,7 +53,7 @@ fn count_inputs(el: &El) -> usize {
 fn control_target_mut(el: &mut El) -> &mut El {
     let mut cur = el;
     loop {
-        if cur.memo.is_some() || cur.cold.input.is_some() {
+        if cur.cold.has_memo() || cur.cold.input.is_some() {
             return cur;
         }
         let role = cur.role_name();
@@ -108,8 +108,14 @@ fn append_description_in_place(el: &mut El, extra: &str) {
     let existing = more.description.as_deref().filter(|s| !s.is_empty());
     let joined = match existing {
         Some(d) if d == extra => return,
-        Some(d) if d.ends_with(['.', '!', '?']) => format!("{d} {extra}"),
-        Some(d) => format!("{d}. {extra}"),
+        Some(d) => {
+            let sep = if d.ends_with(['.', '!', '?']) { " " } else { ". " };
+            let mut s = String::with_capacity(d.len() + sep.len() + extra.len());
+            s.push_str(d);
+            s.push_str(sep);
+            s.push_str(extra);
+            s
+        }
         None => extra.to_owned(),
     };
     more.description = Some(Cow::Owned(joined));

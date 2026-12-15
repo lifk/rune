@@ -4,9 +4,13 @@
 
 use std::rc::Rc;
 
-use rune::{El, Key, KeyHandler, Mods, Orientation, Tx, TxHandler, col, el, row};
+use rune::{
+    El, Key, KeyEvent, KeyHandler, Mods, Orientation, StateAccess, Tx, TxHandler, col, el, row,
+};
 
+use super::popover::{apply_opt, builder_setters, handler_pair_setters};
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
+use super::tab_strip::{aria_tab, select_tab_index};
 use crate::{ItemHandler, nonblank};
 
 type RenderTab = Box<dyn Fn(TabState<'_>) -> El>;
@@ -18,11 +22,126 @@ enum TabSelection {
     Exact(Option<usize>),
 }
 
-struct TabNavMeta {
-    id: String,
-    key: String,
-    label: String,
-    disabled: bool,
+pub(crate) struct NavMeta {
+    pub(crate) id: String,
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) disabled: bool,
+    pub(crate) pinned: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TabRovingConfig {
+    pub(crate) axis: RovingAxis,
+    pub(crate) wrap: bool,
+    pub(crate) activation: TabActivation,
+    pub(crate) consume_cross_axis: bool,
+}
+
+pub(crate) fn orientation_to_axis(orientation: Orientation) -> RovingAxis {
+    match orientation {
+        Orientation::Horizontal => RovingAxis::Horizontal,
+        Orientation::Vertical => RovingAxis::Vertical,
+    }
+}
+
+pub(crate) fn prepare_tablist(
+    tablist: Option<El>,
+    key: &str,
+    orientation: Orientation,
+    label: Option<String>,
+) -> El {
+    let mut list = tablist.unwrap_or_else(|| match orientation {
+        Orientation::Horizontal => row(),
+        Orientation::Vertical => col(),
+    });
+    if list.key_ref().is_none() && !key.is_empty() {
+        list = list.key([key, "-tablist"].concat());
+    }
+    list = list.role("tablist").orientation(orientation).focus_group();
+    apply_opt!(list; label => label);
+    list
+}
+
+pub(crate) fn ensure_tab_key(el: El, base_key: &str, index: usize) -> (El, String) {
+    match el.key_ref().map(str::to_owned) {
+        Some(key) => (el, key),
+        None => {
+            let key = format!("{base_key}-tab-{index}");
+            (el.key(key.clone()), key)
+        }
+    }
+}
+
+pub(crate) fn focused_nav_index(meta: &[NavMeta], tx: &Tx) -> Option<usize> {
+    tx.focused()
+        .and_then(|k| meta.iter().position(|m| m.key == k))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_roving_key(
+    meta: &[NavMeta],
+    active: Option<usize>,
+    axis: RovingAxis,
+    wrap: bool,
+    space_activates: bool,
+    type_ahead: bool,
+    ev: &KeyEvent,
+    tx: &Tx,
+) -> RovingOutcome {
+    RovingFocus::new()
+        .axis(axis)
+        .wrap(wrap)
+        .space_activates(space_activates)
+        .type_ahead_enabled(type_ahead)
+        .active(active)
+        .handle_key(
+            ev,
+            tx.key_direction(),
+            tx.clock(),
+            meta.len(),
+            |i| meta[i].label.as_str(),
+            |i| meta[i].disabled,
+        )
+}
+
+pub(crate) fn step_tab_roving(
+    meta: &[NavMeta],
+    focused_idx: Option<usize>,
+    cfg: TabRovingConfig,
+    on_select: Option<&ItemHandler>,
+    s: StateAccess<'_>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    match run_roving_key(meta, focused_idx, cfg.axis, cfg.wrap, true, false, ev, tx) {
+        RovingOutcome::Moved(idx) => {
+            tx.focus(meta[idx].key.clone(), true);
+            if cfg.activation == TabActivation::Automatic
+                && let Some(cb) = on_select
+            {
+                cb(s, idx, &meta[idx].id, tx);
+            }
+            true
+        }
+        RovingOutcome::Activate(idx) => {
+            if let Some(cb) = on_select {
+                cb(s, idx, &meta[idx].id, tx);
+                true
+            } else {
+                false
+            }
+        }
+        RovingOutcome::Escape | RovingOutcome::Ignored => {
+            cfg.consume_cross_axis
+                && ev.mods == Mods::default()
+                && match cfg.axis {
+                    RovingAxis::Horizontal => matches!(ev.key, Key::Up | Key::Down),
+                    RovingAxis::Vertical => matches!(ev.key, Key::Left | Key::Right),
+                    RovingAxis::Both => false,
+                }
+        }
+    }
 }
 
 /// How arrow keys inside a [`Tabs`] tablist change selection (WAI-ARIA Tabs Pattern).
@@ -62,10 +181,15 @@ pub struct TabItem {
 
 impl TabItem {
     /// Creates a tab item with stable `id` and accessible `label`.
+    #[inline]
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), label.into())
+    }
+
+    fn new_inner(id: String, label: String) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
+            id,
+            label,
             disabled: false,
             controls: None,
             trigger: None,
@@ -73,38 +197,7 @@ impl TabItem {
         }
     }
 
-    /// Disables the tab trigger so it cannot be focused or selected.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Overrides the `aria-controls` target key (`El::controls`) for this tab, such as when
-    /// multiple tabs control a shared external `tabpanel`.
-    ///
-    /// In [`Tabs::build_parts`] and [`Tabs::build`], tabs without an override default to
-    /// `{key}-panel-{index}` (passing `""` clears `aria-controls`). In [`Tabs::build_tablist`],
-    /// `aria-controls` is attached only when set here.
-    pub fn controls(mut self, key: impl Into<String>) -> Self {
-        self.controls = Some(key.into());
-        self
-    }
-
-    /// Custom visual [`El`] for this tab trigger (used when [`Tabs::render_tab`] is not set).
-    ///
-    /// If the element already carries an explicit [`El::key`], [`Tabs`] preserves it for the tab
-    /// node, `tabpanel` `labelled_by`, and roving keyboard focus instead of overwriting it with
-    /// `{key}-tab-{index}`.
-    pub fn trigger(mut self, trigger: El) -> Self {
-        self.trigger = Some(trigger);
-        self
-    }
-
-    /// Custom [`El`] rendered inside the active `tabpanel` when this tab is selected.
-    pub fn panel(mut self, panel: El) -> Self {
-        self.panel = Some(panel);
-        self
-    }
+    builder_setters!((set(bool): disabled) (some_into(String): controls) (some(El): trigger, panel));
 }
 
 /// Composable headless tabs builder (`role="tablist"`, `role="tab"`, `role="tabpanel"`) with zero
@@ -124,9 +217,14 @@ pub struct Tabs {
 
 impl Tabs {
     /// Creates a horizontal headless tabs group keyed `key` with [`TabActivation::Automatic`].
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: None,
             orientation: Orientation::Horizontal,
             activation: TabActivation::Automatic,
@@ -139,23 +237,13 @@ impl Tabs {
         }
     }
 
-    /// Accessible name for the `tablist`.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
-        self
-    }
-
-    /// Layout and arrow-key orientation (default [`Orientation::Horizontal`]).
-    pub fn orientation(mut self, orientation: Orientation) -> Self {
-        self.orientation = orientation;
-        self
-    }
-
-    /// Sets [`TabActivation::Automatic`] (default) or [`TabActivation::Manual`].
-    pub fn activation(mut self, activation: TabActivation) -> Self {
-        self.activation = activation;
-        self
-    }
+    builder_setters!(
+        (nonblank: label)
+        (set: orientation => orientation: Orientation, activation => activation: TabActivation, wrap => wrap: bool)
+        (some: tablist => tablist: El, on_select_handler => on_select: ItemHandler)
+        (boxed: render_tab: impl Fn(TabState<'_>) -> El + 'static)
+        (push: tab, tabs => tabs: TabItem)
+    );
 
     /// Zero-based index of the currently selected tab.
     pub fn selected(mut self, index: usize) -> Self {
@@ -170,62 +258,7 @@ impl Tabs {
         self
     }
 
-    /// Whether arrow navigation wraps around the ends (default `true`).
-    pub fn wrap(mut self, wrap: bool) -> Self {
-        self.wrap = wrap;
-        self
-    }
-
-    /// Appends one [`TabItem`].
-    pub fn tab(mut self, tab: TabItem) -> Self {
-        self.tabs.push(tab);
-        self
-    }
-
-    /// Appends multiple [`TabItem`]s.
-    pub fn tabs(mut self, tabs: impl IntoIterator<Item = TabItem>) -> Self {
-        self.tabs.extend(tabs);
-        self
-    }
-
-    /// Supplies a custom container [`El`] for the `tablist` (defaults to unstyled `row()` for
-    /// horizontal or `col()` for vertical).
-    ///
-    /// An explicit [`El::key`] already set on `tablist` is preserved; otherwise `{key}-tablist`
-    /// is assigned when `key` is non-empty.
-    pub fn tablist(mut self, tablist: El) -> Self {
-        self.tablist = Some(tablist);
-        self
-    }
-
-    /// Render-prop slot invoked for every tab trigger with its [`TabState`].
-    pub fn render_tab(mut self, render: impl Fn(TabState<'_>) -> El + 'static) -> Self {
-        self.render_tab = Some(Box::new(render));
-        self
-    }
-
-    /// Called when the user selects an enabled tab (by click, arrow in Automatic mode, or
-    /// `Enter`/`Space` in Manual mode).
-    pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
-        self.on_select_tx(move |s: &mut S, i, id, _: &mut Tx| f(s, i, id))
-    }
-
-    /// [`Self::on_select`] with [`Tx`]. Chains after any press handler already attached to a tab
-    /// trigger.
-    pub fn on_select_tx<S: 'static>(self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self {
-        self.on_select_handler(Rc::new(move |s, i, id, tx| {
-            if let Some(s) = s.cast::<S>() {
-                f(s, i, id, tx);
-            }
-        }))
-    }
-
-    /// Installs a pre-erased [`ItemHandler`] for tab selection, wiring roving keyboard navigation
-    /// and chaining after any press handler already attached to a tab trigger.
-    pub fn on_select_handler(mut self, handler: ItemHandler) -> Self {
-        self.on_select = Some(handler);
-        self
-    }
+    handler_pair_setters!(cast: on_select, on_select_tx => on_select_handler(i: usize, id: &str););
 
     /// Builds only the `tablist` [`El`] without synthesizing `tabpanel` elements or default
     /// `{key}-panel-{index}` `aria-controls` relations.
@@ -244,28 +277,16 @@ impl Tabs {
     fn build_inner(self, emit_panels: bool) -> (El, Option<El>) {
         let count = self.tabs.len();
         let selected = match self.selected {
-            TabSelection::Index(idx) => (idx < count && !self.tabs[idx].disabled)
-                .then_some(idx)
-                .or_else(|| self.tabs.iter().position(|t| !t.disabled)),
+            TabSelection::Index(idx) => {
+                select_tab_index(count, Some(idx), |i| self.tabs[i].disabled)
+            }
             TabSelection::Exact(idx) => idx.filter(|&i| i < count),
         };
 
-        let mut list = self.tablist.unwrap_or_else(|| match self.orientation {
-            Orientation::Horizontal => row(),
-            Orientation::Vertical => col(),
-        });
-        if list.key_ref().is_none() && !self.key.is_empty() {
-            list = list.key(format!("{}-tablist", self.key));
-        }
-        list = list
-            .role("tablist")
-            .orientation(self.orientation)
-            .focus_group();
-        if let Some(label) = self.label {
-            list = list.label(label);
-        }
+        let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, self.label);
+        let mut meta = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
+        let mut active_panel = None;
 
-        let mut resolved = Vec::with_capacity(count);
         for (i, mut tab) in self.tabs.into_iter().enumerate() {
             let is_selected = selected == Some(i);
             let visual = if let Some(render) = &self.render_tab {
@@ -279,110 +300,29 @@ impl Tabs {
             } else {
                 tab.trigger.take().unwrap_or_else(el)
             };
-            let (tab_key, has_explicit_key) = match visual.key_ref() {
-                Some(k) => (k.to_owned(), true),
-                None => (format!("{}-tab-{i}", self.key), false),
-            };
-            resolved.push((tab, visual, tab_key, has_explicit_key));
-        }
-
-        if self.on_select.is_some() {
-            let meta: Rc<[TabNavMeta]> = resolved
-                .iter()
-                .map(|(tab, _, tab_key, _)| TabNavMeta {
+            let (mut trigger, tab_key) = ensure_tab_key(visual, &self.key, i);
+            if self.on_select.is_some() {
+                meta.push(NavMeta {
                     id: tab.id.clone(),
                     key: tab_key.clone(),
                     label: tab.label.clone(),
                     disabled: tab.disabled,
-                })
-                .collect();
-            let axis = match self.orientation {
-                Orientation::Horizontal => RovingAxis::Horizontal,
-                Orientation::Vertical => RovingAxis::Vertical,
-            };
-            let wrap = self.wrap;
-            let activation = self.activation;
-            let on_select = self.on_select.clone();
+                    pinned: false,
+                });
+            }
 
-            let handler = KeyHandler::from_erased(move |s, ev, tx| -> bool {
-                let focused_idx = tx
-                    .focused()
-                    .and_then(|k| meta.iter().position(|m| m.key == k))
-                    .or(selected);
-                let mut roving = RovingFocus::new()
-                    .axis(axis)
-                    .wrap(wrap)
-                    .space_activates(true)
-                    .type_ahead_enabled(false)
-                    .active(focused_idx);
-                match roving.handle_key(
-                    ev,
-                    tx.key_direction(),
-                    tx.clock(),
-                    meta.len(),
-                    |i| meta[i].label.as_str(),
-                    |i| meta[i].disabled,
-                ) {
-                    RovingOutcome::Moved(idx) => {
-                        tx.focus(meta[idx].key.clone(), true);
-                        if activation == TabActivation::Automatic
-                            && let Some(cb) = &on_select
-                        {
-                            cb(s, idx, &meta[idx].id, tx);
-                        }
-                        true
-                    }
-                    RovingOutcome::Activate(idx) => {
-                        if let Some(cb) = &on_select {
-                            cb(s, idx, &meta[idx].id, tx);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    RovingOutcome::Escape | RovingOutcome::Ignored => {
-                        // Prevent Rune's generic `focus_group()` handler from mapping cross-axis
-                        // arrow keys to tab selection (bypassing `orientation` and manual mode).
-                        ev.mods == Mods::default()
-                            && match axis {
-                                RovingAxis::Horizontal => matches!(ev.key, Key::Up | Key::Down),
-                                RovingAxis::Vertical => matches!(ev.key, Key::Left | Key::Right),
-                                RovingAxis::Both => false,
-                            }
-                    }
-                }
-            });
-            list = list.on_key_handler(handler);
-        }
-
-        let mut active_panel = None;
-        for (i, (tab, visual, tab_key, has_explicit_key)) in resolved.into_iter().enumerate() {
-            let is_selected = selected == Some(i);
             let panel_key = emit_panels.then(|| format!("{}-panel-{i}", self.key));
-            let mut trigger = if has_explicit_key { visual } else { visual.key(tab_key.clone()) };
-            trigger = trigger
-                .role("tab")
+            trigger = aria_tab(trigger, i, count, is_selected, !tab.disabled)
                 .checked(is_selected)
-                .focus_selected(is_selected)
-                .position_in_set(i + 1, count)
-                .focusable(!tab.disabled)
                 .disabled(tab.disabled);
-            if !tab.label.is_empty() {
-                trigger = trigger.label(tab.label.clone());
-            }
-            let controls_key = match tab.controls {
-                Some(k) => nonblank(k),
-                None => panel_key.clone(),
-            };
-            if let Some(ctrl) = controls_key {
-                trigger = trigger.controls(ctrl);
-            }
+            let controls_key = tab.controls.map_or_else(|| panel_key.clone(), nonblank);
+            apply_opt!(trigger; (!tab.label.is_empty()).then(|| tab.label.clone()) => label, controls_key => controls);
             if !tab.disabled {
                 trigger = trigger.press_on_return();
                 if let Some(on_select) = &self.on_select {
                     let cb = on_select.clone();
                     let id = tab.id;
-                    trigger = trigger.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    trigger = trigger.chain_on_press(TxHandler::from_erased(move |s, tx| {
                         cb(s, i, &id, tx);
                     }));
                 }
@@ -396,11 +336,23 @@ impl Tabs {
                     .key(panel_key)
                     .role("tabpanel")
                     .labelled_by(tab_key);
-                if !tab.label.is_empty() {
-                    panel = panel.label(tab.label);
-                }
+                apply_opt!(panel; (!tab.label.is_empty()).then_some(tab.label) => label);
                 active_panel = Some(panel);
             }
+        }
+
+        if let Some(on_select) = self.on_select {
+            let meta: Rc<[NavMeta]> = meta.into();
+            let cfg = TabRovingConfig {
+                axis: orientation_to_axis(self.orientation),
+                wrap: self.wrap,
+                activation: self.activation,
+                consume_cross_axis: true,
+            };
+            list = list.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                let focused = focused_nav_index(&meta, tx).or(selected);
+                step_tab_roving(&meta, focused, cfg, Some(&on_select), s, ev, tx)
+            }));
         }
 
         (list, active_panel)
@@ -418,194 +370,11 @@ impl Tabs {
         }
         .key(key)
         .child(list);
-        if let Some(p) = panel {
-            root = root.child(p);
-        }
+        apply_opt!(root; panel => child);
         root
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use rune::{Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, col, el, row, text};
-
-    use super::{TabActivation, TabItem, Tabs};
-
-    fn settle<S: 'static>(rt: &mut Runtime<S>) {
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(1.0 / 60.0);
-    }
-
-    fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
-        rt.key(KeyEvent { key, mods: Mods::default() });
-        rt.frame(1.0 / 60.0);
-    }
-
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if v["key"] == key {
-            return Some(v);
-        }
-        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
-    }
-
-    fn has_state(node: &serde_json::Value, state: &str) -> bool {
-        node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
-    }
-
-    fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
-        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
-    }
-
-    #[test]
-    fn headless_tabs_vertical_cross_axis_and_wrap_false() {
-        #[derive(Default)]
-        struct App {
-            selected: usize,
-        }
-
-        fn view(s: &App, _: &mut Cx<App>) -> El {
-            Tabs::new("v")
-                .label("Sections")
-                .orientation(Orientation::Vertical)
-                .wrap(false)
-                .selected(s.selected)
-                .tab(TabItem::new("one", "One").panel(el().size(80.0, 24.0)))
-                .tab(TabItem::new("two", "Two").disabled(true).panel(el().size(80.0, 24.0)))
-                .tab(TabItem::new("three", "Three").panel(el().size(80.0, 24.0)))
-                .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
-                .on_select(|s: &mut App, i, _| s.selected = i)
-                .build()
-        }
-
-        let mut rt = Runtime::new(App::default(), view, (240.0, 140.0), Env::new(true, 1.0));
-        settle(&mut rt);
-
-        let tree = rt.accessibility_json();
-        assert_eq!(find_a11y(&tree, "v-tablist").unwrap()["orientation"], "vertical");
-
-        rt.update(|_, tx| tx.focus("v-tab-0", true));
-        settle(&mut rt);
-        press_key(&mut rt, Key::Right);
-        press_key(&mut rt, Key::Left);
-        assert_eq!(rt.state.selected, 0, "cross-axis arrows ignore vertical tablist");
-        assert_eq!(focused_key(&rt).as_deref(), Some("v-tab-0"));
-
-        press_key(&mut rt, Key::Down);
-        assert_eq!(rt.state.selected, 2, "Down skips disabled tab");
-        press_key(&mut rt, Key::Down);
-        assert_eq!(rt.state.selected, 2, "wrap(false) clamps at last enabled tab");
-        press_key(&mut rt, Key::Home);
-        assert_eq!(rt.state.selected, 0);
-        press_key(&mut rt, Key::End);
-        assert_eq!(rt.state.selected, 2);
-    }
-
-    #[test]
-    fn headless_tabs_manual_activation_space_enter_and_cross_axis() {
-        #[derive(Default)]
-        struct App {
-            selected: usize,
-        }
-
-        fn view(s: &App, _: &mut Cx<App>) -> El {
-            Tabs::new("m")
-                .label("Manual tabs")
-                .activation(TabActivation::Manual)
-                .selected(s.selected)
-                .tab(TabItem::new("a", "Alpha").panel(el().size(80.0, 24.0)))
-                .tab(TabItem::new("b", "Beta").disabled(true).panel(el().size(80.0, 24.0)))
-                .tab(TabItem::new("c", "Gamma").panel(el().size(80.0, 24.0)))
-                .render_tab(|st| row().size(64.0, 24.0).child(text(st.label)))
-                .on_select(|s: &mut App, i, _| s.selected = i)
-                .build()
-        }
-
-        let mut rt = Runtime::new(App::default(), view, (260.0, 120.0), Env::new(true, 1.0));
-        settle(&mut rt);
-
-        rt.update(|_, tx| tx.focus("m-tab-0", true));
-        settle(&mut rt);
-        press_key(&mut rt, Key::Right);
-        assert_eq!(focused_key(&rt).as_deref(), Some("m-tab-2"));
-        assert_eq!(rt.state.selected, 0, "manual arrow moves focus without selecting");
-
-        press_key(&mut rt, Key::Down);
-        press_key(&mut rt, Key::Up);
-        assert_eq!(focused_key(&rt).as_deref(), Some("m-tab-2"));
-        assert_eq!(rt.state.selected, 0, "cross-axis arrows must not activate in manual mode");
-
-        press_key(&mut rt, Key::Text(" ".into()));
-        assert_eq!(rt.state.selected, 2, "Space activates focused tab in manual mode");
-
-        press_key(&mut rt, Key::Home);
-        assert_eq!(focused_key(&rt).as_deref(), Some("m-tab-0"));
-        assert_eq!(rt.state.selected, 2);
-
-        press_key(&mut rt, Key::Enter);
-        assert_eq!(rt.state.selected, 0, "Enter activates focused tab in manual mode");
-    }
-
-    #[test]
-    fn headless_tabs_selected_opt_none_and_explicit_trigger_keys() {
-        #[derive(Default)]
-        struct App {
-            selected: usize,
-        }
-
-        fn view(s: &App, _: &mut Cx<App>) -> El {
-            let (custom_list, custom_panel) = Tabs::new("custom")
-                .label("Custom keyed")
-                .selected(s.selected)
-                .tab(
-                    TabItem::new("a", "")
-                        .trigger(row().key("custom-a").label("Alpha Tab").size(64.0, 24.0))
-                        .panel(col().size(100.0, 24.0).child(text("Alpha body"))),
-                )
-                .tab(
-                    TabItem::new("b", "")
-                        .trigger(row().key("custom-b").label("Beta Tab").size(64.0, 24.0))
-                        .panel(col().size(100.0, 24.0).child(text("Beta body"))),
-                )
-                .on_select(|s: &mut App, i, _| s.selected = i)
-                .build_parts();
-
-            let empty_sel = Tabs::new("opt")
-                .label("Unselected")
-                .selected_opt(None)
-                .tab(TabItem::new("x", "One").trigger(row().size(50.0, 24.0)))
-                .tab(TabItem::new("y", "Two").trigger(row().size(50.0, 24.0)))
-                .build_tablist();
-
-            let mut body = col().gap(8.0).child(custom_list);
-            if let Some(p) = custom_panel {
-                body = body.child(p);
-            }
-            body.child(empty_sel)
-        }
-
-        let mut rt = Runtime::new(App::default(), view, (260.0, 140.0), Env::new(true, 1.0));
-        settle(&mut rt);
-
-        let tree = rt.accessibility_json();
-        let tab_a = find_a11y(&tree, "custom-a").expect("explicit trigger key preserved");
-        assert_eq!(tab_a["controls"], serde_json::json!(["custom-panel-0"]));
-        let panel_0 = find_a11y(&tree, "custom-panel-0").expect("active tabpanel");
-        assert_eq!(panel_0["role"], "tab-panel");
-        assert_eq!(panel_0["name"], "Alpha Tab", "tabpanel name resolved via labelled_by custom key");
-
-        for i in 0..2 {
-            let t = find_a11y(&tree, &format!("opt-tab-{i}")).expect("unselected tab");
-            assert!(!has_state(t, "selected"));
-            assert!(t["controls"].is_null(), "build_tablist omits default dangling controls");
-        }
-
-        rt.update(|_, tx| tx.focus("custom-a", true));
-        settle(&mut rt);
-        press_key(&mut rt, Key::Right);
-        assert_eq!(focused_key(&rt).as_deref(), Some("custom-b"));
-        assert_eq!(rt.state.selected, 1);
-        let tree2 = rt.accessibility_json();
-        assert_eq!(find_a11y(&tree2, "custom-panel-1").unwrap()["name"], "Beta Tab");
-    }
-}
+#[path = "tabs_tests.rs"]
+mod tests;

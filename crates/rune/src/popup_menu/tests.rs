@@ -17,7 +17,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     el()
         .child(el().key("theme").size(80.0, 20.0).pin(Some(40.0), Some(30.0), None, None)
             .on_hover_change(|s: &mut State, inside: bool, _: &mut Tx| s.hovers.push(inside))
-            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 let anchor = s.anchor.clone().unwrap_or_else(|| "theme".into());
                 tx.popup_menu(theme_menu(&s.theme), anchor, record);
             }))
@@ -179,7 +179,7 @@ fn a_window_going_away_answers_every_waiting_menu_none_once() {
     rt.open_popup_headless();
     // The menu that was showing gives its answer only after the window went away.
     let showing = Rc::new(Session::default());
-    presenter.session = Some(showing.clone());
+    presenter.session = Some(Box::new(showing.clone()));
     presenter.cancel(&mut rt);
     assert_eq!(rt.state.picks, [None, None, None]);
     assert_eq!(rt.popup_menu(), None);

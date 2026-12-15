@@ -505,7 +505,7 @@ fn diffs_tint_whole_lines_and_dim_hunk_headers() {
     assert_eq!((fill("l2"), fill("l3")), (remove, add));
     assert_ne!(fill("l1"), add);
     let block = by_key(&rt, "b0");
-    let border = 1.0 / rt.env.scale; // The hairline takes one device pixel per side.
+    let border = 1.0 / rt.env().scale; // The hairline takes one device pixel per side.
     for key in ["l2", "l3"] {
         let tint = by_key(&rt, key).rect;
         assert_eq!((tint[0], tint[2]), (block.rect[0] + border, block.rect[2] - 2.0 * border), "{key} fills the width inside the border");
@@ -514,7 +514,11 @@ fn diffs_tint_whole_lines_and_dim_hunk_headers() {
     assert_eq!(header.text_color, Some(hunk));
     let line_color = |rt: &Runtime<String>, t: &str| rt.elements().into_iter().find(|e| e.text.as_deref() == Some(t)).unwrap().text_color.unwrap();
     let text = Kit::neutral(false).c.text_base;
-    assert_eq!((line_color(&rt, "+new"), line_color(&rt, "-old")), (text, text), "line text is untinted by default");
+    assert_eq!(
+        (line_color(&rt, "+new"), line_color(&rt, "-old")),
+        (text, rune_kit::legible(text, remove, 4.5)),
+        "line text is untinted by default and clears 4.5:1 on custom fills"
+    );
 
     fn tinted(src: &String, _: &mut Cx<String>) -> El {
         col().w_full().child(Markdown::new(src.clone()).render(&MarkdownStyle::neutral(false).diff_text_tint(0.5)))
@@ -875,15 +879,15 @@ fn styled_links_keep_inner_styles_select_copy_and_stream_across_chunks() {
     rt.state = "Start [First **bold** `code`](session:one) and *[Second](session:two)* on the next line.".to_owned();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    let chips = fill_rects(&rt, CHIP_BG);
-    assert_eq!(chips.len(), 2, "inner bold and code runs share one merged chip rect per link: {chips:?}");
-    assert!(chips[0][1] + chips[0][3] < chips[1][1], "chips on adjacent lines do not overlap: {chips:?}");
     // Mid-reveal the newly arrived second link's glyphs are fading in (0 < alpha < 1).
     let fading = rt.instances.iter().any(|i| i.params[1] == rune::render::KIND_GLYPH && i.fill[3] > 0.01 && i.fill[3] < 0.99);
     assert!(fading, "reveal fades in styled link glyphs");
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
+    let chips = fill_rects(&rt, CHIP_BG);
+    assert_eq!(chips.len(), 2, "inner bold and code runs share one merged chip rect per link: {chips:?}");
+    assert!(chips[0][1] + chips[0][3] < chips[1][1], "chips on adjacent lines do not overlap: {chips:?}");
     // After the reveal lands, all glyphs inside both styled links draw at full WHITE alpha 1.
     let white_glyphs = rt
         .instances

@@ -57,9 +57,11 @@ fn folds_widths_into_media_rules_and_hides_what_a_width_lacks() {
     let (body, css) = page(&[(400.0, narrow), (900.0, wide.clone())]);
     assert!(body.starts_with("<main data-rune-static"));
     assert!(css.starts_with(page::BASE_CSS));
-    let media = css.split_once("@media (min-width:900px){").expect("a wide block").1;
+    let (base, media) = css.split_once("@media (min-width:900px){").expect("a wide block");
     assert!(media.contains("flex-direction:row"), "{media}");
-    assert!(!body.contains("Wide only"), "the body is the narrowest tree: {body}");
+    assert!(body.contains("Wide only"), "wide-only element must be included in merged body: {body}");
+    assert!(base.contains("display:none"), "wide-only element must be hidden at base width: {base}");
+    assert!(media.contains("display:flex") && media.contains("display:block"), "wide-only branch must be shown at 900px: {media}");
     assert!(wide.iter().any(|n| n.inner == "Wide only"));
     assert!(css.contains(".t *{display:inline;position:static}"), "a text element's inline runs and nested spans stay inline: {css}");
     assert!(body.contains("<p class=\"t"), "{body}");
@@ -69,8 +71,8 @@ fn folds_widths_into_media_rules_and_hides_what_a_width_lacks() {
 
 #[test]
 fn a_node_missing_at_a_wider_width_is_hidden_there() {
-    let narrow = vec![ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: String::new(), inner: String::new(), decls: vec![], width: 100.0, text: false },
-        ExportNode { path: "0.1".into(), depth: 1, tag: "p", attrs: String::new(), inner: "x".into(), decls: vec![("color", "#fff".into())], width: 100.0, text: true }];
+    let narrow = vec![ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: "".into(), inner: String::new(), decls: vec![], width: 100.0, text: false },
+        ExportNode { path: "0.1".into(), depth: 1, tag: "p", attrs: "".into(), inner: "x".into(), decls: vec![("color", "#fff".into())], width: 100.0, text: true }];
     let wide = vec![narrow[0].clone()];
     let (body, css) = page(&[(360.0, narrow), (800.0, wide)]);
     assert_eq!(body, "<div data-rune-static><p class=\"t a0 b0\">x</p></div>");
@@ -113,7 +115,7 @@ fn conic_gradient_css_export() {
         .iter()
         .flat_map(|n| n.decls.iter())
         .filter(|(k, _)| *k == "background")
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
         .collect();
     assert_eq!(bgs, vec![
         "conic-gradient(from 0rad at 50% 50%,#ff0000 0%,#0000ff 100%)",
@@ -158,7 +160,7 @@ fn mono_tab_columns_exports_css_tab_size_only_for_non_default_mono() {
 #[test]
 fn an_image_source_set_gets_sizes_from_every_width() {
     let img = |w: f32| ExportNode { path: "0.0".into(), depth: 1, tag: "img", attrs: " src=\"a-640.avif\" srcset=\"a-640.avif 640w, a-1280.avif 1280w\"".into(), inner: String::new(), decls: vec![], width: w, text: false };
-    let root = ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: String::new(), inner: String::new(), decls: vec![], width: 0.0, text: false };
+    let root = ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: "".into(), inner: String::new(), decls: vec![], width: 0.0, text: false };
     let (body, css) = page(&[(360.0, vec![root.clone(), img(328.0)]), (1000.0, vec![root, img(500.0)])]);
     assert!(body.contains(" sizes=\"(min-width:1000px) 50vw,92vw\">"), "{body}");
     // The `height` attribute is the size it was laid out at; at any other width its class's
@@ -391,6 +393,34 @@ fn exports_grid_template_columns_for_auto_fit_auto_fill_and_equal_columns() {
 }
 
 #[test]
+fn exports_grid_template_rows_for_explicit_equal_auto_fit_and_auto_fill() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col().key("root").w_full().role("main")
+                .child(crate::el().key("fit").w_full().h(300.0).auto_fit_rows(120.0).child(crate::el()))
+                .child(crate::el().key("fill").w_full().h(300.0).auto_fill_rows(90.5).child(crate::el()))
+                .child(crate::el().key("eq").w_full().h(300.0).equal_rows(3).child(crate::el()))
+                .child(
+                    crate::el().key("tracks").w_full().h(300.0)
+                        .grid_rows(&[crate::GridTrack::fixed(40.0), crate::GridTrack::new(80.0, 1.0), crate::GridTrack::new(0.0, 2.0)])
+                        .child(crate::el()),
+                )
+        },
+        (800.0, 400.0),
+        Env::default(),
+    );
+    rt.page_mode();
+    let nodes = taken(&mut rt, 800.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("fit").contains(&("display", "grid".into())), "{:?}", decls("fit"));
+    assert!(decls("fit").contains(&("grid-template-rows", "repeat(auto-fit,minmax(120px,1fr))".into())), "{:?}", decls("fit"));
+    assert!(decls("fill").contains(&("grid-template-rows", "repeat(auto-fill,minmax(90.5px,1fr))".into())), "{:?}", decls("fill"));
+    assert!(decls("eq").contains(&("grid-template-rows", "1fr 1fr 1fr".into())), "{:?}", decls("eq"));
+    assert!(decls("tracks").contains(&("grid-template-rows", "40px minmax(80px,1fr) minmax(0,2fr)".into())), "{:?}", decls("tracks"));
+}
+
+#[test]
 fn html_export_keeps_numeric_leading_and_punctuation_anchor_ids_and_styles_them_via_classes() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::col().key("root").w_full().role("main")
@@ -562,18 +592,18 @@ fn exported_text_skips_uncopied_bytes_and_says_image_labels_once() {
     let (open, close, pad) = ("run ".len(), s.len() - " now".len(), "\u{202f}\u{2066}".len());
     let code = crate::text(s).uncopied(open..open + pad).uncopied(close - pad..close)
         .spans(vec![crate::Span::new(open + pad, close - pad).mono()]);
-    let html = super::css::text_html(code.text.as_deref().unwrap());
+    let html = super::css::text_html(code.text.as_deref().unwrap(), None);
     assert!(!html.contains('\u{2066}') && !html.contains('\u{202f}'), "{html}");
     assert!(html.starts_with("run ") && html.ends_with(" now") && html.contains(">ls</span>"), "{html}");
     let image = crate::InlineImage::new(crate::Pixels::new(), 14.0, 9.0, 0.5).label("e to the x");
     // A bold span starting inside the image doesn't say its label twice.
     let formula = crate::text("so $e^x$ grows").inline_image(3..8, image).spans(vec![crate::Span::new(5, 14).bold()]);
-    let html = super::css::text_html(formula.text.as_deref().unwrap());
+    let html = super::css::text_html(formula.text.as_deref().unwrap(), None);
     assert_eq!(html.matches("e to the x").count(), 1, "{html}");
     assert!(!html.contains("$e^x$"), "{html}");
     // Plain text with a link exports as it did.
     let plain = crate::rich("Read the docs.", vec![]).link(crate::Link::new(9..13, "https://example.com/docs"));
-    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap()), "Read the <a href=\"https://example.com/docs\">docs</a>.");
+    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap(), None), "Read the <a href=\"https://example.com/docs\">docs</a>.");
 }
 
 #[test]
@@ -671,11 +701,200 @@ fn text_html_exports_span_letter_spacing_and_omits_uncopied_code_pad() {
         .span_style(crate::SpanStyle::new(open, open + 6).letter_spacing(1.5))
         .uncopied(open..code)
         .uncopied(code + 2..close_end);
-    let html = super::css::text_html(padded.text.as_deref().unwrap());
+    let html = super::css::text_html(padded.text.as_deref().unwrap(), None);
     assert!(!html.contains('\u{202f}'), "uncopied CodePad must be stripped: {html}");
     assert!(html.contains("padding:0 6px"), "code chip padding preserved: {html}");
 
     let spaced = crate::text("hello").span_style(crate::SpanStyle::new(1, 4).letter_spacing(2.5));
-    let html_s = super::css::text_html(spaced.text.as_deref().unwrap());
+    let html_s = super::css::text_html(spaced.text.as_deref().unwrap(), None);
     assert!(html_s.contains("letter-spacing:2.5px"), "expected letter-spacing CSS: {html_s}");
+}
+
+#[test]
+fn html_export_preserves_inert_layout_box_for_non_secure_text_fields() {
+    struct S {
+        field: crate::TextEdit,
+        sec: crate::TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+        let bg = crate::color::hex("#1a2030").unwrap();
+        let border = crate::color::hex("#2a2f3a").unwrap();
+        crate::col().key("root").w_full().role("main")
+            .child(crate::text("Above").key("above"))
+            .child(
+                crate::text_input(&s.field, style).key("field").w(200.0).h(40.0).padding(6.0)
+                    .radius(8.0).border(1.0, border).fill(bg).label("Note").help("Hint")
+                    .placeholder("Enter text", crate::Color::WHITE).test_id("note-in")
+                    .href("https://example.com/nope").child(crate::text("child-leak")),
+            )
+            .child(crate::text("Below").key("below"))
+            .child(
+                crate::text_input(&s.field, style).key("auto-in").w(160.0).padding(6.0)
+                    .border(1.0, border).border_layout()
+                    .radial_gradient([0.5, 0.5], [40.0, 17.0], [(0.0, bg), (1.0, border)]),
+            )
+            .child(crate::text_input(&s.field, style).key("capped-in").single_line().w(160.0).max_h(12.0))
+            .child(crate::text_input(&s.field, style).key("zero-min").single_line().w(160.0).min_h(0.0))
+            .child(crate::text_input(&s.field, style).key("ratio-in").w(200.0).aspect_ratio(5.0))
+            .child(crate::text_input(&s.field, style).key("fit-in").w(160.0).h_fit())
+            .child(
+                crate::row().key("lnk").href("/go")
+                    .child(crate::text_input(&s.field, style).key("inline-in").w(80.0).h(24.0)),
+            )
+            .child(crate::text_input(&s.sec, style).key("sec-model").w(120.0).h(30.0))
+            .child(crate::text_input(&s.field, style).key("sec-el").w(120.0).h(30.0).secure())
+            .child(
+                crate::col().key("sec-box").secure()
+                    .child(crate::text_input(&s.field, style).key("in-sec").w(120.0).h(30.0)),
+            )
+            .child(crate::text_input(&s.field, style).key("hidden-in").w(120.0).h(30.0).opacity(0.0))
+    }
+
+    let empty = crate::TextEdit::new("");
+    assert!(empty.is_direct_display());
+    let plain = crate::TextEdit::new("draft-secret-alpha\nline two\nline three");
+    assert!(plain.is_direct_display());
+    let mut preedit = crate::TextEdit::new("ab");
+    preedit.set_selection(1, 1);
+    preedit.ime(&crate::Ime::Preedit("preedit-secret".into(), Some((0, 14)), Vec::new()));
+    assert!(!preedit.is_direct_display());
+    let mut concealed = crate::TextEdit::new("concealed-secret-value");
+    concealed.set_concealed([0..9]);
+    assert!(!concealed.is_direct_display());
+
+    let snapshot = |field: crate::TextEdit| {
+        let sec = crate::TextEdit::new("sec-model-secret").secure();
+        let mut rt = Runtime::new(S { field, sec }, view, (400.0, 600.0), Env::default());
+        rt.page_mode();
+        rt.set_viewport((400.0, 600.0), 2.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let counts = rt.core().export_omitted_counts();
+        let nodes = rt.export_nodes();
+        let (body, css) = page(&[(400.0, nodes.clone())]);
+        (counts, nodes, body, css)
+    };
+
+    let (counts, base_nodes, base_body, base_css) = snapshot(empty);
+    assert_eq!(counts, (7, 3));
+    for variant in [plain, preedit, concealed] {
+        assert_eq!(snapshot(variant), (counts, base_nodes.clone(), base_body.clone(), base_css.clone()));
+    }
+
+    let pos = |k: &str| base_nodes.iter().position(|n| n.path.ends_with(k)).unwrap_or_else(|| panic!("missing {k}"));
+    assert_eq!(pos("field"), pos("above") + 1);
+    assert_eq!(pos("below"), pos("field") + 1);
+
+    let field = &base_nodes[pos("field")];
+    assert_eq!((field.tag, &*field.attrs, field.inner.as_str(), field.text, field.width), ("div", " aria-hidden=\"true\"", "", false, 0.0));
+    assert!(field.decls.contains(&("width", "200px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("height", "40px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("padding", "6px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("border-radius", "8px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("background", "#1a2030".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("box-shadow", "inset 0 0 0 1px #2a2f3a".into())), "{:?}", field.decls);
+    assert!(!field.decls.iter().any(|(k, _)| *k == "min-height"), "{:?}", field.decls);
+
+    let auto_in = &base_nodes[pos("auto-in")];
+    assert!(auto_in.decls.contains(&("min-height", "34px".into())), "{:?}", auto_in.decls);
+    assert!(auto_in.decls.contains(&("background", "radial-gradient(25% 50% at 50% 50%,#1a2030 0%,#2a2f3a 100%)".into())), "{:?}", auto_in.decls);
+    assert!(base_nodes[pos("capped-in")].decls.contains(&("min-height", "12px".into())));
+    let zero_min_h: Vec<&str> = base_nodes[pos("zero-min")].decls.iter().filter(|(k, _)| *k == "min-height").map(|(_, v)| v.as_ref()).collect();
+    assert_eq!(zero_min_h, vec!["0"]);
+    assert!(!base_nodes[pos("ratio-in")].decls.iter().any(|(k, _)| *k == "min-height"));
+    assert!(base_nodes[pos("fit-in")].decls.contains(&("height", "fit-content".into())));
+    assert!(base_nodes[pos("fit-in")].decls.contains(&("min-height", "20px".into())));
+    assert_eq!((base_nodes[pos("inline-in")].tag, &*base_nodes[pos("inline-in")].attrs), ("span", " aria-hidden=\"true\""));
+
+    for omitted in ["sec-model", "sec-el", "sec-box", "in-sec", "hidden-in"] {
+        assert!(!base_nodes.iter().any(|n| n.path.ends_with(omitted)), "{omitted} must stay omitted");
+    }
+    for leaked in [
+        "draft-secret-alpha", "line two", "preedit-secret", "concealed-secret",
+        "sec-model-secret", "Enter text", "child-leak", "note-in", "https://example.com/nope",
+        "tabindex", "contenteditable", "role=", "aria-label", "<input", "<textarea",
+    ] {
+        assert!(!base_body.contains(leaked) && !base_css.contains(leaked), "leaked {leaked}: {base_body}");
+    }
+    let opened = base_body.matches('<').count() - base_body.matches("</").count();
+    assert_eq!(opened, base_body.matches("</").count(), "every element closes: {base_body}");
+}
+
+#[test]
+fn html_export_writes_align_content_justify_items_justify_self_and_grid_auto_flow() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::row().key("wrap").size(100.0, 100.0).flex_wrap()
+                    .align_content(crate::AlignContent::SpaceBetween)
+                    .child(crate::el().size(40.0, 20.0)),
+            )
+            .child(
+                crate::el().key("g_col").w(200.0).equal_columns(2)
+                    .justify_items(crate::JustifyItems::Center)
+                    .grid_auto_flow(crate::GridAutoFlow::Column)
+                    .child(crate::el().key("item_end").size(40.0, 20.0).justify_self(crate::JustifySelf::End)),
+            )
+            .child(
+                crate::el().key("g_row_dense").w(200.0).equal_columns(2)
+                    .grid_auto_flow(crate::GridAutoFlow::RowDense)
+                    .child(crate::el().h(20.0)),
+            )
+            .child(
+                crate::el().key("g_col_dense").w(200.0).equal_columns(2)
+                    .grid_auto_flow(crate::GridAutoFlow::ColumnDense)
+                    .child(crate::el().h(20.0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("wrap").contains(&("align-content", "space-between".into())), "{:?}", decls("wrap"));
+    assert!(decls("g_col").contains(&("justify-items", "center".into())), "{:?}", decls("g_col"));
+    assert!(decls("g_col").contains(&("grid-auto-flow", "column".into())), "{:?}", decls("g_col"));
+    assert!(decls("item_end").contains(&("justify-self", "end".into())), "{:?}", decls("item_end"));
+    assert!(decls("g_row_dense").contains(&("grid-auto-flow", "row dense".into())), "{:?}", decls("g_row_dense"));
+    assert!(decls("g_col_dense").contains(&("grid-auto-flow", "column dense".into())), "{:?}", decls("g_col_dense"));
+    assert!(!decls("root").iter().any(|(k, _)| matches!(*k, "align-content" | "justify-items" | "justify-self" | "grid-auto-flow")));
+}
+
+#[test]
+fn html_export_writes_intrinsic_and_minmax_grid_tracks() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::el().key("intrinsic").w(400.0).h(200.0)
+                    .grid_columns(&[
+                        crate::GridTrack::auto(),
+                        crate::GridTrack::min_content(),
+                        crate::GridTrack::max_content(),
+                        crate::GridTrack::fit_content(200.0),
+                        crate::GridTrack::fr(1.5),
+                    ])
+                    .grid_rows(&[
+                        crate::GridTrack::minmax(crate::GridTrack::min_content(), crate::GridTrack::fr(1.0)),
+                        crate::GridTrack::minmax(crate::GridTrack::fixed(80.0), crate::GridTrack::max_content()),
+                        crate::GridTrack::minmax(crate::GridTrack::auto(), crate::GridTrack::fixed(160.0)),
+                        crate::GridTrack::fit_content(0.0),
+                    ])
+                    .child(crate::el().h(10.0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (500.0, 300.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 500.0);
+    let decls = nodes.iter().find(|n| n.path.ends_with("intrinsic")).expect("intrinsic").decls.clone();
+    assert!(
+        decls.contains(&("grid-template-columns", "auto min-content max-content fit-content(200px) 1.5fr".into())),
+        "{decls:?}"
+    );
+    assert!(
+        decls.contains(&(
+            "grid-template-rows",
+            "minmax(min-content,1fr) minmax(80px,max-content) minmax(auto,160px) fit-content(0)".into(),
+        )),
+        "{decls:?}"
+    );
 }

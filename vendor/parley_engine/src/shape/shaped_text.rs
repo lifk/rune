@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace, atom::ShapedSlice,
-    shaper::ShapeOptions,
+    Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace,
+    ascii_table::AsciiShapeTable, atom::ShapedSlice, shaper::ShapeOptions,
 };
 
 /// Metrics that apply to the glyphs of a font.
@@ -51,6 +51,31 @@ pub struct FontMetrics {
     pub x_height: Option<f32>,
 }
 
+#[cfg(feature = "std")]
+type FontMetricsMemo = Vec<(
+    u64,
+    u32,
+    fontique::Synthesis,
+    u32,
+    Vec<parlance::FontVariation>,
+    Option<FontMetrics>,
+)>;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static FONT_METRICS_MEMO: core::cell::RefCell<FontMetricsMemo> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn trim_font_metrics_memo() {
+    #[cfg(feature = "std")]
+    let _ = FONT_METRICS_MEMO.try_with(|cell| {
+        if let Ok(mut memo) = cell.try_borrow_mut() {
+            *memo = Vec::new();
+        }
+    });
+}
+
 impl FontMetrics {
     /// Metrics to use when no font is available at all.
     ///
@@ -83,21 +108,23 @@ impl FontMetrics {
         // table asks for the same few again in every layout (Rune: vendor/parley_engine.patch).
         #[cfg(feature = "std")]
         {
-            type Memo = Vec<(u64, u32, fontique::Synthesis, u32, Vec<parlance::FontVariation>, Option<FontMetrics>)>;
-            std::thread_local! {
-                static MEMO: core::cell::RefCell<Memo> = const { core::cell::RefCell::new(Vec::new()) };
-            }
             let (id, index, size) = (font.font.data.id(), font.font.index, font_size.to_bits());
-            let found = MEMO.with_borrow(|memo| {
+            let found = FONT_METRICS_MEMO.with_borrow(|memo| {
                 memo.iter()
-                    .find(|m| m.0 == id && m.1 == index && m.2 == font.synthesis && m.3 == size && m.4 == variations)
+                    .find(|m| {
+                        m.0 == id
+                            && m.1 == index
+                            && m.2 == font.synthesis
+                            && m.3 == size
+                            && m.4 == variations
+                    })
                     .map(|m| m.5)
             });
             if let Some(metrics) = found {
                 return metrics;
             }
             let metrics = Self::compute_from_font_instance(font, font_size, variations);
-            MEMO.with_borrow_mut(|memo| {
+            FONT_METRICS_MEMO.with_borrow_mut(|memo| {
                 if memo.len() >= 64 {
                     memo.remove(0);
                 }
@@ -107,6 +134,23 @@ impl FontMetrics {
         }
         #[cfg(not(feature = "std"))]
         Self::compute_from_font_instance(font, font_size, variations)
+    }
+
+    /// Number of entries currently cached in this thread's [`Self`] memo
+    /// (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn memo_len() -> usize {
+        #[cfg(feature = "std")]
+        {
+            FONT_METRICS_MEMO
+                .try_with(|cell| cell.try_borrow().map_or(0, |memo| memo.len()))
+                .unwrap_or(0)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            0
+        }
     }
 
     fn compute_from_font_instance(
@@ -195,14 +239,30 @@ impl ShapedText {
         Self::default()
     }
 
-    /// Reserve capacity for at least `additional_chars` more characters.
+    /// Reserve quantized capacity for `additional_chars` characters and clusters, rounding up to a
+    /// 16-entry bucket when capacity must grow so recycled [`ShapedText`] buffers absorb small
+    /// length deltas (such as counter ticks crossing a digit boundary) without reallocating.
     ///
-    /// This speculatively reserves capacity for `additional_chars` more clusters and glyphs.
+    /// Out-of-line `glyphs` stay unreserved until a multi-glyph or non-zero-offset cluster
+    /// pushes into them, since single-glyph zero-offset clusters inline into [`ShapedCluster`].
     #[inline]
     pub(crate) fn reserve(&mut self, additional_chars: usize) {
-        self.characters.reserve(additional_chars);
-        self.shaped_clusters.reserve(additional_chars);
-        self.glyphs.reserve(additional_chars);
+        if additional_chars == 0 {
+            return;
+        }
+        let need_chars = self.characters.len().saturating_add(additional_chars);
+        if need_chars > self.characters.capacity() {
+            let target = need_chars.checked_next_multiple_of(16).unwrap_or(need_chars);
+            self.characters.reserve_exact(target - self.characters.len());
+        }
+        let need_clusters = self.shaped_clusters.len().saturating_add(additional_chars);
+        if need_clusters > self.shaped_clusters.capacity() {
+            let target = need_clusters
+                .checked_next_multiple_of(16)
+                .unwrap_or(need_clusters);
+            self.shaped_clusters
+                .reserve_exact(target - self.shaped_clusters.len());
+        }
     }
 
     /// Clear the result while retaining capacity.
@@ -296,6 +356,41 @@ impl ShapedText {
         &self.normalized_coords
     }
 
+    /// Allocated capacity of the character buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn characters_capacity(&self) -> usize {
+        self.characters.capacity()
+    }
+
+    /// Allocated capacity of the shaped cluster buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn shaped_clusters_capacity(&self) -> usize {
+        self.shaped_clusters.capacity()
+    }
+
+    /// Allocated capacity of the out-of-line glyph buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn glyphs_capacity(&self) -> usize {
+        self.glyphs.capacity()
+    }
+
+    /// Allocated capacity of the shaped run buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    /// Allocated capacity of the font table buffer (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn fonts_capacity(&self) -> usize {
+        self.fonts.capacity()
+    }
+
     #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
     pub(crate) fn push_run(
         &mut self,
@@ -333,6 +428,9 @@ impl ShapedText {
             .position(|f| f == font)
             .unwrap_or_else(|| {
                 let index = self.fonts.len();
+                if self.fonts.is_empty() {
+                    self.fonts.reserve_exact(1);
+                }
                 self.fonts.push(font.clone());
                 index
             });
@@ -405,6 +503,323 @@ impl ShapedText {
             .map(|cluster| cluster.advance)
             .sum();
 
+        if self.runs.is_empty() {
+            self.runs.reserve_exact(1);
+        }
+        self.runs.push(ShapedRun {
+            range,
+            font_size: options.font_size,
+            font_index,
+            characters_range: characters_start as u32..self.characters.len() as u32,
+            shaped_clusters_range,
+            glyphs_range: glyphs_start..self.glyphs.len(),
+            normalized_coords_range,
+            bidi_level: segment.bidi_level,
+            advance: run_advance,
+            font_metrics,
+        });
+    }
+
+    /// Fast single-pass run builder for HarfRust-verified plain-ASCII LTR runs
+    /// (Rune: `vendor/parley_engine.patch`), producing bit-for-bit identical [`ShapedText`]
+    /// output to [`Self::push_run`] without touching `UnicodeBuffer` or out-of-line `glyphs`.
+    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
+    pub(crate) fn push_ascii_run(
+        &mut self,
+        text: &str,
+        range: TextRange,
+        segment: &Segment,
+        options: &ShapeOptions<'_>,
+        char_info: &[CharInfo],
+        char_style_indices: &[u16],
+        font: &FontInstance,
+        table: &AsciiShapeTable,
+        (font_metrics, units_per_em): (FontMetrics, f32),
+    ) {
+        let run_bytes = &text.as_bytes()[range.byte_range.clone()];
+        debug_assert_eq!(
+            range.char_range.len(),
+            run_bytes.len(),
+            "ASCII run byte length must equal character count"
+        );
+
+        let normalized_coords_range = {
+            let start = self.normalized_coords.len();
+            self.normalized_coords.extend(
+                table
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| NormalizedCoord::from_bits(c.to_bits())),
+            );
+            start..self.normalized_coords.len()
+        };
+
+        let font_index = self
+            .fonts
+            .iter()
+            .position(|f| f == font)
+            .unwrap_or_else(|| {
+                let index = self.fonts.len();
+                if self.fonts.is_empty() {
+                    self.fonts.reserve_exact(1);
+                }
+                self.fonts.push(font.clone());
+                index
+            });
+
+        let scale_factor = options.font_size / units_per_em;
+        let characters_start = self.characters.len();
+        let shaped_clusters_start = self.shaped_clusters.len();
+        let glyphs_start = self.glyphs.len();
+        let byte_base = range.byte_range.start;
+        let run_char_info = &char_info[range.char_range.clone()];
+        let run_styles = &char_style_indices[range.char_range.clone()];
+
+        let mut run_advance = 0.0_f32;
+        for i in 0..run_bytes.len() {
+            let b = run_bytes[i];
+            let ch = char::from(b);
+            let info = run_char_info[i];
+            let style_index = run_styles[i];
+            let whitespace = Whitespace::from_char(ch);
+            let soft_wrap = info.is_soft_wrap_opportunity();
+            let grapheme_start = i == 0 || info.is_grapheme_start();
+
+            self.characters.push(Character {
+                text_byte_start: (byte_base + i) as u32,
+                style_index,
+                whitespace,
+                flags: CharacterFlags::new(ch, info.is_word_boundary(), soft_wrap),
+                grapheme_start,
+            });
+
+            let (glyph_offset, glyph_len, inline_glyph, advance) =
+                if whitespace == Whitespace::Newline {
+                    (glyphs_start as u32, 0_u8, false, 0.0_f32)
+                } else {
+                    let idx = usize::from(b - 0x20);
+                    let mut adv_units = table.base_x_advance(idx);
+                    if i + 1 < run_bytes.len() {
+                        let next_b = run_bytes[i + 1];
+                        if next_b >= 0x20 {
+                            adv_units = adv_units.saturating_add(table.pair_delta(b, next_b));
+                        }
+                    }
+                    // Add `0.0` to match `process_shaped_clusters`'s accumulator for `-0.0`.
+                    let adv = 0.0_f32 + (adv_units as f32) * scale_factor;
+                    run_advance += adv;
+                    (u32::from(table.glyph_id(idx)), 1_u8, true, adv)
+                };
+
+            let flags = ShapedClusterFlags::new(glyph_len)
+                .with_grapheme_start(grapheme_start)
+                .with_safe_to_break_before(false)
+                .with_inline_glyph(inline_glyph)
+                .with_first_char(soft_wrap, whitespace);
+            let packed_start = u32::try_from(characters_start + i).unwrap_or(u32::MAX);
+            self.shaped_clusters.push(ShapedCluster::new(
+                packed_start,
+                1,
+                style_index,
+                glyph_offset,
+                flags,
+                advance,
+            ));
+        }
+
+        if self.runs.is_empty() {
+            self.runs.reserve_exact(1);
+        }
+        self.runs.push(ShapedRun {
+            range,
+            font_size: options.font_size,
+            font_index,
+            characters_range: characters_start as u32..self.characters.len() as u32,
+            shaped_clusters_range: shaped_clusters_start as u32..self.shaped_clusters.len() as u32,
+            glyphs_range: glyphs_start..self.glyphs.len(),
+            normalized_coords_range,
+            bidi_level: segment.bidi_level,
+            advance: run_advance,
+            font_metrics,
+        });
+    }
+
+    /// Fast direct run builder for segmented plain-ASCII LTR runs (Rune:
+    /// `vendor/parley_engine.patch`), emitting clean intervals directly from `table` without
+    /// intermediate `GlyphInfo`/`GlyphPosition` buffers while delegating only verified dirty
+    /// spans in `dirty_span_glyphs` (`(d_start, d_end, glyph_end)`) to
+    /// `process_shaped_clusters`.
+    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
+    pub(crate) fn push_segmented_ascii_run(
+        &mut self,
+        text: &str,
+        range: TextRange,
+        segment: &Segment,
+        options: &ShapeOptions<'_>,
+        char_info: &[CharInfo],
+        char_style_indices: &[u16],
+        font: &FontInstance,
+        table: &AsciiShapeTable,
+        dirty_span_glyphs: &[(u32, u32, u32)],
+        dirty_glyph_infos: &[harfrust::GlyphInfo],
+        dirty_glyph_positions: &[harfrust::GlyphPosition],
+        (font_metrics, units_per_em): (FontMetrics, f32),
+    ) {
+        let run_bytes = &text.as_bytes()[range.byte_range.clone()];
+        let n = run_bytes.len();
+        debug_assert_eq!(
+            range.char_range.len(),
+            n,
+            "ASCII run byte length must equal character count"
+        );
+
+        let normalized_coords_range = {
+            let start = self.normalized_coords.len();
+            self.normalized_coords.extend(
+                table
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| NormalizedCoord::from_bits(c.to_bits())),
+            );
+            start..self.normalized_coords.len()
+        };
+
+        let font_index = self
+            .fonts
+            .iter()
+            .position(|f| f == font)
+            .unwrap_or_else(|| {
+                let index = self.fonts.len();
+                if self.fonts.is_empty() {
+                    self.fonts.reserve_exact(1);
+                }
+                self.fonts.push(font.clone());
+                index
+            });
+
+        let scale_factor = options.font_size / units_per_em;
+        let characters_start = self.characters.len();
+        let shaped_clusters_start = self.shaped_clusters.len();
+        let glyphs_start = self.glyphs.len();
+        let byte_base = range.byte_range.start;
+        let run_char_info = &char_info[range.char_range.clone()];
+        let run_styles = &char_style_indices[range.char_range.clone()];
+
+        let emit_clean = |characters: &mut Vec<Character>,
+                          shaped_clusters: &mut Vec<ShapedCluster>,
+                          glyphs_len: usize,
+                          c_start: usize,
+                          c_end: usize| {
+            for i in c_start..c_end {
+                let b = run_bytes[i];
+                let ch = char::from(b);
+                let info = run_char_info[i];
+                let style_index = run_styles[i];
+                let whitespace = Whitespace::from_char(ch);
+                let soft_wrap = info.is_soft_wrap_opportunity();
+                let grapheme_start = i == 0 || info.is_grapheme_start();
+
+                characters.push(Character {
+                    text_byte_start: (byte_base + i) as u32,
+                    style_index,
+                    whitespace,
+                    flags: CharacterFlags::new(ch, info.is_word_boundary(), soft_wrap),
+                    grapheme_start,
+                });
+
+                let (glyph_offset, glyph_len, inline_glyph, advance) =
+                    if whitespace == Whitespace::Newline {
+                        (glyphs_len as u32, 0_u8, false, 0.0_f32)
+                    } else {
+                        let idx = usize::from(b - 0x20);
+                        let mut adv_units = table.base_x_advance(idx);
+                        if i + 1 < n {
+                            let next_b = run_bytes[i + 1];
+                            if next_b >= 0x20 {
+                                adv_units = adv_units.saturating_add(table.pair_delta(b, next_b));
+                            }
+                        }
+                        // Add `0.0` to match `process_shaped_clusters`'s accumulator for `-0.0`.
+                        let adv = 0.0_f32 + (adv_units as f32) * scale_factor;
+                        (u32::from(table.glyph_id(idx)), 1_u8, true, adv)
+                    };
+
+                let flags = ShapedClusterFlags::new(glyph_len)
+                    .with_grapheme_start(grapheme_start)
+                    .with_safe_to_break_before(false)
+                    .with_inline_glyph(inline_glyph)
+                    .with_first_char(soft_wrap, whitespace);
+                let packed_start = u32::try_from(characters_start + i).unwrap_or(u32::MAX);
+                shaped_clusters.push(ShapedCluster::new(
+                    packed_start,
+                    1,
+                    style_index,
+                    glyph_offset,
+                    flags,
+                    advance,
+                ));
+            }
+        };
+
+        let mut cursor = 0_usize;
+        let mut g_start = 0_usize;
+        for &(d_start_u32, d_end_u32, g_end_u32) in dirty_span_glyphs {
+            let d_start = d_start_u32 as usize;
+            let d_end = d_end_u32 as usize;
+            let g_end = g_end_u32 as usize;
+            if cursor < d_start {
+                emit_clean(
+                    &mut self.characters,
+                    &mut self.shaped_clusters,
+                    self.glyphs.len(),
+                    cursor,
+                    d_start,
+                );
+            }
+            for i in d_start..d_end {
+                let ch = char::from(run_bytes[i]);
+                let info = run_char_info[i];
+                let style_index = run_styles[i];
+                let soft_wrap = info.is_soft_wrap_opportunity();
+                self.characters.push(Character {
+                    text_byte_start: (byte_base + i) as u32,
+                    style_index,
+                    whitespace: Whitespace::from_char(ch),
+                    flags: CharacterFlags::new(ch, info.is_word_boundary(), soft_wrap),
+                    grapheme_start: i == 0 || info.is_grapheme_start(),
+                });
+            }
+            process_shaped_clusters(
+                &mut self.shaped_clusters,
+                &mut self.glyphs,
+                scale_factor,
+                dirty_glyph_infos[g_start..g_end].iter(),
+                dirty_glyph_positions[g_start..g_end].iter(),
+                &self.characters,
+                characters_start + d_start,
+            );
+            cursor = d_end;
+            g_start = g_end;
+        }
+        if cursor < n {
+            emit_clean(
+                &mut self.characters,
+                &mut self.shaped_clusters,
+                self.glyphs.len(),
+                cursor,
+                n,
+            );
+        }
+
+        let shaped_clusters_range = shaped_clusters_start as u32..self.shaped_clusters.len() as u32;
+        let run_advance = self.shaped_clusters[shaped_clusters_start..]
+            .iter()
+            .map(|cluster| cluster.advance)
+            .sum();
+
+        if self.runs.is_empty() {
+            self.runs.reserve_exact(1);
+        }
         self.runs.push(ShapedRun {
             range,
             font_size: options.font_size,
@@ -484,6 +899,11 @@ fn process_shaped_clusters<'a>(
     }
 
     /// Flush `cluster`, whose characters end at `char_end`, onto `shaped_clusters`.
+    ///
+    /// A pathological cluster spanning more than [`ShapedCluster::MAX_CHAR_LEN`] (511) characters
+    /// is split into contiguous chunks of at most `MAX_CHAR_LEN` characters: the first chunk
+    /// carries the cluster's glyphs and advance, and continuation chunks carry zero glyphs and
+    /// zero advance while preserving each chunk's first-character flags.
     #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
     fn flush(
         cluster: &mut Cluster,
@@ -491,26 +911,35 @@ fn process_shaped_clusters<'a>(
         characters: &[Character],
         shaped_clusters: &mut Vec<ShapedCluster>,
     ) {
-        let first_character = &characters[cluster.characters_start];
-        let is_newline = first_character.whitespace == Whitespace::Newline;
-        let (glyph_offset, glyph_len, inline_glyph, advance) = if is_newline {
-            // Elide glyphs of newlines.
-            (cluster.glyphs_start as u32, 0, false, 0.)
-        } else if let Some(inline_glyph) = cluster.inline_glyph.take() {
-            (inline_glyph.id, 1, true, cluster.advance)
-        } else {
-            (
-                cluster.glyphs_start as u32,
-                cluster.glyphs as u8,
-                false,
-                cluster.advance,
-            )
-        };
+        let mut chunk_start = cluster.characters_start;
+        let mut first_chunk = true;
+        loop {
+            let chunk_end = chunk_start
+                .saturating_add(ShapedCluster::MAX_CHAR_LEN)
+                .min(char_end);
+            let first_character = &characters[chunk_start];
+            let (glyph_offset, glyph_len, inline_glyph, advance) = if first_chunk {
+                first_chunk = false;
+                let is_newline = first_character.whitespace == Whitespace::Newline;
+                if is_newline {
+                    // Elide glyphs of newlines.
+                    (cluster.glyphs_start as u32, 0, false, 0.)
+                } else if let Some(inline_glyph) = cluster.inline_glyph.take() {
+                    (inline_glyph.id, 1, true, cluster.advance)
+                } else {
+                    (
+                        cluster.glyphs_start as u32,
+                        cluster.glyphs as u8,
+                        false,
+                        cluster.advance,
+                    )
+                }
+            } else {
+                (cluster.glyphs_start as u32, 0, false, 0.)
+            };
 
-        shaped_clusters.push(ShapedCluster {
-            chars_range: (cluster.characters_start as u32, char_end as u32),
-            style_index: first_character.style_index,
-            flags: ShapedClusterFlags::new(glyph_len)
+            let char_len = chunk_end.saturating_sub(chunk_start);
+            let flags = ShapedClusterFlags::new(glyph_len)
                 .with_grapheme_start(first_character.grapheme_start)
                 // TODO: fill with actual shaping data (`parley` currently just ignores this)
                 .with_safe_to_break_before(false)
@@ -518,10 +947,22 @@ fn process_shaped_clusters<'a>(
                 .with_first_char(
                     first_character.flags.is_soft_wrap_opportunity(),
                     first_character.whitespace,
-                ),
-            glyph_offset,
-            advance,
-        });
+                );
+            let packed_start = u32::try_from(chunk_start).unwrap_or(u32::MAX);
+            shaped_clusters.push(ShapedCluster::new(
+                packed_start,
+                char_len as u32,
+                first_character.style_index,
+                glyph_offset,
+                flags,
+                advance,
+            ));
+
+            if chunk_end >= char_end {
+                break;
+            }
+            chunk_start = chunk_end;
+        }
     }
 
     let mut cluster = Cluster {

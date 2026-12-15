@@ -1,11 +1,9 @@
 //! A Wayland client-side frame's rounded corners: whether this window has any, at what radius,
 //! and the pass that clears the content outside them (`render::csd_corners`).
 //!
-//! Under `sctk-adwaita` a decorated window's frame rounds the window's four corners while it
-//! floats, and squares them when the window is maximized or tiled. The frame's own subsurfaces
-//! carry the headerbar above the content and the shadow and one-point border around it, so the
-//! content only has to leave the bottom two corners: outside the arc the frame's border covers,
-//! the surface must composite nothing rather than its background.
+//! On Wayland compositors without server-side decorations (`zxdg_decoration_manager_v1` absent),
+//! Rune's GPU system CSD frame rounds a floating window's bottom corners at
+//! `titlebar::linux::SYSTEM_CORNER_RADIUS` and squares them when maximized, tiled, or full screen.
 
 use super::Win;
 use crate::window::host::Host;
@@ -22,9 +20,18 @@ impl Host {
     /// the rest of the window an opaque region).
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
     pub(in crate::window) fn client_frame(&self, window: &winit::window::Window) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            return winit::platform::wayland::WindowExtWayland::has_client_side_frame(window);
+            let uses_csd = crate::titlebar::linux::wayland_uses_system_csd(
+                window,
+                self.titlebar,
+                self.options.borderless,
+            );
+            winit::platform::wayland::WindowExtWayland::set_content_corner_radius(
+                window,
+                if uses_csd { crate::titlebar::linux::SYSTEM_CORNER_RADIUS } else { 0.0 },
+            );
+            return uses_csd;
         }
         false
     }
@@ -46,9 +53,26 @@ impl Host {
         allow(unused_variables)
     )]
     pub(in crate::window) fn corner_radius(&self, window: &Win) -> f32 {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-csd-corners"))]
-        if self.rounds_corners() && window.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
-            let radius = winit::platform::wayland::WindowExtWayland::content_corner_radius(&*window.window);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.rounds_corners()
+            && window.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque
+            && window.native.own_frame
+            && self.titlebar.is_none()
+        {
+            let tiled = self.app.rt().window_manager_state().tiled_edges.unwrap_or_default();
+            let tiled = crate::titlebar::linux::Sides {
+                top: tiled.top,
+                right: tiled.right,
+                bottom: tiled.bottom,
+                left: tiled.left,
+            };
+            let radius = crate::titlebar::linux::system_csd_corner_radius(
+                true,
+                window.is_maximized(),
+                window.is_full_screen(),
+                tiled,
+            );
+            winit::platform::wayland::WindowExtWayland::set_content_corner_radius(&*window.window, radius);
             return radius_in_device_pixels(radius, self.app.rt());
         }
         0.
@@ -69,10 +93,10 @@ pub(in crate::window) fn radius_in_device_pixels(radius_points: f32, rt: &crate:
 /// that changed its format) when it must.
 pub(in crate::window) fn prepare(
     pass: &mut Option<crate::render::csd_corners::CsdCorners>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     radius: f32,
 ) {
     let stale = pass.as_ref().is_some_and(|pass| pass.format() != format);
@@ -85,17 +109,29 @@ pub(in crate::window) fn prepare(
 
 /// Clears outside a window's rounded bottom corners, after everything else that drew into
 /// `target`.
+#[cfg(test)]
 pub(in crate::window) fn draw(
     pass: Option<&crate::render::csd_corners::CsdCorners>,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
     radius: f32,
+) {
+    draw_timed(pass, encoder, target, radius, None);
+}
+
+/// Clears outside a window's rounded bottom corners with optional GPU render-pass timestamps.
+pub(in crate::window) fn draw_timed(
+    pass: Option<&crate::render::csd_corners::CsdCorners>,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
+    radius: f32,
+    timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
 ) {
     if radius <= 0. {
         return;
     }
     if let Some(pass) = pass {
-        pass.draw(encoder, target);
+        pass.draw_timed(encoder, target, timestamp_writes);
     }
 }
 

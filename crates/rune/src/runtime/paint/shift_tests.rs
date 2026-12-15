@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     AccessibilityLink, Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollFade, ScrollSpec,
-    SurfaceFit, TextEdit, TextStyle, Video, col, el, row, text, text_input,
+    TextEdit, TextStyle, col, el, row, text, text_input,
 };
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -72,7 +72,7 @@ fn table_view(s: &TableState, _: &mut Cx<TableState>) -> El {
     )
 }
 
-fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut Runtime<S>, label: &str) {
+pub(super) fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut Runtime<S>, label: &str) {
     let a = bytemuck::cast_slice::<Instance, u8>(&rt.instances);
     let b = bytemuck::cast_slice::<Instance, u8>(&fresh.instances);
     assert_eq!(a.len(), b.len(), "{label}: instance byte count differs");
@@ -80,8 +80,14 @@ fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut Runtime<S>,
 
     let s = rt.env.scale;
     let pow2 = is_pow2_scale(s);
-    let eq_rect = |x: [f32; 4], y: [f32; 4]| {
-        if pow2 { x == y } else { (0..4).all(|k| (x[k] - y[k]).abs() <= 1e-4) }
+    // Match `shift/verify.rs`: exact at power-of-two scales, and 4-ULP scaled tolerance with a
+    // `1e-4` pt floor at non-dyadic scales (e.g. `1.1x`, where fresh `(y1 - y0) / s` differs
+    // from shifted `old[3]` by ~2 ULPs of `y + h`).
+    let eq_rect = |x: [f32; 4], y: [f32; 4]| near_rect(x, y, x, pow2);
+    let eq_drawn = |x: [f32; 4], y: [f32; 4]| {
+        let rx = (x[0] + x[2]).abs().max((y[0] + y[2]).abs());
+        let ry = (x[1] + x[3]).abs().max((y[1] + y[3]).abs());
+        near_rect(x, y, [x[0], x[1], rx, ry], pow2)
     };
 
     assert_eq!(rt.hit.hits.len(), fresh.hit.hits.len(), "{label}: hit count differs");
@@ -107,12 +113,12 @@ fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut Runtime<S>,
     assert_eq!(rt.paint.drawn_scale, fresh.paint.drawn_scale, "{label}: drawn_scale differs");
     assert_eq!(rt.paint.drawn.len(), fresh.paint.drawn.len(), "{label}: drawn len differs");
     for (idx, (&d1, &d2)) in rt.paint.drawn.iter().zip(&fresh.paint.drawn).enumerate() {
-        assert!(eq_rect(d1, d2), "{label}: drawn[{idx}] differs: {d1:?} vs {d2:?}");
+        assert!(eq_drawn(d1, d2), "{label}: drawn[{idx}] differs: {d1:?} vs {d2:?}");
     }
     if rt.tree.has_sticky {
         assert_eq!(rt.scroll.sticky_frame.len(), fresh.scroll.sticky_frame.len(), "{label}: sticky_frame len differs");
         for (idx, (&s1, &s2)) in rt.scroll.sticky_frame.iter().zip(&fresh.scroll.sticky_frame).enumerate() {
-            let ok = if pow2 { s1 == s2 } else { (0..8).all(|k| s1[k] == s2[k] || (s1[k] - s2[k]).abs() <= 1e-4) };
+            let ok = if pow2 { s1 == s2 } else { (0..8).all(|k| s1[k] == s2[k] || near_coord(s1[k], s2[k], s1[k])) };
             assert!(ok, "{label}: sticky_frame[{idx}] differs: {s1:?} vs {s2:?}");
         }
     }
@@ -550,11 +556,10 @@ fn focused_input_and_ime_area_in_offscreen_row_stay_exact() {
     }
 }
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn video_surface_in_offscreen_row_folds_signature_without_spurious_commit() {
-    struct Vid {
-        video: Video,
-    }
+    use crate::{SurfaceFit, Video};
+    struct Vid { video: Video }
     fn vid_view(_s: &Vid, _: &mut Cx<Vid>) -> El {
         let list = col().w_full().growth(GrowthSpec::default()).virtual_rows(
             200,

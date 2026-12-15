@@ -1,0 +1,303 @@
+//! Pure X11 ICCCM/INCR selection state machine (`Atoms`, `OwnedOffer`, `ActiveIncr`, `X11State`).
+
+#![allow(unsafe_code)]
+
+mod owner;
+mod read;
+
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+use rune_core::fx::FxHashMap;
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::Event as XEvent;
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+use super::{AtomCache, IncrSender, x11_save_targets_names};
+use crate::clipboard::offer::{ClipboardOffer, MIME_PASSWORD_HINT};
+use crate::pipe::timeout_ms;
+
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const SAVE_TARGETS_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_INCR_CHUNK: usize = 256 * 1024;
+const MAX_ACTIVE_INCR: usize = 8;
+
+pub(super) struct Atoms {
+    pub(super) clipboard: u32,
+    primary: u32,
+    targets: u32,
+    timestamp: u32,
+    multiple: u32,
+    atom_pair: u32,
+    incr: u32,
+    clipboard_manager: u32,
+    save_targets: u32,
+    password_hint: u32,
+    prop_data: u32,
+    prop_save: u32,
+    prop_ts: u32,
+}
+
+struct OwnedOffer {
+    offer: ClipboardOffer,
+    secret: bool,
+    timestamp: u32,
+}
+
+struct ActiveIncr {
+    target_atom: u32,
+    sender: IncrSender,
+    deadline: Instant,
+}
+
+pub(super) struct X11State {
+    pub(super) conn: RustConnection,
+    pub(super) window: u32,
+    pub(super) atoms: Atoms,
+    chunk_size: usize,
+    atom_cache: AtomCache,
+    owned: Option<OwnedOffer>,
+    incrs: FxHashMap<(u32, u32), ActiveIncr>,
+}
+
+impl X11State {
+    pub(super) fn connect() -> Option<Self> {
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let screen = conn.setup().roots.get(screen_num)?;
+        let window = conn.generate_id().ok()?;
+        let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        conn.create_window(
+            0,
+            window,
+            screen.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &aux,
+        )
+        .ok()?;
+        let intern = |name: &[u8]| conn.intern_atom(false, name).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+        let atoms = Atoms {
+            clipboard: intern(b"CLIPBOARD")?,
+            primary: u32::from(AtomEnum::PRIMARY),
+            targets: intern(b"TARGETS")?,
+            timestamp: intern(b"TIMESTAMP")?,
+            multiple: intern(b"MULTIPLE")?,
+            atom_pair: intern(b"ATOM_PAIR")?,
+            incr: intern(b"INCR")?,
+            clipboard_manager: intern(b"CLIPBOARD_MANAGER")?,
+            save_targets: intern(b"SAVE_TARGETS")?,
+            password_hint: intern(MIME_PASSWORD_HINT.as_bytes())?,
+            prop_data: intern(b"RUNE_CLIPBOARD_DATA")?,
+            prop_save: intern(b"RUNE_SAVE_TARGETS")?,
+            prop_ts: intern(b"RUNE_CLIPBOARD_TS")?,
+        };
+        conn.flush().ok();
+        let max_req = conn.maximum_request_bytes();
+        let chunk_size = (max_req / 4).clamp(4096, MAX_INCR_CHUNK);
+        let atom_cache = AtomCache::with_core([
+            ("CLIPBOARD", atoms.clipboard),
+            ("PRIMARY", atoms.primary),
+            ("TARGETS", atoms.targets),
+            ("TIMESTAMP", atoms.timestamp),
+            ("MULTIPLE", atoms.multiple),
+            ("ATOM_PAIR", atoms.atom_pair),
+            ("INCR", atoms.incr),
+            ("CLIPBOARD_MANAGER", atoms.clipboard_manager),
+            ("SAVE_TARGETS", atoms.save_targets),
+            (MIME_PASSWORD_HINT, atoms.password_hint),
+            ("RUNE_CLIPBOARD_DATA", atoms.prop_data),
+            ("RUNE_SAVE_TARGETS", atoms.prop_save),
+            ("RUNE_CLIPBOARD_TS", atoms.prop_ts),
+        ]);
+        Some(Self {
+            conn,
+            window,
+            atoms,
+            chunk_size,
+            atom_cache,
+            owned: None,
+            incrs: FxHashMap::default(),
+        })
+    }
+
+    fn intern(&mut self, name: &str) -> Option<u32> {
+        if let Some(atom) = self.atom_cache.get_atom(name) {
+            return Some(atom);
+        }
+        let atom = self.conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom;
+        if atom != x11rb::NONE {
+            self.atom_cache.insert(name.to_owned(), atom);
+            Some(atom)
+        } else {
+            None
+        }
+    }
+
+    fn atom_name(&mut self, atom: u32) -> Option<String> {
+        if let Some(name) = self.atom_cache.get_name(atom) {
+            return Some(name.to_owned());
+        }
+        let raw = self.conn.get_atom_name(atom).ok()?.reply().ok()?.name;
+        let name = String::from_utf8(raw).ok()?;
+        self.atom_cache.insert(name.clone(), atom);
+        Some(name)
+    }
+
+    fn acquire_timestamp(&mut self) -> u32 {
+        if self
+            .conn
+            .change_property8(PropMode::REPLACE, self.window, self.atoms.prop_ts, AtomEnum::STRING, &[])
+            .is_err()
+        {
+            return x11rb::CURRENT_TIME;
+        }
+        self.conn.flush().ok();
+        let deadline = rune_core::time::now() + Duration::from_millis(100);
+        let fd = self.conn.stream().as_raw_fd();
+        loop {
+            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                if let XEvent::PropertyNotify(pn) = ev
+                    && pn.window == self.window
+                    && pn.atom == self.atoms.prop_ts
+                {
+                    return pn.time;
+                }
+                self.handle_event(ev);
+            }
+            let rem = deadline.saturating_duration_since(rune_core::time::now());
+            if rem.is_zero() {
+                return x11rb::CURRENT_TIME;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `fd` is the live X11 connection socket owned by `self.conn`.
+            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
+            if ret <= 0 {
+                return x11rb::CURRENT_TIME;
+            }
+        }
+    }
+
+    pub(super) fn write_offer(&mut self, offer: ClipboardOffer, secret: bool) -> Result<(), String> {
+        if let Some(old) = self.owned.take() {
+            old.offer.fire_lost();
+        }
+        self.incrs.clear();
+        let ts = self.acquire_timestamp();
+        self.conn
+            .set_selection_owner(self.window, self.atoms.clipboard, ts)
+            .map_err(|e| e.to_string())?;
+        self.conn.flush().ok();
+        let owner = self
+            .conn
+            .get_selection_owner(self.atoms.clipboard)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?
+            .owner;
+        if owner != self.window {
+            offer.fire_lost();
+            return Err("X11 server rejected clipboard ownership".into());
+        }
+        self.owned = Some(OwnedOffer { offer, secret, timestamp: ts });
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) -> Result<(), String> {
+        if let Some(old) = self.owned.take() {
+            old.offer.fire_lost();
+        }
+        self.incrs.clear();
+        self.conn
+            .set_selection_owner(x11rb::NONE, self.atoms.clipboard, x11rb::CURRENT_TIME)
+            .map_err(|e| e.to_string())?;
+        self.conn.flush().ok();
+        Ok(())
+    }
+
+    /// Hands every form of a non-secret owned offer to `CLIPBOARD_MANAGER` via `SAVE_TARGETS`
+    /// before shutdown.
+    pub(super) fn save_targets_on_exit(&mut self) {
+        let Some(owned) = &self.owned else { return };
+        if owned.secret {
+            return;
+        }
+        let mgr_owner = self
+            .conn
+            .get_selection_owner(self.atoms.clipboard_manager)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner)
+            .unwrap_or(x11rb::NONE);
+        if mgr_owner == x11rb::NONE {
+            return;
+        }
+        let formats = owned.offer.formats();
+        let names = x11_save_targets_names(&formats);
+        let mut atoms = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(a) = self.intern(&name) && !atoms.contains(&a) {
+                atoms.push(a);
+            }
+        }
+        if atoms.is_empty() {
+            return;
+        }
+        if self
+            .conn
+            .change_property32(PropMode::REPLACE, self.window, self.atoms.prop_save, AtomEnum::ATOM, &atoms)
+            .is_err()
+        {
+            return;
+        }
+        if self
+            .conn
+            .convert_selection(
+                self.window,
+                self.atoms.clipboard_manager,
+                self.atoms.save_targets,
+                self.atoms.prop_save,
+                x11rb::CURRENT_TIME,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.conn.flush().ok();
+        let deadline = rune_core::time::now() + SAVE_TARGETS_TIMEOUT;
+        let fd = self.conn.stream().as_raw_fd();
+        loop {
+            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                if let XEvent::SelectionNotify(sn) = ev
+                    && sn.requestor == self.window
+                    && sn.selection == self.atoms.clipboard_manager
+                {
+                    return;
+                }
+                self.handle_event(ev);
+            }
+            let rem = deadline.saturating_duration_since(rune_core::time::now());
+            if rem.is_zero() {
+                return;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `fd` is the live X11 socket owned by `self.conn`.
+            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
+            if ret <= 0 {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn has_active_work(&self) -> bool {
+        self.owned.is_some() || !self.incrs.is_empty()
+    }
+}

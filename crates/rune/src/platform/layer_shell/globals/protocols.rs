@@ -7,6 +7,8 @@ use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -19,12 +21,50 @@ use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buff
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
 
 use super::super::State;
 use super::state::release_output;
 use super::{OutsidePixelSource, OutputGlobal, SharedGlobals};
 
 impl SharedGlobals {
+    /// Returns the shared `wl_subcompositor` (v1), lazily binding it at most once while
+    /// advertised.
+    pub(crate) fn subcompositor(&self) -> Option<WlSubcompositor> {
+        self.bind_singleton("wl_subcompositor", 1, |s| &mut s.subcompositor)
+    }
+
+    /// Creates a new `wl_surface` on the shared `wl_compositor` (only when `wl_subcompositor` is
+    /// advertised on this display), for use as a hosted Wayland `NativeView` subsurface.
+    pub(crate) fn create_native_view_surface(&self) -> Option<WlSurface> {
+        if self.is_dead() {
+            return None;
+        }
+        // Verify `wl_subcompositor` is available before allocating a surface so compositors
+        // without subsurfaces fail cleanly without leaking a `wl_surface`.
+        let _sub = self.subcompositor()?;
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(self.compositor.create_surface(&inner.queue.handle(), ()))
+    }
+
+    /// Attaches `surface` as a synchronized `wl_subsurface` child of `parent` using the shared
+    /// `wl_subcompositor`.
+    pub(crate) fn attach_subsurface(
+        &self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+    ) -> Option<WlSubsurface> {
+        if self.is_dead() {
+            return None;
+        }
+        let subcompositor = self.subcompositor()?;
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sub = subcompositor.get_subsurface(surface, parent, &inner.queue.handle(), ());
+        sub.set_sync();
+        Some(sub)
+    }
+
     /// Returns the shared `wp_cursor_shape_manager_v1`, binding it at most once while advertised.
     pub(in crate::platform::layer_shell) fn cursor_shape_manager(&self) -> Option<WpCursorShapeManagerV1> {
         self.bind_singleton("wp_cursor_shape_manager_v1", 1, |s| &mut s.cursor_shapes)
@@ -258,6 +298,60 @@ impl SharedGlobals {
         self.bind_singleton("xdg_activation_v1", 1, |s| &mut s.activation)
     }
 
+    /// True while `org_kde_kwin_appmenu_manager` (version >= 1) is advertised in the shared
+    /// registry. Reads the registry without binding the manager.
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    pub(crate) fn has_kde_appmenu_manager(&self) -> bool {
+        if self.is_dead() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        if self.is_dead() {
+            return false;
+        }
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter()
+                    .any(|g| g.interface == "org_kde_kwin_appmenu_manager" && g.version >= 1)
+            })
+        })
+    }
+
+    /// Returns the shared `org_kde_kwin_appmenu_manager` (up to v2), lazily binding it at most
+    /// once while advertised.
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    pub(crate) fn kde_appmenu_manager(&self) -> Option<OrgKdeKwinAppmenuManager> {
+        if self.is_dead() {
+            return None;
+        }
+        self.bind_singleton("org_kde_kwin_appmenu_manager", 2, |s| &mut s.kde_appmenu)
+    }
+
+    /// Creates an `org_kde_kwin_appmenu` object for `surface` on the shared manager.
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    pub(crate) fn kde_create_appmenu(&self, surface: &WlSurface) -> Option<OrgKdeKwinAppmenu> {
+        if self.is_dead() {
+            return None;
+        }
+        let manager = self.kde_appmenu_manager()?;
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_dead() {
+            return None;
+        }
+        Some(manager.create(surface, &inner.queue.handle(), ()))
+    }
+
+    /// Flushes queued requests on the shared globals queue if the display connection is alive.
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    pub(crate) fn flush_queue(&self) -> bool {
+        if self.is_dead() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.queue.flush().is_ok() && !self.is_dead()
+    }
+
     /// Returns the shared `wl_data_device_manager` (up to v3), binding it at most once while
     /// advertised.
     pub(in crate::platform::layer_shell) fn data_device_manager(&self) -> Option<WlDataDeviceManager> {
@@ -392,6 +486,9 @@ impl SharedGlobals {
     pub(in crate::platform::layer_shell) fn optional_object_data(&self) -> Vec<(&'static str, std::sync::Weak<dyn wayland_backend::client::ObjectData>)> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
+        if let Some((_, p)) = &inner.state.subcompositor && let Some(d) = p.object_data() {
+            out.push(("wl_subcompositor", Arc::downgrade(d)));
+        }
         if let Some((_, p)) = &inner.state.cursor_shapes && let Some(d) = p.object_data() {
             out.push(("cursor_shape_manager", Arc::downgrade(d)));
         }
@@ -433,6 +530,9 @@ impl SharedGlobals {
         }
         if let Some((_, p)) = &inner.state.kde_blur && let Some(d) = p.object_data() {
             out.push(("org_kde_kwin_blur_manager", Arc::downgrade(d)));
+        }
+        if let Some((_, p)) = &inner.state.kde_appmenu && let Some(d) = p.object_data() {
+            out.push(("org_kde_kwin_appmenu_manager", Arc::downgrade(d)));
         }
         for output in inner.state.outputs.values() {
             if let Some(d) = output.object_data() {

@@ -106,8 +106,9 @@ impl El {
     ///     .live_offset(&cam)
     ///     .virtual_items(items);
     /// ```
-    #[cfg_attr(debug_assertions, track_caller)]
+    #[track_caller]
     pub fn virtual_items(mut self, source: Rc<dyn VirtualItems>) -> Self {
+        crate::runtime::hooks::register_virtual();
         assert!(
             self.children.is_empty(),
             "`.virtual_items(..)` builds its own items; it takes no children"

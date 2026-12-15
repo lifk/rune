@@ -7,7 +7,7 @@ use crate::{App, AppSpec, Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollS
 
 fn headless_rt<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32)) -> Runtime<S> {
     let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     rt
 }
 
@@ -921,4 +921,71 @@ fn settle_ready_waits_per_frame_for_video_when_ffmpeg_available() {
     assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(0));
     assert!(meta["settle"]["totalWaitMs"].as_f64().unwrap_or(0.0) >= 15.0);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn settle_ready_waits_for_landed_untaken_latest_consumed_by_poll() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+
+    #[derive(Default)]
+    struct State {
+        answer: crate::Latest<String>,
+        loaded: Option<String>,
+    }
+
+    fn poll(s: &mut State, _: f64, tx: &mut crate::Tx) -> bool {
+        let Some(value) = s.answer.take() else { return false };
+        s.loaded = Some(value);
+        tx.instant();
+        true
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        if s.loaded.is_some() {
+            el().key("latest-loaded").w(24.0).h(24.0)
+        } else {
+            el().key("latest-loading").w(4.0).h(4.0)
+        }
+    }
+
+    let tree = std::env::temp_dir().join(format!("rune-settle-ready-latest-{}.json", std::process::id()));
+    let mut kicked = false;
+    let mut spec = AppSpec::new("settle-ready-latest", (32.0, 32.0), State::default, view);
+    spec.setup = Some(|s: &mut State, waker| s.answer.set_waker(waker));
+    spec.poll = Some(poll);
+    let app = App::new(spec).settle_ready(std::time::Duration::from_secs(2), move |s| {
+        if !kicked {
+            kicked = true;
+            // Land the answer before the first readiness check finishes, reproducing the case
+            // where `is_pending()` is already false while `poll` has not yet taken the answer.
+            s.answer.request((), |_| "loaded".to_owned());
+            let deadline = crate::time::now() + std::time::Duration::from_secs(5);
+            while !s.answer.has_ready() {
+                assert!(crate::time::now() < deadline, "Latest answer timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!s.answer.is_pending(), "answer already landed before readiness check");
+            assert!(s.answer.has_ready(), "answer is waiting untaken in the slot");
+            assert!(s.answer.is_busy(), "untaken answer must keep Latest busy");
+            assert!(s.loaded.is_none(), "poll has not consumed the answer yet");
+        }
+        !s.answer.is_busy()
+    });
+    let args = crate::tooling::Args::parse_from(vec![
+        "--tree".into(), tree.to_string_lossy().into_owned(),
+        "--scale".into(), "1".into(),
+        "--settle".into(),
+    ]);
+    crate::tooling::headless(app, args);
+
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    std::fs::remove_file(&tree).unwrap();
+
+    assert_eq!(json["settle"]["ready"].as_bool(), Some(true));
+    assert_eq!(json["settle"]["timedOut"].as_bool(), Some(false));
+    assert!(
+        find_tree_node(&json, "latest-loaded").is_some(),
+        "settle_ready with !Latest::is_busy() must wait for poll to take and render the landed answer"
+    );
 }

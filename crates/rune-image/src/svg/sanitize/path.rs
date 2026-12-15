@@ -1,0 +1,269 @@
+#![forbid(unsafe_code)]
+//! Strict SVG path `d` grammar, segment-count, and coordinate-bound validator.
+//!
+//! Parses explicit and implicit repeated commands (`M -> L`, `m -> l`), compact arc flags
+//! (`a 5 5 0 015 5`), scientific notation, and adjacent sign/decimal runs (`1-2`, `.5.5`),
+//! rejecting non-finite numbers, raw coordinates or accumulated relative positions outside
+//! `±limits.max_coord`, and total segments (including implicit repeats) above
+//! `limits.max_path_commands`.
+
+use super::{SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+
+const MAX_ARC_ROT_DEG: f64 = 36_000.0;
+
+pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> SanitizeResult<String> {
+    if d.len() > limits.max_path_bytes {
+        return Err(limit_err(format!(
+            "SVG path data exceeds {} byte limit",
+            limits.max_path_bytes
+        )));
+    }
+    if !d
+        .bytes()
+        .all(|b| is_command(b) || b"0123456789eE.+-, \t\r\n".contains(&b))
+    {
+        return Err(invalid_err("invalid character in SVG path d attribute"));
+    }
+
+    let mut p = PathParser {
+        src: d,
+        bytes: d.as_bytes(),
+        pos: 0,
+        max_c: f64::from(limits.max_coord),
+    };
+    let mut cur = (0.0f64, 0.0f64);
+    let mut sub = (0.0f64, 0.0f64);
+    let mut last_quad_ctrl: Option<(f64, f64)> = None;
+    let mut segments = 0usize;
+    let mut cmd: Option<u8> = None;
+
+    loop {
+        p.skip_wsp();
+        let Some(&b) = p.bytes.get(p.pos) else {
+            break;
+        };
+        let explicit = is_command(b);
+        let active = if explicit {
+            if segments == 0 && !matches!(b, b'M' | b'm') {
+                return Err(invalid_err("SVG path d attribute must start with M or m"));
+            }
+            p.pos += 1;
+            b
+        } else {
+            match cmd {
+                Some(prev) if !matches!(prev, b'Z' | b'z') => prev,
+                _ => return Err(invalid_err("unexpected coordinate in SVG path d attribute")),
+            }
+        };
+
+        segments += 1;
+        if segments > limits.max_path_commands {
+            return Err(limit_err(format!(
+                "SVG path exceeds {} command limit",
+                limits.max_path_commands
+            )));
+        }
+
+        let first_comma = !explicit;
+        let rel = active.is_ascii_lowercase();
+        cmd = Some(active);
+        last_quad_ctrl = match active {
+            b'Z' | b'z' => {
+                cur = sub;
+                None
+            }
+            b'M' | b'm' => {
+                let (x, y) = p.read_pair(first_comma)?;
+                cur = p.step_point(cur, x, y, rel)?;
+                sub = cur;
+                cmd = Some(if rel { b'l' } else { b'L' });
+                None
+            }
+            b'L' | b'l' => {
+                let (x, y) = p.read_pair(first_comma)?;
+                cur = p.step_point(cur, x, y, rel)?;
+                None
+            }
+            b'T' | b't' => {
+                let cp = match last_quad_ctrl {
+                    Some((qx, qy)) => {
+                        let r = (2.0 * cur.0 - qx, 2.0 * cur.1 - qy);
+                        p.check_coord(r.0)?;
+                        p.check_coord(r.1)?;
+                        r
+                    }
+                    None => cur,
+                };
+                let (x, y) = p.read_pair(first_comma)?;
+                cur = p.step_point(cur, x, y, rel)?;
+                Some(cp)
+            }
+            b'H' | b'h' => {
+                let x = p.read_coord(first_comma)?;
+                cur.0 = if rel { cur.0 + x } else { x };
+                p.check_coord(cur.0)?;
+                None
+            }
+            b'V' | b'v' => {
+                let y = p.read_coord(first_comma)?;
+                cur.1 = if rel { cur.1 + y } else { y };
+                p.check_coord(cur.1)?;
+                None
+            }
+            b'S' | b's' | b'Q' | b'q' | b'C' | b'c' => {
+                // Control points: one for S/Q, two for C; only Q's feeds a following T.
+                let (x1, y1) = p.read_pair(first_comma)?;
+                let cp = p.step_point(cur, x1, y1, rel)?;
+                if matches!(active, b'C' | b'c') {
+                    let (x2, y2) = p.read_pair(true)?;
+                    p.step_point(cur, x2, y2, rel)?;
+                }
+                let (x, y) = p.read_pair(true)?;
+                cur = p.step_point(cur, x, y, rel)?;
+                matches!(active, b'Q' | b'q').then_some(cp)
+            }
+            b'A' | b'a' => {
+                let _rx = p.read_coord(first_comma)?;
+                let _ry = p.read_coord(true)?;
+                let rot = p.read_number(true)?;
+                if rot.abs() > MAX_ARC_ROT_DEG {
+                    return Err(limit_err("SVG path arc rotation out of bounds"));
+                }
+                p.read_flag()?;
+                p.read_flag()?;
+                let (x, y) = p.read_pair(true)?;
+                cur = p.step_point(cur, x, y, rel)?;
+                None
+            }
+            _ => return Err(invalid_err("invalid command in SVG path d attribute")),
+        };
+    }
+
+    if segments == 0 {
+        return Err(invalid_err("empty SVG path d attribute"));
+    }
+    Ok(d.trim().to_owned())
+}
+
+struct PathParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    max_c: f64,
+}
+
+impl PathParser<'_> {
+    fn skip_wsp(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    /// Advances past ASCII digits, returning whether any were consumed.
+    fn skip_digits(&mut self) -> bool {
+        let start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn skip_sep(&mut self, allow_comma: bool) {
+        self.skip_wsp();
+        if allow_comma && self.bytes.get(self.pos) == Some(&b',') {
+            self.pos += 1;
+            self.skip_wsp();
+        }
+    }
+
+    fn read_flag(&mut self) -> SanitizeResult<u8> {
+        self.skip_sep(true);
+        match self.bytes.get(self.pos) {
+            Some(&b @ (b'0' | b'1')) => {
+                self.pos += 1;
+                Ok(b - b'0')
+            }
+            _ => Err(invalid_err("invalid arc flag in SVG path d attribute")),
+        }
+    }
+
+    fn read_number(&mut self, allow_comma: bool) -> SanitizeResult<f64> {
+        self.skip_sep(allow_comma);
+        let start = self.pos;
+        if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        let has_int = self.skip_digits();
+        let has_frac = self.bytes.get(self.pos) == Some(&b'.') && {
+            self.pos += 1;
+            self.skip_digits()
+        };
+        if !has_int && !has_frac {
+            return Err(invalid_err("malformed number in SVG path d attribute"));
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.skip_digits() {
+                return Err(invalid_err("malformed exponent in SVG path d attribute"));
+            }
+        }
+        let raw = &self.src[start..self.pos];
+        let v: f64 = raw
+            .parse()
+            .map_err(|_| invalid_err(format!("invalid number {raw:?} in SVG path d attribute")))?;
+        if !v.is_finite() || !(v as f32).is_finite() {
+            return Err(limit_err(format!(
+                "non-finite number {raw:?} in SVG path d attribute"
+            )));
+        }
+        Ok(v)
+    }
+
+    fn check_coord(&self, v: f64) -> SanitizeResult<()> {
+        if !v.is_finite() || !(v as f32).is_finite() || v.abs() > self.max_c {
+            return Err(limit_err(format!(
+                "SVG path coordinate exceeds ±{} limit",
+                self.max_c
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_coord(&mut self, allow_comma: bool) -> SanitizeResult<f64> {
+        let v = self.read_number(allow_comma)?;
+        self.check_coord(v)?;
+        Ok(v)
+    }
+
+    fn read_pair(&mut self, allow_comma: bool) -> SanitizeResult<(f64, f64)> {
+        let x = self.read_coord(allow_comma)?;
+        let y = self.read_coord(true)?;
+        Ok((x, y))
+    }
+
+    fn step_point(&self, cur: (f64, f64), x: f64, y: f64, rel: bool) -> SanitizeResult<(f64, f64)> {
+        let (nx, ny) = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
+        self.check_coord(nx)?;
+        self.check_coord(ny)?;
+        Ok((nx, ny))
+    }
+}
+
+fn is_command(b: u8) -> bool {
+    b"MmLlHhVvCcSsQqTtAaZz".contains(&b)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_err(msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, "path", "d", msg)
+}
+
+#[cold]
+#[inline(never)]
+fn limit_err(msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, "path", "d", msg)
+}

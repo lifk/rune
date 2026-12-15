@@ -436,14 +436,14 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
 
     let live_id = rt.tree.nodes[0].id;
     let live_path = rt.tree.nodes[0].path.clone();
-    rt.motion.bloat_for_rest_test(live_id, live_path.clone(), dead_id);
+    rt.motion.bloat_for_rest_test(live_id, live_path.to_string(), dead_id);
     rt.paint.reserve_element_shaders_for_test(512);
     rt.paint.edge_top.reserve(512);
     rt.paint.edge_top.insert(live_id, 12.0);
     rt.paint.edge_top.insert(dead_id, 24.0);
     for k in 0..300 {
         rt.paint.unresolved_anchor_warnings.insert((format!("dead/overlay/{k}"), "missing".to_owned()));
-        rt.paint.unresolved_anchor_warnings.insert((live_path.clone(), format!("k-{k}")));
+        rt.paint.unresolved_anchor_warnings.insert((live_path.to_string(), format!("k-{k}")));
     }
     rt.rest();
 
@@ -471,7 +471,6 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops() {
     use crate::pixels::{Backing, Pixels};
@@ -542,7 +541,13 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
-    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        memo_before, 400,
+        "desktop cold memos stay warm up to COLD_MAX_ENTRIES (2048) within COLD_GRACE_COMMITS: {memo_before}",
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
     rt.core_mut().trim_unused();
@@ -550,13 +555,29 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(!rt.core().commit.dirty, "trim_unused must not mark the view dirty");
     assert_eq!(rt.stats.commits, commits_before, "trim_unused must not trigger a commit");
     assert_eq!(rt.core().commit.memo_len(), memo_before, "trim_unused preserves in-grace cold memos");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(
+        rt.core().text.cached_layout_count() >= 400,
+        "desktop active trim keeps recent inactive-tab text layouts warm within STALE_BYTES: {}",
+        rt.core().text.cached_layout_count(),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
-    assert_eq!(rt.core().images.pages[0].height, page0_height, "active trim skips shrink_to_fit_rows");
+    assert!(page0_height >= crate::pixels::IMAGE_PAGE_START_ROWS * 4);
+    assert_eq!(
+        rt.core().images.pages[0].height,
+        crate::pixels::IMAGE_PAGE_START_ROWS,
+        "active trim shrinks 4x oversized shelf page back to its used row bucket",
+    );
     assert!(rt.core().images.has_slot(&pinned_check, 0), "shown image slot stays pinned");
     assert!(!rt.core().images.has_slot(&stale_check, 0), "unshown image slots evicted");
-    assert_eq!(rt.core().images.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert_eq!(
+        rt.core().images.pages[0].dirty,
+        Some((0, crate::pixels::IMAGE_PAGE_START_ROWS)),
+        "shrunk shelf page marks compacted rows for re-upload",
+    );
     assert_eq!(rt.core().images.cpu_bytes(), 0, "Backing::Gpu retains zero CPU page bytes");
 
     // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.
@@ -580,4 +601,392 @@ fn rest_shrinks_auxiliary_tree_scroll_edit_and_event_buffers() {
     assert!(rt.scroll.fold_sections.capacity() < 128);
     assert!(rt.edit.input_scroll.capacity() < 128);
     assert!(rt.events.capacity() <= 64);
+}
+
+#[test]
+fn companion_store_isolates_rests_drops_and_gates_thread_rest_hooks() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::{Rc, Weak};
+
+    #[derive(Default)]
+    struct ProbeSlot {
+        tag: u64,
+        last_rest_gen: Option<u64>,
+        rest_count: usize,
+    }
+
+    fn rest_probe(slot: &mut ProbeSlot, commit_gen: u64) {
+        slot.last_rest_gen = Some(commit_gen);
+        slot.rest_count += 1;
+    }
+
+    thread_local! {
+        static SHARED_RESTS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn shared_rest_hook() {
+        SHARED_RESTS.set(SHARED_RESTS.get() + 1);
+    }
+
+    type Captured = Option<(Weak<RefCell<ProbeSlot>>, u64, u64)>;
+
+    struct ProbeState {
+        tag: u64,
+        out: Rc<RefCell<Captured>>,
+    }
+
+    fn probe_view(s: &ProbeState, _: &mut Cx<ProbeState>) -> El {
+        let rc = crate::runtime_slot(ProbeSlot::default, Some(rest_probe));
+        rc.borrow_mut().tag = s.tag;
+        *s.out.borrow_mut() = Some((
+            Rc::downgrade(&rc),
+            crate::runtime_commit_generation(),
+            crate::commit_generation(),
+        ));
+        el()
+    }
+
+    std::thread::spawn(|| {
+        crate::register_thread_rest_hook(shared_rest_hook);
+        SHARED_RESTS.set(0);
+
+        let cap_a: Rc<RefCell<Captured>> = Rc::new(RefCell::new(None));
+        let cap_b: Rc<RefCell<Captured>> = Rc::new(RefCell::new(None));
+
+        let mut rt_a = Runtime::new(
+            ProbeState { tag: 1, out: Rc::clone(&cap_a) },
+            probe_view,
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_b = Runtime::new(
+            ProbeState { tag: 2, out: Rc::clone(&cap_b) },
+            probe_view,
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+
+        rt_a.frame(0.0);
+        let (weak_a, rt_gen_a1, global_a1) = cap_a.borrow().clone().unwrap();
+        assert_eq!(rt_gen_a1, 1);
+
+        rt_b.frame(0.0);
+        let (weak_b, rt_gen_b1, global_b1) = cap_b.borrow().clone().unwrap();
+        assert_eq!(rt_gen_b1, 1);
+        assert_ne!(global_a1, global_b1);
+        assert!(!Rc::ptr_eq(&weak_a.upgrade().unwrap(), &weak_b.upgrade().unwrap()));
+        assert_eq!(weak_a.upgrade().unwrap().borrow().tag, 1);
+        assert_eq!(weak_b.upgrade().unwrap().borrow().tag, 2);
+
+        // Advance rt_b a second time; rt_b's per-runtime gen is 2 while rt_a stays at 1.
+        rt_b.update(|s, _| s.tag = 22);
+        rt_b.frame(0.0);
+        let (_, rt_gen_b2, global_b2) = cap_b.borrow().clone().unwrap();
+        assert_eq!(rt_gen_b2, 2);
+
+        // Resting rt_b while rt_a is still active rests ONLY rt_b's slot, not rt_a or shared hooks.
+        rt_b.rest();
+        assert_eq!(weak_b.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(weak_b.upgrade().unwrap().borrow().last_rest_gen, Some(2));
+        assert_eq!(weak_a.upgrade().unwrap().borrow().rest_count, 0);
+        assert_eq!(
+            SHARED_RESTS.get(),
+            0,
+            "resting window B must not fire thread-shared rest hooks while window A is active"
+        );
+
+        // Resting rt_a now puts all live runtimes at rest: rt_a's slot and shared hooks both run.
+        rt_a.rest();
+        assert_eq!(weak_a.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(weak_a.upgrade().unwrap().borrow().last_rest_gen, Some(1));
+        assert_eq!(SHARED_RESTS.get(), 1, "shared rest hooks fire once every live runtime rests");
+
+        // Both live runtimes' latest commits stay live; rt_b's superseded first commit is stale.
+        assert!(crate::is_live_commit(global_a1));
+        assert!(crate::is_live_commit(global_b2));
+        assert!(!crate::is_live_commit(global_b1));
+
+        // Dropping rt_a immediately releases its companion slot and removes its commit stamp.
+        drop(rt_a);
+        assert!(weak_a.upgrade().is_none(), "companion slot must drop with its Runtime");
+        assert!(weak_b.upgrade().is_some(), "sibling companion slot stays live");
+        assert!(!crate::is_live_commit(global_a1));
+        assert!(crate::is_live_commit(global_b2));
+
+        // Re-committing and resting rt_b alone fires shared rest hooks cleanly.
+        rt_b.update(|s, _| s.tag = 23);
+        rt_b.frame(0.0);
+        rt_b.rest();
+        assert_eq!(SHARED_RESTS.get(), 2);
+
+        drop(rt_b);
+        assert!(weak_b.upgrade().is_none());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";
+    fn scrolled_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..30).map(|i| {
+                text(format!("{i}. {}", LINE.repeat(3)))
+                    .key(format!("p{i}"))
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(Color::WHITE)
+                    .w_full()
+            }))
+    }
+
+    let mut rt = Runtime::new((), scrolled_view, (320.0, 160.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Scroll far enough down that early paragraphs are mounted but scrolled off-screen.
+    for _ in 0..16 {
+        rt.wheel(160.0, 80.0, -8.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    let quads_before = rt.paint.text_quads.len();
+    let bytes_before = rt.paint.text_quads.bytes();
+    assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
+
+    // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
+    rt.core_mut().trim_unused();
+    assert_eq!(rt.paint.text_quads.len(), quads_before);
+
+    let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+
+    // Idle rest() evicts off-screen mounted TextQuads entries while keeping visible ones warm.
+    rt.rest();
+    let quads_after = rt.paint.text_quads.len();
+    assert!(quads_after > 0, "visible on-screen text quads must stay warm across rest()");
+    assert!(
+        quads_after < quads_before,
+        "off-screen mounted text quads must evict at rest(): before={quads_before}, after={quads_after}"
+    );
+    assert!(rt.paint.text_quads.bytes() < bytes_before);
+    assert!(rt.paint.text_quads.bytes() <= super::paint::quads::IDLE_TEXT_QUAD_BYTES);
+
+    // Waking renders bit-for-bit identical instances with zero PaintKeep mismatches.
+    rt.frame(1.0 / 60.0);
+    let after_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    assert_eq!(after_inst, before_inst, "visible frame renders identically after rest()");
+}
+
+#[test]
+fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_frames() {
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";
+    struct S {
+        badge: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let dot_bg = if s.badge { Color::WHITE } else { Color::BLACK };
+        col()
+            .key("root")
+            .size(320.0, 200.0)
+            .child(el().key("badge").size(12.0, 12.0).fill(dot_bg))
+            .child(
+                col()
+                    .key("scroll")
+                    .size(320.0, 180.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..30).map(|i| {
+                        text(format!("{i}. {}", LINE.repeat(3)))
+                            .key(format!("p{i}"))
+                            .font(TextStyle::new(13.0, 400.0))
+                            .color(Color::WHITE)
+                            .w_full()
+                    })),
+            )
+    }
+
+    let mut rt = Runtime::new(S { badge: false }, view, (320.0, 200.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Scroll down so early paragraphs stay mounted off-screen while later paragraphs are visible.
+    for _ in 0..16 {
+        rt.wheel(160.0, 100.0, -8.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    // Trigger an unrelated visual change so glyph_cache.frame advances while every visible
+    // paragraph is served from PaintKeep / TextQuads without calling GlyphCache.
+    let flat_before_tick = rt.text.glyph_cache.flattened;
+    rt.update(|s, tx| { s.badge = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.text.glyph_cache.flattened, flat_before_tick,
+        "unrelated repaint must not re-flatten visible paragraphs"
+    );
+
+    let glyph_before = rt.text.glyph_cache.len();
+    let glyph_bytes_before = rt.text.glyph_cache.bytes();
+    assert!(glyph_before >= 10, "expected off-screen + visible GlyphCache entries, got {glyph_before}");
+
+    let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    let visible_layout = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| {
+            rt.paint.was_seen(i, false)
+                .then(|| n.text_layout().and_then(crate::text::TextLayout::single).cloned())
+                .flatten()
+        })
+        .expect("at least one visible single-layout text node");
+
+    // Idle rest() keeps visible layouts warm in GlyphCache while evicting off-screen layouts.
+    rt.rest();
+    let glyph_after = rt.text.glyph_cache.len();
+    assert!(glyph_after > 0, "visible GlyphCache entries must stay warm after PaintKeep/TextQuads frames");
+    assert!(
+        glyph_after < glyph_before,
+        "cold off-screen GlyphCache entries must evict at rest(): before={glyph_before}, after={glyph_after}"
+    );
+    assert!(rt.text.glyph_cache.bytes() < glyph_bytes_before);
+
+    // Replaying the visible layout directly hits GlyphCache with zero Parley re-flattening.
+    let flat_after_rest = rt.text.glyph_cache.flattened;
+    let mut replay_out = Vec::new();
+    rt.text.set_glyph_inks(Color::WHITE, &[]);
+    rt.text.glyphs_in_band_cached(
+        &visible_layout,
+        [0.0, 0.0],
+        1.0,
+        false,
+        f32::NEG_INFINITY..f32::INFINITY,
+        &mut replay_out,
+    );
+    assert_eq!(
+        rt.text.glyph_cache.flattened, flat_after_rest,
+        "visible layout must stay warm in GlyphCache across rest()"
+    );
+
+    // Waking renders bit-for-bit identical instances with zero PaintKeep mismatches.
+    rt.frame(1.0 / 60.0);
+    let after_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    assert_eq!(after_inst, before_inst, "visible frame renders identically after rest()");
+}
+
+#[test]
+fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly() {
+    let mut rt = Runtime::new(
+        State { large: false, tick: 1 },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.host.set_fit_height(true);
+    rt.frame(0.0);
+
+    assert!(!rt.text.atlas.data.is_empty(), "initial frame rasterizes glyph atlas");
+    assert!(rt.text.cached_layout_count() > 0, "initial frame populates text layout cache");
+    assert!(rt.commit.layout.live_count() > 0, "initial frame populates layout store");
+    assert!(!rt.instances.is_empty(), "initial frame emits paint instances");
+    assert!(rt.tree.built);
+    let prev_epoch = rt.text.text_epoch();
+    let prev_node_ids: Vec<_> = rt.tree.nodes.iter().map(|n| n.id).collect();
+
+    rt.core_mut().release_hidden();
+
+    assert_eq!(rt.text.atlas.data.capacity(), 0, "CPU atlas page 0 backing freed");
+    assert_eq!(rt.text.atlas.pages.capacity(), 0, "CPU atlas overflow pages freed");
+    assert_eq!(rt.text.cached_layout_count(), 0, "shaped layouts cleared");
+    assert_eq!(rt.text.cached_elision_count(), 0, "elision cache cleared");
+    assert!(rt.text.glyph_cache.is_empty(), "glyph run cache freed");
+    assert_ne!(rt.text.text_epoch(), prev_epoch, "shaped epoch bumped for clean rebuild");
+    assert!(rt.tree.nodes.iter().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
+    assert_eq!(rt.tree.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
+    assert_eq!(rt.tree.spare_nodes.capacity(), 0, "spare_nodes freed");
+    assert_eq!(rt.commit.layout.live_count(), 0, "layout store cleared");
+    assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0, "layout store capacity freed");
+    assert_eq!(rt.instances.capacity(), 0, "instances buffer freed");
+    assert_eq!(rt.marks.capacity(), 0, "marks buffer freed");
+    assert_eq!(rt.paint.inh_scratch.capacity(), 0, "paint inh_scratch freed");
+    assert_eq!(rt.paint.drawn.capacity(), 0, "paint drawn buffer freed");
+    assert_eq!(rt.paint.keep.retained_bytes(), 0, "PaintKeep swap arenas freed");
+    assert!(!rt.tree.built);
+    assert!(rt.commit.dirty, "marked dirty for build_for_show / reopen");
+
+    // Background polling while hidden still runs without rebuilding caches prematurely.
+    rt.poll = Some(|s: &mut State, _, _| {
+        s.tick += 1;
+        true
+    });
+    assert!(rt.poll_hidden());
+    assert_eq!(rt.state.tick, 2);
+    assert_eq!(rt.text.atlas.data.capacity(), 0, "hidden poll keeps CPU atlas released");
+    assert_eq!(rt.commit.layout.live_count(), 0, "hidden poll keeps layout store released");
+    rt.poll = None;
+
+    // Reopening via build_for_show and a subsequent frame recovers cleanly.
+    assert!(rt.build_for_show(), "released hidden window rebuilds on build_for_show");
+    assert!(!rt.instances.is_empty());
+    assert!(rt.commit.layout.live_count() > 0);
+    assert!(rt.text.cached_layout_count() > 0);
+    assert!(!rt.text.atlas.data.is_empty());
+
+    let before_reopen_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(bytemuck::cast_slice::<_, u8>(&rt.instances), before_reopen_inst.as_slice());
+    assert_eq!(rt.paint.keep_check_mismatches(), 0);
+}
+
+#[test]
+fn release_hidden_triggers_reload_for_released_gpu_only_pixels() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::pixels::{Backing, Pixels};
+
+    let px = Pixels::from_rgba_gpu_only(32, 16, [40, 120, 220, 255].repeat(32 * 16));
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let reloads_cb = Arc::clone(&reloads);
+    px.on_reload(move |_| {
+        reloads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut rt = Runtime::new(
+        px.clone(),
+        |p: &Pixels, _: &mut Cx<Pixels>| el().size(32.0, 16.0).pixels(p),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().images.set_backing(Backing::Gpu);
+    rt.frame(0.0);
+    for idx in 0..rt.core().images.pages.len() {
+        rt.core_mut().images.drain_page_uploads(idx, false, |_, _, _, _, _| {});
+    }
+    assert!(px.with_rgba(|_, _, _| ()).is_none(), "GPU upload drops CPU bytes");
+    assert!(!px.needs_reload());
+    assert_eq!(reloads.load(Ordering::SeqCst), 0);
+
+    rt.core_mut().release_hidden();
+
+    assert!(px.needs_reload(), "release_hidden must latch reload for released GPU-only Pixels");
+    assert_eq!(reloads.load(Ordering::SeqCst), 1, "on_reload must fire once on release_hidden");
 }

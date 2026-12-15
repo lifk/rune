@@ -21,7 +21,7 @@ use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
 use crate::window::surface::Win;
-use crate::window::{WakeEvent, gesture_phase, pointer_button};
+use crate::window::{WakeEvent, gesture_step, pointer_button};
 
 
 mod a11y;
@@ -29,9 +29,12 @@ mod files;
 mod paint;
 mod user;
 mod window;
+pub(in crate::window) use a11y::A11yTurnState;
 pub(in crate::window) use window::window_key_fallback;
 #[cfg(test)]
-pub(in crate::window) use user::note_wake_pacing;
+pub(in crate::window) use paint::clear_quiet_on_expose;
+#[cfg(test)]
+pub(in crate::window) use user::{note_validated_macos_slot_wake, note_wake_pacing};
 #[cfg(test)]
 pub(in crate::window) use window::{clear_surface_cover_on_resize, is_windows_close_chord, resolve_window_key_fallback};
 
@@ -48,6 +51,7 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
         self.apply_tx_keep_awake();
+        self.apply_tx_system_chrome();
 
         if let Some(scheme) = self.shared.take_color_scheme() {
             self.set_app_color_scheme(scheme);
@@ -113,6 +117,15 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
+            let rt = self.app.rt_mut();
+            if let Some(action) = rt.take_titlebar_action() {
+                l.run_titlebar_action(rt, action);
+            }
+            if let Some(edge) = rt.take_window_resize_drag()
+                && l.drag_resize_window(edge)
+            {
+                rt.cancel_pointer();
+            }
             crate::window::Presented::invalidate(&mut l.presented);
             l.timer_frame.no_longer_quiet();
             l.loop_frame.touched();
@@ -148,6 +161,9 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        #[cfg(target_os = "windows")]
+        self.sync_windows_input_pane_focus();
+        self.start_pending_drag_out();
         self.shell(event_loop);
         if !self.life.finished() && !event_loop.exiting() && !self.gpu_loss_failed() {
             let can_hold = can_hold && self.post_shell_can_hold(now);
@@ -166,6 +182,78 @@ pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcu
     shared.take_updates().into_iter().for_each(run);
 }
 
+/// Logical-point deadzone for pure-hover subpixel jitter while a viewport is actively scrolling
+/// (e.g. slight finger drift during a two-finger trackpad scroll). Ignores sub-half-point jitter
+/// so it neither cancels scroll hover-hold nor downgrades `TouchKind::WheelOnly` (`PoseOnly`
+/// retained scrolling) to `TouchKind::Other`.
+const SCROLL_HOVER_DEADZONE: f32 = 0.5;
+
+thread_local! {
+    /// Latest subpixel view-space hover point suppressed by [`is_subpixel_scroll_hover_jitter`]
+    /// for a given `RuntimeCore::residency_window_id()`, applied before mouse button targeting so
+    /// clicks across a 1-px border never use the pre-jitter coordinate.
+    static SUPPRESSED_SCROLL_HOVER: std::cell::Cell<Option<(u64, f32, f32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn clear_suppressed_scroll_hover(window_id: u64) {
+    SUPPRESSED_SCROLL_HOVER.with(|c| {
+        if c.get().is_some_and(|(id, _, _)| id == window_id) {
+            c.set(None);
+        }
+    });
+}
+
+pub(super) fn take_suppressed_scroll_hover(window_id: u64) -> Option<(f32, f32)> {
+    SUPPRESSED_SCROLL_HOVER.with(|c| {
+        let (id, x, y) = c.get()?;
+        if id == window_id {
+            c.set(None);
+            Some((x, y))
+        } else {
+            None
+        }
+    })
+}
+
+#[inline]
+fn is_small_hover_displacement(prev: Option<(f32, f32)>, x: f32, y: f32) -> bool {
+    let Some((px, py)) = prev else {
+        return false;
+    };
+    (x - px).abs() < SCROLL_HOVER_DEADZONE && (y - py).abs() < SCROLL_HOVER_DEADZONE
+}
+
+#[cfg(test)]
+#[inline]
+fn is_subpixel_scroll_hover_jitter_at(
+    active_scroll: bool,
+    active_pointer_interaction: bool,
+    any_button_down: bool,
+    pointer_left: bool,
+    prev: Option<(f32, f32)>,
+    x: f32,
+    y: f32,
+) -> bool {
+    is_small_hover_displacement(prev, x, y)
+        && !active_pointer_interaction
+        && !any_button_down
+        && !pointer_left
+        && active_scroll
+}
+
+#[inline]
+fn is_subpixel_scroll_hover_jitter(rt: &crate::runtime::RuntimeCore, x: f32, y: f32) -> bool {
+    // Check small displacement first so ordinary pointer movement never scans scroll viewports.
+    if !is_small_hover_displacement(rt.pointer(), x, y) {
+        return false;
+    }
+    !rt.has_active_pointer_interaction()
+        && !rt.any_button_down()
+        && !rt.pointer_left()
+        && (rt.wheel_gesture_active() || rt.a11y_scroll_active())
+}
+
 /// Applies a pointer move in view points, returning whether the host must request a redraw and
 /// any OS drag-out session the move armed. Leaves `timer_frame` quiet and `loop_frame` untouched
 /// when the move changed nothing the next frame would run or paint.
@@ -176,6 +264,12 @@ pub(super) fn cursor_moved_core(
     x: f32,
     y: f32,
 ) -> (bool, Option<crate::drag_out::DragOutStart>) {
+    let window_id = app.rt().residency_window_id();
+    if is_subpixel_scroll_hover_jitter(app.rt(), x, y) {
+        SUPPRESSED_SCROLL_HOVER.with(|c| c.set(Some((window_id, x, y))));
+        return (false, None);
+    }
+    clear_suppressed_scroll_hover(window_id);
     let changed = app.observe_pointer(x, y);
     let drag_out = app.rt_mut().take_drag_out();
     let redraw = changed || drag_out.is_some();
@@ -196,6 +290,7 @@ pub(super) fn cursor_moved_physical_core(
     py: f64,
 ) -> (bool, Option<crate::drag_out::DragOutStart>) {
     let Some((x, y)) = app.map_physical_point(px, py) else {
+        clear_suppressed_scroll_hover(app.rt().residency_window_id());
         let redraw = app.rt_mut().observe_pointer_leave();
         if redraw {
             timer_frame.no_longer_quiet();
@@ -204,4 +299,36 @@ pub(super) fn cursor_moved_physical_core(
         return (redraw, None);
     };
     cursor_moved_core(app, timer_frame, loop_frame, x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SUPPRESSED_SCROLL_HOVER, clear_suppressed_scroll_hover, is_subpixel_scroll_hover_jitter_at,
+        take_suppressed_scroll_hover,
+    };
+
+    #[test]
+    fn subpixel_scroll_hover_jitter_suppressed_only_during_pure_hover_scroll() {
+        assert!(is_subpixel_scroll_hover_jitter_at(true, false, false, false, Some((100.0, 200.0)), 100.2, 199.8));
+        assert!(!is_subpixel_scroll_hover_jitter_at(true, false, false, false, Some((100.0, 200.0)), 100.5, 200.0));
+        assert!(!is_subpixel_scroll_hover_jitter_at(false, false, false, false, Some((100.0, 200.0)), 100.1, 200.1));
+        assert!(!is_subpixel_scroll_hover_jitter_at(true, true, false, false, Some((100.0, 200.0)), 100.1, 200.1));
+        assert!(!is_subpixel_scroll_hover_jitter_at(true, false, true, false, Some((100.0, 200.0)), 100.1, 200.1));
+        assert!(!is_subpixel_scroll_hover_jitter_at(true, false, false, true, Some((100.0, 200.0)), 100.1, 200.1));
+        assert!(!is_subpixel_scroll_hover_jitter_at(true, false, false, false, None, 100.1, 200.1));
+        assert!(!is_subpixel_scroll_hover_jitter_at(true, false, false, false, Some((100.0, 200.0)), f32::NAN, 200.0));
+    }
+
+    #[test]
+    fn suppressed_scroll_hover_tracks_per_window_and_clears_on_take() {
+        SUPPRESSED_SCROLL_HOVER.with(|c| c.set(Some((42, 100.3, 200.1))));
+        assert_eq!(take_suppressed_scroll_hover(99), None);
+        assert_eq!(take_suppressed_scroll_hover(42), Some((100.3, 200.1)));
+        assert_eq!(take_suppressed_scroll_hover(42), None);
+
+        SUPPRESSED_SCROLL_HOVER.with(|c| c.set(Some((42, 10.2, 20.4))));
+        clear_suppressed_scroll_hover(99);
+        assert_eq!(take_suppressed_scroll_hover(42), Some((10.2, 20.4)));
+    }
 }

@@ -4,16 +4,111 @@
 //! Japanese fonts, Hangul Korean ones and Bopomofo Traditional Chinese ones, whatever the
 //! language.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use parley::fontique::{Collection, FallbackKey, FamilyId, Language, Script};
+use parley::fontique::Language;
+
+use super::collection::{FamilyId, FontCollection as Collection};
+use super::locale::{FallbackKey, Language as RuneLanguage, Script};
 
 use crate::TextSystem;
 
 static CHOSEN: Mutex<Option<Language>> = Mutex::new(None);
 /// Counts changes to `CHOSEN`, so a text system notices one with an atomic load.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Count of active [`ThreadLanguageGuard`] overrides across threads so production calls pay a
+/// single relaxed atomic load and skip TLS when no thread-local override is installed.
+static LOCAL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct LocalLanguage {
+    active: bool,
+    epoch: u64,
+    chosen: Option<Language>,
+}
+
+thread_local! {
+    static LOCAL: RefCell<LocalLanguage> = const {
+        RefCell::new(LocalLanguage { active: false, epoch: 0, chosen: None })
+    };
+}
+
+/// Bit distinguishing thread-local language epochs from process-wide [`EPOCH`] values.
+const LOCAL_EPOCH_BIT: u64 = 1 << 63;
+
+fn current_epoch_and_choice() -> (u64, Option<Language>) {
+    if LOCAL_ACTIVE.load(Ordering::Relaxed) != 0 {
+        let local = LOCAL.with_borrow(|l| l.active.then_some((LOCAL_EPOCH_BIT | l.epoch, l.chosen)));
+        if let Some(pair) = local {
+            return pair;
+        }
+    }
+    let epoch = EPOCH.load(Ordering::Acquire);
+    let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+    (epoch, chosen)
+}
+
+/// RAII thread-local override for [`set_language`] so parallel tests can exercise
+/// `TextSystem::follow_language` and `sync_external_fonts` without mutating process-wide language
+/// state on other test threads.
+#[doc(hidden)]
+pub struct ThreadLanguageGuard {
+    prev_active: bool,
+    prev_chosen: Option<Language>,
+    /// Marks this guard `!Send` and `!Sync` so it always drops on the thread whose TLS it overrode.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ThreadLanguageGuard {
+    /// Installs a thread-local language override initially set to `None` until dropped.
+    pub fn new() -> Self {
+        LOCAL_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        super::families::enter_tls_font_override();
+        LOCAL.with_borrow_mut(|l| {
+            let prev = Self {
+                prev_active: l.active,
+                prev_chosen: l.chosen,
+                _not_send: std::marker::PhantomData,
+            };
+            l.active = true;
+            l.epoch = l.epoch.wrapping_add(1);
+            l.chosen = None;
+            prev
+        })
+    }
+
+    /// Updates this thread's language override identically to [`set_language`].
+    pub fn set(&self, tag: Option<&str>) {
+        let language = tag.and_then(|tag| Language::parse(tag).ok());
+        LOCAL.with_borrow_mut(|l| {
+            if l.chosen != language {
+                l.chosen = language;
+                l.epoch = l.epoch.wrapping_add(1);
+            }
+        });
+    }
+}
+
+impl Default for ThreadLanguageGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ThreadLanguageGuard {
+    fn drop(&mut self) {
+        LOCAL.with_borrow_mut(|l| {
+            l.active = self.prev_active;
+            l.chosen = self.prev_chosen;
+            if self.prev_active {
+                l.epoch = l.epoch.wrapping_add(1);
+            }
+        });
+        LOCAL_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        super::families::exit_tls_font_override();
+    }
+}
 
 /// Sets the language of every text system's text: a BCP 47 tag such as `ja`, `zh-Hans`,
 /// `zh-Hant` or `ko`, or `None`. An app passes its interface language. Han text then falls
@@ -26,20 +121,26 @@ pub fn set_language(tag: Option<&str>) {
     let mut chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     if *chosen != language {
         *chosen = language;
-        EPOCH.fetch_add(1, Ordering::Relaxed);
+        EPOCH.fetch_add(1, Ordering::Release);
+        super::families::bump_global_font_epoch();
     }
 }
 
 /// The interface language's tag (`set_language`), if one is set.
-#[cfg_attr(not(any(windows, target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub(super) fn chosen_tag() -> Option<String> {
-    CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.to_string())
+    current_epoch_and_choice().1.map(|l| l.to_string())
 }
 
 /// Changes with every new interface language.
-#[cfg_attr(not(any(windows, target_os = "macos", target_os = "ios")), allow(dead_code))]
+#[inline]
 pub(super) fn epoch() -> u64 {
-    EPOCH.load(Ordering::Relaxed)
+    if LOCAL_ACTIVE.load(Ordering::Relaxed) != 0 {
+        let local = LOCAL.with_borrow(|l| l.active.then_some(LOCAL_EPOCH_BIT | l.epoch));
+        if let Some(ep) = local {
+            return ep;
+        }
+    }
+    EPOCH.load(Ordering::Acquire)
 }
 
 /// The language `text` shapes and falls back in: Japanese when it has kana, Korean when it has
@@ -53,6 +154,11 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     if text.is_ascii() {
         return chosen;
     }
+    of_text_non_ascii(text, chosen)
+}
+
+/// Like [`of_text`] for callers that have already confirmed `text` is non-ASCII.
+pub(crate) fn of_text_non_ascii(text: &str, chosen: Option<Language>) -> Option<Language> {
     let mut han = false;
     let tag = text.chars().find_map(|ch| match ch as u32 {
         0x3041..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Some(b"ja" as &[u8]),
@@ -79,6 +185,62 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     }
 }
 
+/// Per-paragraph language detection for multi-paragraph text, writing coalesced
+/// `(byte_range, language)` overrides into caller-provided `out` and returning the default
+/// layout language.
+///
+/// Detecting per paragraph (split on `\n`, `\r`, or `\u{2029}`, keeping `\r\n` as one break)
+/// prevents a single Japanese kana or Korean Hangul character in one paragraph from hijacking Han
+/// glyph selection in separate Simplified or Traditional Chinese paragraphs.
+pub(crate) fn paragraph_languages_into(
+    text: &str,
+    chosen: Option<Language>,
+    out: &mut Vec<(std::ops::Range<usize>, Option<Language>)>,
+) -> Option<Language> {
+    out.clear();
+    if text.is_ascii() {
+        return chosen;
+    }
+    if !text.contains(['\n', '\r', '\u{2029}']) {
+        return of_text_non_ascii(text, chosen);
+    }
+    let mut default: Option<Option<Language>> = None;
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < text.len() {
+        let rest = &text[start..];
+        let end = match rest.find(['\n', '\r', '\u{2029}']) {
+            Some(rel) => {
+                let mut e = start + rel + rest[rel..].chars().next().map_or(1, char::len_utf8);
+                if bytes[start + rel] == b'\r' && bytes.get(e) == Some(&b'\n') {
+                    e += 1;
+                }
+                e
+            }
+            None => text.len(),
+        };
+        let lang = of_text(&text[start..end], chosen);
+        let base = *default.get_or_insert(lang);
+        if lang != base {
+            match out.last_mut() {
+                Some((last, prev)) if last.end == start && *prev == lang => last.end = end,
+                _ => out.push((start..end, lang)),
+            }
+        }
+        start = end;
+    }
+    default.unwrap_or(chosen)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn paragraph_languages(
+    text: &str,
+    chosen: Option<Language>,
+) -> (Option<Language>, Vec<(std::ops::Range<usize>, Option<Language>)>) {
+    let mut overrides = Vec::new();
+    let default = paragraph_languages_into(text, chosen, &mut overrides);
+    (default, overrides)
+}
 impl TextSystem {
     /// The language this text system shapes in.
     pub fn language(&self) -> Option<Language> {
@@ -89,8 +251,8 @@ impl TextSystem {
     /// changed since this text system last shaped, else [`Self::language`].
     #[doc(hidden)]
     pub fn current_language(&self) -> Option<Language> {
-        if EPOCH.load(Ordering::Relaxed) != self.language_epoch {
-            *CHOSEN.lock().unwrap_or_else(|e| e.into_inner())
+        if !self.isolated && epoch() != self.language_epoch {
+            current_epoch_and_choice().1
         } else {
             self.language
         }
@@ -109,12 +271,14 @@ impl TextSystem {
 
     /// Takes up the language [`set_language`] chose since this text system last looked.
     pub(crate) fn follow_language(&mut self) {
-        let epoch = EPOCH.load(Ordering::Relaxed);
-        if epoch == self.language_epoch {
+        if self.isolated {
             return;
         }
-        self.language_epoch = epoch;
-        let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+        if epoch() == self.language_epoch {
+            return;
+        }
+        let (ep, chosen) = current_epoch_and_choice();
+        self.language_epoch = ep;
         self.set_language(chosen);
     }
 }
@@ -128,8 +292,8 @@ struct Writing {
 
 const JAPANESE: Writing = Writing {
     families: &["Hiragino Sans", "Hiragino Kaku Gothic", "ヒラギノ角ゴ", "Yu Gothic", "Meiryo", "CJK JP", "Noto Sans JP", "Source Han Sans JP"],
-    // Hiragino Sans GB is Chinese despite its name.
-    not: &[" GB"],
+    // Hiragino Sans GB is Simplified Chinese despite sharing the "Hiragino Sans" prefix.
+    not: &["Hiragino Sans GB", " GB"],
 };
 const KOREAN: Writing = Writing {
     families: &["SD Gothic", "Malgun", "CJK KR", "Noto Sans KR", " KR", "AppleGothic", "Nanum"],
@@ -148,12 +312,29 @@ const HONG_KONG: Writing = Writing {
     not: &[],
 };
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    if needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.contains(needle)
+    }
+}
+
 /// Where `name` stands in `writing`'s preference, if it draws it.
 fn draws(writing: &Writing, name: &str) -> Option<usize> {
-    if writing.not.iter().any(|part| name.contains(part)) {
+    if writing.not.iter().any(|part| contains_ascii_ci(name, part)) {
         return None;
     }
-    writing.families.iter().position(|part| name.contains(part))
+    writing.families.iter().position(|part| contains_ascii_ci(name, part))
 }
 
 /// `names` reordered for `writing`: its families first, in its order of preference, then
@@ -164,10 +345,16 @@ fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, name)| Some((draws(writing, name.as_deref()?)?, i)))
         .collect();
-    preferred.sort();
-    let mut out: Vec<usize> = preferred.into_iter().map(|(_, i)| i).collect();
-    let rest: Vec<usize> = (0..names.len()).filter(|i| !out.contains(i)).collect();
-    out.extend(rest);
+    // Each index `i` is unique, so the pair order is total: unstable is exact.
+    preferred.sort_unstable();
+    let mut taken = vec![false; names.len()];
+    let mut out: Vec<usize> = Vec::with_capacity(names.len());
+    out.extend(preferred.into_iter().map(|(_, i)| {
+        taken[i] = true;
+        i
+    }));
+    // O(n) membership mask instead of an O(n^2) `out.contains` scan per name.
+    out.extend((0..names.len()).filter(|&i| !taken[i]));
     out
 }
 
@@ -175,11 +362,11 @@ fn order(names: &[Option<String>], writing: &Writing) -> Vec<usize> {
 /// writing each script and language implies: Han by language (Simplified Chinese when none),
 /// kana for Japanese, Hangul for Korean, Bopomofo for Traditional Chinese.
 pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
-    let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(str::to_owned)).collect();
+    let names: Vec<Option<String>> = fallbacks.iter().map(|id| collection.family_name(*id).map(|s| s.to_string())).collect();
     let ordered = |writing: &Writing| order(&names, writing).into_iter().map(|i| fallbacks[i]).collect::<Vec<_>>();
     let mut add = |script: &[u8; 4], locale: Option<&str>, writing: &Writing| {
-        let locale = locale.and_then(|tag| Language::parse(tag).ok());
-        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing).into_iter());
+        let locale = locale.and_then(|tag| RuneLanguage::parse(tag).ok());
+        collection.set_fallbacks(FallbackKey::new(Script::from_bytes(*script), locale.as_ref()), ordered(writing));
     };
     // `zh-CN` is Han's default key, the one text with no language uses.
     add(b"Hani", None, &SIMPLIFIED);
@@ -196,44 +383,5 @@ pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn named(names: &[&str]) -> Vec<Option<String>> {
-        names.iter().map(|name| Some((*name).to_owned())).collect()
-    }
-
-    /// Each language's fonts come first, in its order, and the rest keep theirs.
-    #[test]
-    fn fallback_order_follows_the_language() {
-        let mac = named(&["PingFang SC", "PingFang TC", "PingFang HK", "Hiragino Sans GB", "Hiragino Sans", "Apple SD Gothic Neo"]);
-        assert_eq!(order(&mac, &JAPANESE)[0], 4, "Hiragino Sans, not Hiragino Sans GB");
-        assert_eq!(order(&mac, &KOREAN)[0], 5);
-        assert_eq!(order(&mac, &SIMPLIFIED)[..2], [0, 3]);
-        assert_eq!(order(&mac, &TRADITIONAL)[0], 1);
-        assert_eq!(order(&mac, &HONG_KONG)[..2], [2, 1]);
-        let windows = named(&["Microsoft YaHei", "Yu Gothic", "Meiryo", "Malgun Gothic", "Microsoft JhengHei"]);
-        assert_eq!(order(&windows, &JAPANESE), [1, 2, 0, 3, 4]);
-        assert_eq!(order(&windows, &KOREAN)[0], 3);
-        assert_eq!(order(&windows, &TRADITIONAL)[0], 4);
-        let linux = named(&["Noto Sans CJK SC", "Noto Sans CJK TC", "Noto Sans CJK HK", "Noto Sans CJK JP", "Noto Sans CJK KR"]);
-        assert_eq!(order(&linux, &JAPANESE)[0], 3);
-        assert_eq!(order(&linux, &KOREAN)[0], 4);
-        assert_eq!(order(&linux, &SIMPLIFIED)[0], 0);
-        assert_eq!(order(&linux, &TRADITIONAL)[0], 1);
-        assert_eq!(order(&linux, &HONG_KONG)[0], 2);
-        // A family with no name keeps its place among the rest.
-        assert_eq!(order(&[None, Some("Yu Gothic".into())], &JAPANESE), [1, 0]);
-    }
-
-    /// Setting the language it already shapes in changes nothing.
-    #[test]
-    fn a_text_system_changes_language_once() {
-        let mut ts = TextSystem::default();
-        let ja = Language::parse("ja").ok();
-        assert!(ts.set_language(ja));
-        assert!(!ts.set_language(ja));
-        assert_eq!(ts.language(), ja);
-        assert_eq!(ts.current_language(), ja);
-    }
-}
+#[path = "language_tests.rs"]
+mod tests;

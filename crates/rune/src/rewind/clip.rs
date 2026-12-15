@@ -1,7 +1,11 @@
 //! A frozen copy of the recording, for scrubbing: any frame's elements, what changed in it, how
 //! much moved, and where one element went over time.
 
-use super::tape::{FIELDS, Q, Tape};
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+
+use super::tape::{FIELDS, MASK_BITS, MAX_ID, Q, StableKey, Tape, TapeName};
 
 /// Checkpoints every this many frames, so rebuilding a frame replays at most this many.
 const STRIDE: usize = 64;
@@ -54,26 +58,51 @@ impl Change {
     /// A short label: `title ↓7.9 pt`, `card w +12 pt`, `toast 0.40→1.00`, `row appears`.
     pub fn label(&self) -> String {
         let (Some(a), Some(b)) = (self.before, self.after) else {
-            return format!("{} {}", self.name, if self.after.is_some() { "appears" } else { "goes" });
+            let verb = if self.after.is_some() { " appears" } else { " goes" };
+            let mut label = String::with_capacity(self.name.len() + verb.len());
+            label.push_str(&self.name);
+            label.push_str(verb);
+            return label;
         };
-        let mut parts = Vec::new();
-        let d = |x: f32| if x.abs() >= 10.0 { format!("{:.0}", x.abs()) } else { format!("{:.1}", x.abs()) };
+        let mut label = String::with_capacity(self.name.len() + 36);
+        label.push_str(&self.name);
+        let mut has_geom = false;
+        let mut push_delta = |prefix: &str, v: f32| {
+            let abs = v.abs();
+            if abs >= 0.05 {
+                has_geom = true;
+                label.push(' ');
+                label.push_str(prefix);
+                if abs >= 10.0 {
+                    write!(label, "{abs:.0}").ok();
+                } else {
+                    write!(label, "{abs:.1}").ok();
+                }
+            }
+        };
         let (dx, dy) = (b.rect[0] - a.rect[0], b.rect[1] - a.rect[1]);
         let (dw, dh) = (b.rect[2] - a.rect[2], b.rect[3] - a.rect[3]);
-        if dy.abs() >= 0.05 { parts.push(format!("{}{}", if dy > 0.0 { "↓" } else { "↑" }, d(dy))); }
-        if dx.abs() >= 0.05 { parts.push(format!("{}{}", if dx > 0.0 { "→" } else { "←" }, d(dx))); }
-        if dw.abs() >= 0.05 { parts.push(format!("w {}{}", if dw > 0.0 { "+" } else { "−" }, d(dw))); }
-        if dh.abs() >= 0.05 { parts.push(format!("h {}{}", if dh > 0.0 { "+" } else { "−" }, d(dh))); }
-        let mut label = self.name.clone();
-        if !parts.is_empty() { label = format!("{label} {} pt", parts.join(" ")); }
-        if (b.opacity - a.opacity).abs() >= 0.005 { label = format!("{label} {:.2}→{:.2}", a.opacity, b.opacity); }
+        push_delta(if dy > 0.0 { "↓" } else { "↑" }, dy);
+        push_delta(if dx > 0.0 { "→" } else { "←" }, dx);
+        push_delta(if dw > 0.0 { "w +" } else { "w −" }, dw);
+        push_delta(if dh > 0.0 { "h +" } else { "h −" }, dh);
+        if has_geom {
+            label.push_str(" pt");
+        }
+        if (b.opacity - a.opacity).abs() >= 0.005 {
+            write!(label, " {:.2}→{:.2}", a.opacity, b.opacity).ok();
+        }
         label
     }
 }
 
 /// The last stretch of a window's frames, frozen by [`Rewind::freeze`](super::Rewind::freeze).
 pub struct Clip {
-    pub(crate) names: Vec<String>,
+    pub(crate) element_keys: Vec<StableKey>,
+    pub(crate) names: Vec<TapeName>,
+    pub(crate) static_names: Vec<bool>,
+    pub(crate) evicted_frames: u64,
+    pub(crate) omitted_dynamic_names: u64,
     pub(crate) viewport: (f32, f32),
     times: Vec<f64>,
     starts: Vec<usize>,
@@ -84,66 +113,112 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// Decodes the live tape's segmented zigzag-LEB128 delta ring in a single pass into an
+    /// indexed frozen [`Clip`] (reconstructing microsecond-precision `f64` timestamps, absolute
+    /// `Q` frame words, checkpoints, activity, and jump detections).
     pub(crate) fn from_tape(tape: &Tape) -> Clip {
-        let words: Vec<u32> = tape.words.iter().copied().collect();
-        let mut starts = Vec::with_capacity(tape.frames.len() + 1);
-        let mut times = Vec::with_capacity(tape.frames.len());
-        let mut at = 0;
-        for m in &tape.frames {
-            starts.push(at);
-            times.push(m.t);
-            at += m.len as usize;
-        }
-        starts.push(at);
-        let mut clip = Clip {
-            names: tape.names.clone(), viewport: tape.viewport, times, starts, words,
-            checkpoints: Vec::new(), activity: Vec::new(), jumps: Vec::new(),
-        };
-        clip.index(&tape.base);
-        clip
-    }
-
-    /// One pass over every frame: checkpoints, how far things moved, and jumps.
-    fn index(&mut self, base: &[Option<Q>]) {
-        let n = self.len();
-        let mut state: Vec<Option<Q>> = base.to_vec();
-        state.resize(self.names.len(), None);
+        let n = tape.frames.len();
+        let times = tape.clock.reconstruct_times(&tape.frames);
+        let mut starts = Vec::with_capacity(n + 1);
+        let mut words = Vec::new();
+        let mut checkpoints = Vec::with_capacity(n.div_ceil(STRIDE));
+        let mut activity = Vec::with_capacity(n);
         // Per frame: each element that moved, how far, and where it was before and after.
         let mut moved: Vec<Vec<(u32, f32, Shot, Shot)>> = Vec::with_capacity(n);
-        self.activity = Vec::with_capacity(n);
-        for k in 0..n {
+
+        let mut state: Vec<Option<Q>> = tape.base.clone();
+        state.resize(tape.names.len(), None);
+
+        let mut cursor = tape.ring.cursor();
+
+        for (k, mark) in tape.frames.iter().enumerate() {
+            starts.push(words.len());
+
             if k % STRIDE == 0 {
-                self.checkpoints.push(state.iter().enumerate().filter_map(|(i, q)| q.map(|q| (i as u32, q))).collect());
+                checkpoints.push(
+                    state
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, q)| q.map(|q| (i as u32, q)))
+                        .collect(),
+                );
             }
+
             let mut frame = Vec::new();
             let mut most = 0.0f32;
             let mut faded = false;
-            Tape::decode(&self.words[self.starts[k]..self.starts[k + 1]], |id, mask, values| {
+
+            cursor.decode_frame(mark.byte_len as usize, |id, mask, deltas| {
+                assert!(id <= MAX_ID, "clip element ID {id} exceeds 27-bit limit ({MAX_ID})");
                 let i = id as usize;
-                if mask == 0 { state[i] = None; return; }
+                let mask_bits = mask & ((1 << MASK_BITS) - 1);
+                words.push((id << MASK_BITS) | mask_bits);
+                if mask_bits == 0 {
+                    state[i] = None;
+                    return;
+                }
                 let before = state[i];
                 let mut q = before.unwrap_or([0; FIELDS]);
-                for f in 0..FIELDS { if mask & (1 << f) != 0 { q[f] = values[f]; } }
+                for f in 0..FIELDS {
+                    if mask_bits & (1 << f) != 0 {
+                        q[f] = q[f].wrapping_add(deltas[f]);
+                        words.push(q[f] as u32);
+                    }
+                }
                 state[i] = Some(q);
                 if let Some(b) = before {
-                    let d = Shot::of(&b).distance(&Shot::of(&q));
-                    if d > 0.0 { frame.push((id, d, Shot::of(&b), Shot::of(&q))); most = most.max(d); }
+                    let before_shot = Shot::of(&b);
+                    let after_shot = Shot::of(&q);
+                    let d = before_shot.distance(&after_shot);
+                    if d > 0.0 {
+                        frame.push((id, d, before_shot, after_shot));
+                        most = most.max(d);
+                    }
                     faded |= b[4] != q[4];
                 }
             });
+
             // An opacity change alone still shows on the track, faintly.
-            self.activity.push(if most == 0.0 && faded { 0.25 } else { most });
+            activity.push(if most == 0.0 && faded { 0.25 } else { most });
             moved.push(frame);
         }
+        starts.push(words.len());
+        words.shrink_to_fit();
+
         let find = |k: usize, id: u32| moved.get(k).and_then(|f| f.iter().find(|m| m.0 == id));
-        self.jumps = (0..n).map(|k| {
-            moved[k].iter().filter(|&&(id, d, was, _)| {
-                let near = k.checked_sub(1).and_then(|p| find(p, id)).map_or(0.0, |m| m.1).max(find(k + 1, id).map_or(0.0, |m| m.1));
-                // A blip: out in this frame and straight back in the next.
-                let back = find(k + 1, id).is_some_and(|m| m.3.distance(&was) < 0.5);
-                d >= 4.0 && (d > 2.5 * near || back)
-            }).map(|m| m.0).collect()
-        }).collect();
+        let jumps = (0..n)
+            .map(|k| {
+                moved[k]
+                    .iter()
+                    .filter(|&&(id, d, was, _)| {
+                        let near = k
+                            .checked_sub(1)
+                            .and_then(|p| find(p, id))
+                            .map_or(0.0, |m| m.1)
+                            .max(find(k + 1, id).map_or(0.0, |m| m.1));
+                        // A blip: out in this frame and straight back in the next.
+                        let back = find(k + 1, id).is_some_and(|m| m.3.distance(&was) < 0.5);
+                        d >= 4.0 && (d > 2.5 * near || back)
+                    })
+                    .map(|m| m.0)
+                    .collect()
+            })
+            .collect();
+
+        Clip {
+            element_keys: tape.element_keys.clone(),
+            names: tape.names.clone(),
+            static_names: tape.static_names.clone(),
+            evicted_frames: tape.evicted_frames,
+            omitted_dynamic_names: tape.omitted_dynamic_names,
+            viewport: tape.viewport,
+            times,
+            starts,
+            words,
+            checkpoints,
+            activity,
+            jumps,
+        }
     }
 
     /// Frames in the clip.
@@ -163,7 +238,10 @@ impl Clip {
     }
 
     /// Seconds the clip covers.
-    pub fn duration(&self) -> f64 { -self.time(0) }
+    pub fn duration(&self) -> f64 {
+        let d = -self.time(0);
+        if d.is_finite() && d > 0.0 { d } else { 0.0 }
+    }
 
     /// The largest move of any element in frame `k`, in points (0.25 when only opacity changed).
     pub fn activity(&self, k: usize) -> f32 { self.activity.get(k).copied().unwrap_or(0.0) }
@@ -172,7 +250,49 @@ impl Clip {
     pub fn has_jump(&self, k: usize) -> bool { self.jumps.get(k).is_some_and(|j| !j.is_empty()) }
 
     /// An element's name: its trace name, key or path.
-    pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", String::as_str) }
+    pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", TapeName::as_str) }
+
+    /// Collision-resistant stable identity associated with clip element `id`, for unifying
+    /// `.runecap` semantic snapshots, historical semantic deltas, and timeline elements.
+    pub(crate) fn stable_key(&self, id: u32) -> Option<StableKey> {
+        self.element_keys.get(id as usize).copied()
+    }
+
+    /// Immutable 64-bit identifier associated with clip element `id`.
+    #[cfg(test)]
+    pub(crate) fn node_id(&self, id: u32) -> Option<u64> {
+        self.element_keys
+            .get(id as usize)
+            .map(|k| k.legacy_id())
+    }
+
+    /// Whether element `id`'s stored name came from a static `El::trace_name`.
+    pub(crate) fn is_static_name(&self, id: u32) -> bool {
+        self.static_names.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// Quantized state just before frame 0.
+    pub(crate) fn initial_quantized(&self) -> &[(u32, Q)] {
+        self.checkpoints.first().map_or(&[], Vec::as_slice)
+    }
+
+    /// Encoded delta words for frame `k`.
+    pub(crate) fn frame_words(&self, k: usize) -> &[u32] {
+        match (self.starts.get(k), self.starts.get(k + 1)) {
+            (Some(&s), Some(&e)) => &self.words[s..e],
+            _ => &[],
+        }
+    }
+
+    /// Raw window-clock timestamps (seconds) for each retained frame.
+    pub(crate) fn raw_times(&self) -> &[f64] {
+        &self.times
+    }
+
+    /// Element ids flagged as single-frame jumps in frame `k`.
+    pub(crate) fn frame_jumps(&self, k: usize) -> &[u32] {
+        self.jumps.get(k).map_or(&[], Vec::as_slice)
+    }
 
     /// Every element on screen after frame `k`.
     pub fn frame(&self, k: usize) -> Vec<(u32, Shot)> {
@@ -200,7 +320,7 @@ impl Clip {
             let jump = self.jumps[k].contains(&id);
             out.push(Change { id, name: self.name(id).to_owned(), before: b.map(|q| Shot::of(&q)), after, jump });
         });
-        out.sort_by(|a, b| b.jump.cmp(&a.jump).then(b.distance().total_cmp(&a.distance())));
+        out.sort_by(|a, b| b.jump.cmp(&a.jump).then_with(|| b.distance().total_cmp(&a.distance())));
         out
     }
 
@@ -254,9 +374,15 @@ impl Clip {
 
     /// Seconds between frames, the median.
     pub(crate) fn frame_interval(&self) -> f64 {
-        let mut dts: Vec<f64> = self.times.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).collect();
+        let mut dts = Vec::with_capacity(self.times.len().saturating_sub(1));
+        for w in self.times.windows(2) {
+            let dt = w[1] - w[0];
+            if dt > 0.0 {
+                dts.push(dt);
+            }
+        }
         if dts.is_empty() { return 1.0 / 60.0; }
-        dts.sort_by(f64::total_cmp);
-        dts[dts.len() / 2]
+        let mid = dts.len() / 2;
+        *dts.select_nth_unstable_by(mid, f64::total_cmp).1
     }
 }

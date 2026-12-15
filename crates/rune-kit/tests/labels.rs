@@ -6,9 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 use rune::{Cx, El, Env, Label, Runtime, TextEdit, col, el};
 use rune_kit::shell::{RowStatus, TabItem, TabItemStatus, TabOrientation, TabWords};
 use rune_kit::{
-    Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, FindBar, ImageZoom, Kit, Loader,
-    Popover, Preview, SidebarRow, Spinner, Stage, StageZoom, TabStrip, TextField, TextInput,
-    Toast, root,
+    CodeEditor, CodeView, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, FindBar,
+    FoldLabel, FoldRange, ImageZoom, Kit, LineNumberGutter, Loader, Popover, Preview, SidebarRow,
+    Spinner, Stage, StageZoom, TabStrip, TextField, TextInput, Toast, root,
 };
 
 struct LabelsReset(#[allow(dead_code)] MutexGuard<'static, ()>);
@@ -36,6 +36,7 @@ fn install_german_labels() {
         Label::NeedsAttention => Some("Aufmerksamkeit".into()),
         Label::Unread => Some("Ungelesen".into()),
         Label::Failed => Some("Fehlgeschlagen".into()),
+        Label::Saved => Some("Gespeichert".into()),
         Label::Loading => Some("Wird geladen".into()),
         Label::Search(None) => Some("Suchen".into()),
         Label::Search(Some(name)) => Some(format!("{name} durchsuchen")),
@@ -47,6 +48,8 @@ fn install_german_labels() {
         Label::NextMatch => Some("Nächster Treffer".into()),
         Label::NoMatches => Some("Keine Treffer".into()),
         Label::MatchCount(cur, total) => Some(format!("{cur} von {total}")),
+        Label::ExpandFold(line) => Some(format!("Zeile {line} ausklappen")),
+        Label::CollapseFold(line) => Some(format!("Zeile {line} einklappen")),
         _ => None,
     });
 }
@@ -143,10 +146,12 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
             TabItem::new("b", "Two").status(Some(TabItemStatus::Attention)),
             TabItem::new("c", "Three").status(Some(TabItemStatus::Unread)),
             TabItem::new("d", "Four").status(Some(TabItemStatus::Failed)),
+            TabItem::new("e", "Five").status(Some(TabItemStatus::Saved)),
         ]).on_close(|_: &mut S, _, _| {}).build(&k);
         let tabs_cus = TabStrip::new("tabs-cus", TabOrientation::Horizontal).tabs(vec![
             TabItem::new("x", "Custom").status(Some(TabItemStatus::Busy)),
-        ]).words(TabWords { close: "Tab zu", busy: "Läuft", ..TabWords::default() })
+            TabItem::new("y", "Custom Saved").status(Some(TabItemStatus::Saved)),
+        ]).words(TabWords { close: "Tab zu", busy: "Läuft", saved: "Gesichert", ..TabWords::default() })
             .on_close(|_: &mut S, _, _| {}).build(&k);
 
         // ImageZoom default vs custom labels + Stage default labels.
@@ -213,14 +218,16 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
     assert_eq!(tab("tabs-def", "t-b").description.as_deref(), Some("Aufmerksamkeit"));
     assert_eq!(tab("tabs-def", "t-c").description.as_deref(), Some("Ungelesen"));
     assert_eq!(tab("tabs-def", "t-d").description.as_deref(), Some("Fehlgeschlagen"));
+    assert_eq!(tab("tabs-def", "t-e").description.as_deref(), Some("Gespeichert"));
     let tab_close_def = els.iter().find(|e| e.path.contains("tabs-def") && e.path.contains("t-a/") && e.role == "button").unwrap();
     assert_eq!(tab_close_def.label.as_deref(), Some("Tab schließen"));
     assert_eq!(tab("tabs-cus", "t-x").description.as_deref(), Some("Läuft"));
+    assert_eq!(tab("tabs-cus", "t-y").description.as_deref(), Some("Gesichert"));
     let tab_close_cus = els.iter().find(|e| e.path.contains("tabs-cus") && e.path.contains("t-x/") && e.role == "button").unwrap();
     assert_eq!(tab_close_cus.label.as_deref(), Some("Tab zu"));
 
     // ImageZoom controls (default vs custom).
-    assert_eq!(by_path("iz-def").label.as_deref(), None);
+    assert_eq!(by_path("iz-def").label.as_deref(), Some("Preview"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-zoom-out")).unwrap().label.as_deref(), Some("Verkleinern"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-zoom-in")).unwrap().label.as_deref(), Some("Vergrößern"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-close")).unwrap().label.as_deref(), Some("Schließen"));
@@ -387,4 +394,79 @@ fn find_bar_labels_follow_set_labels_and_respect_overrides() {
     assert_eq!(in_bar("fb-cus", "prev").as_deref(), Some("Zurück"));
     assert_eq!(in_bar("fb-cus", "next").as_deref(), Some("Weiter"));
     assert_eq!(in_bar("fb-cus", "close").as_deref(), Some("Zu"));
+}
+
+#[test]
+fn code_editor_fold_labels_follow_set_labels_and_respect_overrides() {
+    let _lock = lock_labels();
+    install_german_labels();
+
+    struct S {
+        code: TextEdit,
+        folds: Vec<FoldRange>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .gap(8.0)
+            .child(
+                CodeEditor::new(&s.code)
+                    .width(Some(240.0))
+                    .height(100.0)
+                    .first_line(10)
+                    .folds(&s.folds)
+                    .on_edit(|st: &mut S| &mut st.code)
+                    .on_fold_toggle(|_: &mut S, _, _| {})
+                    .build(&k)
+                    .key("ed-def"),
+            )
+            .child(
+                CodeView::new("a\nb\nc\nd")
+                    .width(Some(240.0))
+                    .first_line(20)
+                    .folds(&s.folds)
+                    .fold_labels(|label| match label {
+                        FoldLabel::Expand(line) => Some(format!("Eigener Ausklapp {line}")),
+                        _ => None,
+                    })
+                    .on_fold_toggle(|_: &mut S, _, _| {})
+                    .build(&k)
+                    .key("cv-cus"),
+            )
+            .child(
+                LineNumberGutter::new("a\nb\nc\nd")
+                    .first_line(30)
+                    .folds(&s.folds)
+                    .on_fold_toggle(|_: &mut S, _, _| {})
+                    .build(&k)
+                    .key("lng-def"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            code: TextEdit::new("a\nb\nc\nd"),
+            folds: vec![FoldRange::expanded(0, 1), FoldRange::collapsed(2, 3)],
+        },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let els = rt.elements();
+    let in_host = |host: &str, key: &str| {
+        els.iter()
+            .find(|e| e.path.contains(host) && e.key.as_deref() == Some(key))
+            .unwrap()
+            .label
+            .clone()
+    };
+
+    assert_eq!(in_host("ed-def", "fold-0").as_deref(), Some("Zeile 10 einklappen"));
+    assert_eq!(in_host("ed-def", "fold-2").as_deref(), Some("Zeile 12 ausklappen"));
+    assert_eq!(in_host("cv-cus", "fold-0").as_deref(), Some("Zeile 20 einklappen"));
+    assert_eq!(in_host("cv-cus", "fold-2").as_deref(), Some("Eigener Ausklapp 22"));
+    assert_eq!(in_host("lng-def", "fold-0").as_deref(), Some("Zeile 30 einklappen"));
+    assert_eq!(in_host("lng-def", "fold-2").as_deref(), Some("Zeile 32 ausklappen"));
 }

@@ -1,25 +1,58 @@
 //! Running pinned JS functions ([`JsFn`]) held by the host: rendering surfaces, spawning tasks,
 //! and evaluating synchronous queries under the same watchdog, metrics, and error handling.
 
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{El, Tx};
 
+mod args;
+mod inner;
+
+use self::args::{BuildArgs, JsArgs};
 use crate::bridge::{HostCtx, Val};
-use crate::card::{error_card, row_error};
 use crate::handle::{JsFn, JsObj};
-use crate::options::{EventRouter, RoutedEvent};
+use crate::options::EventRouter;
 use crate::script::{Inner, LogLevel, Reload};
 use crate::sources::{Compiled, Sources};
-use crate::ui::nodes::take_node_or_fragment;
-use crate::ui::props;
-use crate::ui::rows::Spec;
-use crate::ui::view::{mix, mix_salt, prefixed_id};
-use crate::ui::{Callback, Env, Event, attach, with_frame};
-use crate::vm::{Vm, export_fn_in_ctx};
+use crate::ui::nodes::take_node_or_fragment_opt;
+use crate::vm::Vm;
 use crate::{Data, ErrorKind, Script, ScriptError};
+
+fn wrong_vm() -> ScriptError {
+    ScriptError::new(ErrorKind::Missing, "function belongs to a previous VM")
+}
+
+fn ui_disabled() -> ScriptError {
+    ScriptError::new(
+        ErrorKind::Missing,
+        "UI is disabled for this script (ScriptOptions::with_ui(false))",
+    )
+}
+
+fn call_js_fn(ctx: &mut HostCtx<'_>, func: Val, args: &[Val]) -> Result<Val, ScriptError> {
+    ctx.call_fn_val(func, Val::UNDEFINED, args)
+        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
+}
+
+fn call_with_view(
+    ctx: &mut HostCtx<'_>,
+    func: Val,
+    view_val: Val,
+    extra: &[Val],
+) -> Result<Val, ScriptError> {
+    if extra.len() < 8 {
+        let mut call_args = [Val::UNDEFINED; 8];
+        call_args[0] = view_val;
+        call_args[1..=extra.len()].copy_from_slice(extra);
+        call_js_fn(ctx, func, &call_args[..=extra.len()])
+    } else {
+        let mut call_args = Vec::with_capacity(1 + extra.len());
+        call_args.push(view_val);
+        call_args.extend_from_slice(extra);
+        call_js_fn(ctx, func, &call_args)
+    }
+}
 
 impl Script {
     /// Monotonic version bumped whenever script code runs or reloads.
@@ -44,7 +77,15 @@ impl Script {
         self.inner.vm().and_then(|vm| vm.module_obj())
     }
 
-    /// Renders `f(view, ...args)`, memoized as `id` on `version`. Shows an error card on failure.
+    /// Renders `f(view, ...args)`, memoized as `id` on `version`.
+    ///
+    /// - `null` / `undefined` returns `Ok(None)` and caches the absence under `(id, version)` so
+    ///   steady frames do not re-enter the VM.
+    /// - An empty fragment (`<></>`, `ui.h(ui.Fragment, null)`, `[]`) returns `Ok(Some(el))` with
+    ///   an empty element, distinct from `Ok(None)`.
+    /// - A thrown exception, invalid return value, or stopped/mismatched VM returns `Err(err)`
+    ///   without caching a placeholder. Call [`Script::error_card`] to build Rune's standard error
+    ///   card.
     pub fn render_fn<S: 'static>(
         &self,
         id: &str,
@@ -52,21 +93,15 @@ impl Script {
         dark: bool,
         f: &JsFn,
         args: &[Data],
-    ) -> El {
-        let i = &self.inner;
-        i.dark.set(dark);
-        let tag = i.current_event_tag();
-        let memo_id = prefixed_id(&i.prefix, id, tag);
-        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion(), tag);
-        rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
-            let key = prefixed_id(&i.prefix, id, tag);
-            i.try_render_data::<S>(Rc::from(id), dark, f, args)
-                .unwrap_or_else(|err| i.error_el::<S>(&err.message, dark))
-                .key(key)
-        })
+    ) -> Result<Option<El>, ScriptError> {
+        self.inner
+            .render_fn_memo(id, version, dark, f, |i, surface| {
+                i.try_render_with_slice::<S>(surface, dark, f, args)
+            })
     }
 
-    /// Renders `f(view, ...args)` with custom zero-copy JS argument construction, memoized by `(id, version)`.
+    /// Renders `f(view, ...args)` with custom zero-copy JS argument construction, memoized by
+    /// `(id, version)`. Follows the same optional-node and error contract as [`Script::render_fn`].
     pub fn render_fn_with<S: 'static>(
         &self,
         id: &str,
@@ -74,41 +109,43 @@ impl Script {
         dark: bool,
         f: &JsFn,
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> El {
-        let i = &self.inner;
-        i.dark.set(dark);
-        let tag = i.current_event_tag();
-        let memo_id = prefixed_id(&i.prefix, id, tag);
-        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion(), tag);
-        rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
-            let key = prefixed_id(&i.prefix, id, tag);
-            i.render_with::<S>(Rc::from(id), dark, f, build_args)
-                .key(key)
-        })
+    ) -> Result<Option<El>, ScriptError> {
+        self.inner
+            .render_fn_memo(id, version, dark, f, |i, surface| {
+                i.try_render_with_slice::<S>(surface, dark, f, BuildArgs(build_args))
+            })
     }
 
-    /// Renders `f(view, ...args)` uncached, returning `Result<El, ScriptError>`.
+    /// Renders `f(view, ...args)` uncached, distinguishing absent (`Ok(None)` for `null` /
+    /// `undefined`), present (`Ok(Some(el))`, including empty fragments), and errors (`Err`).
     pub fn try_render_fn<S: 'static>(
         &self,
         dark: bool,
         f: &JsFn,
         args: &[Data],
-    ) -> Result<El, ScriptError> {
-        let i = &self.inner;
-        i.dark.set(dark);
-        i.try_render_data::<S>(Rc::from("fn"), dark, f, args)
+    ) -> Result<Option<El>, ScriptError> {
+        self.inner.dark.set(dark);
+        self.inner
+            .try_render_with_slice::<S>(Rc::from("fn"), dark, f, args)
     }
 
     /// Renders `f(view, ...args)` uncached with custom zero-copy JS argument construction.
+    /// Follows the same optional-node and error contract as [`Script::try_render_fn`].
     pub fn try_render_fn_with<S: 'static>(
         &self,
         dark: bool,
         f: &JsFn,
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> Result<El, ScriptError> {
-        let i = &self.inner;
-        i.dark.set(dark);
-        i.try_render_with::<S>(Rc::from("fn"), dark, f, build_args)
+    ) -> Result<Option<El>, ScriptError> {
+        self.inner.dark.set(dark);
+        self.inner
+            .try_render_with_slice::<S>(Rc::from("fn"), dark, f, BuildArgs(build_args))
+    }
+
+    /// Builds Rune's standard error card (message, source snippet when located, and reload action)
+    /// for a [`ScriptError`] returned by [`Script::render_fn`] or [`Script::try_render_fn`].
+    pub fn error_card<S: 'static>(&self, err: &ScriptError, dark: bool) -> El {
+        self.inner.error_el::<S>(&err.message, dark)
     }
 
     /// Runs `f(...args)` as a task (async-safe, errors logged, drains microtasks & defers).
@@ -118,33 +155,7 @@ impl Script {
         args: &[Data],
         tx: Option<&mut Tx>,
     ) -> Result<(), ScriptError> {
-        let handle = f.handle();
-        let vm_id = f.vm_id();
-        let ran = self.inner.enter(tx, |vm, session| {
-            if vm.id != vm_id {
-                return Err(ScriptError::new(
-                    ErrorKind::Missing,
-                    "function belongs to a previous VM",
-                ));
-            }
-            let run_task = vm.run_task;
-            session
-                .with_ctx(|ctx| {
-                    let fn_val = ctx.get_fn(handle);
-                    if args.len() <= 8 {
-                        let mut js_args = [Val::UNDEFINED; 8];
-                        for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
-                            *dst = a.to_val(ctx);
-                        }
-                        Vm::spawn_task_in_ctx(ctx, run_task, fn_val, &js_args[..args.len()])
-                    } else {
-                        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                        Vm::spawn_task_in_ctx(ctx, run_task, fn_val, &js_args)
-                    }
-                })
-                .map_err(ScriptError::from)?
-        });
-        ran.unwrap_or_else(|| Err(self.inner.not_running()))
+        self.spawn_fn_with_slice(f, args, tx)
     }
 
     /// Runs `f(...args)` as a task with custom zero-copy JS argument construction.
@@ -154,21 +165,28 @@ impl Script {
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
         tx: Option<&mut Tx>,
     ) -> Result<(), ScriptError> {
+        self.spawn_fn_with_slice(f, BuildArgs(build_args), tx)
+    }
+
+    fn spawn_fn_with_slice(
+        &self,
+        f: &JsFn,
+        args: impl JsArgs,
+        tx: Option<&mut Tx>,
+    ) -> Result<(), ScriptError> {
         let handle = f.handle();
         let vm_id = f.vm_id();
         let ran = self.inner.enter(tx, |vm, session| {
             if vm.id != vm_id {
-                return Err(ScriptError::new(
-                    ErrorKind::Missing,
-                    "function belongs to a previous VM",
-                ));
+                return Err(wrong_vm());
             }
             let run_task = vm.run_task;
             session
                 .with_ctx(|ctx| {
-                    let js_args = build_args(ctx);
-                    let fn_val = ctx.get_fn(handle);
-                    Vm::spawn_task_in_ctx(ctx, run_task, fn_val, &js_args)
+                    args.with_vals(ctx, |ctx, js_args| {
+                        let fn_val = ctx.get_fn(handle);
+                        Vm::spawn_task_in_ctx(ctx, run_task, fn_val, js_args)
+                    })
                 })
                 .map_err(ScriptError::from)?
         });
@@ -177,45 +195,7 @@ impl Script {
 
     /// Evaluates `f(...args)` synchronously without bumping script version, returning [`Data`].
     pub fn eval_fn(&self, f: &JsFn, args: &[Data]) -> Result<Data, ScriptError> {
-        let Some(vm) = self.inner.vm() else {
-            return Err(self.inner.not_running());
-        };
-        if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
-        }
-        let handle = f.handle();
-        let Some(out) = self
-            .inner
-            .try_timed(&vm, |_, session| -> Result<Data, ScriptError> {
-                session
-                    .with_ctx(|ctx| -> Result<Data, ScriptError> {
-                        let func = ctx.get_fn(handle);
-                        let val = if args.len() <= 8 {
-                            let mut js_args = [Val::UNDEFINED; 8];
-                            for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
-                                *dst = a.to_val(ctx);
-                            }
-                            ctx.call_fn_val(func, Val::UNDEFINED, &js_args[..args.len()])
-                        } else {
-                            let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                            ctx.call_fn_val(func, Val::UNDEFINED, &js_args)
-                        }
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
-                        Ok(Data::from_val(ctx, val))
-                    })
-                    .map_err(ScriptError::from)?
-            })
-        else {
-            return Err(ScriptError::new(
-                ErrorKind::Runtime,
-                "cannot re-enter active plugin VM synchronously",
-            ));
-        };
-        self.inner.note_schedule(&vm);
-        out.inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))
+        self.eval_fn_with_slice(f, args, |ctx, val| Data::from_val(ctx, val))
     }
 
     /// Evaluates `f(...args)` synchronously with custom zero-copy argument builder and result reader.
@@ -225,14 +205,20 @@ impl Script {
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
         read_out: impl FnOnce(&mut HostCtx<'_>, Val) -> R,
     ) -> Result<R, ScriptError> {
+        self.eval_fn_with_slice(f, BuildArgs(build_args), read_out)
+    }
+
+    fn eval_fn_with_slice<R>(
+        &self,
+        f: &JsFn,
+        args: impl JsArgs,
+        read_out: impl FnOnce(&mut HostCtx<'_>, Val) -> R,
+    ) -> Result<R, ScriptError> {
         let Some(vm) = self.inner.vm() else {
             return Err(self.inner.not_running());
         };
         if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
+            return Err(wrong_vm());
         }
         let handle = f.handle();
         let Some(out) = self
@@ -240,11 +226,10 @@ impl Script {
             .try_timed(&vm, |_, session| -> Result<R, ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<R, ScriptError> {
-                        let js_args = build_args(ctx);
-                        let func = ctx.get_fn(handle);
-                        let val = ctx
-                            .call_fn_val(func, Val::UNDEFINED, &js_args)
-                            .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                        let val = args.with_vals(ctx, |ctx, js_args| {
+                            let func = ctx.get_fn(handle);
+                            call_js_fn(ctx, func, js_args)
+                        })?;
                         Ok(read_out(ctx, val))
                     })
                     .map_err(ScriptError::from)?
@@ -308,393 +293,12 @@ impl Script {
     }
 }
 
-impl Inner {
-    pub(crate) fn current_event_tag(&self) -> Option<u64> {
-        self.event_tags.borrow().last().copied()
-    }
-
-    pub(crate) fn handle(&self, cb: &Rc<Callback>, event: Event, tx: Option<&mut Tx>) -> bool {
-        if self.vm().is_none_or(|vm| vm.id != cb.vm) {
-            return false;
-        }
-        let routed = cb.tag.and_then(|tag| {
-            self.event_router
-                .borrow()
-                .clone()
-                .map(|router| (tag, router))
-        });
-        if let Some((tag, router)) = routed {
-            let ev = RoutedEvent {
-                script: self.weak.clone(),
-                cb: cb.clone(),
-                event,
-                tag,
-            };
-            router(tag, ev, tx)
-        } else {
-            self.dispatch_callback(cb, &event, tx)
-        }
-    }
-
-    pub(crate) fn dispatch_callback(
-        &self,
-        cb: &Callback,
-        event: &Event,
-        tx: Option<&mut Tx>,
-    ) -> bool {
-        if self.vm().is_none_or(|vm| vm.id != cb.vm) {
-            return false;
-        }
-        let func_handle = cb.func;
-        self.enter(tx, |vm, session| {
-            let run_task = vm.run_task;
-            session
-                .with_ctx(|ctx| {
-                    let ev_val = event.to_val(ctx);
-                    let f = ctx.get_fn(func_handle);
-                    Vm::spawn_task_in_ctx(ctx, run_task, f, &[ev_val])
-                })
-                .map_err(ScriptError::from)?
-        })
-        .is_some()
-    }
-
-    pub(crate) fn not_running(&self) -> ScriptError {
-        self.failed
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| ScriptError::new(ErrorKind::Missing, "not running"))
-    }
-
-    pub(crate) fn around_write<S: 'static>(
-        &self,
-        s: &mut S,
-        tx: Option<&mut Tx>,
-        f: impl FnOnce(Option<&mut Tx>),
-    ) {
-        let Some(hook) = self.options.around.clone() else {
-            return f(tx);
-        };
-        let mut f = Some(f);
-        hook(s, tx, &mut |tx| {
-            if let Some(f) = f.take() {
-                f(tx);
-            }
-        });
-    }
-
-    pub(crate) fn around_read<S: 'static, R>(&self, s: &S, f: impl FnOnce() -> R) -> Option<R> {
-        let Some(hook) = self.options.around_read.clone() else {
-            return Some(f());
-        };
-        let (mut f, mut out) = (Some(f), None);
-        hook(s, &mut || {
-            if let Some(f) = f.take() {
-                out = Some(f());
-            }
-        });
-        out
-    }
-
-    fn error_el<S: 'static>(&self, message: &str, dark: bool) -> El {
-        let palette = self.palette.borrow().clone();
-        let snippet = crate::card::extract_location(message, |file| self.has_source(file))
-            .and_then(|loc| {
-                let src = self.source_text(&loc.file)?;
-                crate::card::build_snippet(&src, loc)
-            });
-        error_card(
-            message,
-            snippet.as_ref(),
-            &palette,
-            dark,
-            attach::<S>(),
-            self.weak.clone(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_render<S: 'static>(
-        &self,
-        vm: &Vm,
-        surface: Rc<str>,
-        dark: bool,
-        reduced_motion: bool,
-        event_tag: Option<u64>,
-        is_row: bool,
-        call: impl FnOnce(&mut HostCtx<'_>, Val) -> Result<Val, ScriptError>,
-    ) -> Result<El, ScriptError> {
-        let env = self.env(vm, surface, dark, reduced_motion, event_tag);
-        let Some(view_handle) = vm.view else {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "UI is disabled for this script (ScriptOptions::with_ui(false))",
-            ));
-        };
-        let built = with_frame(attach::<S>(), env.clone(), || {
-            self.timed(vm, |vm, session| -> Result<El, ScriptError> {
-                session
-                    .with_ctx(|ctx| -> Result<El, ScriptError> {
-                        let view_val = ctx.get_val(view_handle);
-                        if vm.last_dark.get() != Some(dark) {
-                            ctx.obj_set_str(view_val, "dark", Val::bool(dark));
-                            vm.last_dark.set(Some(dark));
-                        }
-                        if vm.last_reduced_motion.get() != Some(reduced_motion) {
-                            ctx.obj_set_str(view_val, "reducedMotion", Val::bool(reduced_motion));
-                            vm.last_reduced_motion.set(Some(reduced_motion));
-                        }
-                        let out = call(ctx, view_val)?;
-                        take_root(ctx, out)
-                    })
-                    .map_err(ScriptError::from)?
-            })
-        });
-        let mut m = self.metrics.get();
-        if is_row {
-            m.rows += 1;
-        } else {
-            m.renders += 1;
-        }
-        self.metrics.set(m);
-        self.note_schedule(vm);
-        if env.memo_failed.get() {
-            self.salt.set(self.salt.get().wrapping_add(1));
-        }
-        built.inspect_err(|err| {
-            self.log(LogLevel::Error, &err.message);
-            if !is_row {
-                self.salt.set(self.salt.get().wrapping_add(1));
-            }
-        })
-    }
-
-    fn render_with<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> El {
-        self.try_render_with::<S>(surface, dark, f, build_args)
-            .unwrap_or_else(|err| self.error_el::<S>(&err.message, dark))
-    }
-
-    fn try_render_data<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        args: &[Data],
-    ) -> Result<El, ScriptError> {
-        self.try_render_call::<S>(surface, dark, f, |ctx, view_val, func| {
-            if args.len() < 8 {
-                let mut call_args = [Val::UNDEFINED; 8];
-                call_args[0] = view_val;
-                for (dst, arg) in call_args[1..=args.len()].iter_mut().zip(args) {
-                    *dst = arg.to_val(ctx);
-                }
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args[..=args.len()])
-            } else {
-                let mut call_args = Vec::with_capacity(1 + args.len());
-                call_args.push(view_val);
-                call_args.extend(args.iter().map(|a| a.to_val(ctx)));
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args)
-            }
-        })
-    }
-
-    fn try_render_with<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> Result<El, ScriptError> {
-        self.try_render_call::<S>(surface, dark, f, |ctx, view_val, func| {
-            let extra = build_args(ctx);
-            if extra.len() < 8 {
-                let mut call_args = [Val::UNDEFINED; 8];
-                call_args[0] = view_val;
-                call_args[1..=extra.len()].copy_from_slice(&extra);
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args[..=extra.len()])
-            } else {
-                let mut call_args = Vec::with_capacity(1 + extra.len());
-                call_args.push(view_val);
-                call_args.extend(extra);
-                ctx.call_fn_val(func, Val::UNDEFINED, &call_args)
-            }
-        })
-    }
-
-    fn try_render_call<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        invoke: impl FnOnce(&mut HostCtx<'_>, Val, Val) -> Result<Val, Val>,
-    ) -> Result<El, ScriptError> {
-        if let Some(err) = self.failed.borrow().as_ref() {
-            return Err(err.clone());
-        }
-        let Some(vm) = self.vm() else {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "the script isn't running",
-            ));
-        };
-        if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
-        }
-        let handle = f.handle();
-        let reduced_motion = self.effective_reduced_motion();
-        self.run_render::<S>(
-            &vm,
-            surface,
-            dark,
-            reduced_motion,
-            self.current_event_tag(),
-            false,
-            |ctx, view_val| {
-                let func = ctx.get_fn(handle);
-                invoke(ctx, view_val, func)
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
-            },
-        )
-    }
-
-    /// Calls `renderRow(i)` with 0-based index `i`.
-    pub(crate) fn row<S: 'static>(&self, spec: &Spec, i: usize) -> El {
-        let Some(vm) = self.vm().filter(|vm| vm.id == spec.render.vm) else {
-            return rune::el();
-        };
-        let f_handle = spec.render.func;
-        self.run_render::<S>(
-            &vm,
-            spec.id.clone(),
-            spec.dark,
-            spec.reduced_motion,
-            spec.render.tag,
-            true,
-            |ctx, _| {
-                let func = ctx.get_fn(f_handle);
-                ctx.call_fn_val(func, Val::UNDEFINED, &[Val::from(i)])
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
-            },
-        )
-        .unwrap_or_else(|err| row_error(&err.message))
-    }
-
-    /// Calls `rowKey(idx)` for `start..end` in a single timed VM entry so scrolling amortizes
-    /// watchdog and pin-collection overhead across a batch of rows.
-    pub(crate) fn row_keys_batch(&self, cb: &Callback, start: usize, end: usize) -> Vec<String> {
-        let len = end.saturating_sub(start);
-        let Some(vm) = self.vm().filter(|vm| vm.id == cb.vm) else {
-            return (start..end).map(|idx| idx.to_string()).collect();
-        };
-        let f_handle = cb.func;
-        self.timed(&vm, |_, session| {
-            session
-                .with_ctx(|ctx| {
-                    let func = ctx.get_fn(f_handle);
-                    let mut out = Vec::with_capacity(len);
-                    for idx in start..end {
-                        match ctx.call_fn_val(func, Val::UNDEFINED, &[Val::from(idx)]) {
-                            Ok(v) => {
-                                let key = if let Some(s) = ctx.as_str(v) {
-                                    s
-                                } else if let Some(n) = v.as_f64() {
-                                    props::format_num(n)
-                                } else {
-                                    idx.to_string()
-                                };
-                                out.push(key);
-                            }
-                            Err(_) => {
-                                out.push(idx.to_string());
-                            }
-                        }
-                    }
-                    out
-                })
-                .unwrap_or_else(|_| (start..end).map(|idx| idx.to_string()).collect())
-        })
-    }
-
-    pub(crate) fn env(
-        &self,
-        vm: &Vm,
-        surface: Rc<str>,
-        dark: bool,
-        reduced_motion: bool,
-        event_tag: Option<u64>,
-    ) -> Rc<Env> {
-        Rc::new(Env {
-            script: self.weak.clone(),
-            vm: vm.id,
-            render: crate::ui::next_render(),
-            salt: self.salt.get(),
-            version: self.version.get(),
-            dark,
-            reduced_motion,
-            event_tag,
-            strict_props: self.options.strict_props,
-            memo_failed: Cell::new(false),
-            palette: self.palette.borrow().clone(),
-            shadows: self.shadows.borrow().clone(),
-            text: self.options.text,
-            weights: self.options.weights,
-            prefix: self.prefix.clone(),
-            surface,
-            list_seq: Cell::new(0),
-            each_seq: Cell::new(0),
-            nodes: self.nodes.clone(),
-            warned: self.warned.clone(),
-            colors: RefCell::new(Vec::new()),
-            templates: vm.templates.clone(),
-            recording: RefCell::new(None),
-        })
-    }
-
-    pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool, reduced_motion: bool) -> El {
-        if let Some(err) = self.failed.borrow().as_ref() {
-            return self.error_el::<S>(&err.message, dark);
-        }
-        let Some(vm) = self.vm() else {
-            return self.error_el::<S>("the script isn't running", dark);
-        };
-        let module = vm.module_handle();
-        self.run_render::<S>(
-            &vm,
-            Rc::from(name),
-            dark,
-            reduced_motion,
-            self.current_event_tag(),
-            false,
-            |ctx, view_val| {
-                let render = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
-                    let entry_path = self.sources.borrow().entry_path().to_owned();
-                    ScriptError::new(
-                        ErrorKind::Missing,
-                        format!("{entry_path} exports no {name} function"),
-                    )
-                })?;
-                ctx.call_fn_val(render, Val::UNDEFINED, &[view_val])
-                    .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
-            },
-        )
-        .unwrap_or_else(|err| self.error_el::<S>(&err.message, dark))
-    }
-}
-
-pub(crate) fn take_root(ctx: &HostCtx<'_>, out: Val) -> Result<El, ScriptError> {
-    take_node_or_fragment(ctx, out, "a render function")
+pub(crate) fn take_root_opt(ctx: &HostCtx<'_>, out: Val) -> Result<Option<El>, ScriptError> {
+    take_node_or_fragment_opt(ctx, out, "a render function")
         .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg))
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "functions_tests.rs"]
 mod tests;

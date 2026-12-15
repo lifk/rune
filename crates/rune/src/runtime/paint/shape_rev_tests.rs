@@ -17,15 +17,15 @@ static SPINNER_ARC: crate::Icon = crate::Icon {
     body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
 };
 
-fn surface_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn surface_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width,
         height,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -243,6 +243,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     assert!(rect_widths(&rt).contains(&10.0));
 
     // Unchanged rev: entire tree is kept (debug verify mode passes with 0 mismatches).
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
     assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
@@ -250,6 +251,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
 
     // Also test with force_copy enabled (mirrors release keep_copy behavior).
     rt.core_mut().set_paint_keep_force_copy(true);
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
     assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
@@ -263,6 +265,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     assert!(!rt.core().animating, "mutating rev must not set animating");
 
     // Next real frame: only root + chart-wrap + chart (3 nodes) repaint; all 4 sibling nodes copy!
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits_before, "passive rev update must not trigger commit/layout");
     assert_eq!(calls.get(), 2);
@@ -272,6 +275,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     // Re-enable debug verify pass and bump rev again: 0 strict PaintKeep mismatches.
     rt.core_mut().set_paint_keep_force_copy(false);
     rev.set(2);
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 3);
     assert_eq!(rt.core().paint.keep.last_kept, 4);
@@ -415,7 +419,11 @@ fn loop_step_declines_when_versioned_shape_rev_changes_and_quiet_repaint_keeps_l
             )
             .child(el().key("chart").w(80.0).h(20.0).shape_with_rev(
                 Rc::clone(&rev),
-                move |[_w, h], _, sh| sh.rect([0.0, 0.0, 10.0 + rev.get() as f32 * 5.0, h], BAR_A),
+                move |[_w, h], _, sh| {
+                    let r = rev.get();
+                    let sh = sh.rect([0.0, 0.0, 10.0 + r as f32 * 5.0, h], BAR_A);
+                    if r > 0 { sh.rect([20.0, 0.0, 2.0, h], BAR_B) } else { sh }
+                },
             ))
     }
 
@@ -436,7 +444,7 @@ fn loop_step_declines_when_versioned_shape_rev_changes_and_quiet_repaint_keeps_l
     // Clean versioned shape: loop_step succeeds normally.
     assert!(rt.core_mut().loop_step(1.0 / 60.0).is_ok());
 
-    // Bumping rev causes loop_step in Live mode to decline so the chart glides on spinner frames.
+    // A length-changing rev bump declines loop_step in Live mode so Hold + quiet repaint handles it.
     rev.set(1);
     assert_eq!(rt.core_mut().loop_step(1.0 / 60.0), Err("versioned shape changed"));
 

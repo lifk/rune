@@ -6,6 +6,7 @@
 //! it edits), Esc stops filtering, then clears the filter, then closes.
 #![cfg_attr(not(feature = "panel"), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use rune::{Key, KeyEvent};
@@ -58,9 +59,16 @@ pub(crate) struct Sub {
     pub g: usize,
     pub open: bool,
     pub seen: bool,
-    pub knobs: Vec<usize>,
+    pub knobs: Box<[usize]>,
     pub full: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Node>() <= 24);
+    assert!(std::mem::size_of::<Head>() <= 24);
+    assert!(std::mem::size_of::<Sub>() <= 32);
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Section {
@@ -90,16 +98,51 @@ fn pages(groups: &[Group]) -> Vec<&'static str> {
     out
 }
 
+/// Splits `query` into whitespace-separated lowercase search terms, borrowing lowercase ASCII
+/// terms directly without allocation.
+pub(crate) fn query_words(query: &str) -> Vec<Cow<'_, str>> {
+    query
+        .split_whitespace()
+        .map(|w| {
+            if w.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                Cow::Borrowed(w)
+            } else {
+                Cow::Owned(w.to_lowercase())
+            }
+        })
+        .collect()
+}
+
+/// Case-insensitive substring match against a pre-lowercased `needle_lower`, scanning in place
+/// without allocation when both inputs are ASCII.
+pub(crate) fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
 /// Knob `i` of `g` matches every word of `q` across its page, group, title and description.
-fn matches(g: &Group, i: usize, words: &[String]) -> bool {
+fn matches(g: &Group, i: usize, words: &[Cow<'_, str>]) -> bool {
     let d = &g.knobs[i];
-    let hay = format!("{} {} {} {} {}", g.under, g.name, d.title(), d.name, d.describe()).to_lowercase();
-    words.iter().all(|w| hay.contains(w.as_str()))
+    words.iter().all(|w| {
+        contains_icase(g.under, w)
+            || contains_icase(g.name, w)
+            || contains_icase(d.title(), w)
+            || contains_icase(d.name, w)
+            || contains_icase(d.describe(), w)
+    })
 }
 
 /// What the panel lists for `seen` (the groups whose part of the window is on screen).
 pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
-    let words: Vec<String> = k.query.split_whitespace().map(str::to_lowercase).collect();
+    let words = query_words(&k.query);
     // `lead`: open by default while on screen; otherwise folded until it's opened.
     let sub = |g: usize, full: bool, lead: bool| {
         let s = seen.contains(&g);
@@ -109,8 +152,8 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
     if !words.is_empty() {
         let subs = (0..groups.len())
             .filter_map(|g| {
-                let knobs: Vec<usize> = (0..groups[g].knobs.len()).filter(|&i| matches(&groups[g], i, &words)).collect();
-                (!knobs.is_empty()).then(|| Sub { open: true, knobs, ..sub(g, true, true) })
+                let knobs: Box<[usize]> = (0..groups[g].knobs.len()).filter(|&i| matches(&groups[g], i, &words)).collect();
+                (!knobs.is_empty()).then(|| Sub { g, open: true, seen: seen.contains(&g), knobs, full: true })
             })
             .collect();
         plan.sections.push(Section { head: Head::Bare, open: true, seen: false, subs });
@@ -142,9 +185,15 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
             }
         }
         Layout::Tabs => {
-            plan.tabs = pages(groups).into_iter().map(|p| (p, of(p).iter().any(|g| seen.contains(g)))).collect();
+            plan.tabs = pages(groups)
+                .into_iter()
+                .map(|p| (p, groups.iter().enumerate().any(|(g, grp)| grp.page() == p && seen.contains(&g))))
+                .collect();
             let picked = k.tab.as_deref().and_then(|t| plan.tabs.iter().find(|(p, _)| *p == t));
-            let tab = picked.or(plan.tabs.iter().find(|(_, on)| *on)).or(plan.tabs.first()).map(|(p, _)| *p);
+            let tab = picked
+                .or_else(|| plan.tabs.iter().find(|(_, on)| *on))
+                .or_else(|| plan.tabs.first())
+                .map(|(p, _)| *p);
             plan.tab = tab;
             if let Some(t) = tab {
                 plan.sections.push(Section { head: Head::Bare, open: true, seen: true, subs: of(t).into_iter().map(|g| sub(g, false, true)).collect() });
@@ -157,7 +206,19 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
 
 /// The rows the keyboard walks, top to bottom.
 pub(crate) fn rows(plan: &Plan) -> Vec<Node> {
-    let mut out = Vec::new();
+    let cap: usize = plan
+        .sections
+        .iter()
+        .map(|s| {
+            usize::from(matches!(s.head, Head::Page(_)))
+                + if s.open {
+                    s.subs.iter().map(|sub| 1 + if sub.open { sub.knobs.len() } else { 0 }).sum::<usize>()
+                } else {
+                    0
+                }
+        })
+        .sum();
+    let mut out = Vec::with_capacity(cap);
     for s in &plan.sections {
         if let Head::Page(p) = s.head {
             out.push(Node::Page(p));
@@ -196,7 +257,11 @@ impl Knobs {
             _ => return,
         };
         if let Some(grp) = groups.get(g) {
-            self.group = Some(grp.name.to_owned());
+            // Reuse the held name's buffer: arrow keys mostly stay inside one group.
+            match &mut self.group {
+                Some(held) => grp.name.clone_into(held),
+                None => self.group = Some(grp.name.to_owned()),
+            }
             self.cursor = i;
         }
     }
@@ -279,6 +344,31 @@ impl Knobs {
                     let folded = !plan.sections.iter().any(|s| s.head == Head::Page(p) && s.open);
                     self.set_folded(p, !folded);
                     Did::Fold
+                }
+                Some(Node::Knob(g, i)) if !ev.mods.shift && !groups[g].knobs[i].labels.is_empty() => {
+                    let d = groups[g].knobs[i];
+                    let cur = self.get(&d).round() as usize;
+                    self.cursor = i;
+                    self.step_menu(crate::menu::Event::ToggleChoice {
+                        group: groups[g].name,
+                        knob: d.name,
+                        current: cur,
+                    });
+                    Did::Now
+                }
+                _ => Did::Not,
+            },
+            Key::Text(t) if t == " " && !ev.mods.shift => match self.at.filter(|_| here.is_some()) {
+                Some(Node::Knob(g, i)) if !groups[g].knobs[i].labels.is_empty() => {
+                    let d = groups[g].knobs[i];
+                    let cur = self.get(&d).round() as usize;
+                    self.cursor = i;
+                    self.step_menu(crate::menu::Event::ToggleChoice {
+                        group: groups[g].name,
+                        knob: d.name,
+                        current: cur,
+                    });
+                    Did::Now
                 }
                 _ => Did::Not,
             },
@@ -370,7 +460,7 @@ impl Knobs {
             Key::Tab => {
                 let heads: Vec<usize> = (0..rows.len()).filter(|&i| !matches!(rows[i], Node::Knob(..))).collect();
                 let at = here.unwrap_or(0);
-                let next = if ev.mods.shift { heads.iter().rev().find(|&&i| i < at).or(heads.last()) } else { heads.iter().find(|&&i| i > at).or(heads.first()) };
+                let next = if ev.mods.shift { heads.iter().rfind(|&&i| i < at).or(heads.last()) } else { heads.iter().find(|&&i| i > at).or(heads.first()) };
                 if let Some(&i) = next {
                     self.set_at(Some(rows[i]), groups);
                 }

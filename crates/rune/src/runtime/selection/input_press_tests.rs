@@ -23,14 +23,14 @@ fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize)
     let input = n.input.as_deref().expect("input spec");
     let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
     let scroll_x = if input.single_line {
-        core.edit.input_scroll.get(&n.path).copied().unwrap_or(0.0) * z
+        core.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z
     } else {
         0.0
     };
-    let spec = n.text.as_deref().expect("text spec");
-    let flow = n.text_layout.as_ref().expect("text layout").view();
+    let spec = n.text_spec().expect("text spec");
+    let flow = n.text_layout().expect("text layout").view();
     let s = core.env.scale;
-    let [ox, oy] = links::origin(n, spec, flow, core.drawn_box(i), s, z);
+    let [ox, oy] = links::origin(core.tree.tables.node_inset(n), spec, flow, core.drawn_box(i), s, z);
     let px = s / z.max(1e-4);
     let (bb, _) = flow
         .range_boxes(start, end, true)
@@ -51,7 +51,7 @@ fn mid(r: [f32; 4]) -> (f32, f32) {
 
 #[test]
 fn on_input_press_keeps_el_and_tx_size_budgets() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
     // Calling on_input_press on a non-input element is a harmless no-op.
     let _plain = el().on_input_press(|_: &mut (), _, _| true);
@@ -651,7 +651,7 @@ fn on_input_press_touch_scrolled_secure_transforms_utf8_rtl_and_gates() {
     // 1. Single-line scrolled field: offset + glyph_offset follow scroll_x and scroll stays untouched.
     let si = node_by_key(&rt, "scrolled");
     let spath = rt.tree.nodes[si].path.clone();
-    let scroll_x = rt.edit.input_scroll.get(&spath).copied().unwrap_or(0.0);
+    let scroll_x = rt.edit.input_scroll.get(spath.as_str()).copied().unwrap_or(0.0);
     assert!(scroll_x > 50.0, "expected focused single-line field to scroll, got {scroll_x}");
     let (stx, sty) = mid(display_box(&rt, "scrolled", target_start, target_start + 6));
     rt.pointer_down(stx, sty);
@@ -660,7 +660,7 @@ fn on_input_press_touch_scrolled_secure_transforms_utf8_rtl_and_gates() {
     let hit_scrolled = rt.state.hits.pop().expect("scrolled hit");
     assert_eq!(hit_scrolled.0, "scrolled");
     assert!(hit_scrolled.2.is_some_and(|b| (target_start..target_start + 6).contains(&b)), "got {hit_scrolled:?}");
-    assert_eq!(rt.edit.input_scroll.get(&spath).copied(), Some(scroll_x), "scroll offset preserved");
+    assert_eq!(rt.edit.input_scroll.get(spath.as_str()).copied(), Some(scroll_x), "scroll offset preserved");
     assert_eq!(rt.state.scrolled.focus, target_start + 8, "scrolled caret preserved");
 
     // 2. Secure field: offset and glyph_offset are both None.

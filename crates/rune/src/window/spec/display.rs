@@ -77,6 +77,7 @@ impl ResizeEdge {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl From<ResizeEdge> for winit::window::ResizeDirection {
     fn from(edge: ResizeEdge) -> Self {
         match edge {
@@ -183,7 +184,8 @@ pub struct RunOptions {
 /// Headless runs provide one deterministic virtual display.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
-    /// Native identity for overlay targeting; absent for the headless virtual display.
+    /// Display identity for overlay targeting (live OS monitor handle, or a synthetic
+    /// [`DisplayId::from_raw`](crate::DisplayId::from_raw) identity in headless runs and tests).
     pub id: Option<crate::DisplayId>,
     pub name: Option<String>,
     pub position: (i32, i32),
@@ -233,7 +235,12 @@ impl Display {
             return work;
         }
         #[cfg(target_os = "windows")]
-        if let Some(work) = self.id.as_ref().and_then(|id| crate::platform::win32::work_area(&id.0)) {
+        if let Some(work) = self
+            .id
+            .as_ref()
+            .and_then(crate::DisplayId::monitor)
+            .and_then(crate::platform::win32::work_area)
+        {
             return work;
         }
         #[cfg(x11)]

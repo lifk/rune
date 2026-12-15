@@ -93,6 +93,27 @@ fn motion_contrast_languages_and_focus_short_circuit_unchanged_values() {
     assert!(!apply_languages(rt.core_mut(), &json!({ "kind": "languages", "languages": [" fr-FR ", "", "en-US", "fr-FR"] })));
     assert!(apply_languages(rt.core_mut(), &json!({ "kind": "languages", "languages": ["de-DE"] })));
 
+    assert_eq!(parse_hour_cycle(&json!("h23")), Some(crate::HourCycle::H24));
+    assert_eq!(parse_hour_cycle(&json!("h24")), Some(crate::HourCycle::H24));
+    assert_eq!(parse_hour_cycle(&json!("h11")), Some(crate::HourCycle::H12));
+    assert_eq!(parse_hour_cycle(&json!("h12")), Some(crate::HourCycle::H12));
+    assert_eq!(parse_hour_cycle(&json!("unknown")), None);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "" })));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h12" })));
+    assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h11" })));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H24);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h24" })));
+    // A second unseeded runtime still sees its first languagechange transition even after another
+    // runtime already updated the process cache, while an explicit override keeps winning.
+    let (mut unseeded, _, _) = test_runtime();
+    assert!(apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H24);
+    unseeded.set_system_hour_cycle(crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H12);
+
     // Focus transitions None -> Some(true) once, then no-ops on duplicate true, then flips to false.
     {
         let (core, mut app) = rt.split_mut();
@@ -290,6 +311,18 @@ fn apply_init_decides_commit_noop_or_hidden_across_startup_states() {
         }
     );
     assert!(hidden_shared.is_visible());
+
+    // Starting with shared.set_visible(false) already synced from document.hidden must still yield
+    // CommitHidden on the startup init snapshot.
+    let (mut pre_hidden_rt, pre_hidden_shared, _) = test_runtime();
+    pre_hidden_shared.set_visible(false);
+    let pre_hidden_outcome = {
+        let (core, mut app) = pre_hidden_rt.split_mut();
+        apply_init(core, &mut app, &pre_hidden_shared, &hidden_init, true, false)
+    };
+    assert_eq!(pre_hidden_outcome.action, InitAction::CommitHidden);
+    assert!(pre_hidden_outcome.clear_presented);
+    assert!(!pre_hidden_shared.is_visible());
 }
 
 #[test]
@@ -354,8 +387,8 @@ fn prefers_contrast_more_alone_sets_increased_contrast_and_reruns_view() {
 #[test]
 fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
     #[derive(Default)]
-    struct FsState(Arc<std::cell::RefCell<Vec<bool>>>);
-    let seen = Arc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    struct FsState(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
     let seen_init = seen.clone();
     let spec = AppSpec::new(
         "web-fullscreen",
@@ -402,7 +435,158 @@ fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
     rt.frame(0.0);
     assert_eq!(seen.borrow().as_slice(), &[false, false, true, false]);
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
+#[test]
+fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
+    let web_build = include_str!("../../../../../scripts/web-build.sh");
+    let end = web_build
+        .find("} > \"$out/index.html\"")
+        .expect("scripts/web-build.sh must emit index.html");
+    let start = web_build[..end]
+        .rfind("{\n        cat <<HTML")
+        .or_else(|| web_build[..end].rfind("{\r\n        cat <<HTML"))
+        .expect("start of index.html heredoc block");
+    let index_html = &web_build[start..end];
+
+    assert!(index_html.contains("<html lang=\"en\">"));
+    assert!(index_html.contains("content=\"width=device-width,initial-scale=1,viewport-fit=cover\""));
+    assert!(!index_html.contains("user-scalable=no"), "WCAG 1.4.4 forbids user-scalable=no");
+    assert!(!index_html.contains("maximum-scale=1"), "WCAG 1.4.4 forbids maximum-scale=1");
+    assert!(index_html.contains("touch-action:pinch-zoom"));
+    assert!(!index_html.contains("touch-action:none"));
+    assert!(index_html.contains(":focus-visible"));
+    assert!(index_html.contains("<main id=\"status\" aria-live=\"polite\">"));
+
+    let components = include_str!("../../../../../www/components.html");
+    assert!(components.contains("<html lang=\"en\">"));
+    assert!(components.contains("width=device-width, initial-scale=1.0, viewport-fit=cover"));
+    assert!(!components.contains("user-scalable=no"));
+    assert!(!components.contains("maximum-scale=1"));
+    assert!(components.contains("touch-action: pinch-zoom"));
+    assert!(!components.contains("touch-action: none"));
+    assert!(components.contains(":focus-visible"));
+    assert!(components.contains("<main id=\"status\" aria-live=\"polite\">"));
+
+    let handler = include_str!("../web/handler.rs");
+    let doc_start = handler
+        .find("if self.document {")
+        .expect("handler.rs must branch on self.document");
+    let embedded_start = doc_start
+        + handler[doc_start..]
+            .find("} else if self.embedded {")
+            .expect("handler.rs must branch on self.embedded");
+    let click_through_start = embedded_start
+        + handler[embedded_start..]
+            .find("} else if self.click_through_empty {")
+            .expect("handler.rs must branch on self.click_through_empty");
+    let fullscreen_start = click_through_start
+        + handler[click_through_start..]
+            .find("} else {")
+            .expect("handler.rs must have non-document full-viewport branch");
+    let fullscreen_end = fullscreen_start
+        + handler[fullscreen_start..]
+            .find("let asked = cpu_first_asked();")
+            .expect("end of canvas style branches in handler.rs");
+
+    let doc_branch = &handler[doc_start..embedded_start];
+    let click_through_branch = &handler[click_through_start..fullscreen_start];
+    let fullscreen_branch = &handler[fullscreen_start..fullscreen_end];
+
+    assert!(
+        doc_branch.contains("touch-action:pan-y pinch-zoom")
+            && !doc_branch.contains("touch-action:none"),
+        "document canvas branch must allow pan-y pinch-zoom and never set touch-action:none",
+    );
+    assert!(
+        click_through_branch.contains("touch-action:none")
+            && !click_through_branch.contains("touch-action:pan-y pinch-zoom"),
+        "click-through canvas branch must set touch-action:none",
+    );
+    assert!(
+        fullscreen_branch.contains("touch-action:none")
+            && !fullscreen_branch.contains("touch-action:pan-y pinch-zoom"),
+        "non-document full-viewport canvas branch must set touch-action:none",
+    );
+    assert!(
+        fullscreen_branch.contains("(\"overscroll-behavior-y\", \"none\")")
+            && !fullscreen_branch.contains("(\"overscroll-behavior\", \"none\")"),
+        "full-viewport body must lock only overscroll-behavior-y so horizontal Back/Forward swipes work",
+    );
+}
+
+#[test]
+fn narrow_320px_viewport_200_percent_text_scale_and_pinch_zoom_propagate_cleanly() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Seen = Rc<RefCell<Vec<((f32, f32), f32, f32)>>>;
+    let seen: Seen = Rc::default();
+    let observed = seen.clone();
+    let spec = AppSpec::new(
+        "web-wcag-reflow",
+        (320.0, 568.0),
+        Seen::default,
+        |s: &Seen, cx: &mut Cx<Seen>| -> El {
+            s.borrow_mut().push((cx.window_size(), cx.system_text_scale(), cx.keyboard_inset()));
+            el().size(100.0, 40.0)
+        },
+    );
+    let (mut rt, shared, _, _, _) = super::super::start_web_runtime(
+        App::new(spec).init(move || observed.clone()),
+        (320.0, 568.0),
+        Env::default(),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+    );
+    shared.core.set_visible(true);
+
+    // Startup init at 320px narrow width with 200% root font-size (32px / 16px = 2.0)
+    // and pinch-zoom active (visual: null).
+    let init = json!({
+        "kind": "init",
+        "h": 568,
+        "insets": [0, 0, 0, 0],
+        "visual": null,
+        "reduced": false,
+        "hover": false,
+        "coarse": true,
+        "colors": null,
+        "textScale": 2.0,
+        "focused": true,
+        "visible": true
+    });
+    let outcome = {
+        let (core, mut app) = rt.split_mut();
+        apply_init(core, &mut app, &shared.core, &init, false, false)
+    };
+    assert_eq!(outcome.action, InitAction::CommitFrame);
+
+    let mut kb = super::super::viewport_keyboard::WebViewportKeyboard::default();
+    let applied = super::super::viewport_keyboard::apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        super::super::viewport_keyboard::WebViewportSample {
+            layout_w: 320.0,
+            layout_h: 568.0,
+            large_h: 568.0,
+            visual: None,
+            embedded: false,
+            hover_none: true,
+            text_focused: true,
+        },
+    );
+    assert!(!applied.has_visual_band);
+
+    rt.frame(0.0);
+    assert_eq!(rt.system_text_scale(), 2.0);
+    assert_eq!(seen.borrow().as_slice(), &[((320.0, 568.0), 2.0, 0.0)]);
+
+    // Live root font-size adjustment propagates and triggers a view rebuild.
+    assert!(apply_text_scale(rt.core_mut(), &json!({ "kind": "text_scale", "scale": 1.5 })));
+    rt.frame(0.0);
+    assert_eq!(rt.system_text_scale(), 1.5);
+    assert_eq!(seen.borrow().as_slice(), &[((320.0, 568.0), 2.0, 0.0), ((320.0, 568.0), 1.5, 0.0)]);
+}

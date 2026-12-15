@@ -426,10 +426,182 @@ fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
     assert!(!read_reduced_motion_fallback());
     assert_eq!(read_double_click_fallback(), None);
     assert!(!read_increased_contrast_fallback());
+    assert!(!read_reduced_transparency_fallback());
+    assert!(!reduced_transparency());
     assert_eq!(crate::platform::linux_color_scheme::read_color_scheme_fallback(), None);
+    assert_eq!(crate::titlebar::linux::read_button_layout_fallback(), None);
     assert_eq!(crate::platform::text_scale::read_linux_fallback(), None);
     assert_eq!(
         crate::platform::caret_blink::read_linux_fallback(),
         crate::platform::caret_blink::LinuxBlinkRaw::default(),
     );
+}
+
+#[test]
+fn kwinrc_reduced_transparency_maps_plugins_blur_enabled() {
+    assert_eq!(parse_kwinrc_reduced_transparency(""), None);
+    assert_eq!(parse_kwinrc_reduced_transparency("[General]\nblurEnabled=false\n"), None);
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\n# blurEnabled=false\n; blurEnabled=0\n"), None);
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=false\n"), Some(true));
+    assert_eq!(parse_kwinrc_reduced_transparency("\u{feff}[Plugins]\nblurEnabled = FALSE\n"), Some(true));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=0\n"), Some(true));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=true\n"), Some(false));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled = True\n"), Some(false));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=1\n"), Some(false));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=maybe\n"), None);
+    assert_eq!(
+        parse_kwinrc_reduced_transparency("[Effect-blur]\nBlurStrength=5\n[Plugins]\nblurEnabled=false\n[Windows]\nblurEnabled=true\n"),
+        Some(true),
+    );
+}
+
+#[test]
+fn android_cross_window_blur_maps_to_reduced_transparency() {
+    assert!(android_cross_window_blur_is_reduced(Some(false)));
+    assert!(!android_cross_window_blur_is_reduced(Some(true)));
+    assert!(!android_cross_window_blur_is_reduced(None));
+}
+
+#[test]
+fn android_animator_duration_scale_edge_cases_and_api33_are_animators_enabled() {
+    // 0.0 and -0.0 enable reduced motion; NaN, infinities, 0.5, 1.0, and missing do not.
+    assert!(android_animator_scale_is_reduced(Some(0.0), None));
+    assert!(android_animator_scale_is_reduced(Some(-0.0), None));
+    assert!(!android_animator_scale_is_reduced(Some(f32::NAN), None));
+    assert!(!android_animator_scale_is_reduced(Some(f32::INFINITY), None));
+    assert!(!android_animator_scale_is_reduced(Some(f32::NEG_INFINITY), None));
+    assert!(!android_animator_scale_is_reduced(Some(-1.0), None));
+    assert!(!android_animator_scale_is_reduced(Some(0.5), None));
+    assert!(!android_animator_scale_is_reduced(Some(1.0), None));
+    assert!(!android_animator_scale_is_reduced(Some(2.0), None));
+    assert!(!android_animator_scale_is_reduced(None, None));
+
+    // API 33+ ValueAnimator.areAnimatorsEnabled() == false forces reduced motion on.
+    assert!(android_animator_scale_is_reduced(Some(1.0), Some(false)));
+    assert!(android_animator_scale_is_reduced(Some(0.5), Some(false)));
+    assert!(android_animator_scale_is_reduced(Some(f32::NAN), Some(false)));
+    assert!(android_animator_scale_is_reduced(None, Some(false)));
+
+    // areAnimatorsEnabled() == true defers to the animator duration scale.
+    assert!(android_animator_scale_is_reduced(Some(0.0), Some(true)));
+    assert!(android_animator_scale_is_reduced(Some(-0.0), Some(true)));
+    assert!(!android_animator_scale_is_reduced(Some(f32::NAN), Some(true)));
+    assert!(!android_animator_scale_is_reduced(Some(0.5), Some(true)));
+    assert!(!android_animator_scale_is_reduced(Some(1.0), Some(true)));
+    assert!(!android_animator_scale_is_reduced(None, Some(true)));
+}
+
+#[test]
+fn android_contrast_threshold_and_high_text_contrast_enabled() {
+    assert_eq!(ANDROID_CONTRAST_THRESHOLD, 0.5);
+
+    // API 34+ UiModeManager.getContrast() threshold (>= 0.5, finite only).
+    assert!(!android_contrast_is_increased(false, None));
+    assert!(!android_contrast_is_increased(false, Some(-1.0)));
+    assert!(!android_contrast_is_increased(false, Some(0.0)));
+    assert!(!android_contrast_is_increased(false, Some(0.49)));
+    assert!(!android_contrast_is_increased(false, Some(0.4999)));
+    assert!(android_contrast_is_increased(false, Some(0.5)));
+    assert!(android_contrast_is_increased(false, Some(0.75)));
+    assert!(android_contrast_is_increased(false, Some(1.0)));
+    assert!(!android_contrast_is_increased(false, Some(f32::NAN)));
+    assert!(!android_contrast_is_increased(false, Some(f32::INFINITY)));
+    assert!(!android_contrast_is_increased(false, Some(f32::NEG_INFINITY)));
+
+    // Settings.Secure high_text_contrast_enabled enables increased contrast on all API levels.
+    assert!(android_contrast_is_increased(true, None));
+    assert!(android_contrast_is_increased(true, Some(0.0)));
+    assert!(android_contrast_is_increased(true, Some(-1.0)));
+    assert!(android_contrast_is_increased(true, Some(f32::NAN)));
+}
+
+#[test]
+fn android_reduced_motion_and_increased_contrast_cache_toggle_and_reset() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            set_android_reduced_motion(false);
+            set_android_increased_contrast(false);
+        }
+    }
+    let _reset = ResetGuard;
+
+    set_android_reduced_motion(false);
+    set_android_increased_contrast(false);
+    assert!(!read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+
+    set_android_reduced_motion(true);
+    assert!(read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+
+    set_android_increased_contrast(true);
+    assert!(read_android_reduced_motion());
+    assert!(read_android_increased_contrast());
+
+    set_android_reduced_motion(false);
+    assert!(!read_android_reduced_motion());
+    assert!(read_android_increased_contrast());
+
+    set_android_increased_contrast(false);
+    assert!(!read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+}
+
+#[test]
+fn windows_apps_use_light_theme_decodes_dword_and_missing() {
+    assert_eq!(apps_use_light_theme_is_dark(Some(0)), Some(true));
+    assert_eq!(apps_use_light_theme_is_dark(Some(1)), Some(false));
+    assert_eq!(apps_use_light_theme_is_dark(Some(2)), Some(false));
+    assert_eq!(apps_use_light_theme_is_dark(Some(u32::MAX)), Some(false));
+    assert_eq!(apps_use_light_theme_is_dark(None), None);
+}
+
+#[test]
+fn windows_system_dark_cache_initializes_once_and_tracks_none_light_dark() {
+    use std::cell::Cell;
+
+    let cache = WindowsSystemDarkCache::new();
+    let reads = Cell::new(0u32);
+    assert_eq!(
+        cache.get_or_init(|| {
+            reads.set(reads.get() + 1);
+            Some(true)
+        }),
+        Some(true),
+    );
+    assert_eq!(
+        cache.get_or_init(|| {
+            reads.set(reads.get() + 1);
+            Some(false)
+        }),
+        Some(true),
+    );
+    assert_eq!(reads.get(), 1);
+
+    assert_eq!(cache.refresh(Some(true)), (Some(true), false));
+    assert_eq!(cache.refresh(Some(false)), (Some(false), true));
+    assert_eq!(cache.refresh(Some(false)), (Some(false), false));
+    assert_eq!(cache.refresh(None), (None, true));
+    assert_eq!(cache.refresh(None), (None, false));
+    assert_eq!(cache.refresh(Some(true)), (Some(true), true));
+
+    // Missing-key (`None`) first reads are also cached without re-querying.
+    let missing = WindowsSystemDarkCache::new();
+    let missing_reads = Cell::new(0u32);
+    assert_eq!(
+        missing.get_or_init(|| {
+            missing_reads.set(missing_reads.get() + 1);
+            None
+        }),
+        None,
+    );
+    assert_eq!(missing.get_or_init(|| unreachable!()), None);
+    assert_eq!(missing_reads.get(), 1);
+
+    // Refreshing an uninitialized cache seeds it without flagging a spurious change.
+    let fresh = WindowsSystemDarkCache::new();
+    assert_eq!(fresh.refresh(Some(false)), (Some(false), false));
+    assert_eq!(fresh.get_or_init(|| unreachable!()), Some(false));
+    assert_eq!(fresh.refresh(Some(true)), (Some(true), true));
 }

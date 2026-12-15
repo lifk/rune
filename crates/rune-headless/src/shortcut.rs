@@ -411,9 +411,14 @@ pub fn decorate_control(
     recording_description: &str,
     disabled: bool,
 ) -> El {
-    let labels = state.keycaps();
+    let mut labels = state.keycaps();
     let placeholder = if state.is_recording() { placeholders.1 } else { placeholders.0 };
-    let keys = if labels.is_empty() { placeholder.to_owned() } else { labels.join(" ") };
+    // A single keycap moves out as-is; only two or more are joined into a new `String`.
+    let keys = if labels.len() > 1 {
+        labels.join(" ")
+    } else {
+        labels.pop().unwrap_or_else(|| placeholder.to_owned())
+    };
     let mut control = control.key(key).role("button").focusable(!disabled).disabled(disabled);
     control = match label {
         Some(name) => control.label(name).a11y_value(keys),
@@ -564,7 +569,7 @@ impl ErasedShortcutRecorder {
         if !disabled {
             let access = self.press_access;
             let on_begin = self.on_begin;
-            control = control.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+            control = control.on_press(TxHandler::from_erased(move |mut s, tx| {
                 let entered = {
                     let Some(st) = access(s.reborrow()) else { return };
                     let was_recording = st.is_recording();

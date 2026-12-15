@@ -12,9 +12,13 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod attach;
+#[cfg(test)]
+pub(super) mod thread_name;
+
 use jni_sys::{
-    JNI_EDETACHED, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JNINativeMethod, JavaVM,
-    jbyte, jbyteArray, jclass, jint, jintArray, jlong, jmethodID, jobject, jsize, jstring, jvalue,
+    JNI_FALSE, JNI_OK, JNI_TRUE, JNIEnv, JNINativeMethod, JavaVM, jbyte, jbyteArray, jclass, jint,
+    jintArray, jlong, jmethodID, jobject, jsize, jstring, jvalue,
 };
 
 static JAVA_VM: AtomicPtr<JavaVM> = AtomicPtr::new(ptr::null_mut());
@@ -48,19 +52,6 @@ unsafe impl Send for ClipboardBridge {}
 // SAFETY: `RuneClipboard` methods are thread-safe and accessed via a thread-attached `JNIEnv*`.
 unsafe impl Sync for ClipboardBridge {}
 
-struct DetachGuard(*mut JavaVM);
-
-impl Drop for DetachGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is the process `JavaVM*` that we attached on this thread.
-        unsafe {
-            if let Some(detach) = (**self.0).DetachCurrentThread {
-                let _ = detach(self.0);
-            }
-        }
-    }
-}
-
 /// Runs one JNI entry point's body, turning a panic into `fallback`.
 ///
 /// A panic that unwinds out of an `extern "system"` frame reaches `panic_cannot_unwind` and
@@ -87,35 +78,10 @@ pub(super) fn set_java_vm(vm: *mut JavaVM) {
     JAVA_VM.store(vm, Ordering::Release);
 }
 
-/// Runs `f` with a `JNIEnv*` attached to the current thread, detaching automatically on exit
-/// when this call attached the thread.
+/// Runs `f` with a `JNIEnv*` attached to the current thread, caching daemon attachment per
+/// thread with preserved OS thread names and detaching automatically on thread exit.
 pub(super) fn with_jni_env<R>(f: impl FnOnce(*mut JNIEnv) -> R) -> Option<R> {
-    let vm = JAVA_VM.load(Ordering::Acquire);
-    if vm.is_null() {
-        return None;
-    }
-    let mut env_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `vm` is valid for the lifetime of the ART process; `GetEnv` writes into `env_ptr`.
-    let rc = unsafe {
-        let get_env = (**vm).GetEnv?;
-        get_env(vm, &mut env_ptr, JNI_VERSION_1_6)
-    };
-    let _detach = if rc == JNI_EDETACHED {
-        // SAFETY: attaching the current Rust thread to `vm` writes a valid `JNIEnv*` to `env_ptr`.
-        let attach_rc = unsafe {
-            let attach = (**vm).AttachCurrentThread?;
-            attach(vm, &mut env_ptr, ptr::null_mut())
-        };
-        if attach_rc != JNI_OK || env_ptr.is_null() {
-            return None;
-        }
-        Some(DetachGuard(vm))
-    } else if rc == JNI_OK && !env_ptr.is_null() {
-        None
-    } else {
-        return None;
-    };
-    Some(f(env_ptr.cast::<JNIEnv>()))
+    attach::with_jni_env(JAVA_VM.load(Ordering::Acquire), f)
 }
 
 pub(super) unsafe fn jni_clear_exception(env: *mut JNIEnv) -> bool {
@@ -249,13 +215,42 @@ pub(super) unsafe fn register_natives(
     }
 }
 
+fn jni_bool(value: bool) -> jni_sys::jboolean {
+    if value { JNI_TRUE } else { JNI_FALSE }
+}
+
+unsafe fn call_void_a(
+    env: *mut JNIEnv,
+    obj: jobject,
+    method: jmethodID,
+    args: *const jvalue,
+) -> bool {
+    if env.is_null() || obj.is_null() || method.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `env`, `obj`, `method`, and `args` match the Java method signature.
+    unsafe {
+        let Some(call) = (**env).CallVoidMethodA else {
+            return false;
+        };
+        call(env, obj, method, args);
+        !jni_clear_exception(env)
+    }
+}
+
 pub(super) unsafe fn call_void_0(env: *mut JNIEnv, obj: jobject, method: jmethodID) {
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `()V` method.
     unsafe {
-        if let Some(call) = (**env).CallVoidMethodA {
-            call(env, obj, method, ptr::null());
-            jni_clear_exception(env);
-        }
+        call_void_a(env, obj, method, ptr::null());
+    }
+}
+
+pub(super) unsafe fn call_float_0(env: *mut JNIEnv, obj: jobject, method: jmethodID) -> Option<f32> {
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `()F` method.
+    unsafe {
+        let call = (**env).CallFloatMethodA?;
+        let val = call(env, obj, method, ptr::null());
+        if jni_clear_exception(env) { None } else { Some(val) }
     }
 }
 
@@ -263,45 +258,43 @@ pub(super) unsafe fn call_void_long(env: *mut JNIEnv, obj: jobject, method: jmet
     let arg = jvalue { j: value };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(J)V` method.
     unsafe {
-        if let Some(call) = (**env).CallVoidMethodA {
-            call(env, obj, method, &arg);
-            jni_clear_exception(env);
-        }
+        call_void_a(env, obj, method, &arg);
     }
+}
+
+pub(super) unsafe fn call_void_int(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: jint) {
+    let arg = jvalue { i: value };
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(I)V` method.
+    unsafe { call_void_a(env, obj, method, &arg) };
 }
 
 pub(super) unsafe fn call_void_bool(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: bool) {
-    let arg = jvalue { z: if value { JNI_TRUE } else { JNI_FALSE } };
+    let arg = jvalue { z: jni_bool(value) };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Z)V` method.
     unsafe {
-        if let Some(call) = (**env).CallVoidMethodA {
-            call(env, obj, method, &arg);
-            jni_clear_exception(env);
-        }
+        call_void_a(env, obj, method, &arg);
     }
 }
 
-pub(super) unsafe fn call_void_4_ints(
+/// Invokes `RuneView.setExcludeFromCapture(boolean)` and returns `true` only when the JNI call
+/// succeeded without a missing handle/method or a thrown Java exception (clearing any pending
+/// exception before returning `false`).
+pub(super) unsafe fn set_exclude_from_capture(
     env: *mut JNIEnv,
     obj: jobject,
     method: jmethodID,
-    a: jint,
-    b: jint,
-    c: jint,
-    d: jint,
-) {
-    let args = [
-        jvalue { i: a },
-        jvalue { i: b },
-        jvalue { i: c },
-        jvalue { i: d },
-    ];
+    exclude: bool,
+) -> bool {
+    let arg = jvalue { z: jni_bool(exclude) };
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for `setExcludeFromCapture(Z)V`.
+    unsafe { call_void_a(env, obj, method, &arg) }
+}
+
+pub(super) unsafe fn call_void_4_ints(env: *mut JNIEnv, obj: jobject, method: jmethodID, a: jint, b: jint, c: jint, d: jint) {
+    let args = [jvalue { i: a }, jvalue { i: b }, jvalue { i: c }, jvalue { i: d }];
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(IIII)V` method.
     unsafe {
-        if let Some(call) = (**env).CallVoidMethodA {
-            call(env, obj, method, args.as_ptr());
-            jni_clear_exception(env);
-        }
+        call_void_a(env, obj, method, args.as_ptr());
     }
 }
 
@@ -320,7 +313,34 @@ unsafe fn jni_delete_local_ref(env: *mut JNIEnv, obj: jobject) {
 /// Encodes a Rust UTF-8 string into a Java `String` via UTF-16 (`NewString`), avoiding
 /// Modified UTF-8 aborts on supplementary-plane emoji and embedded NULs.
 pub(super) unsafe fn to_jstring(env: *mut JNIEnv, s: &str) -> Option<jstring> {
-    let utf16: Vec<u16> = s.encode_utf16().collect();
+    const STACK_CAP: usize = 256;
+    let mut stack = [0u16; STACK_CAP];
+    let heap: Vec<u16>;
+    // Every UTF-8 byte produces at most 1 UTF-16 code unit, so `s.len() <= STACK_CAP` always fits.
+    let utf16: &[u16] = if s.len() <= STACK_CAP {
+        if s.is_ascii() {
+            for (dst, &b) in stack[..s.len()].iter_mut().zip(s.as_bytes()) {
+                *dst = u16::from(b);
+            }
+            &stack[..s.len()]
+        } else {
+            let mut n = 0usize;
+            for (dst, unit) in stack.iter_mut().zip(s.encode_utf16()) {
+                *dst = unit;
+                n += 1;
+            }
+            &stack[..n]
+        }
+    } else {
+        let mut v = Vec::with_capacity(s.len());
+        if s.is_ascii() {
+            v.extend(s.bytes().map(u16::from));
+        } else {
+            v.extend(s.encode_utf16());
+        }
+        heap = v;
+        &heap
+    };
     let len = jsize::try_from(utf16.len()).ok()?;
     // SAFETY: `env` is valid; `NewString` reads `len` UTF-16 code units without dereferencing when 0.
     unsafe {
@@ -391,7 +411,7 @@ pub(super) unsafe fn to_jint_array(env: *mut JNIEnv, values: &[jint]) -> Option<
     }
 }
 
-unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
+pub(super) unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
     let len = jsize::try_from(bytes.len()).ok()?;
     // SAFETY: `env` is valid; `SetByteArrayRegion` copies `len` bytes when non-empty.
     unsafe {
@@ -410,18 +430,29 @@ unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
     }
 }
 
-/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
-unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+/// Decodes a Java `byte[]` into its bytes, returning `None` when the array is null, unreadable,
+/// or larger than `max_bytes` (checked before allocation).
+pub(super) unsafe fn from_jbyte_array_bounded(
+    env: *mut JNIEnv,
+    arr: jbyteArray,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     if arr.is_null() {
         return None;
     }
     // SAFETY: `env` and `arr` are valid JNI handles; `GetByteArrayRegion` writes `len` bytes.
     unsafe {
         let len = (**env).GetArrayLength?(env, arr);
+        if jni_clear_exception(env) {
+            return None;
+        }
         if len <= 0 {
             return Some(Vec::new());
         }
         let len_usize = usize::try_from(len).ok()?;
+        if len_usize > max_bytes {
+            return None;
+        }
         let mut buf = vec![0u8; len_usize];
         let get_region = (**env).GetByteArrayRegion?;
         get_region(env, arr, 0, len, buf.as_mut_ptr().cast::<jbyte>());
@@ -432,6 +463,12 @@ unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>>
     }
 }
 
+/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
+unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+    // SAFETY: caller upholds `from_jbyte_array_bounded` invariants on `env` and `arr`.
+    unsafe { from_jbyte_array_bounded(env, arr, usize::MAX) }
+}
+
 unsafe extern "system" fn native_on_revision_changed(
     _env: *mut JNIEnv,
     _this: jobject,
@@ -439,7 +476,9 @@ unsafe extern "system" fn native_on_revision_changed(
 ) {
     jni_guard((), || {
         if revision > 0 {
-            CLIPBOARD_REVISION.store(revision as u64, Ordering::Release);
+            let rev = revision as u64;
+            CLIPBOARD_REVISION.store(rev, Ordering::Release);
+            crate::clipboard::watch::notify_external_revision(rev);
         }
     })
 }
@@ -447,59 +486,39 @@ unsafe extern "system" fn native_on_revision_changed(
 /// Registers `dev.rune.RuneClipboard.nativeOnRevisionChanged(J)V`. Missing class is non-fatal
 /// so custom hosts that only embed `RuneView` still load cleanly.
 pub(super) unsafe fn register_clipboard_natives(env: *mut JNIEnv) {
-    let methods = [JNINativeMethod {
-        name: c"nativeOnRevisionChanged".as_ptr().cast_mut(),
-        signature: c"(J)V".as_ptr().cast_mut(),
-        fnPtr: native_on_revision_changed as *const () as *mut c_void,
-    }];
+    let methods = [jni_method(c"nativeOnRevisionChanged", c"(J)V", native_on_revision_changed as *const () as *mut c_void)];
     // SAFETY: `env` is a valid `JNIEnv*`; the signature matches `RuneClipboard.kt`.
-    unsafe {
-        let (Some(find_class), Some(register)) = ((**env).FindClass, (**env).RegisterNatives) else {
-            return;
-        };
-        let cls = LocalRef::adopt(env, find_class(env, c"dev/rune/RuneClipboard".as_ptr()));
-        if cls.obj().is_null() {
-            jni_clear_exception(env);
-            return;
-        }
-        if register(env, cls.obj(), methods.as_ptr(), methods.len() as jint) != JNI_OK {
-            jni_clear_exception(env);
-        }
+    unsafe { register_natives(env, c"dev/rune/RuneClipboard", &methods); }
+}
+
+unsafe fn replace_link_target(env: *mut JNIEnv, next: Option<LinkTarget>) {
+    let old = {
+        let mut guard = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, next)
+    };
+    if let Some(prev) = old {
+        // SAFETY: `env` is valid and `prev.obj` was created by `NewGlobalRef`.
+        unsafe { jni_delete_global_ref(env, prev.obj) };
     }
 }
 
 /// Binds `RuneView.openUrl` for link launches. Replaces any previous view's global ref.
 pub(super) unsafe fn set_link_target(env: *mut JNIEnv, view: jobject, open_url: jmethodID) {
-    if open_url.is_null() {
-        return;
-    }
+    if open_url.is_null() { return; }
     // SAFETY: `env` and `view` are valid JNI handles on the UI thread.
     let global = unsafe {
-        let Some(new_global) = (**env).NewGlobalRef else {
-            return;
-        };
+        let Some(new_global) = (**env).NewGlobalRef else { return };
         let g = new_global(env, view);
-        if jni_clear_exception(env) || g.is_null() {
-            return;
-        }
+        if jni_clear_exception(env) || g.is_null() { return; }
         g
     };
-    let old = LINK_VIEW
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replace(LinkTarget { obj: global, open_url });
-    if let Some(prev) = old {
-        // SAFETY: `env` is valid and `prev.obj` was created by `NewGlobalRef`.
-        unsafe { jni_delete_global_ref(env, prev.obj) };
-    }
+    // SAFETY: `env` is valid on this thread and `global` is a live global ref.
+    unsafe { replace_link_target(env, Some(LinkTarget { obj: global, open_url })) };
 }
 
 pub(super) unsafe fn clear_link_target(env: *mut JNIEnv) {
-    let old = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(prev) = old {
-        // SAFETY: `env` is valid and `prev.obj` was created by `NewGlobalRef`.
-        unsafe { jni_delete_global_ref(env, prev.obj) };
-    }
+    // SAFETY: `env` is valid on this thread.
+    unsafe { replace_link_target(env, None) };
 }
 
 /// Caches the process-wide `dev.rune.RuneClipboard` singleton from `RuneView.getClipboard()`
@@ -529,25 +548,11 @@ pub(super) unsafe fn init_clipboard(env: *mut JNIEnv, view: jobject, get_clipboa
         let revision_m = method_id(env, cls.obj(), c"revision", c"()J");
         let read_text = method_id(env, cls.obj(), c"readText", c"()Ljava/lang/String;");
         let read_content = method_id(env, cls.obj(), c"readContent", c"(Z)[Ljava/lang/Object;");
-        let write_text =
-            method_id(env, cls.obj(), c"writeText", c"(Ljava/lang/String;Z)Ljava/lang/String;");
-        let write_html = method_id(
-            env,
-            cls.obj(),
-            c"writeHtml",
-            c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-        );
+        let write_text = method_id(env, cls.obj(), c"writeText", c"(Ljava/lang/String;Z)Ljava/lang/String;");
+        let write_html = method_id(env, cls.obj(), c"writeHtml", c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
         let write_image = method_id(env, cls.obj(), c"writeImage", c"([B)Ljava/lang/String;");
         let clear = method_id(env, cls.obj(), c"clear", c"()Ljava/lang/String;");
-
-        if revision_m.is_null()
-            || read_text.is_null()
-            || read_content.is_null()
-            || write_text.is_null()
-            || write_html.is_null()
-            || write_image.is_null()
-            || clear.is_null()
-        {
+        if [revision_m, read_text, read_content, write_text, write_html, write_image, clear].iter().any(|m| m.is_null()) {
             return;
         }
 
@@ -645,38 +650,36 @@ unsafe fn call_string_result(
     }
 }
 
-pub(crate) fn clipboard_write_text(text: &str, sensitive: bool) -> Result<(), String> {
+fn with_clipboard_result(f: impl FnOnce(*mut JNIEnv, &ClipboardBridge) -> Result<(), String>) -> Result<(), String> {
     let Some(cb) = CLIPBOARD.get() else { return Err("Android clipboard unavailable".into()) };
-    with_jni_env(|env| {
+    with_jni_env(|env| f(env, cb)).unwrap_or_else(|| Err("Android JNI unavailable".into()))
+}
+
+pub(crate) fn clipboard_write_text(text: &str, sensitive: bool) -> Result<(), String> {
+    with_clipboard_result(|env, cb| {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
             let Some(jtext) = to_jstring_ref(env, text) else { return Err("failed to encode clipboard text".into()) };
-            let args = [jvalue { l: jtext.obj() }, jvalue { z: if sensitive { JNI_TRUE } else { JNI_FALSE } }];
+            let args = [jvalue { l: jtext.obj() }, jvalue { z: jni_bool(sensitive) }];
             call_string_result(env, cb.obj, cb.write_text, args.as_ptr())
         }
     })
-    .unwrap_or_else(|| Err("Android JNI unavailable".into()))
 }
 
 pub(crate) fn clipboard_write_html(text: &str, html: &str) -> Result<(), String> {
-    let Some(cb) = CLIPBOARD.get() else { return Err("Android clipboard unavailable".into()) };
-    with_jni_env(|env| {
+    with_clipboard_result(|env, cb| {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
             let Some(jtext) = to_jstring_ref(env, text) else { return Err("failed to encode clipboard text".into()) };
-            let Some(jhtml) = to_jstring_ref(env, html) else {
-                return Err("failed to encode clipboard HTML".into());
-            };
+            let Some(jhtml) = to_jstring_ref(env, html) else { return Err("failed to encode clipboard HTML".into()) };
             let args = [jvalue { l: jtext.obj() }, jvalue { l: jhtml.obj() }];
             call_string_result(env, cb.obj, cb.write_html, args.as_ptr())
         }
     })
-    .unwrap_or_else(|| Err("Android JNI unavailable".into()))
 }
 
 pub(crate) fn clipboard_write_image(png: &[u8]) -> Result<(), String> {
-    let Some(cb) = CLIPBOARD.get() else { return Err("Android clipboard unavailable".into()) };
-    with_jni_env(|env| {
+    with_clipboard_result(|env, cb| {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe {
             let Some(jbytes) = to_jbyte_array(env, png) else { return Err("failed to allocate clipboard image buffer".into()) };
@@ -684,16 +687,13 @@ pub(crate) fn clipboard_write_image(png: &[u8]) -> Result<(), String> {
             call_string_result(env, cb.obj, cb.write_image, &arg)
         }
     })
-    .unwrap_or_else(|| Err("Android JNI unavailable".into()))
 }
 
 pub(crate) fn clipboard_clear() -> Result<(), String> {
-    let Some(cb) = CLIPBOARD.get() else { return Err("Android clipboard unavailable".into()) };
-    with_jni_env(|env| {
+    with_clipboard_result(|env, cb| {
         // SAFETY: `env` is attached on this thread and `cb` holds process-wide global handles.
         unsafe { call_string_result(env, cb.obj, cb.clear, ptr::null()) }
     })
-    .unwrap_or_else(|| Err("Android JNI unavailable".into()))
 }
 
 pub(crate) fn clipboard_read_text() -> Option<String> {
@@ -722,32 +722,20 @@ pub(crate) fn clipboard_read_content(
             let call = (**env).CallObjectMethodA?;
             let get_len = (**env).GetArrayLength?;
             let get_elem = (**env).GetObjectArrayElement?;
-            let arg = jvalue { z: if include_image { JNI_TRUE } else { JNI_FALSE } };
+            let arg = jvalue { z: jni_bool(include_image) };
             let arr = LocalRef::adopt(env, call(env, cb.obj, cb.read_content, &arg));
-            if jni_clear_exception(env) || arr.obj().is_null() {
-                return None;
-            }
+            if jni_clear_exception(env) || arr.obj().is_null() { return None; }
             let len = get_len(env, arr.obj());
-            if jni_clear_exception(env) || len < 3 {
-                return None;
-            }
+            if jni_clear_exception(env) || len < 3 { return None; }
             // Check after each read: the next JNI call must not run with an exception pending.
             let mut elems: [jobject; 3] = [ptr::null_mut(); 3];
             let mut failed = false;
             for (index, elem) in (0..).zip(elems.iter_mut()) {
                 *elem = get_elem(env, arr.obj(), index);
-                if jni_clear_exception(env) {
-                    failed = true;
-                    break;
-                }
+                if jni_clear_exception(env) { failed = true; break; }
             }
-            let [text_obj, html_obj, png_obj] = elems;
-            let text_obj = LocalRef::adopt(env, text_obj);
-            let html_obj = LocalRef::adopt(env, html_obj);
-            let png_obj = LocalRef::adopt(env, png_obj);
-            if failed {
-                return None;
-            }
+            let [text_obj, html_obj, png_obj] = elems.map(|e| LocalRef::adopt(env, e));
+            if failed { return None; }
             Some((
                 from_jstring(env, text_obj.obj()),
                 from_jstring(env, html_obj.obj()),

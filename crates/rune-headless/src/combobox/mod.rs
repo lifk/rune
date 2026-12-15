@@ -3,13 +3,14 @@
 //! `PageUp`/`PageDown`, empty-query `Home`/`End`, composition-safe `Enter`/`Escape`, and
 //! disabled-option skipping) without any default visual chrome.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::rc::Rc;
 
 use rune::machine::Effects;
 mod builder;
 
-use rune::{KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
 pub use self::builder::{Combobox, ErasedCombobox};
 use crate::list_nav::{NavAction, NavPolicy};
@@ -118,8 +119,13 @@ impl ComboboxState {
                 Effects::none()
             }
             (ComboboxPhase::Open { highlight }, ComboboxEvent::Highlight { id, reveal }) => {
-                *highlight = Some(id.clone());
-                if reveal { Effects::one(ComboboxEffect::Reveal(id)) } else { Effects::none() }
+                if reveal {
+                    *highlight = Some(id.clone());
+                    Effects::one(ComboboxEffect::Reveal(id))
+                } else {
+                    *highlight = Some(id);
+                    Effects::none()
+                }
             }
             (ComboboxPhase::Closed, _) => Effects::none(),
         }
@@ -181,16 +187,15 @@ impl ComboboxFilter {
             Self::External => (0..options.len()).collect(),
             Self::Custom(f) => {
                 let mut seen = vec![false; options.len()];
-                f(options, query)
-                    .into_iter()
-                    .filter(|&i| match seen.get_mut(i) {
-                        Some(slot) if !*slot => {
-                            *slot = true;
-                            true
-                        }
-                        _ => false,
-                    })
-                    .collect()
+                let mut out = f(options, query);
+                out.retain(|&i| match seen.get_mut(i) {
+                    Some(slot) if !*slot => {
+                        *slot = true;
+                        true
+                    }
+                    _ => false,
+                });
+                out
             }
         }
     }
@@ -198,39 +203,99 @@ impl ComboboxFilter {
 
 /// Standard option element key inside a [`Combobox`]: `{key}-option-{option_id}`.
 pub fn combobox_option_key(key: &str, option_id: &str) -> String {
-    format!("{key}-option-{option_id}")
+    let mut out = String::with_capacity(key.len() + "-option-".len() + option_id.len());
+    out.push_str(key);
+    out.push_str("-option-");
+    out.push_str(option_id);
+    out
+}
+
+/// Standard selected-chip element key inside a multi-select [`Combobox`]: `{key}-chip-{option_id}`.
+pub fn combobox_chip_key(key: &str, option_id: &str) -> String {
+    let mut out = String::with_capacity(key.len() + "-chip-".len() + option_id.len());
+    out.push_str(key);
+    out.push_str("-chip-");
+    out.push_str(option_id);
+    out
+}
+
+/// Standard chip remove-button element key inside a multi-select [`Combobox`]:
+/// `{key}-chip-remove-{option_id}`.
+pub fn combobox_chip_remove_key(key: &str, option_id: &str) -> String {
+    let mut out = String::with_capacity(key.len() + "-chip-remove-".len() + option_id.len());
+    out.push_str(key);
+    out.push_str("-chip-remove-");
+    out.push_str(option_id);
+    out
 }
 
 /// Case-insensitive subsequence match score; contiguous runs and word-boundary matches rank first.
 ///
 /// Expects `query` to already be lowercased (see [`filter_combobox_options`]).
 pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
-    let needle: Vec<_> = query.chars().collect();
-    let mut n = 0;
+    if query.is_ascii() && value.is_ascii() {
+        let needle = query.as_bytes();
+        let mut n = 0;
+        let mut score = 0;
+        let mut previous = false;
+        let mut boundary = true;
+        for &b in value.as_bytes() {
+            let c = b.to_ascii_lowercase();
+            if n < needle.len() && c == needle[n] {
+                score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
+                previous = true;
+                n += 1;
+            } else {
+                previous = false;
+                score -= 1;
+            }
+            boundary = !c.is_ascii_alphanumeric();
+        }
+        return (n == needle.len()).then_some(score);
+    }
+    let mut needle = query.chars();
+    let mut expected = needle.next();
     let mut score = 0;
     let mut previous = false;
     let mut boundary = true;
-    for c in value.to_lowercase().chars() {
-        if n < needle.len() && c == needle[n] {
+    let mut step = |c: char| {
+        if expected == Some(c) {
             score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
             previous = true;
-            n += 1;
+            expected = needle.next();
         } else {
             previous = false;
             score -= 1;
         }
         boundary = !c.is_alphanumeric();
+    };
+    // Context-sensitive final sigma (`Σ` -> `ς`) is the only case where `str::to_lowercase`
+    // differs from per-character `char::to_lowercase`; stream without allocation otherwise.
+    if value.contains('\u{03A3}') {
+        for c in value.to_lowercase().chars() {
+            step(c);
+        }
+    } else {
+        for c in value.chars().flat_map(char::to_lowercase) {
+            step(c);
+        }
     }
-    (n == needle.len()).then_some(score)
+    expected.is_none().then_some(score)
 }
 
 /// Filters and ranks `options` using [`score_combobox_match`] over `label` and `detail`.
 /// Blank queries return all indices in original order; ties preserve slice order.
 pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return (0..options.len()).collect();
     }
+    let query: Cow<'_, str> =
+        if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            Cow::Borrowed(trimmed)
+        } else {
+            Cow::Owned(trimmed.to_lowercase())
+        };
     let mut matches: Vec<_> = options
         .iter()
         .enumerate()
@@ -242,7 +307,7 @@ pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<u
                 .map(|s| (i, s))
         })
         .collect();
-    matches.sort_by_key(|(i, s)| (Reverse(*s), *i));
+    matches.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
     matches.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -255,6 +320,36 @@ pub enum ComboboxKeyOutcome {
     Handled,
     /// `Enter` selected the enabled option with this stable ID and closed the combobox.
     Choose(String),
+}
+
+/// Configuration for [`handle_combobox_search_key_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComboboxSearchKeyConfig<'a> {
+    /// Whether pressing `Enter` on an enabled option closes the popover (default `true`;
+    /// `false` in multi-select mode so multiple options can be toggled in one visit).
+    pub close_on_choose: bool,
+    /// When `Some(id)`, pressing bare `Backspace` while the search field is empty requests
+    /// removal of `id` (the last selected chip in multi-select mode).
+    pub backspace_remove: Option<&'a str>,
+}
+
+impl Default for ComboboxSearchKeyConfig<'_> {
+    fn default() -> Self {
+        Self { close_on_choose: true, backspace_remove: None }
+    }
+}
+
+/// Result of routing a search-field [`KeyEvent`] through [`handle_combobox_search_key_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComboboxSearchKeyOutcome {
+    /// Key should continue to the underlying text input.
+    Ignored,
+    /// Key was consumed (navigation, Escape, key-repeat Enter/Backspace, or Enter with no enabled option).
+    Handled,
+    /// `Enter` activated the enabled option with this stable ID.
+    Choose(String),
+    /// Bare `Backspace` on an empty search field requested removal of the last selected option ID.
+    RemoveLast(String),
 }
 
 /// Toggles `state` between open and closed, scheduling a scroll-reveal for `current` when opening.
@@ -297,9 +392,10 @@ pub fn on_combobox_search_change(
     }
 }
 
-/// Decodes and applies search-list keyboard navigation (`NavPolicy::search_list`) against `state`.
-/// Returns [`ComboboxKeyOutcome::Ignored`] while IME composition (`preedit`) is active.
-pub fn handle_combobox_search_key(
+/// Decodes and applies search-list keyboard navigation (`NavPolicy::search_list`) against `state`,
+/// honouring stay-open selection and empty-query `Backspace` chip removal via `config`.
+/// Returns [`ComboboxSearchKeyOutcome::Ignored`] while IME composition (`preedit`) is active.
+pub fn handle_combobox_search_key_with(
     state: &mut ComboboxState,
     options: &[ComboboxOption],
     filter: &ComboboxFilter,
@@ -307,30 +403,44 @@ pub fn handle_combobox_search_key(
     page: usize,
     ev: &KeyEvent,
     tx: &mut Tx,
-) -> ComboboxKeyOutcome {
+    config: ComboboxSearchKeyConfig<'_>,
+) -> ComboboxSearchKeyOutcome {
     if state.search.preedit().is_some() {
-        return ComboboxKeyOutcome::Ignored;
+        return ComboboxSearchKeyOutcome::Ignored;
+    }
+    if let Some(last_id) = config.backspace_remove
+        && ev.key == Key::Backspace
+        && ev.mods == Mods::default()
+        && state.search.text.is_empty()
+    {
+        return if tx.key_repeat() {
+            ComboboxSearchKeyOutcome::Handled
+        } else {
+            ComboboxSearchKeyOutcome::RemoveLast(last_id.to_owned())
+        };
     }
     let Some(action) = NavPolicy::search_list(state.search.text.is_empty()).decode(ev, page) else {
-        return ComboboxKeyOutcome::Ignored;
+        return ComboboxSearchKeyOutcome::Ignored;
     };
     if action == NavAction::Escape {
         if !tx.key_repeat() {
             state.close();
         }
-        return ComboboxKeyOutcome::Handled;
+        return ComboboxSearchKeyOutcome::Handled;
     }
-    let choices = filter.apply(options, &state.search.text);
-    let enabled: Vec<_> = choices.into_iter().filter(|&i| !options[i].disabled).collect();
+    let mut enabled = filter.apply(options, &state.search.text);
+    enabled.retain(|&i| !options[i].disabled);
     let active = state.active_index(options, &enabled);
     match action {
         NavAction::Activate => {
             if tx.key_repeat() {
-                return ComboboxKeyOutcome::Handled;
+                return ComboboxSearchKeyOutcome::Handled;
             }
             let selected = active.map(|i| options[i].id.clone());
-            state.close();
-            selected.map_or(ComboboxKeyOutcome::Handled, ComboboxKeyOutcome::Choose)
+            if config.close_on_choose {
+                state.close();
+            }
+            selected.map_or(ComboboxSearchKeyOutcome::Handled, ComboboxSearchKeyOutcome::Choose)
         }
         NavAction::Move { step, .. } => {
             let index = active.and_then(|i| enabled.iter().position(|v| *v == i));
@@ -344,9 +454,38 @@ pub fn handle_combobox_search_key(
                     }
                 }
             }
+            ComboboxSearchKeyOutcome::Handled
+        }
+        NavAction::Escape | NavAction::SelectAll => ComboboxSearchKeyOutcome::Handled,
+    }
+}
+
+/// Decodes and applies search-list keyboard navigation (`NavPolicy::search_list`) against `state`.
+/// Returns [`ComboboxKeyOutcome::Ignored`] while IME composition (`preedit`) is active.
+pub fn handle_combobox_search_key(
+    state: &mut ComboboxState,
+    options: &[ComboboxOption],
+    filter: &ComboboxFilter,
+    key: &str,
+    page: usize,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> ComboboxKeyOutcome {
+    match handle_combobox_search_key_with(
+        state,
+        options,
+        filter,
+        key,
+        page,
+        ev,
+        tx,
+        ComboboxSearchKeyConfig::default(),
+    ) {
+        ComboboxSearchKeyOutcome::Ignored => ComboboxKeyOutcome::Ignored,
+        ComboboxSearchKeyOutcome::Handled | ComboboxSearchKeyOutcome::RemoveLast(_) => {
             ComboboxKeyOutcome::Handled
         }
-        NavAction::Escape | NavAction::SelectAll => ComboboxKeyOutcome::Handled,
+        ComboboxSearchKeyOutcome::Choose(id) => ComboboxKeyOutcome::Choose(id),
     }
 }
 
@@ -385,6 +524,54 @@ pub fn resolve_combobox_trigger_label<'a>(
         let id = current?;
         options.iter().find(|o| o.id == id).map(|o| o.label.as_str())
     })
+}
+
+/// Resolves `(id, label)` pairs for ordered `selected` IDs against `options`, honouring
+/// optional per-index `explicit_labels` overrides and falling back to each raw `id` when absent
+/// from `options`.
+pub fn resolve_combobox_selected_labels<'a>(
+    options: &'a [ComboboxOption],
+    selected: &'a [String],
+    explicit_labels: Option<&'a [String]>,
+) -> Vec<(&'a str, &'a str)> {
+    selected
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let label = explicit_labels
+                .and_then(|labels| labels.get(i))
+                .map(String::as_str)
+                .filter(|l| !l.is_empty())
+                .or_else(|| options.iter().find(|o| o.id == *id).map(|o| o.label.as_str()))
+                .unwrap_or(id.as_str());
+            (id.as_str(), label)
+        })
+        .collect()
+}
+
+/// Joins resolved multi-select labels with `", "` for a trigger's accessible value, or returns
+/// `explicit` when provided. Returns `None` when no options are selected and `explicit` is `None`.
+pub fn resolve_combobox_multi_trigger_value(
+    options: &[ComboboxOption],
+    selected: &[String],
+    explicit_labels: Option<&[String]>,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(explicit) = explicit {
+        return Some(explicit.to_owned());
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let pairs = resolve_combobox_selected_labels(options, selected, explicit_labels);
+    let mut out = String::new();
+    for (i, (_, label)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(label);
+    }
+    Some(out)
 }
 
 /// State passed to a [`Combobox::render_option`] render callback.

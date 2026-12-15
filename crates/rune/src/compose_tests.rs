@@ -12,8 +12,8 @@ use crate::{App, Color, Cx, El, WindowSpec, el};
 struct ProbeResult {
     calls: usize,
     has_instance: bool,
-    adapter_info: Option<wgpu::AdapterInfo>,
-    device_adapter_info: Option<wgpu::AdapterInfo>,
+    adapter_info: Option<rune_gpu::AdapterInfo>,
+    device_adapter_info: Option<rune_gpu::AdapterInfo>,
     device_key: Option<DeviceKey>,
     handle_key: Option<DeviceKey>,
     cloned_ok: bool,
@@ -26,7 +26,7 @@ impl Compositor<()> for HostProbe {
         let mut out = self.0.lock().unwrap();
         out.calls += 1;
         out.has_instance = f.instance().is_some();
-        out.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
+        out.adapter_info = f.adapter().map(rune_gpu::Adapter::get_info);
         out.device_adapter_info = Some(f.device.adapter_info());
         out.device_key = Some(f.device_key());
         out.handle_key = f.gpu_handle().map(|gpu| gpu.key());
@@ -136,7 +136,7 @@ fn standalone_renderer_frame_returns_none_and_restore_is_noop() {
     frame.restore_device_callbacks();
     drop(encoder);
     gpu.device.destroy();
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(
         foreign_called.load(Ordering::SeqCst),
         "restore_device_callbacks on standalone Renderer::new must be a no-op",
@@ -178,7 +178,7 @@ fn attached_renderer_frame_restores_device_lost_callback() {
         };
         assert!(frame.instance().is_some());
         assert_eq!(
-            frame.adapter().map(wgpu::Adapter::get_info),
+            frame.adapter().map(rune_gpu::Adapter::get_info),
             Some(frame.device.adapter_info()),
         );
         frame.restore_device_callbacks();
@@ -186,7 +186,7 @@ fn attached_renderer_frame_restores_device_lost_callback() {
     drop(encoder);
     assert!(!gpu.is_lost(), "live device must not report lost before destroy");
     gpu.device.destroy();
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(
         gpu.is_lost(),
         "Gpu::is_lost must flip to true on device.destroy() after restore_device_callbacks",
@@ -374,15 +374,15 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     // Iterating frame.rt.effect_slots() leaves frame.encoder unborrowed for compositor passes.
     let mut offscreen_passes = 0usize;
     for _slot in frame.rt.effect_slots() {
-        let _pass = frame.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _pass = frame.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("compositor-offscreen"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &scratch.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -425,7 +425,7 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     assert!(draw_sites[1].5, "faded slot draws inside isolated layer");
 }
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adopt() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
     use crate::render::NO_CLIP;
@@ -445,11 +445,11 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
         surface: NativeSurface,
         device_key: Option<DeviceKey>,
         revision: Option<u64>,
-        pipeline: Option<wgpu::RenderPipeline>,
-        sampler: Option<wgpu::Sampler>,
-        bind: Option<wgpu::BindGroup>,
+        pipeline: Option<rune_gpu::RenderPipeline>,
+        sampler: Option<rune_gpu::Sampler>,
+        bind: Option<rune_gpu::BindGroup>,
         seen_revs: Vec<u64>,
-        last_tex: Option<wgpu::Texture>,
+        last_tex: Option<rune_gpu::Texture>,
     }
 
     impl Compositor<()> for SurfaceEffect {
@@ -460,9 +460,9 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
             assert_eq!(imported.planes().len(), 1);
             self.seen_revs.push(imported.revision());
             if self.device_key != Some(f.device_key()) {
-                let shader = f.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let shader = f.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                     label: Some("comp-surface-test"),
-                    source: wgpu::ShaderSource::Wgsl(
+                    source: rune_gpu::ShaderSource::Wgsl(
                         r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -477,23 +477,23 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
                         .into(),
                     ),
                 });
-                self.pipeline = Some(f.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                self.pipeline = Some(f.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                     label: Some("comp-surface-test"),
                     layout: None,
-                    vertex: wgpu::VertexState {
+                    vertex: rune_gpu::VertexState {
                         module: &shader,
                         entry_point: Some("vs"),
                         compilation_options: Default::default(),
                         buffers: &[],
                     },
-                    fragment: Some(wgpu::FragmentState {
+                    fragment: Some(rune_gpu::FragmentState {
                         module: &shader,
                         entry_point: Some("fs"),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
+                        targets: &[Some(rune_gpu::ColorTargetState {
                             format: f.format,
                             blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
+                            write_mask: rune_gpu::ColorWrites::ALL,
                         })],
                     }),
                     primitive: Default::default(),
@@ -509,12 +509,12 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
             if self.revision != Some(imported.revision()) {
                 let view = imported.texture().create_view(&Default::default());
                 let layout = self.pipeline.as_ref().unwrap().get_bind_group_layout(0);
-                self.bind = Some(f.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                self.bind = Some(f.device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                     label: Some("comp-surface-test"),
                     layout: &layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(self.sampler.as_ref().unwrap()) },
+                        rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
+                        rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(self.sampler.as_ref().unwrap()) },
                     ],
                 }));
                 self.revision = Some(imported.revision());
@@ -583,6 +583,8 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
     let draw = SurfaceDraw {
         surface: surface.clone(),
         fit: SurfaceFit::Fit,
+        place: crate::native_surface::SurfacePlace::CENTRED,
+        filter: crate::native_surface::ImageFilter::Linear,
         before_instance: 0,
         rect: [0.0, 0.0, 32.0, 32.0],
         radii: [0.0; 4],
@@ -612,7 +614,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { v[id.x] = v[id.x] * 2u +
 /// them) and submits on `gpu` through its handle while this thread submits on the same queue;
 /// returns what the worker's dispatch wrote and whether the cache had data to save.
 fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
-    use wgpu::BufferUsages as B;
+    use rune_gpu::BufferUsages as B;
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
     let handle = renderer.gpu_handle().expect("an attached renderer lends its device");
@@ -621,19 +623,19 @@ fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
     let worker = std::thread::spawn({
         let finished = Arc::clone(&finished);
         move || handle.with(|device, queue| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("double"), source: wgpu::ShaderSource::Wgsl(DOUBLE.into()) });
+            let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("double"), source: rune_gpu::ShaderSource::Wgsl(DOUBLE.into()) });
             // SAFETY: no data, so nothing for the backend to trust.
             #[allow(unsafe_code)]
-            let cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: None, data: None, fallback: true })
+            let cache = device.features().contains(rune_gpu::Features::PIPELINE_CACHE).then(|| unsafe {
+                device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label: None, data: None, fallback: true })
             });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pipeline = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
                 label: Some("double"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: cache.as_ref(),
             });
-            let values = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: B::STORAGE | B::COPY_DST | B::COPY_SRC, mapped_at_creation: false });
+            let values = device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 16, usage: B::STORAGE | B::COPY_DST | B::COPY_SRC, mapped_at_creation: false });
             queue.write_buffer(&values, 0, bytemuck::cast_slice(&[1u32, 2, 3, 4]));
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: values.as_entire_binding() }] });
+            let group = device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
+                entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: values.as_entire_binding() }] });
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -645,26 +647,26 @@ fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
             // The main thread's polls may run the callback: wait for it, not for the poll.
             let (done, finished_work) = std::sync::mpsc::channel();
             queue.on_submitted_work_done(move || { done.send(()).ok(); });
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
             finished_work.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker waits for its own work off the frame");
             finished.store(true, Ordering::Release);
             (values, cache.and_then(|cache| cache.get_data()).is_some())
         })
     });
-    let busy = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let busy = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 256, usage: rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     while !finished.load(Ordering::Acquire) && !worker.is_finished() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&busy, 0, None);
         gpu.queue.submit([encoder.finish()]);
-        gpu.device.poll(wgpu::PollType::Poll).ok();
+        gpu.device.poll(rune_gpu::PollType::Poll).ok();
     }
     let (values, cached) = worker.join().unwrap().expect("the device is live");
-    let out = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: B::COPY_DST | B::MAP_READ, mapped_at_creation: false });
+    let out = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 16, usage: B::COPY_DST | B::MAP_READ, mapped_at_creation: false });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(&values, 0, &out, 0, 16);
     gpu.queue.submit([encoder.finish()]);
-    out.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    out.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     (bytemuck::cast_slice(&out.slice(..).get_mapped_range().unwrap()).to_vec(), cached)
 }
 
@@ -672,13 +674,17 @@ fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
 fn gpu_handle_builds_and_uploads_from_a_worker_thread() {
     for gpu in [Gpu::test_headless(), Gpu::test_headless_wgpu()].into_iter().flatten() {
         let backend = gpu.device.adapter_info().driver;
+        let supports_cache = gpu.device.features().contains(rune_gpu::Features::PIPELINE_CACHE);
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         let native = crate::gpu::metal::raw_device(&gpu.device).is_some();
         #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
         let native = false;
         let (values, cached) = worker_builds_on(gpu);
         assert_eq!(values, [3, 5, 7, 9], "on {backend:?}");
-        assert!(cached || !native, "Rune's native Metal device has pipeline caches, saved from the worker");
+        assert!(
+            cached || !(native && supports_cache),
+            "Rune's native Metal device with PIPELINE_CACHE saves pipeline caches from the worker"
+        );
     }
 }
 
@@ -703,7 +709,7 @@ fn gpu_handle_reports_a_lost_device() {
         renderer.attach_gpu(&gpu);
         let handle = renderer.gpu_handle().unwrap();
         gpu.device.destroy();
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         assert!(handle.is_lost(), "lost while Rune still holds the GPU");
         assert!(handle.with(|_, _| ()).is_none());
     }
@@ -793,4 +799,104 @@ fn frame_request_redraw_schedules_one_follow_up_frame_then_returns_to_idle() {
     assert!(!run_once(&mut comp, &mut rt, &mut renderer), "follow-up frame returns to idle without request_redraw");
     assert!(!rt.core().frame.compositor_redraw_requested());
     assert_eq!(comp.renders, 2);
+}
+
+#[test]
+fn compositor_sees_playground_stage_appearance_override() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 640, 240);
+
+    #[derive(Default)]
+    struct Stage {
+        view_dark: std::cell::Cell<Option<bool>>,
+    }
+
+    fn stage_view(s: &Stage, cx: &mut Cx<Stage>) -> El {
+        s.view_dark.set(Some(cx.system_dark()));
+        el().key("dot").size(20.0, 20.0).mark(1)
+    }
+
+    let playground = crate::Playground::<()>::new()
+        .enabled(true)
+        .story(crate::Story::new("Cards/Dot", Stage::default, stage_view));
+    let mut rt = App::new(AppSpec::new("pg-compose-dark", (640.0, 240.0), || (), plain_view))
+        .playground(playground)
+        .headless_runtime((640.0, 240.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    #[derive(Default)]
+    struct DarkProbe {
+        window_dark: Vec<bool>,
+        stage_env: Vec<Option<(bool, f32)>>,
+    }
+
+    impl Compositor<()> for DarkProbe {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            self.window_dark.push(f.rt.env.system_dark);
+            self.stage_env.push(f.rt.playground_env().map(|env| (env.system_dark, env.scale)));
+            f.draw_ui();
+        }
+    }
+
+    let mut comp = DarkProbe::default();
+    let render_once = |comp: &mut DarkProbe, rt: &mut Runtime<()>, renderer: &mut Renderer| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        assert!(!crate::frame::compositor::render(
+            Some(comp),
+            rt,
+            crate::frame::compositor::CompositorArgs {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                target: &target.view,
+                format: OFFSCREEN_FORMAT,
+                size: (640, 240),
+                dt: 0.0,
+                update_ms: 0.0,
+                ui: renderer,
+            },
+        ));
+        let _ = renderer.submit(&gpu.queue, encoder);
+    };
+
+    let click_theme = |rt: &mut Runtime<()>| {
+        let r = rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some("playground-theme") && !e.exiting)
+            .expect("playground-theme button")
+            .rect;
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+
+    // Closed playground: compositor receives None and the light host window.
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Open story in a light window: stage starts light, matching the story view.
+    rt.open_playground("Cards/Dot", None);
+    assert_eq!(rt.playground_state::<Stage>().and_then(|s| s.view_dark.get()), Some(false));
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Click playground-theme to switch the stage dark while the host window stays light.
+    click_theme(&mut rt);
+    assert_eq!(rt.playground_state::<Stage>().and_then(|s| s.view_dark.get()), Some(true));
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Click playground-theme again to switch the stage back to light.
+    click_theme(&mut rt);
+    assert_eq!(rt.playground_state::<Stage>().and_then(|s| s.view_dark.get()), Some(false));
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Closing the playground returns playground_env() to None.
+    rt.update(|_, tx| tx.close_playground());
+    rt.frame(1.0 / 60.0);
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    assert_eq!(comp.window_dark, vec![false, false, false, false, false]);
+    assert_eq!(
+        comp.stage_env,
+        vec![None, Some((false, 1.0)), Some((true, 1.0)), Some((false, 1.0)), None],
+    );
 }

@@ -53,25 +53,34 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
         if device.d3d12.as_raw() == d3d12.as_raw() {
             // Only the count moved (another window noted the same device).
             let current = Arc::new(Device { device: device.device.clone(), context: device.context.clone(), device5: device.device5.clone(), d3d12, luid, generation });
-            *slot = Some(current.clone());
+            let prev = slot.replace(current.clone());
+            drop(slot);
+            drop(prev);
             return Ok(current);
         }
         // Rune replaced a lost device. Whatever lost it (a removed device, a driver update, a
         // TDR) leaves the decoders' D3D11 device unusable too, so everything is made again.
     }
     let device = Arc::new(make(d3d12, luid, generation)?);
-    *slot = Some(device.clone());
+    let prev = slot.replace(device.clone());
+    drop(slot);
+    drop(prev);
     Ok(device)
 }
 
 /// Drops the kept decoder device once Rune's device under it is removed: it holds that device.
 /// Decoders still holding their own reference let go as they see the loss (`lost_since`).
 pub(crate) fn release_removed_device() {
-    let mut slot = lock(&DEVICE);
-    // SAFETY: a plain query on a device this slot holds.
-    if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
-        *slot = None;
-    }
+    let removed = {
+        let mut slot = lock(&DEVICE);
+        // SAFETY: a plain query on a device this slot holds.
+        if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 /// Rune's device was replaced since `generation`, or the one it presents with is removed.
@@ -93,6 +102,14 @@ impl Device {
         unsafe { manager.ResetDevice(&self.device, token) }.map_err(|e| e.message())?;
         Ok(manager)
     }
+}
+
+/// `{what}: {message}` for a failed Direct3D/DXGI call, outlined off the per-picture paths
+/// (`Layer::blit`/`Layer::present`) and slot setup.
+#[cold]
+#[inline(never)]
+pub(super) fn hr_err_cold(what: &str, err: &windows::core::Error) -> String {
+    format!("{what}: {}", err.message())
 }
 
 /// A slot's `value` once its picture is known never to reach Rune (`Ring::unread`), or before
@@ -148,7 +165,7 @@ impl Ring {
         let shared = rune_gpu::d3d11_interop::create_shared_fence(&device.d3d12, &device.device5)?;
         // SAFETY: plain non-shared D3D12 fence on Rune's live device.
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|e| format!("fence: {}", e.message()))?;
+            .map_err(|e| hr_err_cold("fence", &e))?;
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
         Ok(Self { device, slots: Vec::with_capacity(RING), fences, ready: shared.d3d11, value: 0, crop: picture.crop })
     }
@@ -238,13 +255,13 @@ fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Sl
     // SAFETY: a texture of `desc` shared through an NT handle that's closed once D3D12 opened it.
     unsafe {
         let mut texture = None;
-        device.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| format!("video texture: {}", e.message()))?;
+        device.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| hr_err_cold("video texture", &e))?;
         let texture = texture.ok_or("video texture")?;
-        let handle = texture.cast::<IDXGIResource1>().and_then(|r| r.CreateSharedHandle(None, GENERIC_ALL.0, None)).map_err(|e| format!("share video texture: {}", e.message()))?;
+        let handle = texture.cast::<IDXGIResource1>().and_then(|r| r.CreateSharedHandle(None, GENERIC_ALL.0, None)).map_err(|e| hr_err_cold("share video texture", &e))?;
         let mut resource: Option<ID3D12Resource> = None;
         let opened = device.d3d12.OpenSharedHandle(handle, &mut resource);
         CloseHandle(handle).ok();
-        opened.map_err(|e| format!("open video texture: {}", e.message()))?;
+        opened.map_err(|e| hr_err_cold("open video texture", &e))?;
         let planes = Arc::new(DecodedPlanes {
             resource: resource.ok_or("open video texture")?,
             size: [w, h],

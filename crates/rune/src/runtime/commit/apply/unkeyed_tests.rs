@@ -459,3 +459,161 @@ fn skip_ranges_handles_trailing_reordered_and_oob_spans_at_slice_end() {
     assert_eq!(collect(&sorted, 8, 8, true), vec![0, 1, 4, 5]);
     assert_eq!(collect(&sorted, 8, 8, false), vec![0, 1, 4, 5]);
 }
+
+#[test]
+fn release_fast_path_matches_debug_snap_and_short_circuits_without_absolute_children() {
+    #[derive(Clone)]
+    struct State {
+        extra_flow: bool,
+        shift_abs: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut flow_box = col().key("flow_box").size(200.0, 120.0);
+        if s.extra_flow {
+            flow_box = flow_box.child(el().size(40.0, 16.0));
+        }
+        flow_box = flow_box.child(el().size(40.0, 16.0)).child(el().size(40.0, 16.0));
+
+        let mut abs_box = el().key("abs_box").size(200.0, 120.0);
+        if s.shift_abs {
+            abs_box = abs_box
+                .child(el().absolute(0.0, 40.0).size(30.0, 20.0))
+                .child(el().absolute(60.0, 40.0).size(30.0, 20.0));
+        } else {
+            abs_box = abs_box.child(el().absolute(0.0, 0.0).size(30.0, 20.0));
+        }
+
+        // Unchanged parent holding a `Position::Absolute` unkeyed child must not prevent
+        // short-circuiting when only `flow_box` changes.
+        let static_abs = el()
+            .key("static_abs")
+            .size(100.0, 60.0)
+            .child(el().absolute(5.0, 5.0).size(10.0, 10.0));
+
+        col().size(400.0, 320.0).child(flow_box).child(abs_box).child(static_abs)
+    }
+
+    let mut rt = Runtime::new(
+        State { extra_flow: false, shift_abs: false },
+        view,
+        (400.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let old0 = rt.core().tree.nodes.clone();
+
+    // Step 1: Only `flow_box` appends an in-flow unkeyed child (`static_abs` is unchanged).
+    rt.update(|s, _| s.extra_flow = true);
+    rt.frame(1.0 / 60.0);
+    let c1 = rt.core();
+    let (mut ou, mut nu, mut snap_dbg, mut snap_rel) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut warnings = None;
+    super::check_unkeyed_shifts(
+        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &c1.commit.layout, &mut warnings,
+        &mut ou, &mut nu, &mut snap_dbg,
+    );
+    super::check_unkeyed_shifts_release(
+        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &c1.commit.layout,
+        &mut ou, &mut nu, &mut snap_rel,
+    );
+    assert!(snap_dbg.is_empty(), "in-flow unkeyed shift must not snap");
+    assert_eq!(snap_rel, snap_dbg, "release fast path must match debug snap");
+
+    // Step 2: `abs_box` changes unkeyed count and shifts its `Position::Absolute` sibling.
+    let old1 = rt.core().tree.nodes.clone();
+    rt.update(|s, _| s.shift_abs = true);
+    rt.frame(1.0 / 60.0);
+    let c2 = rt.core();
+    super::check_unkeyed_shifts(
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout, &mut warnings,
+        &mut ou, &mut nu, &mut snap_dbg,
+    );
+    super::check_unkeyed_shifts_release(
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout,
+        &mut ou, &mut nu, &mut snap_rel,
+    );
+    assert!(snap_dbg.iter().any(|&s| s), "shifted Position::Absolute unkeyed child must snap");
+    assert_eq!(snap_rel, snap_dbg, "release fast path must match debug snap for shifted absolute child");
+
+    // Repeat call to verify thread-local scratch resets cleanly across commits.
+    super::check_unkeyed_shifts_release(
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout,
+        &mut ou, &mut nu, &mut snap_rel,
+    );
+    assert_eq!(snap_rel, snap_dbg);
+}
+
+#[test]
+fn tree_scan_summary_tracks_unkeyed_abs_across_memo_reuse_and_skips_in_release() {
+    use crate::runtime::commit::apply::scan;
+
+    // Tree with zero unkeyed `Position::Absolute` nodes (only in-flow unkeyed children + a keyed
+    // absolute child + a hidden unkeyed `Display::None` child).
+    fn no_unkeyed_abs_view(extra: &bool, _: &mut Cx<bool>) -> El {
+        let mut list = col().key("list").size(200.0, 120.0);
+        if *extra {
+            list = list.child(el().size(40.0, 16.0));
+        }
+        list = list
+            .child(el().size(40.0, 16.0))
+            .child(el().key("keyed_abs").absolute(10.0, 10.0).size(20.0, 20.0))
+            .child(el().hidden(true).size(10.0, 10.0));
+        col().size(240.0, 160.0).child(list)
+    }
+
+    let mut rt = Runtime::new(false, no_unkeyed_abs_view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let old0 = rt.core().tree.nodes.clone();
+    rt.update(|e, _| *e = true);
+    rt.frame(1.0 / 60.0);
+
+    let c = rt.core();
+    let mut summary = scan::TreeScanSummary::default();
+    let mut nodes_copy = c.tree.nodes.clone();
+    scan::scan_new_tree(&mut nodes_copy, &c.scene, &[], None, false, &mut summary);
+    // The hidden unkeyed child is `!in_flow()`, so it lands in `unkeyed_out_of_flow`, while
+    // `has_unkeyed_abs` inspects only that sparse list and still reports `false`.
+    assert!(!summary.unkeyed_out_of_flow.is_empty());
+    assert!(!super::has_unkeyed_abs(&summary, &nodes_copy, &c.commit.layout));
+
+    // With `has_unkeyed_abs == false`, the release fast path short-circuits before even resizing
+    // `old_unkeyed`/`new_unkeyed`.
+    let (mut ou, mut nu, mut snap) = (Vec::new(), Vec::new(), Vec::new());
+    super::check_unkeyed_shifts_release_with_abs(
+        &old0, &c.tree.nodes, &[], &c.tree.node_index, &c.commit.layout,
+        &mut ou, &mut nu, &mut snap, false,
+    );
+    assert!(snap.is_empty());
+    assert!(ou.is_empty() && nu.is_empty(), "O(1) skip must not allocate or touch count buffers");
+
+    // Carrying `unkeyed_out_of_flow` across a `memo_reused` span preserves `has_unkeyed_abs == true`.
+    fn with_memo_abs_view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let m = crate::memo("abs-memo", 0u32, || {
+            el().key("box")
+                .size(120.0, 80.0)
+                .child(el().absolute(4.0, 4.0).size(20.0, 20.0))
+        });
+        col().size(200.0, 120.0).child(el().key(format!("t{tick}")).size(10.0, 10.0)).child(m)
+    }
+    let mut mrt = Runtime::new(0u32, with_memo_abs_view, (200.0, 120.0), Env::new(true, 1.0));
+    mrt.frame(0.0);
+    let c0 = mrt.core();
+    let mut prev_sum = scan::TreeScanSummary::default();
+    let mut nodes0 = c0.tree.nodes.clone();
+    scan::scan_new_tree(&mut nodes0, &c0.scene, &[], None, false, &mut prev_sum);
+    prev_sum.mark_valid(c0.tree.nodes_gen(), nodes0.len(), nodes0.len(), nodes0.as_ptr() as usize);
+    assert!(super::has_unkeyed_abs(&prev_sum, &nodes0, &c0.commit.layout));
+
+    // Reusing the whole subtree as one span carries `unkeyed_out_of_flow` via `carry_range`.
+    let span = [crate::runtime::memo_reuse::ReusedSpan {
+        new_start: 0,
+        old_start: 0,
+        len: nodes0.len(),
+        same_path: true,
+        moved: false,
+    }];
+    let mut next_sum = scan::TreeScanSummary::default();
+    scan::scan_new_tree(&mut nodes0, &c0.scene, &span, Some(&prev_sum), false, &mut next_sum);
+    assert_eq!(next_sum.unkeyed_out_of_flow, prev_sum.unkeyed_out_of_flow);
+    assert!(super::has_unkeyed_abs(&next_sum, &nodes0, &c0.commit.layout));
+}

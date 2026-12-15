@@ -19,47 +19,59 @@ impl raster::Exec for PoolExec<'_> {
     }
 }
 
-/// Extracts and paints only the mounted element subtree named `key` into a transparent
-/// straight-alpha sRGB [`Pixels`](crate::Pixels) buffer at `rt`'s physical scale.
+/// Formats a rejected capture out of line: only a failed capture pays for it.
+#[cold]
+#[inline(never)]
+fn subtree_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
+/// Paints a prepared isolated [`SubtreeCapture`](crate::render::SubtreeCapture) (labelled `key`
+/// for diagnostics) into a transparent straight-alpha sRGB [`Pixels`](crate::Pixels) buffer.
 ///
 /// When `pool` is `Some`, uses its workers without disturbing the caller's retained tile cache;
 /// otherwise paints synchronously on the calling thread.
-pub(crate) fn paint_subtree_pixels(
-    rt: &mut crate::runtime::RuntimeCore,
+pub(crate) fn paint_prepared_subtree_pixels(
+    capture: &crate::render::SubtreeCapture,
     key: &str,
+    atlas: &mut crate::text::Atlas,
+    images: &crate::pixels::ImageAtlas,
     pool: Option<&Pool>,
 ) -> Result<crate::Pixels, String> {
-    let capture = rt.prepare_subtree_capture(key)?;
-    if rt.text.atlas.has_pending_fills() {
+    let (w, h) = capture.size;
+    if w == 0 || h == 0 {
+        return Err(subtree_err(format_args!("element {key:?} has zero size")));
+    }
+    if atlas.has_pending_fills() {
         match pool {
             Some(pool) => {
-                let _ = fill::fill_with(&mut rt.text.atlas, &|n| PoolExec {
+                let _ = fill::fill_with(atlas, &|n| PoolExec {
                     pool,
                     extra: n.saturating_sub(1).min(pool.threads().saturating_sub(1)),
                 });
             }
             None => {
-                let _ = fill::fill_masks(&mut rt.text.atlas, 1);
+                let _ = fill::fill_masks(atlas, 1);
             }
         }
     }
 
-    let (w, h) = capture.size;
-    let mut scene = Scene::new(&capture.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4])
+    let mut scene = Scene::new(&capture.instances, atlas, images, (w, h), [0.0; 4])
         .lcd(false)
         .srgb_blend(capture.srgb_blend)
         .native_surfaces(capture.has_surfaces)
         .fade_stops(capture.fade_stops)
+        .backdrop_filters(&capture.backdrop_filters)
         .font_smoothing(capture.font_smoothing);
 
     if let Some(why) = scene.needs_gpu() {
         if why.is_degradable() {
             scene = scene.degraded(true);
             if let Some(blocking) = scene.blocking_needs_gpu() {
-                return Err(format!("subtree {key:?} requires GPU rendering ({blocking:?})"));
+                return Err(subtree_err(format_args!("subtree {key:?} requires GPU rendering ({blocking:?})")));
             }
         } else {
-            return Err(format!("subtree {key:?} requires GPU rendering ({why:?})"));
+            return Err(subtree_err(format_args!("subtree {key:?} requires GPU rendering ({why:?})")));
         }
     }
 

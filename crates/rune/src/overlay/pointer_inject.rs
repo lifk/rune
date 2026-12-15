@@ -87,6 +87,9 @@ impl PointerQueue {
         self.len = 0;
     }
 
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize { self.len }
 }
@@ -243,7 +246,7 @@ impl OverlayCore {
         *self.shared.screen_transform.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = transform;
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn publish_screen_origin(&self, origin: (i32, i32), scale: f32) {
         let transform = (self.presence.shown() && scale.is_finite() && scale > 0.0).then_some((origin, scale));
         *self.shared.screen_transform.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = transform;
@@ -414,7 +417,7 @@ impl OverlayCore {
                         }
                         if source == InputSource::Native {
                             if !self.take_titlebar_action(app) {
-                                self.position_owner.step(input::PositionEvent::LeftReleased);
+                                self.step_position_owner(input::PositionEvent::LeftReleased);
                             }
                         } else {
                             self.refuse_injected_os_drags(app.rt_mut());
@@ -425,7 +428,7 @@ impl OverlayCore {
                         app.pointer_up(vx, vy);
                     }
                     if source == InputSource::Native {
-                        self.position_owner.step(input::PositionEvent::LeftReleased);
+                        self.step_position_owner(input::PositionEvent::LeftReleased);
                     }
                 }
             }
@@ -486,7 +489,8 @@ impl OverlayCore {
     ) {
         if self.pointer_owner.step(OwnershipEvent::Wheel(InputSource::Native)).is_empty() { return; }
         let scale = self.live_scale().unwrap_or(1.0);
-        host_events::wheel(app.rt_mut(), delta, host_events::gesture_phase(phase), scale, self.mods);
+        let (phase, cancelled) = host_events::gesture_step(phase);
+        host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
         self.dirty = true;
         self.release_frame_hold();
     }

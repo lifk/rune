@@ -2,6 +2,7 @@
 //! separator edges, reset by double-clicking, and remembered across launches.
 
 use super::*;
+#[cfg(feature = "json")]
 use crate::prefs::Prefs;
 use crate::{Cursor, Drag, Phase};
 
@@ -11,7 +12,9 @@ pub(super) const SIDE_MIN: f32 = 180.0;
 pub(super) const SIDE_MAX: f32 = 560.0;
 pub(super) const STAGE_MIN: f32 = 200.0;
 
+#[cfg(feature = "json")]
 const PREF_SIDEBAR: &str = "playground_sidebar_w";
+#[cfg(feature = "json")]
 const PREF_SIDE: &str = "playground_side_w";
 
 #[derive(Default)]
@@ -27,6 +30,7 @@ impl Widths {
         }
     }
 
+    #[cfg(feature = "json")]
     pub(super) fn prefs(app_id: &str) -> Self {
         let load_id = app_id.to_owned();
         let save_id = app_id.to_owned();
@@ -50,11 +54,17 @@ impl Widths {
             })),
         }
     }
+
+    #[cfg(not(feature = "json"))]
+    pub(super) fn prefs(_app_id: &str) -> Self {
+        Self::default()
+    }
 }
 
 impl<S: 'static> Playground<S> {
     /// Keeps the story list's and side column's widths from one run to the next. Windowed apps
-    /// that don't set this store them in [`Prefs`] automatically.
+    /// that don't set this store them in `rune::prefs::Prefs` automatically when the `json`
+    /// feature is enabled (a no-op when `json` is disabled).
     pub fn widths(mut self, load: impl FnOnce() -> (f32, f32) + 'static, save: impl Fn(f32, f32) + 'static) -> Self {
         self.widths = Widths { load: Some(Box::new(load)), save: Some(Rc::new(save)) };
         self
@@ -65,6 +75,20 @@ pub(super) fn clamp_pair(sidebar: f32, side: f32, viewport_w: f32) -> (f32, f32)
     let side = side.clamp(SIDE_MIN, SIDE_MAX.min((viewport_w - SIDEBAR_MIN - STAGE_MIN - 2.0).max(SIDE_MIN)));
     let sidebar = sidebar.clamp(SIDEBAR_MIN, SIDEBAR_MAX.min((viewport_w - side - STAGE_MIN - 2.0).max(SIDEBAR_MIN)));
     (sidebar, side)
+}
+
+/// Window width in points whose playground stage area (between the two 1 pt separators) is
+/// `stage_w` wide for `(sidebar, side)`, inverting [`clamp_pair`]. Below [`STAGE_MIN`], both
+/// columns clamp to `(SIDEBAR_MIN, SIDE_MIN)`.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
+pub(super) fn window_width_for_stage(sidebar: f32, side: f32, stage_w: f32) -> f32 {
+    if stage_w >= STAGE_MIN {
+        let sidebar = sidebar.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let side = side.clamp(SIDE_MIN, SIDE_MAX);
+        sidebar + side + 2.0 + stage_w
+    } else {
+        SIDEBAR_MIN + SIDE_MIN + 2.0 + stage_w
+    }
 }
 
 impl Controls {
@@ -96,6 +120,11 @@ impl LiveCore {
         clamp_pair(self.controls.sidebar_w, self.controls.side_w, viewport_w)
     }
 
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
+    pub(crate) fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32) {
+        (window_width_for_stage(self.controls.sidebar_w, self.controls.side_w, stage.0), stage.1)
+    }
+
     pub(super) fn sidebar_edge(&self, sidebar_w: f32, viewport: (f32, f32)) -> El {
         let vw = viewport.0;
         el().key("playground-sidebar-edge")
@@ -117,7 +146,7 @@ impl LiveCore {
                     Phase::Up => c.save_widths(),
                 }
             })
-            .on_double_press_tx(|c: &mut Controls, tx: &mut Tx| {
+            .on_double_press(|c: &mut Controls, tx: &mut Tx| {
                 tx.instant();
                 c.sidebar_w = SIDEBAR;
                 c.save_widths();
@@ -145,7 +174,7 @@ impl LiveCore {
                     Phase::Up => c.save_widths(),
                 }
             })
-            .on_double_press_tx(|c: &mut Controls, tx: &mut Tx| {
+            .on_double_press(|c: &mut Controls, tx: &mut Tx| {
                 tx.instant();
                 c.side_w = SIDE;
                 c.save_widths();

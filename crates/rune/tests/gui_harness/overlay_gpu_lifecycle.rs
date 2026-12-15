@@ -37,7 +37,7 @@ mod lazy {
         let presented = wait(Duration::from_secs(5), || overlay.surface_stats().totals.presents > presents);
         assert!(wait(Duration::from_secs(5), || overlay.surface_description().is_some()).is_some(), "{name} made no surface: {:?}", overlay.failure());
         let ms = presented.map(|d| d.as_secs_f64() * 1000.0);
-        println!("{name}: first present {}", ms.map_or("none".into(), |ms| format!("{ms:.1} ms")));
+        println!("{name}: first present {}", ms.map_or_else(|| "none".into(), |ms| format!("{ms:.1} ms")));
         results.push((name.to_owned(), ms));
     }
 
@@ -107,14 +107,14 @@ mod lazy {
                 hide("full screen", &full, true);
                 std::thread::sleep(Duration::from_millis(300));
 
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 std::thread::sleep(Duration::from_millis(800));
                 show("full screen, warmed 800 ms ahead", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "warm_gpu makes nothing while a device waits");
                 hide("full screen", &full, true);
                 std::thread::sleep(Duration::from_millis(300));
 
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 show("full screen, warmed at the show", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1);
                 hide("full screen", &full, true);
@@ -124,7 +124,7 @@ mod lazy {
                 hide("hud", &small, false);
                 show("hud, shown again within release_gpu_after", &small, &mut r);
                 hide("hud", &small, false);
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "warm_gpu makes nothing while the hud holds the device");
                 show("full screen, on the hud's device", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "the full-screen overlay shares the hud's device");
@@ -138,7 +138,7 @@ mod lazy {
                 println!("private memory: hidden at startup {idle:.0} MB, full screen shown {shown:.0} MB, hidden again {released:.0} MB");
                 println!("| show | first present |");
                 println!("| --- | --- |");
-                for (name, ms) in r { println!("| {name} | {} |", ms.map_or("none".into(), |ms| format!("{ms:.0} ms"))); }
+                for (name, ms) in r { println!("| {name} | {} |", ms.map_or_else(|| "none".into(), |ms| format!("{ms:.0} ms"))); }
             });
             *out.lock().unwrap() = Some(run.is_ok());
             handle.quit();

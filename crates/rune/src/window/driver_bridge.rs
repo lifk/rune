@@ -31,6 +31,11 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn latch_post_acquire_live(&mut self) -> bool {
+        self.driver(|rt, app| rt.latch_post_acquire_live(app))
+    }
+
     fn immediate_input_step(&mut self, immediate: bool, clock: &mut FrameClock, now: Instant, compositing: bool) -> bool {
         self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
@@ -39,8 +44,16 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.window_focus(app, focused));
     }
 
+    fn keys_lost(&mut self) {
+        self.driver(|rt, app| rt.keys_lost(app));
+    }
+
     fn set_live_visible(&mut self, visible: bool) {
         self.driver(|rt, app| rt.set_live_visible(app, visible));
+    }
+
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
     }
 
     fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
@@ -55,8 +68,16 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| popup.cancel_core(rt, app));
     }
 
+    fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
+        self.driver(|rt, app| file_dialog.cancel_core(rt, app));
+    }
+
     fn has_pointer_map(&mut self) -> bool {
         self.driver(|_, app| app.has_pointer_map())
+    }
+
+    fn has_on_ime(&mut self) -> bool {
+        self.driver(|_, app| app.has_on_ime())
     }
 
     fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -77,6 +98,10 @@ pub(crate) trait DriverBridge {
 
     fn pointer_move(&mut self, x: f32, y: f32) {
         self.driver(|rt, app| rt.pointer_move(app, x, y));
+    }
+
+    fn handoff_app_drag_to_drag_out(&mut self, x: f32, y: f32) -> bool {
+        self.driver(|rt, app| rt.try_handoff_app_drag_to_drag_out(app, (x, y)))
     }
 
     fn pointer_down(&mut self, x: f32, y: f32) {
@@ -108,15 +133,17 @@ pub(crate) trait DriverBridge {
     }
 
     /// Delivers a key press or release; `unhandled` is the platform action (`Cmd+W`, a menu
-    /// item) it runs if nothing in the view takes it.
-    fn keyboard(
+    /// item) it runs if nothing in the view takes it, and `commands` carries any macOS AppKit
+    /// `doCommandBySelector:` text-editing commands resolved during `keyDown:`.
+    fn keyboard_with_commands(
         &mut self,
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
         unhandled: Option<crate::runtime::Unhandled>,
         suppress_logical: bool,
+        commands: crate::edit::KeyCommands,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled, suppress_logical))
+        self.driver(|rt, app| crate::input::host_events::keyboard_with_commands(rt, app, event, mods, unhandled, suppress_logical, commands))
     }
 
     #[cfg(target_os = "macos")]

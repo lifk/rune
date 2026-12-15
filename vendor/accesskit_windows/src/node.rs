@@ -12,7 +12,7 @@
 
 use accesskit::{
     Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Live, NodeId, Orientation, Point,
-    Role, SortDirection, TextSelection, Toggled, TreeId,
+    Role, ScrollUnit, SortDirection, TextSelection, Toggled, TreeId,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeState};
 use std::{
@@ -29,7 +29,7 @@ use windows::{
 };
 
 use crate::{
-    context::Context,
+    context::{Context, PartialScrollOffset},
     filters::{filter, filter_with_root_exception},
     long_text::{Text, byte_at_point, long_text},
     text::PlatformRange as PlatformTextRange,
@@ -840,6 +840,7 @@ fn enqueue_property_change(
     IInvokeProvider,
     IValueProvider,
     IRangeValueProvider,
+    IScrollProvider,
     IScrollItemProvider,
     ISelectionItemProvider,
     ISelectionProvider,
@@ -848,7 +849,9 @@ fn enqueue_property_change(
     IExpandCollapseProvider,
     IWindowProvider,
     IGridItemProvider,
-    IGridProvider
+    IGridProvider,
+    ITableItemProvider,
+    ITableProvider
 )]
 pub(crate) struct PlatformNode {
     pub(crate) context: Weak<Context>,
@@ -949,6 +952,7 @@ impl PlatformNode {
         for<'a> F: FnOnce(NodeRef<'a>, &Arc<Context>) -> Result<T>,
     {
         self.with_tree_and_context(|tree, context| {
+            context.mark_tree_traversed();
             let node = self.node(tree)?;
             if node.supports_text_ranges() {
                 f(node, context)
@@ -961,7 +965,8 @@ impl PlatformNode {
     /// Rune: if this node is a long field ([`long_text`]), its range `f` picks, in its value's
     /// bytes.
     fn long_range(&self, f: impl FnOnce(Text, &TextSelection) -> (usize, usize)) -> Result<Option<ITextRangeProvider>> {
-        self.resolve(|node| {
+        self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
             Ok(long_text(&node).map(|(text, selection)| {
                 let (a, b) = f(text, selection);
                 let (a, b) = (text.clamp(a.min(b)), text.clamp(a.max(b)));
@@ -1065,6 +1070,164 @@ impl PlatformNode {
         })
     }
 
+    fn scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()> {
+        let horiz =
+            scroll_amount_action(horizontal_amount, Action::ScrollLeft, Action::ScrollRight)?;
+        let vert = scroll_amount_action(vertical_amount, Action::ScrollUp, Action::ScrollDown)?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let context = self.upgrade_context()?;
+            context.mark_tree_traversed();
+            if context.is_placeholder.load(Ordering::SeqCst) {
+                return Err(element_not_enabled());
+            }
+            let requests = {
+                let tree = context.read_tree();
+                let (node, target_node, target_tree) = self.node_with_location(&tree)?;
+                if node.is_disabled() {
+                    return Err(element_not_enabled());
+                }
+                let mut buffer = StringBuffer::acquire();
+                let wrapper = NodeWrapper {
+                    node: &node,
+                    string_buffer: &mut buffer,
+                };
+                let mut requests = Vec::new();
+                if let Some((action, unit)) = horiz {
+                    if !wrapper.is_horizontally_scrollable()
+                        || !node.supports_action(action, &filter)
+                    {
+                        return Err(invalid_operation());
+                    }
+                    requests.push(ActionRequest {
+                        action,
+                        target_tree,
+                        target_node,
+                        data: Some(ActionData::ScrollUnit(unit)),
+                    });
+                }
+                if let Some((action, unit)) = vert {
+                    if !wrapper.is_vertically_scrollable()
+                        || !node.supports_action(action, &filter)
+                    {
+                        return Err(invalid_operation());
+                    }
+                    requests.push(ActionRequest {
+                        action,
+                        target_tree,
+                        target_node,
+                        data: Some(ActionData::ScrollUnit(unit)),
+                    });
+                }
+                requests
+            };
+            context.do_actions(requests);
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(element_not_available()))
+    }
+
+    fn set_scroll_percent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()> {
+        let horiz = validate_scroll_percent(horizontal_percent)?;
+        let vert = validate_scroll_percent(vertical_percent)?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let context = self.upgrade_context()?;
+            context.mark_tree_traversed();
+            if context.is_placeholder.load(Ordering::SeqCst) {
+                return Err(element_not_enabled());
+            }
+            enum Dispatch {
+                None,
+                Action(ActionRequest),
+                Partial(PartialScrollOffset),
+            }
+            let dispatch = {
+                let tree = context.read_tree();
+                let (node, target_node, target_tree) = self.node_with_location(&tree)?;
+                if node.is_disabled() {
+                    return Err(element_not_enabled());
+                }
+                if horiz.is_none() && vert.is_none() {
+                    Dispatch::None
+                } else if !node.supports_action(Action::SetScrollOffset, &filter) {
+                    return Err(invalid_operation());
+                } else {
+                    let mut buffer = StringBuffer::acquire();
+                    let wrapper = NodeWrapper {
+                        node: &node,
+                        string_buffer: &mut buffer,
+                    };
+                    let x = match horiz {
+                        Some(pct) => {
+                            let Some((_, min, max)) = wrapper.scroll_range_x() else {
+                                return Err(invalid_operation());
+                            };
+                            Some(offset_for_percent(pct, min, max))
+                        }
+                        None => None,
+                    };
+                    let y = match vert {
+                        Some(pct) => {
+                            let Some((_, min, max)) = wrapper.scroll_range_y() else {
+                                return Err(invalid_operation());
+                            };
+                            Some(offset_for_percent(pct, min, max))
+                        }
+                        None => None,
+                    };
+                    if let (Some(x), Some(y)) = (x, y) {
+                        let _ = context.resolve_pending_scroll_offset(
+                            node.id(),
+                            Some(x),
+                            Some(y),
+                            x,
+                            y,
+                        );
+                        Dispatch::Action(ActionRequest {
+                            action: Action::SetScrollOffset,
+                            target_tree,
+                            target_node,
+                            data: Some(ActionData::SetScrollOffset(Point::new(x, y))),
+                        })
+                    } else if context.scroll_offset_handler.is_some() {
+                        Dispatch::Partial(PartialScrollOffset {
+                            target_tree,
+                            target_node,
+                            x,
+                            y,
+                        })
+                    } else {
+                        let snap_x = node.scroll_x().filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let snap_y = node.scroll_y().filter(|v| v.is_finite()).unwrap_or(0.0);
+                        let point = context.resolve_pending_scroll_offset(
+                            node.id(),
+                            x,
+                            y,
+                            snap_x,
+                            snap_y,
+                        );
+                        Dispatch::Action(ActionRequest {
+                            action: Action::SetScrollOffset,
+                            target_tree,
+                            target_node,
+                            data: Some(ActionData::SetScrollOffset(point)),
+                        })
+                    }
+                }
+            };
+            match dispatch {
+                Dispatch::None => {}
+                Dispatch::Action(request) => context.do_action(request),
+                Dispatch::Partial(offset) => {
+                    if let Some(handler) = &context.scroll_offset_handler {
+                        handler.call(offset);
+                    }
+                }
+            }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(element_not_available()))
+    }
+
     fn is_root(&self, state: &TreeState) -> bool {
         self.node_id.is_some_and(|id| id == state.root_id())
     }
@@ -1082,6 +1245,9 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
 
     fn GetPropertyValue(&self, property_id: UIA_PROPERTY_ID) -> Result<VARIANT> {
         self.resolve_with_tree_state_and_context(|node, state, context| {
+            if !node.is_root() {
+                context.mark_tree_traversed();
+            }
             let mut buffer = StringBuffer::acquire();
             let mut wrapper = NodeWrapper {
                 node: &node,
@@ -1139,6 +1305,15 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
 impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
         self.resolve_with_context(|node, context| {
+            if matches!(
+                direction,
+                NavigateDirection_FirstChild
+                    | NavigateDirection_LastChild
+                    | NavigateDirection_NextSibling
+                    | NavigateDirection_PreviousSibling
+            ) {
+                context.mark_tree_traversed();
+            }
             let result = match direction {
                 NavigateDirection_Parent => node.filtered_parent(&filter_with_root_exception),
                 NavigateDirection_NextSibling => node.following_filtered_siblings(&filter).next(),
@@ -1175,6 +1350,9 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         self.resolve_with_context(|node, context| {
+            if !node.is_root() {
+                context.mark_tree_traversed();
+            }
             let rect = node.bounding_box().map_or(UiaRect::default(), |rect| {
                 let client_top_left = context.client_top_left();
                 UiaRect {
@@ -1214,6 +1392,7 @@ impl IRawElementProviderFragment_Impl for PlatformNode_Impl {
 impl IRawElementProviderFragmentRoot_Impl for PlatformNode_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         self.resolve_with_context(|node, context| {
+            context.mark_tree_traversed();
             let client_top_left = context.client_top_left();
             let point = Point::new(x - client_top_left.x, y - client_top_left.y);
             let point = node.transform().inverse() * point;
@@ -1316,7 +1495,10 @@ macro_rules! patterns {
     ))),+) => {
         impl PlatformNode_Impl {
             fn pattern_provider(&self, pattern_id: UIA_PATTERN_ID) -> Result<IUnknown> {
-                self.resolve(|node| {
+                self.resolve_with_context(|node, context| {
+                    if !node.is_root() {
+                        context.mark_tree_traversed();
+                    }
                     let mut buffer = StringBuffer::acquire();
                     let wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
                     match pattern_id {
@@ -1360,7 +1542,10 @@ macro_rules! patterns {
         $(#[allow(non_snake_case)]
         impl $provider_interface_impl for PlatformNode_Impl {
             $(fn $com_getter(&self) -> Result<$com_type> {
-                self.resolve(|node| {
+                self.resolve_with_context(|node, context| {
+                    if !node.is_root() || matches!($pattern_id, UIA_ScrollPatternId) {
+                        context.mark_tree_traversed();
+                    }
                     let mut buffer = StringBuffer::acquire();
                     #[allow(unused_mut)]
                     let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
@@ -1402,11 +1587,20 @@ properties! {
 }
 
 // Rune (vendor/accesskit_windows.patch): a table cell's place and span (UIA GridItem: Row, Column,
-// RowSpan, ColumnSpan, ContainingGrid) and its table's size (UIA Grid: RowCount, ColumnCount,
-// GetItem), from ARIA's row and column index, span and count, which Narrator reads with a merged
-// cell ("spans 2 rows").
+// RowSpan, ColumnSpan, ContainingGrid), its table's size (UIA Grid: RowCount, ColumnCount,
+// GetItem), and column/row header associations (UIA Table: GetRowHeaders, GetColumnHeaders,
+// RowOrColumnMajor; UIA TableItem: GetRowHeaderItems, GetColumnHeaderItems), from ARIA's row and
+// column index, span, count and header roles.
+fn is_table_role(role: Role) -> bool {
+    matches!(role, Role::Table | Role::Grid | Role::TreeGrid)
+}
+
+fn is_cell_role(role: Role) -> bool {
+    matches!(role, Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader)
+}
+
 fn is_table_cell(node: &NodeRef) -> bool {
-    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && cell_row(node).is_some() && node.data().column_index().is_some()
+    is_cell_role(node.role()) && cell_row(node).is_some() && node.data().column_index().is_some()
 }
 
 /// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
@@ -1415,7 +1609,7 @@ fn cell_row(node: &NodeRef) -> Option<usize> {
 }
 
 fn is_table(node: &NodeRef) -> bool {
-    matches!(node.role(), Role::Table | Role::Grid | Role::TreeGrid) && node.data().row_count().is_some() && node.data().column_count().is_some()
+    is_table_role(node.role()) && node.data().row_count().is_some() && node.data().column_count().is_some()
 }
 
 /// The table a cell belongs to: its nearest table, grid or tree grid, when that one has its row
@@ -1423,7 +1617,7 @@ fn is_table(node: &NodeRef) -> bool {
 fn containing_grid<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
     let mut up = node.filtered_parent(&filter);
     while let Some(p) = up {
-        if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
+        if is_table_role(p.role()) {
             return is_table(&p).then_some(p);
         }
         up = p.filtered_parent(&filter);
@@ -1446,6 +1640,125 @@ fn grid_item<'a>(node: &NodeRef<'a>, row: usize, column: usize) -> Option<NodeRe
         }
     }
     None
+}
+
+fn ranges_overlap(a_start: usize, a_span: usize, b_start: usize, b_span: usize) -> bool {
+    let a0 = a_start as u128;
+    let a1 = a0 + a_span.max(1) as u128;
+    let b0 = b_start as u128;
+    let b1 = b0 + b_span.max(1) as u128;
+    a0 < b1 && b0 < a1
+}
+
+/// Collects all headers of `header_role` belonging to `node`'s table in tree order, without
+/// descending into nested tables or inside cells.
+fn collect_table_headers<'a>(node: &NodeRef<'a>, header_role: Role, out: &mut Vec<NodeRef<'a>>) {
+    for child in node.filtered_children(&filter) {
+        let role = child.role();
+        if role == header_role {
+            out.push(child);
+        } else if !is_cell_role(role) && !is_table_role(role) {
+            collect_table_headers(&child, header_role, out);
+        }
+    }
+}
+
+fn table_headers<'a>(node: &NodeRef<'a>, header_role: Role) -> Vec<NodeRef<'a>> {
+    if !is_table(node) {
+        return Vec::new();
+    }
+    let mut headers = Vec::new();
+    collect_table_headers(node, header_role, &mut headers);
+    headers
+}
+
+fn cell_column_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    if !is_table_cell(cell) {
+        return Vec::new();
+    }
+    let Some(grid) = containing_grid(cell) else {
+        return Vec::new();
+    };
+    let cell_data = cell.data();
+    let Some(cell_col) = cell_data.column_index() else {
+        return Vec::new();
+    };
+    let cell_col_span = cell_data.column_span().unwrap_or(1).max(1);
+    let cell_r = cell_row(cell);
+    let cell_id = cell.id();
+    let is_col_header = cell.role() == Role::ColumnHeader;
+
+    let mut headers = Vec::new();
+    collect_table_headers(&grid, Role::ColumnHeader, &mut headers);
+    headers.retain(|header| {
+        if header.id() == cell_id {
+            return false;
+        }
+        if is_col_header && cell_row(header).zip(cell_r).is_some_and(|(hr, cr)| hr >= cr) {
+            return false;
+        }
+        let Some(hdr_col) = header.data().column_index() else {
+            return false;
+        };
+        let hdr_col_span = header.data().column_span().unwrap_or(1).max(1);
+        ranges_overlap(cell_col, cell_col_span, hdr_col, hdr_col_span)
+    });
+    headers
+}
+
+fn cell_row_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    if !is_table_cell(cell) {
+        return Vec::new();
+    }
+    let Some(grid) = containing_grid(cell) else {
+        return Vec::new();
+    };
+    let Some(cell_r) = cell_row(cell) else {
+        return Vec::new();
+    };
+    let cell_row_span = cell.data().row_span().unwrap_or(1).max(1);
+    let cell_col = cell.data().column_index();
+    let cell_id = cell.id();
+    let is_row_header = cell.role() == Role::RowHeader;
+
+    let mut headers = Vec::new();
+    collect_table_headers(&grid, Role::RowHeader, &mut headers);
+    headers.retain(|header| {
+        if header.id() == cell_id {
+            return false;
+        }
+        if is_row_header && header.data().column_index().zip(cell_col).is_some_and(|(hc, cc)| hc >= cc) {
+            return false;
+        }
+        let Some(hdr_row) = cell_row(header) else {
+            return false;
+        };
+        let hdr_row_span = header.data().row_span().unwrap_or(1).max(1);
+        ranges_overlap(cell_r, cell_row_span, hdr_row, hdr_row_span)
+    });
+    headers
+}
+
+fn providers_safe_array(
+    context: &Arc<Context>,
+    ids: impl IntoIterator<Item = FullNodeId>,
+) -> *mut SAFEARRAY {
+    let items: Vec<IUnknown> = ids
+        .into_iter()
+        .map(|id| {
+            context
+                .get_or_create_platform_node(id)
+                .into_interface::<IRawElementProviderSimple>()
+        })
+        .filter_map(|item| item.cast::<IUnknown>().ok())
+        .collect();
+    safe_array_from_com_slice(&items)
+}
+
+impl From<RowOrColumnMajor> for Variant {
+    fn from(value: RowOrColumnMajor) -> Self {
+        Self::from(value.0)
+    }
 }
 
 fn as_i32(n: usize) -> i32 {
@@ -1484,9 +1797,237 @@ impl NodeWrapper<'_> {
     fn grid_column_count(&self) -> i32 {
         as_i32(self.node.data().column_count().unwrap_or(0))
     }
+
+    fn is_table_item_pattern_supported(&self) -> bool {
+        self.is_grid_item_pattern_supported()
+    }
+
+    fn is_table_pattern_supported(&self) -> bool {
+        self.is_grid_pattern_supported()
+    }
+
+    fn table_row_or_column_major(&self) -> RowOrColumnMajor {
+        RowOrColumnMajor_RowMajor
+    }
+
+    // Rune (vendor/accesskit_windows.patch): UIA ScrollPattern properties derived from
+    // AccessKit's scroll_x / scroll_y offsets, bounds, and local viewport dimensions.
+    // Expose an axis (and UIA_ScrollPatternId itself) only when the node actually supports
+    // scroll actions on that axis and has positive finite scroll travel (max > min), excluding
+    // zero-range ScrollViews and read-only scroll-offset proxies.
+    fn supports_horizontal_scroll_action(&self) -> bool {
+        self.node.supports_action(Action::ScrollLeft, &filter)
+            || self.node.supports_action(Action::ScrollRight, &filter)
+            || self.node.supports_action(Action::SetScrollOffset, &filter)
+    }
+
+    fn supports_vertical_scroll_action(&self) -> bool {
+        self.node.supports_action(Action::ScrollUp, &filter)
+            || self.node.supports_action(Action::ScrollDown, &filter)
+            || self.node.supports_action(Action::SetScrollOffset, &filter)
+    }
+
+    fn scroll_range_x(&self) -> Option<(f64, f64, f64)> {
+        if !self.supports_horizontal_scroll_action() {
+            return None;
+        }
+        axis_scroll_range(
+            self.node.scroll_x(),
+            self.node.scroll_x_min(),
+            self.node.scroll_x_max(),
+        )
+    }
+
+    fn scroll_range_y(&self) -> Option<(f64, f64, f64)> {
+        if !self.supports_vertical_scroll_action() {
+            return None;
+        }
+        axis_scroll_range(
+            self.node.scroll_y(),
+            self.node.scroll_y_min(),
+            self.node.scroll_y_max(),
+        )
+    }
+
+    fn is_horizontally_scrollable(&self) -> bool {
+        self.scroll_range_x().is_some()
+    }
+
+    fn is_vertically_scrollable(&self) -> bool {
+        self.scroll_range_y().is_some()
+    }
+
+    fn is_scroll_pattern_supported(&self) -> bool {
+        self.is_horizontally_scrollable() || self.is_vertically_scrollable()
+    }
+
+    fn horizontal_scroll_percent(&self) -> f64 {
+        match self.scroll_range_x() {
+            Some((pos, min, max)) => scroll_percent(pos, min, max),
+            None => UIA_ScrollPatternNoScroll,
+        }
+    }
+
+    fn vertical_scroll_percent(&self) -> f64 {
+        match self.scroll_range_y() {
+            Some((pos, min, max)) => scroll_percent(pos, min, max),
+            None => UIA_ScrollPatternNoScroll,
+        }
+    }
+
+    fn horizontal_view_size(&self) -> f64 {
+        match self.scroll_range_x() {
+            Some((_, min, max)) => {
+                scroll_view_size(self.node.raw_bounds().map(|r| r.width()), min, max)
+            }
+            None => 100.0,
+        }
+    }
+
+    fn vertical_view_size(&self) -> f64 {
+        match self.scroll_range_y() {
+            Some((_, min, max)) => {
+                scroll_view_size(self.node.raw_bounds().map(|r| r.height()), min, max)
+            }
+            None => 100.0,
+        }
+    }
+}
+
+fn axis_scroll_range(
+    pos: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Option<(f64, f64, f64)> {
+    let min = min?;
+    let max = max?;
+    if !min.is_finite() || !max.is_finite() || max <= min {
+        return None;
+    }
+    let pos = pos.filter(|v| v.is_finite()).unwrap_or(min).clamp(min, max);
+    Some((pos, min, max))
+}
+
+fn scroll_percent(pos: f64, min: f64, max: f64) -> f64 {
+    if pos <= min {
+        return 0.0;
+    }
+    if pos >= max {
+        return 100.0;
+    }
+    let span = max - min;
+    let frac = if span.is_finite() {
+        (pos - min) / span
+    } else {
+        (pos * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+    };
+    let pct = (frac * 100.0).clamp(0.0, 100.0);
+    if pct == 0.0 { 0.0 } else { pct }
+}
+
+fn scroll_view_size(viewport: Option<f64>, min: f64, max: f64) -> f64 {
+    let Some(view) = viewport.filter(|v| v.is_finite() && *v > 0.0) else {
+        return 0.0;
+    };
+    if !min.is_finite() || !max.is_finite() || max <= min {
+        return 100.0;
+    }
+    let span = max - min;
+    let (scaled_view, scaled_span) = if span.is_finite() {
+        let scale = view.max(span);
+        (view / scale, span / scale)
+    } else {
+        // `max - min` overflowed `f64::MAX` (e.g. `min = -1e308, max = 1e308`): halve both
+        // viewport and bounds so neither subtraction nor addition overflows.
+        let half_span = max * 0.5 - min * 0.5;
+        let half_view = view * 0.5;
+        let scale = half_view.max(half_span);
+        (half_view / scale, half_span / scale)
+    };
+    let denom = scaled_view + scaled_span;
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let pct = (scaled_view / denom * 100.0).clamp(0.0, 100.0);
+    if pct == 0.0 { 0.0 } else { pct }
+}
+
+fn offset_for_percent(percent: f64, min: f64, max: f64) -> f64 {
+    if percent <= 0.0 {
+        return min;
+    }
+    if percent >= 100.0 {
+        return max;
+    }
+    let t = percent / 100.0;
+    let span = max - min;
+    let raw = if span.is_finite() {
+        min + span * t
+    } else {
+        min * (1.0 - t) + max * t
+    };
+    let clamped = raw.clamp(min, max);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
+fn scroll_amount_action(
+    amount: ScrollAmount,
+    dec: Action,
+    inc: Action,
+) -> Result<Option<(Action, ScrollUnit)>> {
+    match amount {
+        ScrollAmount_NoAmount => Ok(None),
+        ScrollAmount_SmallDecrement => Ok(Some((dec, ScrollUnit::Item))),
+        ScrollAmount_LargeDecrement => Ok(Some((dec, ScrollUnit::Page))),
+        ScrollAmount_SmallIncrement => Ok(Some((inc, ScrollUnit::Item))),
+        ScrollAmount_LargeIncrement => Ok(Some((inc, ScrollUnit::Page))),
+        _ => Err(invalid_arg()),
+    }
+}
+
+fn validate_scroll_percent(percent: f64) -> Result<Option<f64>> {
+    if percent == UIA_ScrollPatternNoScroll {
+        return Ok(None);
+    }
+    if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+        return Err(invalid_arg());
+    }
+    Ok(Some(percent))
 }
 
 patterns! {
+    (UIA_TableItemPatternId, ITableItemProvider, ITableItemProvider_Impl, is_table_item_pattern_supported, (), (
+        fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = cell_row_headers(&node);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        },
+
+        fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = cell_column_headers(&node);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        }
+    )),
+    (UIA_TablePatternId, ITableProvider, ITableProvider_Impl, is_table_pattern_supported, (
+        (UIA_TableRowOrColumnMajorPropertyId, RowOrColumnMajor, table_row_or_column_major, RowOrColumnMajor)
+    ), (
+        fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = table_headers(&node, Role::RowHeader);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        },
+
+        fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = table_headers(&node, Role::ColumnHeader);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        }
+    )),
     (UIA_GridItemPatternId, IGridItemProvider, IGridItemProvider_Impl, is_grid_item_pattern_supported, (
         (UIA_GridItemRowPropertyId, Row, grid_row, i32),
         (UIA_GridItemColumnPropertyId, Column, grid_column, i32),
@@ -1549,6 +2090,22 @@ patterns! {
             self.do_action(|| {
                 (Action::SetValue, Some(ActionData::NumericValue(value)))
             })
+        }
+    )),
+    (UIA_ScrollPatternId, IScrollProvider, IScrollProvider_Impl, is_scroll_pattern_supported, (
+        (UIA_ScrollHorizontalScrollPercentPropertyId, HorizontalScrollPercent, horizontal_scroll_percent, f64),
+        (UIA_ScrollVerticalScrollPercentPropertyId, VerticalScrollPercent, vertical_scroll_percent, f64),
+        (UIA_ScrollHorizontalViewSizePropertyId, HorizontalViewSize, horizontal_view_size, f64),
+        (UIA_ScrollVerticalViewSizePropertyId, VerticalViewSize, vertical_view_size, f64),
+        (UIA_ScrollHorizontallyScrollablePropertyId, HorizontallyScrollable, is_horizontally_scrollable, BOOL),
+        (UIA_ScrollVerticallyScrollablePropertyId, VerticallyScrollable, is_vertically_scrollable, BOOL)
+    ), (
+        fn Scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()> {
+            self.scroll(horizontal_amount, vertical_amount)
+        },
+
+        fn SetScrollPercent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()> {
+            self.set_scroll_percent(horizontal_percent, vertical_percent)
         }
     )),
     (UIA_ScrollItemPatternId, IScrollItemProvider, IScrollItemProvider_Impl, is_scroll_item_pattern_supported, (), (
@@ -1644,6 +2201,7 @@ patterns! {
         fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
             let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.resolve_with_context(|node, context| {
+                    context.mark_tree_traversed();
                     Ok(long_text(&node).map(|(text, s)| {
                         let client_top_left = context.client_top_left();
                         let pt = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
@@ -1697,7 +2255,8 @@ patterns! {
 
         fn GetCaretRange(&self, is_active: *mut BOOL) -> Result<ITextRangeProvider> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let long_caret = self.resolve(|node| {
+                let long_caret = self.resolve_with_context(|node, context| {
+                    context.mark_tree_traversed();
                     Ok(long_text(&node).map(|(text, s)| {
                         if !is_active.is_null() {
                             unsafe { *is_active = node.is_focused().into() };
@@ -1862,4 +2421,1179 @@ fn item_size_of_set_overrides_container_without_leaking_onto_containers() {
     assert_eq!(size_of("treegrid"), None, "treegrid container must not report its own children count");
     assert_eq!(size_of("row"), Some(5), "levelled treegrid row reads its own size");
     assert_eq!(size_of("group"), None, "group container must not report its own children count");
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use accesskit::{Node, TreeInfo, TreeUpdate};
+    use crate::{context::ActionHandlerNoMut, window_handle::WindowHandle};
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    };
+
+    struct DummyActionHandler;
+
+    impl ActionHandlerNoMut for DummyActionHandler {
+        fn do_action(&self, _request: ActionRequest) {}
+    }
+
+    fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        Context::new(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(DummyActionHandler),
+            false,
+        )
+    }
+
+    fn find_id(context: &Arc<Context>, key: &str) -> FullNodeId {
+        fn find<'a>(node: NodeRef<'a>, key: &str) -> Option<FullNodeId> {
+            if node.author_id() == Some(key) {
+                return Some(node.id());
+            }
+            node.children().find_map(|c| find(c, key))
+        }
+        let tree = context.read_tree();
+        find(tree.state().root(), key).unwrap_or_else(|| panic!("missing node {key}"))
+    }
+
+    fn provider_for(context: &Arc<Context>, key: &str) -> IRawElementProviderSimple {
+        let id = find_id(context, key);
+        context.get_or_create_platform_node(id).into_interface()
+    }
+
+    fn unpack_provider_ids(sa: *mut SAFEARRAY) -> Vec<String> {
+        assert!(!sa.is_null(), "SAFEARRAY pointer must not be null");
+        let mut ids = Vec::new();
+        // SAFETY: `sa` is a 1D VT_UNKNOWN SAFEARRAY returned by `safe_array_from_com_slice`.
+        let result = unsafe {
+            let lbound = SafeArrayGetLBound(sa, 1);
+            let ubound = SafeArrayGetUBound(sa, 1);
+            let items_res = lbound.and_then(|lb| {
+                ubound.and_then(|ub| {
+                    for i in lb..=ub {
+                        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+                        SafeArrayGetElement(sa, &i, (&mut raw as *mut *mut core::ffi::c_void).cast())?;
+                        assert!(!raw.is_null(), "SAFEARRAY element {i} must not be null");
+                        // SafeArrayGetElement AddRefs the VT_UNKNOWN pointer; IUnknown::from_raw adopts it.
+                        let unk = IUnknown::from_raw(raw);
+                        let simple: IRawElementProviderSimple = unk.cast()?;
+                        let val = simple.GetPropertyValue(UIA_AutomationIdPropertyId)?;
+                        assert_eq!(val.vt(), VT_BSTR);
+                        let bstr: &BSTR = &*val.Anonymous.Anonymous.Anonymous.bstrVal;
+                        ids.push(bstr.to_string());
+                    }
+                    Ok(())
+                })
+            });
+            let destroy_res = SafeArrayDestroy(sa);
+            items_res.and(destroy_res)
+        };
+        result.expect("unpack provider SAFEARRAY");
+        ids
+    }
+
+    fn cell_node(
+        role: Role,
+        key: &str,
+        row: Option<usize>,
+        col: usize,
+        row_span: Option<usize>,
+        col_span: Option<usize>,
+    ) -> Node {
+        let mut n = Node::new(role);
+        n.set_author_id(key);
+        if let Some(r) = row {
+            n.set_row_index(r);
+        }
+        n.set_column_index(col);
+        if let Some(rs) = row_span {
+            n.set_row_span(rs);
+        }
+        if let Some(cs) = col_span {
+            n.set_column_span(cs);
+        }
+        n
+    }
+
+    #[test]
+    fn regular_table_exposes_table_and_table_item_patterns_and_headers() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("table");
+        table.set_row_count(3);
+        table.set_column_count(3);
+        table.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut thead = Node::new(Role::RowGroup);
+        thead.set_children(vec![NodeId(4)]);
+        let mut tbody = Node::new(Role::RowGroup);
+        tbody.set_children(vec![NodeId(5), NodeId(6)]);
+
+        // Row indices set on Role::Row to verify `cell_row` inheritance for headers and cells.
+        let mut row0 = Node::new(Role::Row);
+        row0.set_row_index(0);
+        row0.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+
+        let mut row1 = Node::new(Role::Row);
+        row1.set_row_index(1);
+        row1.set_children(vec![NodeId(13), NodeId(14), NodeId(15)]);
+
+        let mut row2 = Node::new(Role::Row);
+        row2.set_row_index(2);
+        row2.set_children(vec![NodeId(16), NodeId(17), NodeId(18)]);
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), thead),
+            (NodeId(3), tbody),
+            (NodeId(4), row0),
+            (NodeId(5), row1),
+            (NodeId(6), row2),
+            (NodeId(10), cell_node(Role::ColumnHeader, "ch_item", None, 0, None, None)),
+            (NodeId(11), cell_node(Role::ColumnHeader, "ch_qty", None, 1, None, None)),
+            (NodeId(12), cell_node(Role::ColumnHeader, "ch_price", None, 2, None, None)),
+            (NodeId(13), cell_node(Role::RowHeader, "rh_apples", None, 0, None, None)),
+            (NodeId(14), cell_node(Role::Cell, "c_apples_qty", None, 1, None, None)),
+            (NodeId(15), cell_node(Role::Cell, "c_apples_price", None, 2, None, None)),
+            (NodeId(16), cell_node(Role::RowHeader, "rh_bananas", None, 0, None, None)),
+            (NodeId(17), cell_node(Role::Cell, "c_bananas_qty", None, 1, None, None)),
+            (NodeId(18), cell_node(Role::Cell, "c_bananas_price", None, 2, None, None)),
+        ]);
+
+        let table_el = provider_for(&context, "table");
+        let table_pat: ITableProvider = unsafe { table_el.GetPatternProvider(UIA_TablePatternId) }
+            .expect("table must expose UIA_TablePatternId")
+            .cast()
+            .expect("cast to ITableProvider");
+        assert_eq!(
+            unsafe { table_el.GetPatternProvider(UIA_TableItemPatternId) },
+            Err(Error::empty()),
+            "table container must not expose UIA_TableItemPatternId"
+        );
+        assert_eq!(
+            unsafe { table_pat.RowOrColumnMajor() }.unwrap(),
+            RowOrColumnMajor_RowMajor
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { table_pat.GetColumnHeaders() }.unwrap()),
+            vec!["ch_item", "ch_qty", "ch_price"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { table_pat.GetRowHeaders() }.unwrap()),
+            vec!["rh_apples", "rh_bananas"]
+        );
+
+        let cell_el = provider_for(&context, "c_apples_qty");
+        assert_eq!(
+            unsafe { cell_el.GetPatternProvider(UIA_TablePatternId) },
+            Err(Error::empty()),
+            "cell must not expose UIA_TablePatternId"
+        );
+        let cell_pat: ITableItemProvider = unsafe { cell_el.GetPatternProvider(UIA_TableItemPatternId) }
+            .expect("cell must expose UIA_TableItemPatternId")
+            .cast()
+            .expect("cast to ITableItemProvider");
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_qty"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell_pat.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_apples"]
+        );
+
+        let cell2_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "c_bananas_price").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell2_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_price"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell2_pat.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_bananas"]
+        );
+
+        // Header cells themselves exclude self; row headers still report their column header.
+        let ch_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "ch_qty").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert!(unpack_provider_ids(unsafe { ch_pat.GetColumnHeaderItems() }.unwrap()).is_empty());
+        assert!(unpack_provider_ids(unsafe { ch_pat.GetRowHeaderItems() }.unwrap()).is_empty());
+
+        let rh_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "rh_apples").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { rh_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_item"]
+        );
+        assert!(unpack_provider_ids(unsafe { rh_pat.GetRowHeaderItems() }.unwrap()).is_empty());
+    }
+
+    #[test]
+    fn spanning_headers_and_spanning_cells_match_overlapping_ranges() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut grid = Node::new(Role::Grid);
+        grid.set_author_id("grid");
+        grid.set_row_count(4);
+        grid.set_column_count(3);
+        grid.set_children(vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11)]);
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(12), NodeId(13)]);
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(14), NodeId(15), NodeId(16)]);
+        let mut r3 = Node::new(Role::Row);
+        r3.set_children(vec![NodeId(17)]);
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), grid),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(5), r3),
+            (NodeId(10), cell_node(Role::ColumnHeader, "ch_metric", Some(0), 0, Some(2), None)),
+            (NodeId(11), cell_node(Role::ColumnHeader, "ch_q1", Some(0), 1, None, Some(2))),
+            (NodeId(12), cell_node(Role::ColumnHeader, "ch_jan", Some(1), 1, None, None)),
+            (NodeId(13), cell_node(Role::ColumnHeader, "ch_feb", Some(1), 2, None, None)),
+            (NodeId(14), cell_node(Role::RowHeader, "rh_sales", Some(2), 0, Some(2), None)),
+            (NodeId(15), cell_node(Role::GridCell, "c_jan", Some(2), 1, None, None)),
+            (NodeId(16), cell_node(Role::GridCell, "c_feb", Some(2), 2, None, None)),
+            (NodeId(17), cell_node(Role::GridCell, "c_total", Some(3), 1, None, Some(2))),
+        ]);
+
+        let grid_pat: ITableProvider =
+            unsafe { provider_for(&context, "grid").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { grid_pat.GetColumnHeaders() }.unwrap()),
+            vec!["ch_metric", "ch_q1", "ch_jan", "ch_feb"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { grid_pat.GetRowHeaders() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        let c_jan: ITableItemProvider =
+            unsafe { provider_for(&context, "c_jan").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_jan.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1", "ch_jan"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_jan.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        let c_feb: ITableItemProvider =
+            unsafe { provider_for(&context, "c_feb").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_feb.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1", "ch_feb"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_feb.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        let c_total: ITableItemProvider =
+            unsafe { provider_for(&context, "c_total").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_total.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1", "ch_jan", "ch_feb"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_total.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        // Sub-header reports its spanning parent group header; group header reports neither self nor sub-headers.
+        let ch_jan: ITableItemProvider =
+            unsafe { provider_for(&context, "ch_jan").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { ch_jan.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1"]
+        );
+
+        let ch_q1: ITableItemProvider =
+            unsafe { provider_for(&context, "ch_q1").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert!(unpack_provider_ids(unsafe { ch_q1.GetColumnHeaderItems() }.unwrap()).is_empty());
+    }
+
+    #[test]
+    fn treegrid_nested_table_and_non_table_nodes() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(20), NodeId(30), NodeId(31)]);
+
+        // Outer TreeGrid containing a nested Table inside one of its cells.
+        let mut outer = Node::new(Role::TreeGrid);
+        outer.set_author_id("outer_treegrid");
+        outer.set_row_count(2);
+        outer.set_column_count(2);
+        outer.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut outer_r0 = Node::new(Role::Row);
+        outer_r0.set_children(vec![NodeId(4)]);
+        let mut outer_r1 = Node::new(Role::Row);
+        outer_r1.set_children(vec![NodeId(5), NodeId(6)]);
+
+        let mut outer_cell = cell_node(Role::Cell, "outer_cell", Some(1), 1, None, None);
+        outer_cell.set_children(vec![NodeId(10)]);
+
+        let mut inner = Node::new(Role::Table);
+        inner.set_author_id("inner_table");
+        inner.set_row_count(2);
+        inner.set_column_count(2);
+        inner.set_children(vec![NodeId(11), NodeId(12)]);
+
+        let mut inner_r0 = Node::new(Role::Row);
+        inner_r0.set_children(vec![NodeId(13)]);
+        let mut inner_r1 = Node::new(Role::Row);
+        inner_r1.set_children(vec![NodeId(14), NodeId(15)]);
+
+        // Table without row/column counts must not expose Table or TableItem patterns.
+        let mut uncounted_table = Node::new(Role::Table);
+        uncounted_table.set_author_id("uncounted_table");
+        uncounted_table.set_children(vec![NodeId(21)]);
+
+        let mut button = Node::new(Role::Button);
+        button.set_author_id("btn");
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), outer),
+            (NodeId(2), outer_r0),
+            (NodeId(3), outer_r1),
+            (NodeId(4), cell_node(Role::ColumnHeader, "outer_ch", Some(0), 1, None, None)),
+            (NodeId(5), cell_node(Role::RowHeader, "outer_rh", Some(1), 0, None, None)),
+            (NodeId(6), outer_cell),
+            (NodeId(10), inner),
+            (NodeId(11), inner_r0),
+            (NodeId(12), inner_r1),
+            (NodeId(13), cell_node(Role::ColumnHeader, "inner_ch", Some(0), 1, None, None)),
+            (NodeId(14), cell_node(Role::RowHeader, "inner_rh", Some(1), 0, None, None)),
+            (NodeId(15), cell_node(Role::Cell, "inner_cell", Some(1), 1, None, None)),
+            (NodeId(20), uncounted_table),
+            (NodeId(21), cell_node(Role::Cell, "uncounted_cell", Some(0), 0, None, None)),
+            (NodeId(30), button),
+            (NodeId(31), cell_node(Role::Cell, "orphan_cell", Some(0), 0, None, None)),
+        ]);
+
+        let outer_pat: ITableProvider =
+            unsafe { provider_for(&context, "outer_treegrid").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { outer_pat.GetColumnHeaders() }.unwrap()),
+            vec!["outer_ch"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { outer_pat.GetRowHeaders() }.unwrap()),
+            vec!["outer_rh"]
+        );
+
+        let inner_pat: ITableProvider =
+            unsafe { provider_for(&context, "inner_table").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_pat.GetColumnHeaders() }.unwrap()),
+            vec!["inner_ch"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_pat.GetRowHeaders() }.unwrap()),
+            vec!["inner_rh"]
+        );
+
+        let inner_cell_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "inner_cell").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_cell_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["inner_ch"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_cell_pat.GetRowHeaderItems() }.unwrap()),
+            vec!["inner_rh"]
+        );
+
+        for key in ["uncounted_table", "uncounted_cell", "btn", "orphan_cell"] {
+            let el = provider_for(&context, key);
+            assert_eq!(
+                unsafe { el.GetPatternProvider(UIA_TablePatternId) },
+                Err(Error::empty()),
+                "{key} must not expose UIA_TablePatternId"
+            );
+            assert_eq!(
+                unsafe { el.GetPatternProvider(UIA_TableItemPatternId) },
+                Err(Error::empty()),
+                "{key} must not expose UIA_TableItemPatternId"
+            );
+        }
+    }
+
+    #[test]
+    fn disconnected_context_returns_element_not_available() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("t");
+        table.set_row_count(1);
+        table.set_column_count(1);
+        table.set_children(vec![NodeId(2)]);
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), cell_node(Role::Cell, "c", Some(0), 0, None, None)),
+        ]);
+
+        let table_pat: ITableProvider =
+            unsafe { provider_for(&context, "t").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        let cell_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "c").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+
+        context.mark_disconnected();
+
+        assert_eq!(unsafe { table_pat.RowOrColumnMajor() }, Err(element_not_available()));
+        assert_eq!(unsafe { table_pat.GetColumnHeaders() }, Err(element_not_available()));
+        assert_eq!(unsafe { table_pat.GetRowHeaders() }, Err(element_not_available()));
+        assert_eq!(unsafe { cell_pat.GetColumnHeaderItems() }, Err(element_not_available()));
+        assert_eq!(unsafe { cell_pat.GetRowHeaderItems() }, Err(element_not_available()));
+    }
+
+    #[test]
+    fn ranges_overlap_handles_edge_spans_without_overflow() {
+        assert!(ranges_overlap(1, 1, 1, 1));
+        assert!(!ranges_overlap(1, 1, 0, 1));
+        assert!(!ranges_overlap(1, 1, 2, 1));
+        assert!(ranges_overlap(1, 2, 2, 2));
+        assert!(!ranges_overlap(1, 2, 3, 2));
+        assert!(ranges_overlap(usize::MAX, 2, usize::MAX, 1));
+        assert!(ranges_overlap(0, 0, 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+    use accesskit::{Node, Rect, TreeInfo, TreeUpdate};
+    use crate::{
+        context::{ActionBatchHandler, ActionHandlerNoMut, ScrollOffsetHandler},
+        window_handle::WindowHandle,
+    };
+    use std::sync::Mutex;
+
+    struct RecordingActions(Arc<Mutex<Vec<ActionRequest>>>);
+
+    impl ActionHandlerNoMut for RecordingActions {
+        fn do_action(&self, request: ActionRequest) {
+            self.0.lock().unwrap().push(request);
+        }
+    }
+
+    fn make_context(nodes: Vec<(NodeId, Node)>) -> (Arc<Context>, Arc<Mutex<Vec<ActionRequest>>>) {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        let ctx = Context::new(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(RecordingActions(Arc::clone(&actions))),
+            false,
+        );
+        (ctx, actions)
+    }
+
+    fn make_context_with_partial(
+        nodes: Vec<(NodeId, Node)>,
+    ) -> (
+        Arc<Context>,
+        Arc<Mutex<Vec<ActionRequest>>>,
+        Arc<Mutex<Vec<PartialScrollOffset>>>,
+    ) {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let partials = Arc::new(Mutex::new(Vec::new()));
+        let partials_cb = Arc::clone(&partials);
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        let ctx = Context::new_with_handlers(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(RecordingActions(Arc::clone(&actions))),
+            Some(ScrollOffsetHandler::new(move |offset| {
+                partials_cb.lock().unwrap().push(offset);
+            })),
+            None,
+            false,
+        );
+        (ctx, actions, partials)
+    }
+
+    fn make_context_with_batch(
+        nodes: Vec<(NodeId, Node)>,
+    ) -> (
+        Arc<Context>,
+        Arc<Mutex<Vec<ActionRequest>>>,
+        Arc<Mutex<Vec<Vec<ActionRequest>>>>,
+    ) {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = Arc::clone(&batches);
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        let ctx = Context::new_with_handlers(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(RecordingActions(Arc::clone(&actions))),
+            None,
+            Some(ActionBatchHandler::new(move |requests| {
+                batches_cb.lock().unwrap().push(requests);
+            })),
+            false,
+        );
+        (ctx, actions, batches)
+    }
+
+    fn find_id(context: &Arc<Context>, key: &str) -> FullNodeId {
+        fn find<'a>(node: NodeRef<'a>, key: &str) -> Option<FullNodeId> {
+            if node.author_id() == Some(key) {
+                return Some(node.id());
+            }
+            node.children().find_map(|c| find(c, key))
+        }
+        let tree = context.read_tree();
+        find(tree.state().root(), key).unwrap_or_else(|| panic!("missing node {key}"))
+    }
+
+    fn provider_for(context: &Arc<Context>, key: &str) -> IRawElementProviderSimple {
+        let id = find_id(context, key);
+        context.get_or_create_platform_node(id).into_interface()
+    }
+
+    fn scroll_pattern(context: &Arc<Context>, key: &str) -> IScrollProvider {
+        unsafe { provider_for(context, key).GetPatternProvider(UIA_ScrollPatternId) }
+            .unwrap_or_else(|e| panic!("{key} must expose UIA_ScrollPatternId: {e:?}"))
+            .cast()
+            .expect("cast to IScrollProvider")
+    }
+
+    fn variant_f64(val: &VARIANT) -> f64 {
+        assert_eq!(val.vt(), VT_R8);
+        // SAFETY: `vt()` was just verified to be `VT_R8`.
+        unsafe { val.Anonymous.Anonymous.Anonymous.dblVal }
+    }
+
+    fn variant_bool(val: &VARIANT) -> bool {
+        assert_eq!(val.vt(), VT_BOOL);
+        // SAFETY: `vt()` was just verified to be `VT_BOOL`.
+        unsafe { val.Anonymous.Anonymous.Anonymous.boolVal.0 != 0 }
+    }
+
+    #[test]
+    fn scroll_view_exposes_properties_and_dispatches_scroll_and_set_scroll_percent() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+            NodeId(7),
+            NodeId(8),
+            NodeId(9),
+        ]);
+
+        // Vertical-only viewport (200x200 viewport, 1000pt tall -> max 800, 20% view size).
+        let mut pane = Node::new(Role::ScrollView);
+        pane.set_author_id("pane");
+        pane.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        pane.set_scroll_y(200.0);
+        pane.set_scroll_y_min(0.0);
+        pane.set_scroll_y_max(800.0);
+        pane.add_action(Action::ScrollUp);
+        pane.add_action(Action::ScrollDown);
+        pane.add_action(Action::SetScrollOffset);
+
+        // Horizontal-only viewport (300x100 viewport, 900pt wide -> max 600, 33.33% view size).
+        let mut strip = Node::new(Role::ScrollView);
+        strip.set_author_id("strip");
+        strip.set_bounds(Rect::new(0.0, 0.0, 300.0, 100.0));
+        strip.set_scroll_y(0.0);
+        strip.set_scroll_y_min(0.0);
+        strip.set_scroll_y_max(0.0);
+        strip.set_scroll_x(300.0);
+        strip.set_scroll_x_min(0.0);
+        strip.set_scroll_x_max(600.0);
+        strip.add_action(Action::ScrollUp);
+        strip.add_action(Action::ScrollDown);
+        strip.add_action(Action::ScrollLeft);
+        strip.add_action(Action::ScrollRight);
+        strip.add_action(Action::SetScrollOffset);
+
+        // Dual-axis viewport (200x100 viewport, x: 0..=200, y: 0..=400).
+        let mut board = Node::new(Role::ScrollView);
+        board.set_author_id("board");
+        board.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0));
+        board.set_scroll_x(50.0);
+        board.set_scroll_x_min(0.0);
+        board.set_scroll_x_max(200.0);
+        board.set_scroll_y(100.0);
+        board.set_scroll_y_min(0.0);
+        board.set_scroll_y_max(400.0);
+        board.add_action(Action::ScrollUp);
+        board.add_action(Action::ScrollDown);
+        board.add_action(Action::ScrollLeft);
+        board.add_action(Action::ScrollRight);
+        board.add_action(Action::SetScrollOffset);
+
+        // Non-overflowing zero-range ScrollView: must NOT expose UIA_ScrollPatternId.
+        let mut fits = Node::new(Role::ScrollView);
+        fits.set_author_id("fits");
+        fits.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        fits.set_scroll_y(0.0);
+        fits.set_scroll_y_min(0.0);
+        fits.set_scroll_y_max(0.0);
+        fits.add_action(Action::ScrollUp);
+        fits.add_action(Action::ScrollDown);
+        fits.add_action(Action::SetScrollOffset);
+
+        // Disabled ScrollView.
+        let mut disabled = Node::new(Role::ScrollView);
+        disabled.set_author_id("disabled");
+        disabled.set_disabled();
+        disabled.set_scroll_y(0.0);
+        disabled.set_scroll_y_min(0.0);
+        disabled.set_scroll_y_max(400.0);
+        disabled.add_action(Action::ScrollDown);
+        disabled.add_action(Action::SetScrollOffset);
+
+        // Scrollable ListBox (non-ScrollView role with overflowing range).
+        let mut list = Node::new(Role::ListBox);
+        list.set_author_id("list");
+        list.set_bounds(Rect::new(0.0, 0.0, 150.0, 100.0));
+        list.set_scroll_y(0.0);
+        list.set_scroll_y_min(0.0);
+        list.set_scroll_y_max(300.0);
+        list.add_action(Action::ScrollDown);
+        list.add_action(Action::SetScrollOffset);
+
+        // Non-scrollable Button.
+        let mut button = Node::new(Role::Button);
+        button.set_author_id("btn");
+
+        // Read-only a11y_scroll_y proxy (positive travel range but NO scroll actions).
+        let mut ro_proxy = Node::new(Role::GenericContainer);
+        ro_proxy.set_author_id("ro_proxy");
+        ro_proxy.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        ro_proxy.set_scroll_y(25.0);
+        ro_proxy.set_scroll_y_min(0.0);
+        ro_proxy.set_scroll_y_max(400.0);
+
+        // Read-only ScrollView without any scroll actions.
+        let mut ro_scrollview = Node::new(Role::ScrollView);
+        ro_scrollview.set_author_id("ro_scrollview");
+        ro_scrollview.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        ro_scrollview.set_scroll_y(25.0);
+        ro_scrollview.set_scroll_y_min(0.0);
+        ro_scrollview.set_scroll_y_max(400.0);
+
+        let (context, actions) = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), pane),
+            (NodeId(2), strip),
+            (NodeId(3), board),
+            (NodeId(4), fits),
+            (NodeId(5), disabled),
+            (NodeId(6), list),
+            (NodeId(7), button),
+            (NodeId(8), ro_proxy),
+            (NodeId(9), ro_scrollview),
+        ]);
+
+        // Plain button, zero-range ScrollView, and read-only scroll proxies do not expose UIA_ScrollPatternId.
+        for key in ["btn", "fits", "ro_proxy", "ro_scrollview"] {
+            assert_eq!(
+                unsafe { provider_for(&context, key).GetPatternProvider(UIA_ScrollPatternId) },
+                Err(Error::empty()),
+                "{key} must not expose UIA_ScrollPatternId"
+            );
+        }
+
+        // Vertical pane properties & actions.
+        let pane_pat = scroll_pattern(&context, "pane");
+        assert_eq!(unsafe { pane_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(false));
+        assert_eq!(unsafe { pane_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
+        assert_eq!(unsafe { pane_pat.HorizontalScrollPercent() }.unwrap(), UIA_ScrollPatternNoScroll);
+        assert_eq!(unsafe { pane_pat.VerticalScrollPercent() }.unwrap(), 25.0);
+        assert_eq!(unsafe { pane_pat.HorizontalViewSize() }.unwrap(), 100.0);
+        assert_eq!(unsafe { pane_pat.VerticalViewSize() }.unwrap(), 20.0);
+
+        unsafe { pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) }.unwrap();
+        unsafe { pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallDecrement) }.unwrap();
+        unsafe { pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }.unwrap();
+        assert_eq!(
+            unsafe { pane_pat.Scroll(ScrollAmount_SmallIncrement, ScrollAmount_NoAmount) },
+            Err(invalid_operation())
+        );
+        assert_eq!(
+            unsafe { pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount(99)) },
+            Err(invalid_arg())
+        );
+        unsafe { pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 75.0) }.unwrap();
+        assert_eq!(
+            unsafe { pane_pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll) },
+            Err(invalid_operation())
+        );
+        assert_eq!(
+            unsafe { pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 101.0) },
+            Err(invalid_arg())
+        );
+        assert_eq!(
+            unsafe { pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, f64::NAN) },
+            Err(invalid_arg())
+        );
+
+        // Horizontal strip properties & actions.
+        let strip_pat = scroll_pattern(&context, "strip");
+        assert_eq!(unsafe { strip_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(true));
+        assert_eq!(unsafe { strip_pat.VerticallyScrollable() }.unwrap(), BOOL::from(false));
+        assert_eq!(unsafe { strip_pat.HorizontalScrollPercent() }.unwrap(), 50.0);
+        assert_eq!(unsafe { strip_pat.VerticalScrollPercent() }.unwrap(), UIA_ScrollPatternNoScroll);
+        assert!((unsafe { strip_pat.HorizontalViewSize() }.unwrap() - (300.0 / 900.0 * 100.0)).abs() < 1e-9);
+        assert_eq!(unsafe { strip_pat.VerticalViewSize() }.unwrap(), 100.0);
+
+        unsafe { strip_pat.Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount) }.unwrap();
+        assert_eq!(
+            unsafe { strip_pat.Scroll(ScrollAmount_SmallIncrement, ScrollAmount_SmallIncrement) },
+            Err(invalid_operation())
+        );
+        unsafe { strip_pat.SetScrollPercent(100.0, UIA_ScrollPatternNoScroll) }.unwrap();
+
+        // Dual-axis board: back-to-back single-axis SetScrollPercent preserves the first axis
+        // even before the next tree update; dual Scroll dispatches both axes.
+        let board_pat = scroll_pattern(&context, "board");
+        assert_eq!(unsafe { board_pat.HorizontallyScrollable() }.unwrap(), BOOL::from(true));
+        assert_eq!(unsafe { board_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
+        assert_eq!(unsafe { board_pat.HorizontalScrollPercent() }.unwrap(), 25.0);
+        assert_eq!(unsafe { board_pat.VerticalScrollPercent() }.unwrap(), 25.0);
+        assert_eq!(unsafe { board_pat.HorizontalViewSize() }.unwrap(), 50.0);
+        assert_eq!(unsafe { board_pat.VerticalViewSize() }.unwrap(), 20.0);
+        unsafe { board_pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement) }.unwrap();
+        unsafe { board_pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll) }.unwrap();
+        unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }.unwrap();
+        unsafe { board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll) }.unwrap();
+
+        // Disabled ScrollView rejects Scroll and SetScrollPercent with UIA_E_ELEMENTNOTENABLED.
+        let disabled_pat = scroll_pattern(&context, "disabled");
+        assert_eq!(
+            unsafe { disabled_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) },
+            Err(element_not_enabled())
+        );
+        assert_eq!(
+            unsafe { disabled_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) },
+            Err(element_not_enabled())
+        );
+
+        // Scrollable ListBox exposes ScrollPattern too.
+        let list_pat = scroll_pattern(&context, "list");
+        assert_eq!(unsafe { list_pat.VerticallyScrollable() }.unwrap(), BOOL::from(true));
+        assert_eq!(unsafe { list_pat.VerticalViewSize() }.unwrap(), 25.0);
+
+        let recorded = actions.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+                },
+                ActionRequest {
+                    action: Action::ScrollUp,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+                },
+                ActionRequest {
+                    action: Action::SetScrollOffset,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::SetScrollOffset(Point::new(0.0, 600.0))),
+                },
+                ActionRequest {
+                    action: Action::ScrollRight,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(2),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+                },
+                ActionRequest {
+                    action: Action::SetScrollOffset,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(2),
+                    data: Some(ActionData::SetScrollOffset(Point::new(600.0, 0.0))),
+                },
+                ActionRequest {
+                    action: Action::ScrollLeft,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+                },
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+                },
+                ActionRequest {
+                    action: Action::SetScrollOffset,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: Some(ActionData::SetScrollOffset(Point::new(100.0, 100.0))),
+                },
+                ActionRequest {
+                    action: Action::SetScrollOffset,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: Some(ActionData::SetScrollOffset(Point::new(100.0, 200.0))),
+                },
+            ]
+        );
+
+        // Disconnected context returns UIA_E_ELEMENTNOTAVAILABLE.
+        context.mark_disconnected();
+        assert_eq!(unsafe { pane_pat.VerticalScrollPercent() }, Err(element_not_available()));
+        assert_eq!(
+            unsafe { pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) },
+            Err(element_not_available())
+        );
+        assert_eq!(
+            unsafe { pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) },
+            Err(element_not_available())
+        );
+    }
+
+    #[test]
+    fn set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut board = Node::new(Role::ScrollView);
+        board.set_author_id("board");
+        board.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0));
+        board.set_scroll_x(50.0);
+        board.set_scroll_x_min(0.0);
+        board.set_scroll_x_max(200.0);
+        board.set_scroll_y(100.0);
+        board.set_scroll_y_min(0.0);
+        board.set_scroll_y_max(400.0);
+        board.add_action(Action::ScrollUp);
+        board.add_action(Action::ScrollDown);
+        board.add_action(Action::ScrollLeft);
+        board.add_action(Action::ScrollRight);
+        board.add_action(Action::SetScrollOffset);
+
+        let (ctx, actions, partials) =
+            make_context_with_partial(vec![(NodeId(0), root), (NodeId(1), board)]);
+        let pat = scroll_pattern(&ctx, "board");
+
+        unsafe { pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll) }.unwrap();
+        unsafe { pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }.unwrap();
+        unsafe { pat.SetScrollPercent(25.0, 75.0) }.unwrap();
+
+        assert_eq!(
+            *partials.lock().unwrap(),
+            vec![
+                PartialScrollOffset {
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    x: Some(100.0),
+                    y: None,
+                },
+                PartialScrollOffset {
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    x: None,
+                    y: Some(200.0),
+                },
+            ]
+        );
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![ActionRequest {
+                action: Action::SetScrollOffset,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: Some(ActionData::SetScrollOffset(Point::new(50.0, 300.0))),
+            }]
+        );
+    }
+
+    #[test]
+    fn two_axis_scroll_dispatches_single_atomic_batch_via_batch_handler() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut board = Node::new(Role::ScrollView);
+        board.set_author_id("board");
+        board.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0));
+        board.set_scroll_x(50.0);
+        board.set_scroll_x_min(0.0);
+        board.set_scroll_x_max(200.0);
+        board.set_scroll_y(100.0);
+        board.set_scroll_y_min(0.0);
+        board.set_scroll_y_max(400.0);
+        board.add_action(Action::ScrollUp);
+        board.add_action(Action::ScrollDown);
+        board.add_action(Action::ScrollLeft);
+        board.add_action(Action::ScrollRight);
+
+        let (ctx, actions, batches) =
+            make_context_with_batch(vec![(NodeId(0), root), (NodeId(1), board)]);
+        let pat = scroll_pattern(&ctx, "board");
+
+        // Two-axis Scroll delivers both requests in one atomic batch (single host wake).
+        unsafe { pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement) }.unwrap();
+        // Single-axis Scroll delivers one direct ActionRequest; no-op Scroll delivers nothing.
+        unsafe { pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement) }.unwrap();
+        unsafe { pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }.unwrap();
+
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![vec![
+                ActionRequest {
+                    action: Action::ScrollLeft,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+                },
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+                },
+            ]]
+        );
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![ActionRequest {
+                action: Action::ScrollDown,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+            }]
+        );
+    }
+
+    #[test]
+    fn scroll_view_size_avoids_finite_overflow() {
+        assert_eq!(scroll_view_size(Some(1e308), 0.0, 1e308), 50.0);
+        assert!((scroll_view_size(Some(1e308), -1e308, 1e308) - (100.0 / 3.0)).abs() < 1e-12);
+        assert!((scroll_view_size(Some(f64::MAX), -f64::MAX, f64::MAX) - (100.0 / 3.0)).abs() < 1e-12);
+        assert_eq!(scroll_view_size(Some(1e308), 0.0, 1.0), 100.0);
+        assert_eq!(scroll_view_size(None, 0.0, 100.0), 0.0);
+        assert_eq!(scroll_view_size(Some(0.0), 0.0, 100.0), 0.0);
+        assert_eq!(scroll_percent(0.0, -1e308, 1e308), 50.0);
+        assert_eq!(scroll_percent(0.0, -f64::MAX, f64::MAX), 50.0);
+        assert_eq!(offset_for_percent(50.0, -1e308, 1e308), 0.0);
+        assert_eq!(offset_for_percent(25.0, -1e308, 1e308), -5e307);
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut huge = Node::new(Role::ScrollView);
+        huge.set_author_id("huge");
+        huge.set_bounds(Rect::new(0.0, 0.0, 1e308, 1e308));
+        huge.set_scroll_y(0.0);
+        huge.set_scroll_y_min(0.0);
+        huge.set_scroll_y_max(1e308);
+        huge.add_action(Action::ScrollDown);
+        let (ctx, _) = make_context(vec![(NodeId(0), root), (NodeId(1), huge)]);
+        let pat = scroll_pattern(&ctx, "huge");
+        assert_eq!(unsafe { pat.VerticalViewSize() }.unwrap(), 50.0);
+    }
+
+    #[test]
+    fn scroll_offset_and_bounds_updates_enqueue_uia_property_changes() {
+        let make_tree = |y: f64, y_max: f64, x: Option<(f64, f64)>| {
+            let mut root = Node::new(Role::Window);
+            root.set_children(vec![NodeId(1)]);
+            let mut pane = Node::new(Role::ScrollView);
+            pane.set_author_id("pane");
+            pane.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+            pane.set_scroll_y(y);
+            pane.set_scroll_y_min(0.0);
+            pane.set_scroll_y_max(y_max);
+            pane.add_action(Action::ScrollUp);
+            pane.add_action(Action::ScrollDown);
+            pane.add_action(Action::ScrollLeft);
+            pane.add_action(Action::ScrollRight);
+            pane.add_action(Action::SetScrollOffset);
+            if let Some((x_pos, x_max)) = x {
+                pane.set_scroll_x(x_pos);
+                pane.set_scroll_x_min(0.0);
+                pane.set_scroll_x_max(x_max);
+            }
+            Tree::new(
+                TreeUpdate {
+                    nodes: vec![(NodeId(0), root), (NodeId(1), pane)],
+                    tree: Some(TreeInfo::new(NodeId(0))),
+                    tree_id: TreeId::ROOT,
+                    focus: NodeId(0),
+                },
+                false,
+            )
+        };
+
+        fn diff_trees(t0: &Tree, t1: &Tree) -> Vec<QueuedEvent> {
+            let (ctx, _) = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+            let element: IRawElementProviderSimple = ctx
+                .get_or_create_platform_node(t1.state().root().children().next().unwrap().id())
+                .into_interface();
+            let old_node = t0.state().root().children().next().unwrap();
+            let new_node = t1.state().root().children().next().unwrap();
+            let mut old_buf = Vec::new();
+            let mut new_buf = Vec::new();
+            let mut old_wrap = NodeWrapper {
+                node: &old_node,
+                string_buffer: &mut old_buf,
+            };
+            let mut new_wrap = NodeWrapper {
+                node: &new_node,
+                string_buffer: &mut new_buf,
+            };
+            let mut queue = Vec::new();
+            new_wrap.enqueue_property_changes(&mut queue, &ctx, &element, &mut old_wrap);
+            queue
+        }
+        fn prop(queue: &[QueuedEvent], id: UIA_PROPERTY_ID) -> Option<(&VARIANT, &VARIANT)> {
+            queue.iter().find_map(|ev| match ev {
+                QueuedEvent::PropertyChanged {
+                    property_id,
+                    old_value,
+                    new_value,
+                    ..
+                } if *property_id == id => Some((old_value, new_value)),
+                _ => None,
+            })
+        }
+
+        // Transition 1: vertical-only grows to dual-axis scrollable and scrolls.
+        let t_vert = make_tree(0.0, 400.0, None);
+        let t_dual = make_tree(200.0, 800.0, Some((100.0, 200.0)));
+        let queue = diff_trees(&t_vert, &t_dual);
+
+        let (oy, ny) = prop(&queue, UIA_ScrollVerticalScrollPercentPropertyId)
+            .expect("VerticalScrollPercent change event");
+        assert_eq!(variant_f64(oy), 0.0);
+        assert_eq!(variant_f64(ny), 25.0);
+
+        let (ox, nx) = prop(&queue, UIA_ScrollHorizontalScrollPercentPropertyId)
+            .expect("HorizontalScrollPercent change event");
+        assert_eq!(variant_f64(ox), UIA_ScrollPatternNoScroll);
+        assert_eq!(variant_f64(nx), 50.0);
+
+        let (ov, nv) = prop(&queue, UIA_ScrollVerticalViewSizePropertyId)
+            .expect("VerticalViewSize change event");
+        assert!((variant_f64(ov) - (200.0 / 600.0 * 100.0)).abs() < 1e-9);
+        assert_eq!(variant_f64(nv), 20.0);
+
+        let (ohv, nhv) = prop(&queue, UIA_ScrollHorizontalViewSizePropertyId)
+            .expect("HorizontalViewSize change event");
+        assert_eq!(variant_f64(ohv), 100.0);
+        assert_eq!(variant_f64(nhv), 50.0);
+
+        let (ohs, nhs) = prop(&queue, UIA_ScrollHorizontallyScrollablePropertyId)
+            .expect("HorizontallyScrollable change event");
+        assert!(!variant_bool(ohs));
+        assert!(variant_bool(nhs));
+
+        // Transition 2: horizontal-only grows to dual-axis scrollable.
+        let t_horiz = make_tree(0.0, 0.0, Some((0.0, 200.0)));
+        let queue = diff_trees(&t_horiz, &t_dual);
+
+        let (ovs, nvs) = prop(&queue, UIA_ScrollVerticallyScrollablePropertyId)
+            .expect("VerticallyScrollable change event");
+        assert!(!variant_bool(ovs));
+        assert!(variant_bool(nvs));
+
+        let (oy, ny) = prop(&queue, UIA_ScrollVerticalScrollPercentPropertyId)
+            .expect("VerticalScrollPercent change event");
+        assert_eq!(variant_f64(oy), UIA_ScrollPatternNoScroll);
+        assert_eq!(variant_f64(ny), 25.0);
+
+        let (ov, nv) = prop(&queue, UIA_ScrollVerticalViewSizePropertyId)
+            .expect("VerticalViewSize change event");
+        assert_eq!(variant_f64(ov), 100.0);
+        assert_eq!(variant_f64(nv), 20.0);
+    }
 }

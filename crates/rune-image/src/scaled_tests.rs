@@ -5,7 +5,7 @@ use crate::{ImageCache, ImageLimits, header, mips, scaled};
 
 /// Encodes a solid-color or two-band RGB8 PNG quickly (fast deflate, no filter) so even >8192 px
 /// images encode in milliseconds inside unit tests.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w, h);
@@ -27,7 +27,7 @@ fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_solid_rgb_jpeg(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     let row: Vec<u8> = color.repeat(w as usize);
@@ -69,7 +69,7 @@ fn inject_jpeg_exif_orientation(jpeg: &[u8], orient: u16) -> Vec<u8> {
 }
 
 /// Inserts a valid PNG `eXIf` chunk with Orientation `orient` immediately after `IHDR`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn inject_png_exif_orientation(png_bytes: &[u8], orient: u16) -> Vec<u8> {
     let mut tiff = Vec::new();
     tiff.extend_from_slice(b"MM");
@@ -99,7 +99,7 @@ fn inject_png_exif_orientation(png_bytes: &[u8], orient: u16) -> Vec<u8> {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
@@ -111,7 +111,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[test]
 fn row_downsampler_matches_full_buffer_area_filter_for_rgb_and_rgba() {
     // Non-power-of-two odd dimensions with translucent pixels and color gradients.
@@ -148,7 +148,7 @@ fn row_downsampler_matches_full_buffer_area_filter_for_rgb_and_rgba() {
     assert_eq!(got_rgb, expected_rgb, "RowDownsampler RGB must match downsample_rgb_to_rgba exactly");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
     let png_bytes = encode_banded_rgb_png(9000, 64, [240, 20, 20], [20, 40, 240]);
@@ -178,7 +178,7 @@ fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
     assert_eq!(cache.load_scaled_with_limits(png_bytes, 100.0, 1.0, tight_out).wait(), Ok([100, 1]));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
     // 9000 x 8000 = 72 MP (> 67M MAX_PIXELS, 288 MiB as RGBA8 > 256 MiB MAX_ALLOC).
@@ -200,7 +200,7 @@ fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
     assert_eq!(px, &[10, 200, 30, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
     // 9600 x 7200 = 69.12 MP (> 67M MAX_PIXELS, 276 MiB as RGBA8 > 256 MiB MAX_ALLOC).
@@ -227,7 +227,7 @@ fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
     assert_eq!(img_rot.wait(), Ok([6, 450]));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -264,7 +264,7 @@ fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback(
     assert_eq!(cache.load_scaled_with_limits(bmp, 8.0, 1.0, raised_alloc).wait(), Ok([8, 8]));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn file_scaled_and_file_scaled_with_limits_scale_rasters_isolate_cache_and_preserve_svg() {
     let dir = std::env::temp_dir().join(format!(
@@ -352,4 +352,86 @@ fn web_scaled_preflight_and_resize_target_respect_source_and_output_limits() {
     let tight_out = raised.with_max_side(512);
     assert!(scaled::web_resize_target(&jpeg, 1600, tight_out).is_err());
     assert_eq!(scaled::web_resize_target(&jpeg, 512, tight_out), Ok(Some((512, 341))));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn load_resized_jpeg_respects_exif_orientation_and_preserves_upright_intrinsic_size() {
+    use crate::SurfaceFit;
+
+    // 400x200 sensor JPEG with EXIF Rotate90 -> upright dimensions are 200x400.
+    let base_jpg = encode_solid_rgb_jpeg(400, 200, [40, 120, 200]);
+    let rotated_jpg = inject_jpeg_exif_orientation(&base_jpg, 6);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Fit into 100x100 pt @ 1x -> upright 50x100, intrinsic stays upright 200x400.
+    let fit = cache.load_resized(rotated_jpg.clone(), [100.0, 100.0], 1.0, SurfaceFit::Fit);
+    assert_eq!(fit.wait(), Ok([50, 100]));
+    assert_eq!(fit.intrinsic_size(), Some([200.0, 400.0]));
+
+    // Fill a 100x80 pt @ 1x card -> upright 100x200 (covers width=100 at 1:1), intrinsic 200x400.
+    let fill = cache.load_resized(rotated_jpg, [100.0, 80.0], 1.0, SurfaceFit::Fill);
+    assert_eq!(fill.wait(), Ok([100, 200]));
+    assert_eq!(fill.intrinsic_size(), Some([200.0, 400.0]));
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "icc"))]
+#[test]
+fn linear_rgb_icc_converts_before_downsampling_on_png_and_jpeg() {
+    use image::ImageEncoder;
+
+    let linear_icc = moxcms::ColorProfile::new_from_cicp(moxcms::CicpProfile {
+        color_primaries: moxcms::CicpColorPrimaries::Bt709,
+        transfer_characteristics: moxcms::TransferCharacteristics::Linear,
+        matrix_coefficients: moxcms::MatrixCoefficients::Identity,
+        full_range: true,
+    })
+    .encode()
+    .expect("encode linear RGB ICC profile");
+
+    // 8x8 black/white 2x2 checkerboard (0 or 255 in linear RGB => also 0 or 255 in sRGB).
+    // Averaged in linear light: 0.5 -> sRGB ~188 (deferring Linear->sRGB ICC after sRGB
+    // resampling would wrongly re-apply the sRGB curve to 188 and yield ~223).
+    let mut rgb = Vec::with_capacity(8 * 8 * 3);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v = if ((x / 2) + (y / 2)) % 2 == 0 { 0u8 } else { 255u8 };
+            rgb.extend_from_slice(&[v, v, v]);
+        }
+    }
+
+    // PNG with Linear RGB iCCP chunk downscaled 4x -> 2x2.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        enc.set_icc_profile(linear_icc.clone()).unwrap();
+        enc.write_image(&rgb, 8, 8, image::ExtendedColorType::Rgb8).unwrap();
+    }
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png_scaled = cache.load_scaled(png_bytes, 2.0, 1.0);
+    assert_eq!(png_scaled.wait(), Ok([2, 2]));
+    let png_px = png_scaled.to_rgba().unwrap().2;
+    for p in png_px.as_chunks::<4>().0 {
+        assert!(
+            p[0].abs_diff(188) <= 3 && p[1].abs_diff(188) <= 3 && p[2].abs_diff(188) <= 3,
+            "Linear-RGB PNG downscale must average to sRGB ~188 (not ~223): {p:?}",
+        );
+    }
+
+    // JPEG with Linear RGB APP2 ICC downscaled 4x -> 2x2.
+    let mut jpg_bytes = Vec::new();
+    {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, 100);
+        enc.set_icc_profile(linear_icc).unwrap();
+        enc.write_image(&rgb, 8, 8, image::ExtendedColorType::Rgb8).unwrap();
+    }
+    let jpg_scaled = cache.load_scaled(jpg_bytes, 2.0, 1.0);
+    assert_eq!(jpg_scaled.wait(), Ok([2, 2]));
+    let jpg_px = jpg_scaled.to_rgba().unwrap().2;
+    for p in jpg_px.as_chunks::<4>().0 {
+        assert!(
+            p[0].abs_diff(188) <= 5 && p[1].abs_diff(188) <= 5 && p[2].abs_diff(188) <= 5,
+            "Linear-RGB JPEG downscale must average to sRGB ~188 (not ~223): {p:?}",
+        );
+    }
 }

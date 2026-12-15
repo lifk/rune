@@ -11,7 +11,7 @@ use rune_fx::*;
 
 struct Dusk {
     fx: Option<FxRenderer>,
-    formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>,
+    formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>,
     effect: fn(u32) -> Fx,
 }
 
@@ -26,8 +26,8 @@ fn glow(occlusion: f32) -> Fx {
 impl Compositor<()> for Dusk {
     fn render(&mut self, f: &mut Frame<'_, ()>) {
         let (device, queue, size) = (f.device, f.queue, f.size);
-        let marks = &f.rt.marks;
-        let slots: Vec<(u32, rune::render::Instance, u32)> = f.rt.instances.iter().enumerate()
+        let marks = f.rt.marks();
+        let slots: Vec<(u32, rune::render::Instance, u32)> = f.rt.instances().iter().enumerate()
             .filter(|(_, i)| i.params[1] == KIND_EFFECT)
             .map(|(n, i)| (n as u32, *i, marks.get(n).copied().unwrap_or(1)))
             .collect();
@@ -40,11 +40,11 @@ impl Compositor<()> for Dusk {
             }).collect();
         let fx = self.fx.get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions::default()));
         fx.set_srgb_blend(f.srgb_blend());
-        fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+        fx.add_format(device, f.ui.layer_format());
         let placements: Vec<_> = slots.iter().map(|(_, i, _)| FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade)).collect();
         fx.prepare_with_slots(device, queue, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
         let clear = f.rt.clear_color();
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
+        f.prepare_ui();
         let formats = &self.formats;
         f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s: &EffectSite<'_>| match phase {
             EffectPhase::Backdrop(enc) => {
@@ -54,7 +54,8 @@ impl Compositor<()> for Dusk {
             }
             EffectPhase::Draw(pass) => {
                 let mut seen = formats.lock().unwrap();
-                if !seen.contains(&s.format) { seen.push(s.format); }
+                let entry = (s.format, s.in_layer);
+                if !seen.contains(&entry) { seen.push(entry); }
                 if let Some(k) = slots.iter().position(|(at, _, _)| *at == s.index) {
                     assert_eq!(s.scale, slots[k].1.params[3]);
                     fx.draw_layer_in(pass, s.format, s.origin, k);
@@ -64,15 +65,15 @@ impl Compositor<()> for Dusk {
     }
 }
 
-fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>) -> (u32, Vec<u8>) {
+fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>) -> (u32, Vec<u8>) {
     snap_with(name, view, srgb, formats, 1, dusk)
 }
 
-fn snap_at(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>, scale: u32) -> (u32, Vec<u8>) {
+fn snap_at(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>, scale: u32) -> (u32, Vec<u8>) {
     snap_with(name, view, srgb, formats, scale, dusk)
 }
 
-fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>, scale: u32, effect: fn() -> Fx) -> (u32, Vec<u8>) {
+fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>, scale: u32, effect: fn() -> Fx) -> (u32, Vec<u8>) {
     let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("snap.png");
@@ -133,7 +134,8 @@ fn fill_in_a_faded_rounded_layer_matches_the_plain_fill_faded() {
         }
         let corner = px(&layered, w, 17, 17);
         assert!(corner.iter().all(|c| c.abs_diff(32) <= 2), "corner is clipped away: {corner:?}");
-        assert_eq!(formats.lock().unwrap().as_slice(), [wgpu::TextureFormat::Rgba16Float]);
+        let want_fmt = if srgb { rune_gpu::TextureFormat::Rgba8Unorm } else { rune_gpu::TextureFormat::Rgba8UnormSrgb };
+        assert_eq!(formats.lock().unwrap().as_slice(), [(want_fmt, true)]);
     }
 }
 
@@ -251,7 +253,7 @@ fn fill_under_a_rounded_scroll_container_clips_without_a_layer() {
         let (w, plain_img) = snap("scroll-plain", plain, srgb, Arc::default());
         let (_, clipped) = snap("scroll-clipped", rounded_scroll, srgb, Arc::clone(&formats));
         let seen = formats.lock().unwrap().clone();
-        assert!(!seen.contains(&wgpu::TextureFormat::Rgba16Float), "must not allocate an isolated layer: {seen:?}");
+        assert!(seen.iter().all(|(_, in_layer)| !in_layer), "must not allocate an isolated layer: {seen:?}");
         // Rounded top-left corner at (17, 17) is outside the 24px radius and cut to the #202020 background.
         let corner = px(&clipped, w, 17, 17);
         assert!(corner.iter().all(|c| c.abs_diff(32) <= 2), "srgb {srgb} corner is clipped away: {corner:?}");
@@ -269,7 +271,7 @@ fn fill_under_a_rounded_scroll_container_clips_without_a_layer() {
     }
 }
 
-fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>, effect: fn(u32) -> Fx) -> (u32, Vec<u8>) {
+fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(rune_gpu::TextureFormat, bool)>>>, effect: fn(u32) -> Fx) -> (u32, Vec<u8>) {
     let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("snap.png");
@@ -401,7 +403,7 @@ fn backdrop_slot_in_an_isolated_layer_reads_and_blurs_that_layers_target() {
     let formats = Arc::default();
     let (w, img) = snap_by_mark("layer-glass", layered_glass_scene, false, Arc::clone(&formats), frosted_glass_fx);
     let seen = formats.lock().unwrap().clone();
-    assert!(seen.contains(&wgpu::TextureFormat::Rgba16Float), "isolated layer uses Rgba16Float: {seen:?}");
+    assert!(seen.contains(&(rune_gpu::TextureFormat::Rgba8UnormSrgb, true)), "isolated linear layer uses Rgba8UnormSrgb: {seen:?}");
     // Inside the isolated layer, the cyan stripe covers x = 16..48. At (52, 48) (right half of the
     // layer, where nothing was drawn before the slot), the frosted lens blurs the layer's cyan stripe
     // into the right half, and the layer composites at 0.5 opacity over #202020.
@@ -541,9 +543,9 @@ fn fx_blend_modes_over_cream_paper_and_fallback_without_backdrop() {
 
     for srgb in [false, true] {
         let format = if srgb {
-            wgpu::TextureFormat::Rgba8Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
         } else {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
         };
         let mut fx = FxRenderer::new(&gpu.device, format, FxOptions::default());
         fx.set_srgb_blend(srgb);
@@ -552,31 +554,31 @@ fn fx_blend_modes_over_cream_paper_and_fallback_without_backdrop() {
         let cream_srgb = [0xfa as f32 / 255.0, 0xf7 as f32 / 255.0, 0xf2 as f32 / 255.0];
         let cream_lin = cream_srgb.map(srgb_decode);
         let clear = if srgb {
-            wgpu::Color { r: cream_srgb[0] as f64, g: cream_srgb[1] as f64, b: cream_srgb[2] as f64, a: 1.0 }
+            rune_gpu::Color { r: cream_srgb[0] as f64, g: cream_srgb[1] as f64, b: cream_srgb[2] as f64, a: 1.0 }
         } else {
-            wgpu::Color { r: cream_lin[0] as f64, g: cream_lin[1] as f64, b: cream_lin[2] as f64, a: 1.0 }
+            rune_gpu::Color { r: cream_lin[0] as f64, g: cream_lin[1] as f64, b: cream_lin[2] as f64, a: 1.0 }
         };
 
-        let backdrop_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let backdrop_tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("cream backdrop"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let backdrop_view = backdrop_tex.create_view(&Default::default());
         {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _ = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &backdrop_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(clear), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -605,13 +607,13 @@ fn fx_blend_modes_over_cream_paper_and_fallback_without_backdrop() {
             assert_eq!(stats.needs_backdrop, mode.needs_backdrop());
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view: &target.view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(clear), store: rune_gpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -817,8 +819,8 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     let self_formats = Arc::default();
     let (w, self_faded) = snap_by_mark("self-fade-glass", self_fading_glass_scene, false, Arc::clone(&self_formats), frosted_glass_fx);
     assert!(
-        !self_formats.lock().unwrap().contains(&wgpu::TextureFormat::Rgba16Float),
-        "self-fading glass lens must draw in the frame pass, not an Rgba16Float layer: {:?}",
+        self_formats.lock().unwrap().iter().all(|(_, in_layer)| !in_layer),
+        "self-fading glass lens must draw in the frame pass, not an isolated layer: {:?}",
         self_formats.lock().unwrap()
     );
     // At (54, 48), 6 px right of the x=48 cyan seam, the frosted glass blurs real cyan into the dark half.
@@ -829,8 +831,8 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     let anc_formats = Arc::default();
     let (_, anc_faded) = snap_by_mark("anc-fade-glass", ancestor_fading_glass_scene, false, Arc::clone(&anc_formats), frosted_glass_fx);
     assert!(
-        anc_formats.lock().unwrap().contains(&wgpu::TextureFormat::Rgba16Float),
-        "fading ancestor must keep an Rgba16Float Backdrop Root layer: {:?}",
+        anc_formats.lock().unwrap().contains(&(rune_gpu::TextureFormat::Rgba8UnormSrgb, true)),
+        "fading ancestor must keep an isolated Backdrop Root layer: {:?}",
         anc_formats.lock().unwrap()
     );
     let isolated = px(&anc_faded, w, 54, 48);
@@ -841,6 +843,87 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     let (_, nested) = snap_by_mark("anc-content-self-fade-glass", ancestor_with_content_and_self_fading_glass_scene, false, Arc::default(), frosted_glass_fx);
     let nested_px = px(&nested, w, 52, 48);
     assert!(nested_px[1] > 38 && nested_px[2] > 42, "self-fading glass child blurs its fading ancestor's own stripe: {nested_px:?}");
+}
+
+fn half_transparent_lens_scene(_: &(), _: &mut Cx<()>) -> El {
+    // Three 32px vertical bands under the lens [16..80, 16..80]:
+    //   x in [0..32):  opaque backdrop (alpha = 1.0)
+    //   x in [32..64): partial-alpha backdrop (alpha = 0.5)
+    //   x in [64..96): transparent hole (alpha = 0.0)
+    let semi = hex("#204060").unwrap().alpha(0.5);
+    el().size(96.0, 96.0)
+        .child(el().absolute(0.0, 0.0).size(32.0, 96.0).fill(hex("#204060").unwrap()))
+        .child(el().absolute(32.0, 0.0).size(32.0, 96.0).fill(semi))
+        .child(effect(1).effect_backdrop(true).absolute(16.0, 16.0).size(64.0, 64.0))
+}
+
+fn snap_transparent_lens(name: &'static str, srgb: bool, preserve_backdrop_alpha: bool, veil: f32) -> (u32, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("snap.png");
+    thread_local! { static CFG: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((false, 0.0)) }; }
+    CFG.set((preserve_backdrop_alpha, veil));
+    App::new(AppSpec::new(name, (96.0, 96.0), || (), half_transparent_lens_scene))
+        .transparent(true)
+        .compositor(Dusk {
+            fx: None,
+            formats: Arc::default(),
+            effect: |_| {
+                let (preserve, v) = CFG.get();
+                Fx::lens(LensParams {
+                    frost: 1.0,
+                    veil: v,
+                    tint: rgb(0xffffff),
+                    depth: 0.0,
+                    magnification: 1.0,
+                    shadow: 0.0,
+                    rim: 0.0,
+                    preserve_backdrop_alpha: preserve,
+                    ..Default::default()
+                })
+            },
+        })
+        .srgb_blend(srgb)
+        .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
+        .try_run()
+        .unwrap();
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    std::fs::remove_dir_all(&dir).unwrap();
+    (info.width, buf)
+}
+
+#[test]
+fn lens_preserve_backdrop_alpha_keeps_veil_alpha_in_both_blend_modes() {
+    if !Gpu::test_adapter_available() { return; }
+    let alpha_at = |rgba: &[u8], w: u32, x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+    for srgb in [false, true] {
+        let tag = if srgb { "srgb" } else { "lin" };
+        let (w, opaque) = snap_transparent_lens(if srgb { "lens-off-srgb" } else { "lens-off-lin" }, srgb, false, 0.4);
+        let (_, kept_v40) = snap_transparent_lens(if srgb { "lens-on-40-srgb" } else { "lens-on-40-lin" }, srgb, true, 0.4);
+        let (_, kept_v00) = snap_transparent_lens(if srgb { "lens-on-00-srgb" } else { "lens-on-00-lin" }, srgb, true, 0.0);
+        let (_, kept_v25) = snap_transparent_lens(if srgb { "lens-on-25-srgb" } else { "lens-on-25-lin" }, srgb, true, 0.25);
+
+        // Over transparent hole (x = 72, y = 48): default forces alpha 255; preserve_backdrop_alpha
+        // preserves veil alpha (0.0 -> 0, 0.4 -> ~102) even with frost: 1.0 running blur_backdrop.
+        assert_eq!(alpha_at(&opaque, w, 72, 48), 255, "{tag}: default lens outputs opaque alpha");
+        assert!(alpha_at(&kept_v00, w, 72, 48) <= 2, "{tag}: veil=0 over hole stays alpha 0");
+        let a_trans = alpha_at(&kept_v40, w, 72, 48);
+        assert!((94..=110).contains(&a_trans), "{tag}: veil=0.4 over hole -> ~102, got {a_trans}");
+
+        // Over partial-alpha band (x = 48, y = 48, backdrop.a = 0.5): NO double compositing!
+        // veil=0.0 -> ~128 (0.5, not 0.75/191); veil=0.25 -> ~159 (0.25 + 0.5 * 0.75 = 0.625).
+        let a_semi_0 = alpha_at(&kept_v00, w, 48, 48);
+        assert!((122..=134).contains(&a_semi_0), "{tag}: veil=0 over a=0.5 must stay ~128, got {a_semi_0}");
+        let a_semi_25 = alpha_at(&kept_v25, w, 48, 48);
+        assert!((153..=165).contains(&a_semi_25), "{tag}: veil=0.25 over a=0.5 must be ~159, got {a_semi_25}");
+
+        // Over opaque band (x = 24, y = 48, backdrop.a = 1.0): full lens stays opaque 255.
+        assert_eq!(alpha_at(&kept_v00, w, 24, 48), 255, "{tag}: opaque backdrop stays alpha 255");
+        assert_eq!(alpha_at(&kept_v40, w, 24, 48), 255, "{tag}: opaque backdrop stays alpha 255");
+    }
 }
 
 /// Writes `demo/fx/in-layer.png`: a fill in a faded, rounded, clipped card, linear blend on the

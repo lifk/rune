@@ -1,6 +1,37 @@
 //! Headless table, grid, and treegrid primitives: sort-direction cycling, row and cell selection
 //! helpers, column resize/reorder math, treegrid horizontal expand/collapse key decoding, and
-//! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `gridcell` / `cell` wiring.
+//! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `rowheader` / `gridcell` /
+//! `cell` wiring.
+
+mod builder;
+mod edit;
+mod machine;
+mod state;
+mod treegrid;
+mod tsv;
+
+#[cfg(test)]
+#[path = "table/tests.rs"]
+mod builder_tests;
+#[cfg(test)]
+#[path = "table/edit_tests.rs"]
+mod edit_tests;
+
+pub use builder::{
+    Table, TableCellSelectHandler, TableHeaderRender, TableHeaderRenderState, TableRowIdFn,
+    TableRowNestingFn, TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
+    table_cell_key, table_row_key,
+};
+pub use edit::{GridEditKeyAction, GridEditState, GridEditorKeyOutcome};
+pub use machine::{
+    GridCellEdit, GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditPhase,
+    GridMove, step_cell_coord, step_grid_edit,
+};
+pub use state::{TableColumnSpec, TableState};
+pub use treegrid::{
+    TableRowNesting, TreeGridKeyAction, decide_treegrid_key, first_child_row, parent_row_of,
+};
+pub use tsv::{format_tsv, format_tsv_range, parse_tsv, plan_tsv_paste, plan_tsv_paste_in_range};
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -90,6 +121,26 @@ impl CellSelection {
         self.anchor = Some(coord);
     }
 
+    /// Extends the selection rectangle to `coord`, preserving the existing `anchor` (or setting
+    /// `anchor` to `coord` when none is set).
+    pub fn extend_to(&mut self, coord: CellCoord) {
+        self.active = Some(coord);
+        if self.anchor.is_none() {
+            self.anchor = Some(coord);
+        }
+    }
+
+    /// Applies a pointer press on `coord`: `Shift` extends from the existing `anchor` via
+    /// [`Self::extend_to`], while a plain press selects `coord` via [`Self::select`].
+    pub fn press(&mut self, coord: CellCoord, mods: Mods) -> CellCoord {
+        if mods.shift {
+            self.extend_to(coord);
+        } else {
+            self.select(coord);
+        }
+        coord
+    }
+
     /// Clears active and anchor coordinates.
     pub fn clear(&mut self) {
         self.active = None;
@@ -107,8 +158,40 @@ impl CellSelection {
         ))
     }
 
+    /// Returns `true` when `coord` is the active cell.
+    pub fn is_active(&self, coord: CellCoord) -> bool {
+        self.active == Some(coord)
+    }
+
+    /// Returns `true` when `coord` lies inside the inclusive selection rectangle [`Self::range`].
+    pub fn contains(&self, coord: CellCoord) -> bool {
+        self.range().is_some_and(|(lo, hi)| {
+            coord.row >= lo.row
+                && coord.row <= hi.row
+                && coord.col >= lo.col
+                && coord.col <= hi.col
+        })
+    }
+
+    /// Returns the 0-based active column when `row` holds the active cell.
+    pub fn active_col_for_row(&self, row: usize) -> Option<usize> {
+        self.active.and_then(|c| (c.row == row).then_some(c.col))
+    }
+
+    /// Returns the inclusive `(start_col, end_col)` 0-based column span selected on `row`, if
+    /// `row` intersects [`Self::range`].
+    pub fn selected_cols_for_row(&self, row: usize) -> Option<(usize, usize)> {
+        self.range()
+            .and_then(|(lo, hi)| (row >= lo.row && row <= hi.row).then_some((lo.col, hi.col)))
+    }
+
     /// Handles arrow, `Home`, `End`, `PageUp`, and `PageDown` keys across a `rows × cols` grid,
     /// inverting horizontal arrows under [`Direction::Rtl`]. Returns the new active cell when handled.
+    ///
+    /// `Home`/`End` with a primary/control/logo shortcut modifier (`(cmd || ctrl || logo) && !alt`)
+    /// jump to `(0, 0)` / `(rows - 1, cols - 1)` (handling real macOS `{ cmd, logo }` and
+    /// Windows/Linux `{ cmd, ctrl }` events); arrows and `PageUp`/`PageDown` reject all non-`Shift`
+    /// modifiers.
     pub fn handle_key(
         &mut self,
         ev: &KeyEvent,
@@ -117,9 +200,10 @@ impl CellSelection {
         cols: usize,
         page_rows: usize,
     ) -> Option<CellCoord> {
-        if rows == 0 || cols == 0 || ev.mods.alt || ev.mods.ctrl || ev.mods.logo {
+        if rows == 0 || cols == 0 || ev.mods.alt {
             return None;
         }
+        let jump_mod = ev.mods.cmd || ev.mods.ctrl || ev.mods.logo;
         let cur = self.active.unwrap_or(CellCoord::new(0, 0));
         let cur = CellCoord::new(cur.row.min(rows - 1), cur.col.min(cols - 1));
         let (left_step, right_step): (isize, isize) = match dir {
@@ -129,21 +213,22 @@ impl CellSelection {
         let step_col = |c: usize, d: isize| (c as isize + d).clamp(0, (cols - 1) as isize) as usize;
         let page = page_rows.max(1);
         let next = match ev.key {
-            Key::Up if !ev.mods.cmd => CellCoord::new(cur.row.saturating_sub(1), cur.col),
-            Key::Down if !ev.mods.cmd => CellCoord::new((cur.row + 1).min(rows - 1), cur.col),
-            Key::Left if !ev.mods.cmd => CellCoord::new(cur.row, step_col(cur.col, left_step)),
-            Key::Right if !ev.mods.cmd => CellCoord::new(cur.row, step_col(cur.col, right_step)),
-            Key::Home if ev.mods.cmd => CellCoord::new(0, 0),
-            Key::End if ev.mods.cmd => CellCoord::new(rows - 1, cols - 1),
+            Key::Up if !jump_mod => CellCoord::new(cur.row.saturating_sub(1), cur.col),
+            Key::Down if !jump_mod => CellCoord::new((cur.row + 1).min(rows - 1), cur.col),
+            Key::Left if !jump_mod => CellCoord::new(cur.row, step_col(cur.col, left_step)),
+            Key::Right if !jump_mod => CellCoord::new(cur.row, step_col(cur.col, right_step)),
+            Key::Home if jump_mod => CellCoord::new(0, 0),
+            Key::End if jump_mod => CellCoord::new(rows - 1, cols - 1),
             Key::Home => CellCoord::new(cur.row, 0),
             Key::End => CellCoord::new(cur.row, cols - 1),
-            Key::PageUp if !ev.mods.cmd => CellCoord::new(cur.row.saturating_sub(page), cur.col),
-            Key::PageDown if !ev.mods.cmd => CellCoord::new((cur.row + page).min(rows - 1), cur.col),
+            Key::PageUp if !jump_mod => CellCoord::new(cur.row.saturating_sub(page), cur.col),
+            Key::PageDown if !jump_mod => CellCoord::new((cur.row + page).min(rows - 1), cur.col),
             _ => return None,
         };
-        self.active = Some(next);
-        if !ev.mods.shift || self.anchor.is_none() {
-            self.anchor = Some(next);
+        if ev.mods.shift {
+            self.extend_to(next);
+        } else {
+            self.select(next);
         }
         Some(next)
     }
@@ -201,17 +286,18 @@ pub fn target_column_slot(widths: &[f32], from: usize, dx: f32) -> usize {
     if widths.is_empty() || from >= widths.len() {
         return from;
     }
+    let from_x: f32 = widths[..from].iter().sum();
+    let dropped = from_x + widths[from] / 2.0 + dx;
     let mut x = 0.0;
-    let middles: Vec<f32> = widths
-        .iter()
-        .map(|w| {
-            let m = x + w / 2.0;
-            x += w;
-            m
-        })
-        .collect();
-    let dropped = middles[from] + dx;
-    middles.iter().enumerate().filter(|&(i, &m)| i != from && m < dropped).count()
+    let mut count = 0;
+    for (i, &w) in widths.iter().enumerate() {
+        let m = x + w / 2.0;
+        x += w;
+        if i != from && m < dropped {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Returns indices into `declared_ids` ordered by `order` (skipping unknown or duplicate IDs),
@@ -238,18 +324,18 @@ pub fn reorder_visible_columns(
     if from == to || from >= visible.len() || to >= visible.len() {
         return None;
     }
-    let mut vis = visible.to_vec();
-    let mut all = all_ordered.to_vec();
-    let id = vis.remove(from);
-    all.retain(|c| *c != id);
-    let at = match vis.get(to) {
+    // Reads `visible` with `from` removed in place instead of cloning every visible ID.
+    let rest = |k: usize| visible.get(k + usize::from(k >= from));
+    let id = &visible[from];
+    let mut all = Vec::with_capacity(all_ordered.len() + 1);
+    all.extend(all_ordered.iter().filter(|c| *c != id).cloned());
+    let at = match rest(to) {
         Some(next) => all.iter().position(|c| c == next),
-        None => vis
-            .last()
+        None => rest(visible.len() - 2)
             .and_then(|last| all.iter().position(|c| c == last))
             .map(|i| i + 1),
     };
-    all.insert(at.unwrap_or(all.len()), id);
+    all.insert(at.unwrap_or(all.len()), id.clone());
     Some(all)
 }
 
@@ -310,167 +396,6 @@ pub fn step_column_resize(
             ))),
             None => None,
         },
-    }
-}
-
-/// Hierarchy metadata for one visible row in a nested table (`role="treegrid"`).
-///
-/// `depth` is 0-based and maps to 1-based ARIA `aria-level` (`depth + 1`). `expanded` is
-/// `Some(true)` for an open branch, `Some(false)` for a closed branch, and `None` for a leaf row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TableRowNesting {
-    depth: u32,
-    expanded: Option<bool>,
-    span_columns: bool,
-    parent: Option<usize>,
-}
-
-impl TableRowNesting {
-    /// Hierarchy metadata for a row at 0-based `depth` (`expanded`: `Some(open)` for a branch,
-    /// `None` for a leaf).
-    pub const fn new(depth: u32, expanded: Option<bool>) -> Self {
-        Self { depth, expanded, span_columns: false, parent: None }
-    }
-
-    /// A leaf row at 0-based `depth` (no disclosure chevron and no `aria-expanded` state).
-    pub const fn leaf(depth: u32) -> Self {
-        Self::new(depth, None)
-    }
-
-    /// A collapsible branch (group) row at 0-based `depth`.
-    pub const fn branch(depth: u32, expanded: bool) -> Self {
-        Self::new(depth, Some(expanded))
-    }
-
-    /// Marks this row as spanning all visible columns (`aria-colspan`).
-    pub const fn span_columns(mut self, span: bool) -> Self {
-        self.span_columns = span;
-        self
-    }
-
-    /// Explicitly identifies this row's visible parent row index for collapse/parent navigation,
-    /// overriding the default backwards scan for the nearest preceding row with smaller depth.
-    pub const fn parent(mut self, row: usize) -> Self {
-        self.parent = Some(row);
-        self
-    }
-
-    /// 0-based nesting depth (`0` for top-level rows; exposed as 1-based `aria-level`).
-    pub const fn depth(self) -> u32 {
-        self.depth
-    }
-
-    /// `Some(true)` for an open branch, `Some(false)` for a closed branch, or `None` for a leaf.
-    pub const fn expanded(self) -> Option<bool> {
-        self.expanded
-    }
-
-    /// Whether this row is a collapsible branch (`expanded().is_some()`).
-    pub const fn is_branch(self) -> bool {
-        self.expanded.is_some()
-    }
-
-    /// Whether this row spans all visible columns.
-    pub const fn is_spanned(self) -> bool {
-        self.span_columns
-    }
-
-    /// Explicit visible parent row index set via [`Self::parent`], if any.
-    pub const fn parent_row(self) -> Option<usize> {
-        self.parent
-    }
-}
-
-/// Finds the first visible child row immediately following `parent`, if any.
-pub fn first_child_row(
-    parent: usize,
-    parent_depth: u32,
-    len: usize,
-    nesting_at: impl Fn(usize) -> TableRowNesting,
-) -> Option<usize> {
-    let next = parent + 1;
-    if next >= len {
-        return None;
-    }
-    let child = nesting_at(next);
-    let is_child = match child.parent_row() {
-        Some(p) => p == parent,
-        None => child.depth() > parent_depth,
-    };
-    is_child.then_some(next)
-}
-
-/// Finds the visible parent row of `cur_idx`, respecting an explicit [`TableRowNesting::parent_row`]
-/// override or scanning backward for the nearest preceding row with smaller depth.
-pub fn parent_row_of(
-    cur_idx: usize,
-    cur: TableRowNesting,
-    len: usize,
-    nesting_at: impl Fn(usize) -> TableRowNesting,
-) -> Option<usize> {
-    if let Some(p) = cur.parent_row() {
-        return (p < len && p != cur_idx).then_some(p);
-    }
-    if cur.depth() == 0 {
-        return None;
-    }
-    (0..cur_idx).rev().find(|&j| nesting_at(j).depth() < cur.depth())
-}
-
-/// Action decoded for horizontal arrow keys inside a treegrid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TreeGridKeyAction {
-    Ignored,
-    Consume,
-    Toggle { row: usize, open: bool },
-    Move { target: usize },
-}
-
-/// Decodes `Left` / `Right` (RTL-aware) inside a `treegrid`: expand closed branch, move to first
-/// child of open branch, collapse open branch, or move to parent row.
-pub fn decide_treegrid_key(
-    ev: &KeyEvent,
-    dir: Direction,
-    key_repeat: bool,
-    cursor_row: usize,
-    len: usize,
-    nesting_at: impl Fn(usize) -> TableRowNesting,
-) -> TreeGridKeyAction {
-    if !matches!(ev.key, Key::Left | Key::Right)
-        || ev.mods.shift
-        || ev.mods.cmd
-        || ev.mods.alt
-        || ev.mods.ctrl
-        || cursor_row >= len
-    {
-        return TreeGridKeyAction::Ignored;
-    }
-    let expand_key = match dir {
-        Direction::Rtl => ev.key == Key::Left,
-        Direction::Ltr | Direction::Auto => ev.key == Key::Right,
-    };
-    let cur = nesting_at(cursor_row);
-    if expand_key {
-        match cur.expanded() {
-            Some(false) if key_repeat => TreeGridKeyAction::Consume,
-            Some(false) => TreeGridKeyAction::Toggle { row: cursor_row, open: true },
-            Some(true) => match first_child_row(cursor_row, cur.depth(), len, nesting_at) {
-                Some(target) => TreeGridKeyAction::Move { target },
-                None => TreeGridKeyAction::Ignored,
-            },
-            None => TreeGridKeyAction::Ignored,
-        }
-    } else if cur.expanded() == Some(true) {
-        if key_repeat {
-            TreeGridKeyAction::Consume
-        } else {
-            TreeGridKeyAction::Toggle { row: cursor_row, open: false }
-        }
-    } else {
-        match parent_row_of(cursor_row, cur, len, nesting_at) {
-            Some(target) => TreeGridKeyAction::Move { target },
-            None => TreeGridKeyAction::Ignored,
-        }
     }
 }
 
@@ -561,6 +486,24 @@ pub fn aria_column_header(
     e
 }
 
+/// Decorates `el` as a WAI-ARIA `rowheader` with an optional non-blank accessible `label` (blank
+/// labels are omitted so assistive tech derives the name from descendant text) and optional
+/// 1-based `aria-colindex`.
+pub fn aria_row_header(el: El, label: impl Into<String>, col_index: Option<usize>) -> El {
+    aria_row_header_inner(el, label.into(), col_index)
+}
+
+fn aria_row_header_inner(el: El, label: String, col_index: Option<usize>) -> El {
+    let mut e = el.role("rowheader");
+    if let Some(lbl) = nonblank(label) {
+        e = e.label(lbl);
+    }
+    if let Some(ci) = col_index {
+        e = e.column_index(ci);
+    }
+    e
+}
+
 /// Decorates `el` as a WAI-ARIA `gridcell` (when `interactive_grid` is true) or `cell`, with
 /// optional 1-based `aria-colindex` and `aria-colspan`.
 pub fn aria_cell(
@@ -579,147 +522,29 @@ pub fn aria_cell(
     e
 }
 
+/// Like [`aria_cell`], also applying `aria-selected` (`Some(true)` / `Some(false)`) on
+/// interactive `role="gridcell"` elements while omitting it on static `role="cell"` elements.
+pub fn aria_cell_selected(
+    el: El,
+    interactive_grid: bool,
+    col_index: Option<usize>,
+    col_span: Option<usize>,
+    selected: Option<bool>,
+) -> El {
+    let mut e = aria_cell(el, interactive_grid, col_index, col_span);
+    if interactive_grid
+        && let Some(sel) = selected
+    {
+        e = e.a11y_selected(sel).focus_selected(sel);
+    }
+    e
+}
+
 /// Decorates a column-edge resize handle with `role="separator"` and `"Resize {column_label}"`.
 pub fn aria_resize_handle(el: El, column_label: &str) -> El {
-    el.role("separator").label(format!("Resize {column_label}"))
+    el.role("separator").label(["Resize ", column_label].concat())
 }
 
 #[cfg(test)]
-mod tests {
-    use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
-
-    use super::*;
-
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if v["key"] == key {
-            return Some(v);
-        }
-        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
-    }
-
-    #[test]
-    fn sort_dir_cycling_and_ordering() {
-        assert_eq!(next_sort(None, "name"), SortDir::Ascending);
-        assert_eq!(next_sort(Some(("name", SortDir::Ascending)), "name"), SortDir::Descending);
-        assert_eq!(next_sort(Some(("name", SortDir::Descending)), "name"), SortDir::Ascending);
-        assert_eq!(next_sort(Some(("name", SortDir::Descending)), "size"), SortDir::Ascending);
-
-        assert_eq!(cycle_sort_optional(None, "a"), Some(SortDir::Ascending));
-        assert_eq!(cycle_sort_optional(Some(("a", SortDir::Ascending)), "a"), Some(SortDir::Descending));
-        assert_eq!(cycle_sort_optional(Some(("a", SortDir::Descending)), "a"), None);
-
-        assert_eq!(SortDir::Ascending.apply(Ordering::Less), Ordering::Less);
-        assert_eq!(SortDir::Descending.apply(Ordering::Less), Ordering::Greater);
-    }
-
-    #[test]
-    fn row_and_cell_selection_handle_modifiers_and_rtl() {
-        let ids = ["r0", "r1", "r2", "r3"];
-        let id_at = |i: usize| ids[i].to_owned();
-        let mut sel = HashSet::new();
-        let (mut cur, mut anc) = (None, None);
-        let plain = Mods::default();
-        let shift = Mods { shift: true, ..plain };
-        let cmd = Mods { cmd: true, ..plain };
-
-        let (_, a) = apply_row_click(&mut sel, &mut cur, &mut anc, None, 1, true, plain, id_at);
-        assert_eq!(sel, HashSet::from(["r1".to_owned()]));
-        apply_row_click(&mut sel, &mut cur, &mut anc, Some(a), 3, true, shift, id_at);
-        assert_eq!(sel, HashSet::from(["r1".into(), "r2".into(), "r3".into()]));
-        apply_row_click(&mut sel, &mut cur, &mut anc, Some(a), 2, true, cmd, id_at);
-        assert_eq!(sel, HashSet::from(["r1".into(), "r3".into()]));
-
-        let mut cells = CellSelection::default();
-        cells.select(CellCoord::new(0, 1));
-        let ev_right = KeyEvent { key: Key::Right, mods: plain };
-        assert_eq!(cells.handle_key(&ev_right, Direction::Ltr, 4, 3, 2), Some(CellCoord::new(0, 2)));
-        assert_eq!(cells.handle_key(&ev_right, Direction::Rtl, 4, 3, 2), Some(CellCoord::new(0, 1)));
-        assert_eq!(
-            cells.handle_key(&KeyEvent { key: Key::Down, mods: shift }, Direction::Ltr, 4, 3, 2),
-            Some(CellCoord::new(1, 1))
-        );
-        assert_eq!(cells.range(), Some((CellCoord::new(0, 1), CellCoord::new(1, 1))));
-    }
-
-    #[test]
-    fn column_ordering_and_midpoint_reorder_preserve_hidden_columns() {
-        let declared = ["a", "b", "c", "d"];
-        let order = vec!["c".into(), "unknown".into(), "a".into(), "c".into()];
-        assert_eq!(ordered_column_indices(&declared, &order), vec![2, 0, 1, 3]);
-
-        let all = vec!["a".into(), "b".into(), "c".into(), "d".into()];
-        let vis = vec!["a".into(), "c".into(), "d".into()];
-        assert_eq!(
-            reorder_visible_columns(&all, &vis, 0, 2),
-            Some(vec!["b".into(), "c".into(), "d".into(), "a".into()])
-        );
-        assert_eq!(reorder_visible_columns(&all, &vis, 0, 0), None);
-        assert_eq!(target_column_slot(&[100.0, 100.0, 100.0], 0, 110.0), 1);
-        assert_eq!(target_column_slot(&[100.0, 100.0, 100.0], 2, -210.0), 0);
-        assert_eq!(clamp_column_width(20.0, 48.0, 200.0), 48.0);
-        assert_eq!(clamp_column_width(300.0, 48.0, 200.0), 200.0);
-    }
-
-    #[test]
-    fn treegrid_key_decoder_handles_ltr_and_rtl() {
-        let rows = [
-            TableRowNesting::branch(0, false),
-            TableRowNesting::branch(0, true),
-            TableRowNesting::leaf(1),
-        ];
-        let right = KeyEvent { key: Key::Right, mods: Mods::default() };
-        let left = KeyEvent { key: Key::Left, mods: Mods::default() };
-        assert_eq!(
-            decide_treegrid_key(&right, Direction::Ltr, false, 0, 3, |i| rows[i]),
-            TreeGridKeyAction::Toggle { row: 0, open: true }
-        );
-        assert_eq!(
-            decide_treegrid_key(&right, Direction::Ltr, false, 1, 3, |i| rows[i]),
-            TreeGridKeyAction::Move { target: 2 }
-        );
-        assert_eq!(
-            decide_treegrid_key(&left, Direction::Ltr, false, 2, 3, |i| rows[i]),
-            TreeGridKeyAction::Move { target: 1 }
-        );
-        assert_eq!(
-            decide_treegrid_key(&left, Direction::Ltr, false, 1, 3, |i| rows[i]),
-            TreeGridKeyAction::Toggle { row: 1, open: false }
-        );
-        // RTL swaps Left/Right.
-        assert_eq!(
-            decide_treegrid_key(&left, Direction::Rtl, false, 0, 3, |i| rows[i]),
-            TreeGridKeyAction::Toggle { row: 0, open: true }
-        );
-    }
-
-    #[test]
-    fn aria_table_helpers_emit_expected_roles_and_coords() {
-        fn view(_: &(), _: &mut Cx<()>) -> El {
-            let hdr = aria_row(row().key("hdr"), None, None, None).child(
-                aria_column_header(row().key("col-a").size(80.0, 24.0), "Name", Some(SortDir::Ascending), Some(1))
-                    .child(text("Name")),
-            );
-            let body = aria_row(
-                row().key("row-1"),
-                Some(true),
-                Some(1),
-                Some(TableRowNesting::branch(0, true)),
-            )
-            .child(aria_cell(row().key("cell-1").size(80.0, 24.0), true, Some(1), None).child(text("Alpha")));
-            let static_cell = aria_cell(row().key("static-cell").size(80.0, 24.0), false, Some(1), Some(2)).child(text("Static"));
-            col()
-                .child(aria_table(col().key("tg"), TableRole::TreeGrid, Some("Files"), Some(10), Some(2)).child(hdr).child(body))
-                .child(aria_table(col().key("tbl"), TableRole::Table, Some("Summary"), None, None).child(aria_row(row().key("sr"), None, None, None).child(static_cell)))
-        }
-
-        let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let tree = rt.accessibility_json();
-        assert_eq!(find_a11y(&tree, "tg").unwrap()["role"], "tree-grid");
-        assert_eq!(find_a11y(&tree, "col-a").unwrap()["role"], "column-header");
-        assert_eq!(find_a11y(&tree, "row-1").unwrap()["level"], 1);
-        assert_eq!(find_a11y(&tree, "cell-1").unwrap()["role"], "grid-cell");
-        assert_eq!(find_a11y(&tree, "tbl").unwrap()["role"], "table");
-        assert_eq!(find_a11y(&tree, "static-cell").unwrap()["role"], "cell");
-    }
-}
+#[path = "table/primitives_tests.rs"]
+mod tests;

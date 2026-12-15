@@ -1,11 +1,40 @@
 //! Overlay pointer sampling, hit testing, and native mouse monitors.
 
-use std::{cell::{Cell, RefCell}, time::{Duration, Instant}};
-use objc2::{ClassType, MainThreadMarker, msg_send, rc::Retained};
-use objc2_app_kit::{NSEvent, NSPanel, NSScreen, NSWindow};
-use objc2_foundation::{NSObject, NSPoint};
+use std::{cell::{Cell, RefCell}, ptr::NonNull, time::{Duration, Instant}};
+use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSPanel, NSScreen, NSWindow};
+use objc2_foundation::NSPoint;
+use crate::input::pointer_observer::FollowMode;
 use crate::{OverlayInput, OverlaySupport};
-use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, screen_id}, hold::{self, Effect, Event, Hold, Point}};
+use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_rect_in_appkit_screen, overlay_rect_on_sized_with, resolve_follow_screen_id, screen_id}, hold::{self, Effect, Event, Hold, Point}};
+
+/// Event-time continuous follow parameters shared with the main-thread `NSEvent` monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FollowTrack {
+    pub offset: (f32, f32),
+    pub policy: crate::PointerEdgePolicy,
+    pub cross_display: bool,
+    pub managed: bool,
+}
+
+impl FollowTrack {
+    pub(crate) fn from_options(
+        options: &crate::OverlayOptions,
+        policy: crate::PointerEdgePolicy,
+        managed: bool,
+    ) -> Option<Self> {
+        match options.placement {
+            Some(crate::OverlayPlacement::FollowPointer { offset }) => Some(Self {
+                offset,
+                policy,
+                cross_display: options.follow_pointer
+                    && options.display == crate::DisplayTarget::UnderPointer,
+                managed,
+            }),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PointerState {
@@ -20,7 +49,13 @@ pub(crate) struct PointerState {
     last: Cell<Option<(f32, f32)>>,
     inside: Cell<bool>,
     display: Cell<Option<u32>>,
-    follow: Cell<bool>,
+    /// Originally resolved display id pinned while shown under `follow_pointer == false`,
+    /// independent of AppKit's `panel.screen()` when `AllowOverflow` crosses monitor borders.
+    pinned_screen: Cell<Option<u32>>,
+    follow: Cell<FollowMode>,
+    follow_track: Cell<Option<FollowTrack>>,
+    origin_dirty: Cell<bool>,
+    display_changed: Cell<bool>,
     /// A lost release the host hasn't given the runtime yet.
     recovered_release: Cell<Option<(f32, f32)>>,
     /// The cursor the overlay shows while the pointer is over its hit area.
@@ -29,23 +64,30 @@ pub(crate) struct PointerState {
 }
 
 impl PointerState {
+    #[cfg(test)]
     pub(crate) fn new(input: OverlayInput, follow: bool) -> Self {
-        Self { input: Cell::new(input), follow: Cell::new(follow), ..Default::default() }
+        let mode = if follow { FollowMode::DisplayChange } else { FollowMode::None };
+        Self::with_follow(input, mode, None)
     }
 
-    #[allow(unsafe_code)]
+    pub(crate) fn with_follow(input: OverlayInput, follow: FollowMode, follow_track: Option<FollowTrack>) -> Self {
+        Self {
+            input: Cell::new(input),
+            follow: Cell::new(follow),
+            follow_track: Cell::new(follow_track),
+            ..Default::default()
+        }
+    }
+
     fn trace(&self, panel: &NSPanel, source: &str, event: Option<&NSEvent>) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var_os("RUNE_OVERLAY_TRACE_INPUT").is_some()) { return; }
         let cursor = NSEvent::mouseLocation();
         let frame = panel.frame();
         let local = (cursor.x - frame.origin.x, frame.origin.y + frame.size.height - cursor.y);
-        // SAFETY: `event` is a live `NSEvent` on the main thread; `type` returns `NSEventType` (`usize`).
-        let kind: usize = event.map_or(0, |event| unsafe { msg_send![event, type] });
-        // SAFETY: `event` is a live `NSEvent` on the main thread; `locationInWindow` returns `NSPoint`.
-        let event_point: NSPoint = event.map_or(NSPoint::new(0.0, 0.0), |event| unsafe { msg_send![event, locationInWindow] });
-        // SAFETY: class property read on `NSEvent` on the main thread; returns a bitmask (`usize`).
-        let buttons: usize = unsafe { msg_send![NSEvent::class(), pressedMouseButtons] };
+        let kind = event.map_or(0, |event| event.r#type().0);
+        let event_point = event.map_or(NSPoint::new(0.0, 0.0), NSEvent::locationInWindow);
+        let buttons = NSEvent::pressedMouseButtons();
         eprintln!("overlay-input source={source} window={} kind={kind} event={event_point:?} cursor={cursor:?} local={local:?} frame={frame:?} input={:?} buttons={buttons} captured={} ignore={} regions={:?}",
             panel.windowNumber(), self.input.get(), self.captured(), panel.ignoresMouseEvents(), self.regions.borrow());
     }
@@ -124,7 +166,7 @@ impl PointerState {
     /// Whether a sample can tell the overlay anything: one passing every click through, holding
     /// no press, showing no cursor and following nothing never reads the pointer.
     fn wanted(&self) -> bool {
-        self.input.get() != OverlayInput::None || self.follow.get() || self.captured() || self.cursor.get().is_some()
+        self.input.get() != OverlayInput::None || self.follow.get().is_active() || self.captured() || self.cursor.get().is_some()
     }
     /// Whether a visible overlay needs the 120 Hz pointer poll. Only `OverlayInput::Regions`
     /// polls to flip `ignoresMouseEvents` as the pointer crosses hit regions; without any hit
@@ -144,8 +186,12 @@ impl PointerState {
     }
     /// Replaces the hit regions and updates the poll state; true if the regions changed.
     pub(crate) fn set_regions(&self, regions: &[[f32; 4]], visible: bool, now: Instant) -> bool {
-        if self.regions.borrow().as_slice() == regions { return false; }
-        *self.regions.borrow_mut() = regions.to_vec();
+        {
+            let mut cur = self.regions.borrow_mut();
+            if cur.as_slice() == regions { return false; }
+            cur.clear();
+            cur.extend_from_slice(regions);
+        }
         self.sync_poll(visible, now);
         true
     }
@@ -155,18 +201,67 @@ impl PointerState {
         self.poll.set(self.needs_poll().then(|| now + Duration::from_secs_f64(1.0 / 120.0)));
     }
     pub(crate) fn poll_deadline(&self, occluded: bool) -> Option<Instant> { self.deadline(self.poll.get(), occluded) }
-    #[allow(unsafe_code)]
+    /// Direct event-time repositioning on the AppKit main thread when `FollowPointer` is active,
+    /// managed, and staying on the same screen. Sets `display_changed` instead when crossing onto
+    /// a new screen under `DisplayTarget::UnderPointer` + `follow_pointer: true`.
+    fn follow_event(&self, panel: &NSPanel, window: &NSWindow, ev: &NSEvent) {
+        let Some(track) = self.follow_track.get() else { return };
+        if !track.managed { return; }
+        match ev.r#type() {
+            NSEventType::MouseMoved
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDragged => {}
+            _ => return,
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let pt = ev.window(mtm).map_or_else(
+            || ev.locationInWindow(),
+            |w| w.convertPointToScreen(ev.locationInWindow()),
+        );
+        let screens = NSScreen::screens(mtm);
+        let screen_ids: Vec<u32> = screens.iter().map(|s| screen_id(&s)).collect();
+        let panel_id = panel.screen().map(|s| screen_id(&s));
+        let Some(current_id) = resolve_follow_screen_id(&screen_ids, self.pinned_screen.get(), panel_id) else { return };
+        let Some(current_screen) = screens.iter().find(|s| screen_id(s) == current_id) else { return };
+        self.pinned_screen.set(Some(current_id));
+        if track.cross_display
+            && let Some(target) = screens.iter().find(|s| contains_pointer(s, pt))
+            && screen_id(&target) != current_id
+        {
+            self.display.set(Some(screen_id(&target)));
+            self.display_changed.set(true);
+            return;
+        }
+        let current_frame = panel.frame();
+        let next_frame = follow_rect_in_appkit_screen(
+            current_screen.frame(),
+            current_frame.size,
+            track.offset,
+            pt,
+            track.policy,
+        );
+        if current_frame != next_frame {
+            window.setFrame_display(next_frame, false);
+            panel.setFrame_display(next_frame, false);
+            self.origin_dirty.set(true);
+        }
+    }
     pub(super) fn observe(&self, panel: &NSPanel, wake: Option<&crate::Waker>) {
         let pointer = NSEvent::mouseLocation();
-        // SAFETY: class property read on `NSEvent` on AppKit's main thread; returns a bitmask (`usize`).
-        let buttons: usize = unsafe { msg_send![NSEvent::class(), pressedMouseButtons] };
+        let buttons = NSEvent::pressedMouseButtons();
         let frame = panel.frame();
         let (x, y) = ((pointer.x - frame.origin.x) as f32, (frame.origin.y + frame.size.height - pointer.y) as f32);
         let inside = x >= 0.0 && y >= 0.0 && x < frame.size.width as f32 && y < frame.size.height as f32;
-        let display_changed = self.follow.get() && MainThreadMarker::new().is_some_and(|mtm| {
-            NSScreen::screens(mtm).iter().find(|s| contains_pointer(s, pointer))
-                .is_some_and(|s| self.display.replace(Some(screen_id(&s))) != Some(screen_id(&s)))
+        let display_changed = self.follow.get().is_active() && MainThreadMarker::new().is_some_and(|mtm| {
+            NSScreen::screens(mtm).iter().find(|s| contains_pointer(s, pointer)).is_some_and(|s| {
+                let id = Some(screen_id(&s));
+                self.display.replace(id) != id
+            })
         });
+        if display_changed {
+            self.display_changed.set(true);
+        }
         let moved = self.read(buttons, crate::time::now(), (x, y), inside, display_changed);
         let ignore = !self.hit(x, y);
         if panel.ignoresMouseEvents() != ignore {
@@ -177,23 +272,107 @@ impl PointerState {
     }
 }
 
-pub(super) struct MouseMonitors { tokens: Vec<Retained<NSObject>> }
+pub(crate) struct MouseMonitors { tokens: Vec<Retained<AnyObject>> }
+
+impl MouseMonitors {
+    /// Installs a non-consuming global + local `NSEvent` monitor pair for `mask` on the AppKit
+    /// main thread. `on_local` observes events targeted at this process without swallowing them
+    /// (the local monitor always returns the incoming event pointer unchanged).
+    #[allow(unsafe_code)]
+    pub(crate) fn install(
+        mask: NSEventMask,
+        on_global: impl Fn(&NSEvent) + 'static,
+        on_local: impl Fn(&NSEvent) + 'static,
+    ) -> Self {
+        let global = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
+                on_global(unsafe { event.as_ref() });
+            }))
+            .ok();
+        });
+        let local = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: AppKit passes a live `NSEvent` for the monitor callback on the main thread.
+                on_local(unsafe { event.as_ref() });
+            }))
+            .ok();
+            event.as_ptr()
+        });
+        let mut tokens = Vec::with_capacity(2);
+        tokens.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global));
+        // SAFETY: `local` returns the live incoming `event` pointer; AppKit copies the block and
+        // `MouseMonitors::drop` removes the returned token.
+        tokens.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) });
+        Self { tokens }
+    }
+
+    /// Returns `true` when both the global and local `NSEvent` monitors were installed.
+    pub(crate) fn both_installed(&self) -> bool {
+        self.tokens.len() == 2
+    }
+}
 
 impl Drop for MouseMonitors {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         for token in &self.tokens {
             // SAFETY: each token was returned by NSEvent and is removed exactly once on main.
-            unsafe { let _: () = msg_send![NSEvent::class(), removeMonitor: &**token]; }
+            unsafe { NSEvent::removeMonitor(token) };
         }
     }
 }
 
 impl Panel {
     pub fn global_pointer(&self) -> OverlaySupport {
-        if (self.follow_pointer.get() || self.pointer.input.get() == OverlayInput::Regions)
-            && self.monitors.borrow().as_ref().is_none_or(|m| m.tokens.len() != 2) { OverlaySupport::Failed }
+        if (self.follow_mode.get().is_active() || self.pointer.input.get() == OverlayInput::Regions)
+            && self.monitors.borrow().as_ref().is_none_or(|m| !m.both_installed()) { OverlaySupport::Failed }
         else { OverlaySupport::Supported }
+    }
+    pub fn take_origin_dirty(&self) -> bool { self.pointer.origin_dirty.replace(false) }
+    pub fn take_display_changed(&self) -> bool { self.pointer.display_changed.replace(false) }
+    pub fn clear_pinned_screen(&self) { self.pointer.pinned_screen.set(None); }
+    pub(super) fn pinned_or_panel_screen(&self) -> Option<u32> {
+        self.pointer.pinned_screen.get().or_else(|| self.panel.screen().map(|s| screen_id(&s)))
+    }
+    pub(super) fn record_pinned_screen(&self, sid: u32) { self.pointer.pinned_screen.set(Some(sid)); }
+    pub fn place_follow(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
+        let prefer_previous = !options.follow_pointer;
+        let Some((rect, sid)) = overlay_rect_on_sized_with(
+            at,
+            options,
+            self.pinned_or_panel_screen(),
+            sizing,
+            prefer_previous,
+            policy,
+        ) else { return };
+        self.record_pinned_screen(sid);
+        if self.panel.frame() != rect {
+            self.window.setFrame_display(rect, false);
+            self.panel.setFrame_display(rect, false);
+            if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
+        }
+    }
+    pub fn place_sized_live(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
+        let pinned = self.pointer.pinned_screen.get();
+        let prefer_previous = self.presence.get().visible()
+            && !options.follow_pointer
+            && options.placement.is_some_and(|p| p.pointer_offset().is_some())
+            && pinned.is_some();
+        let Some((rect, sid)) = overlay_rect_on_sized_with(
+            at,
+            options,
+            pinned.or_else(|| self.panel.screen().map(|s| screen_id(&s))),
+            sizing,
+            prefer_previous,
+            policy,
+        ) else { return };
+        self.record_pinned_screen(sid);
+        if self.panel.frame() != rect {
+            self.window.setFrame_display(rect, false);
+            self.panel.setFrame_display(rect, true);
+            if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
+        }
     }
     pub(crate) fn pointer_state(&self) -> std::rc::Rc<PointerState> { self.pointer.clone() }
     pub fn pointer_captured(&self) -> bool { self.pointer.captured() }
@@ -238,7 +417,12 @@ impl Panel {
         }
         if was.is_some() != cursor.is_some() { self.refresh_monitors(); }
     }
-    pub fn set_follow_pointer(&self, follow: bool) { self.follow_pointer.set(follow); self.pointer.follow.set(follow); self.refresh_monitors(); }
+    pub fn set_follow_mode(&self, follow: FollowMode, track: Option<FollowTrack>) {
+        self.follow_mode.set(follow);
+        self.pointer.follow.set(follow);
+        self.pointer.follow_track.set(track);
+        self.refresh_monitors();
+    }
     pub(super) fn refresh_monitors(&self) {
         if !self.presence.get().visible() { return; }
         self.pointer.sync_poll(true, crate::time::now());
@@ -253,53 +437,58 @@ impl Panel {
     }
 
     fn needs_monitors(&self) -> bool {
-        self.follow_pointer.get() || self.pointer.input.get() == OverlayInput::Regions || self.pointer.captured()
+        self.follow_mode.get().is_active() || self.pointer.input.get() == OverlayInput::Regions || self.pointer.captured()
             || self.pointer.cursor.get().is_some()
     }
 
-    #[allow(unsafe_code)]
     fn start_monitors(&self) {
         if self.monitors.borrow().is_some() || !self.needs_monitors() { return; }
         // Monitors wake the loop; position/button state is sampled there. A local down
         // owns its drag until winit has delivered Up, including outside the hit region.
-        let movement = (1usize << 5) | (1 << 6) | (1 << 7) | (1 << 27);
-        let mask = movement | (1 << 1) | (1 << 2);
-        let (pointer, panel, wake) = (self.pointer.clone(), self.panel.clone(), self.wake.clone());
-        let global = block2::RcBlock::new(move |event: *mut NSEvent| {
-            // SAFETY: AppKit passes a valid `NSEvent` pointer (or null) for the monitor callback on the main thread.
-            pointer.trace(&panel, "global", unsafe { event.as_ref() });
+        let movement = NSEventMask::MouseMoved
+            | NSEventMask::LeftMouseDragged
+            | NSEventMask::RightMouseDragged
+            | NSEventMask::OtherMouseDragged;
+        let mask = movement | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+        let (pointer, panel, window, wake) = (
+            self.pointer.clone(),
+            self.panel.clone(),
+            self.window.clone(),
+            self.wake.clone(),
+        );
+        let global = move |ev: &NSEvent| {
+            pointer.trace(&panel, "global", Some(ev));
             pointer.reapply_cursor(&panel);
+            pointer.follow_event(&panel, &window, ev);
             if let Some(wake) = &wake { wake(); }
-        });
-        let (pointer, panel, wake) = (self.pointer.clone(), self.panel.clone(), self.wake.clone());
-        let local = block2::RcBlock::new(move |event: *mut NSEvent| -> *mut NSEvent {
-            // SAFETY: AppKit passes a valid `NSEvent` pointer (or null) for the monitor callback on the main thread.
-            pointer.trace(&panel, "local", unsafe { event.as_ref() });
+        };
+        let (pointer, panel, window, wake) = (
+            self.pointer.clone(),
+            self.panel.clone(),
+            self.window.clone(),
+            self.wake.clone(),
+        );
+        let local = move |ev: &NSEvent| {
+            pointer.trace(&panel, "local", Some(ev));
             pointer.reapply_cursor(&panel);
-            // SAFETY: `event` is a live `NSEvent` on AppKit's main thread; `type`, `window`, and `locationInWindow` match `NSEvent`'s signatures.
-            unsafe {
-                let kind: usize = msg_send![event, type];
-                let window: *mut NSWindow = msg_send![event, window];
-                if (kind == 1 || kind == 2) && window == (&*panel as *const NSPanel).cast_mut().cast() {
-                    let point: NSPoint = msg_send![event, locationInWindow];
-                    let frame = panel.frame();
-                    let (x, y) = (point.x as f32, (frame.size.height - point.y) as f32);
-                    pointer.record_click(kind == 1, x, y);
+            pointer.follow_event(&panel, &window, ev);
+            let kind = ev.r#type();
+            let is_down = kind == NSEventType::LeftMouseDown;
+            let panel_win: &NSWindow = &panel;
+            if (is_down || kind == NSEventType::LeftMouseUp)
+                && ev.window(panel.mtm()).as_deref().is_some_and(|w| std::ptr::eq(w, panel_win))
+            {
+                if is_down && crate::popup_menu::will_suppress_left_mouse_down(ev) {
+                    return;
                 }
+                let point = ev.locationInWindow();
+                let frame = panel.frame();
+                let (x, y) = (point.x as f32, (frame.size.height - point.y) as f32);
+                pointer.record_click(is_down, x, y);
             }
             if let Some(wake) = &wake { wake(); }
-            event
-        });
-        let mut tokens = Vec::new();
-        // SAFETY: main-thread AppKit calls; `global` and `local` are valid `RcBlock`s copied by AppKit,
-        // and the returned monitor tokens are removed in `MouseMonitors::drop`.
-        unsafe {
-            let token: Option<Retained<NSObject>> = msg_send![NSEvent::class(), addGlobalMonitorForEventsMatchingMask: mask, handler: &*global];
-            tokens.extend(token);
-            let token: Option<Retained<NSObject>> = msg_send![NSEvent::class(), addLocalMonitorForEventsMatchingMask: mask, handler: &*local];
-            tokens.extend(token);
-        }
-        *self.monitors.borrow_mut() = Some(MouseMonitors { tokens });
+        };
+        *self.monitors.borrow_mut() = Some(MouseMonitors::install(mask, global, local));
         self.pointer.observe(&self.panel, self.wake.as_ref());
     }
 
@@ -310,6 +499,8 @@ impl Panel {
         self.pointer.pending.set(None);
         self.pointer.last.set(None);
         self.pointer.inside.set(false);
+        self.pointer.origin_dirty.set(false);
+        self.pointer.display_changed.set(false);
         self.pointer.recovered_release.set(None);
         self.set_cursor(None);
     }

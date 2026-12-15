@@ -4,56 +4,63 @@
 //! the buffer and stream latency), jumping on large discontinuities (start, seek, stall). While
 //! playing on, sound is the master clock: when device clock drift passes `NUDGE`, the player's
 //! clock moves to where sound plays so pictures follow what is heard without audio skips.
+//!
+//! Decoded chunks stay retained briefly behind what has actually been heard so pausing/resuming
+//! or switching the Windows default output device mid-clip re-queues exact unheard samples with
+//! smooth raised-cosine de-click ramps and zero skipped audio. On invalidated, service-lost, or
+//! missing endpoints, the worker stops and releases the broken stream cleanly, lets video advance
+//! on its own monotonic clock, and rebinds via device notifications or bounded cancelable backoff.
 
 #![allow(unsafe_code)]
 
+mod endpoint;
+mod stream;
+
+use self::endpoint::{
+    ACTIVE_WAIT_MS, EndpointRecovery, FaultAction, ReopenDecision, STOPPED_WAIT_MS, StreamEpoch,
+    StreamFault, should_fade_out_on_stop, should_start_detached,
+};
+#[cfg(test)]
+use self::stream::is_rebind_hresult;
+use self::stream::{
+    DeviceMonitor, Stream, WaitResult, create_wake_event, signal_event, wait_audio_or_control,
+    wait_control,
+};
 use super::super::pcm::decode_f32_samples;
+use super::super::playout::{Drift, Feed, Playout};
 use super::machine::Anchor;
 use super::mf::Sound;
+use crate::audio::wasapi::{
+    AUDCLNT_E_DEVICE_INVALIDATED, ComGuard, OwnedEvent, RenderBufferGuard, WasapiErrorKind,
+    write_wasapi_f32_buffer,
+};
 use crate::lock::lock;
 use rune_core::time::Instant;
-use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::IMFSample;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-
-/// The device's buffer: long enough to ride out a busy decoder, short enough to react.
-const BUFFER: Duration = Duration::from_millis(100);
-/// Sound decoded ahead of what's heard; the decoder waits beyond it.
-const AHEAD: f64 = 1.0;
-/// How far written sound may be from the clock before it jumps back in line (start, seek, stall).
-const SLOP: f64 = 0.04;
-/// How far the sound may run from the clock, on average, before the clock moves to the sound:
-/// a quarter of a picture at 60 fps, so one move never crosses a picture's boundary.
-const NUDGE: f64 = 0.004;
-/// Each write's weight in the smoothed drift average.
-const SMOOTH: f64 = 0.1;
-/// Nudges this soon after `Start()` also refine the start-latency bias.
-const SETTLE: Duration = Duration::from_secs(1);
-/// The device clock's wait is trusted only this far past the buffer estimate.
-const POSITION_SLACK: f64 = 0.5;
 
 /// The playback clock the UI sets and the sound leads while playing: none while paused, stalled
 /// or ended.
 #[derive(Default)]
 pub(super) struct Clock {
     anchor: Mutex<Option<Anchor>>,
-    changed: Condvar,
+    wake: Mutex<Option<Arc<OwnedEvent>>>,
 }
 
 impl Clock {
     pub(super) fn set(&self, anchor: Option<Anchor>) {
         *lock(&self.anchor) = anchor;
-        self.changed.notify_all();
+        let wake = lock(&self.wake).clone();
+        if let Some(wake) = wake {
+            signal_event(&wake);
+        }
     }
+
     pub(super) fn get(&self) -> Option<Anchor> {
         *lock(&self.anchor)
     }
+
     /// Moves the clock `by` seconds to where the sound plays, unless the UI replaced it since
     /// `anchor` was read.
     pub(super) fn nudge(&self, anchor: Anchor, by: f64) {
@@ -62,45 +69,22 @@ impl Clock {
             *current = Some(Anchor { pos: anchor.pos + by, ..anchor });
         }
     }
-    /// Sleeps until the clock runs at 1x (or patience passes) while it doesn't: sound plays
-    /// only at normal speed.
-    fn wait_while_stopped(&self, patience: Duration) {
-        let anchor = lock(&self.anchor);
-        if anchor.is_none_or(|a| (a.rate - 1.0).abs() >= 1e-6) {
-            self.changed.wait_timeout(anchor, patience).ok();
-        }
+
+    fn set_wake(&self, wake: Arc<OwnedEvent>) {
+        let prev = lock(&self.wake).replace(wake);
+        drop(prev);
     }
-}
 
-struct Chunk {
-    pts: f64,
-    samples: Vec<f32>,
-}
-
-#[derive(Default)]
-struct Feed {
-    chunks: VecDeque<Chunk>,
-    /// Interleaved samples buffered.
-    samples: usize,
-    gain: f32,
-    /// Identifies the active WASAPI stream; bumped on open and drop so an older stream exits
-    /// without touching chunks kept across mute and unmute.
-    stream: u64,
-    /// Media time of the next sample the device gets, once it's writing in line with the clock.
-    cursor: Option<f64>,
-}
-
-impl Feed {
-    /// Drops buffered chunks that end at or before `pos`.
-    fn discard_before(&mut self, pos: f64, channels: usize, rate: f64) {
-        while let Some(c) = self.chunks.front() {
-            let end = c.pts + (c.samples.len() / channels) as f64 / rate;
-            if end > pos {
-                break;
+    fn clear_wake(&self, wake: &Arc<OwnedEvent>) {
+        let prev = {
+            let mut slot = lock(&self.wake);
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
+                slot.take()
+            } else {
+                None
             }
-            self.samples -= c.samples.len();
-            self.chunks.pop_front();
-        }
+        };
+        drop(prev);
     }
 }
 
@@ -109,12 +93,17 @@ impl Feed {
 /// of the clock.
 pub(super) struct Queue {
     feed: Arc<Mutex<Feed>>,
+    wake: Arc<Mutex<Option<Arc<OwnedEvent>>>>,
     sound: Sound,
 }
 
 impl Queue {
     pub(super) fn new(sound: Sound) -> Self {
-        Self { feed: Arc::new(Mutex::new(Feed { gain: 1.0, ..Feed::default() })), sound }
+        Self {
+            feed: Arc::new(Mutex::new(Feed::new())),
+            wake: Arc::new(Mutex::new(None)),
+            sound,
+        }
     }
 
     /// Queues a decoded float sample at `pts` seconds and returns its unwrapped end time; sound
@@ -126,24 +115,22 @@ impl Queue {
     }
 
     fn push_pcm(&self, pts: f64, samples: Vec<f32>, skip_before: f64) -> Option<f64> {
-        let channels = usize::from(self.sound.channels);
-        let rate = f64::from(self.sound.rate);
-        let end = pts + (samples.len() / channels) as f64 / rate;
-        if end <= skip_before {
-            return None;
-        }
-        let mut feed = lock(&self.feed);
-        feed.samples += samples.len();
-        feed.chunks.push_back(Chunk { pts, samples });
-        Some(end)
+        lock(&self.feed).push_pcm(
+            pts,
+            samples,
+            usize::from(self.sound.channels),
+            f64::from(self.sound.rate),
+            skip_before,
+        )
     }
 
-    /// Forgets queued sound (a seek).
+    /// Forgets queued sound (a seek) and wakes the sound thread immediately to flush WASAPI.
     pub(super) fn flush(&self) {
-        let mut feed = lock(&self.feed);
-        feed.chunks.clear();
-        feed.samples = 0;
-        feed.cursor = None;
+        lock(&self.feed).flush();
+        let wake = lock(&self.wake).clone();
+        if let Some(wake) = wake {
+            signal_event(&wake);
+        }
     }
 
     /// Drops queued sound that playback has already passed while muted.
@@ -156,65 +143,125 @@ impl Queue {
     }
 
     pub(super) fn set_gain(&self, gain: f32) {
-        lock(&self.feed).gain = gain.clamp(0.0, 1.0);
+        lock(&self.feed).set_gain(gain);
     }
 
-    /// Enough is queued; the decoder may wait.
+    /// Enough future sound is queued past the write cursor; the decoder may wait.
     pub(super) fn full(&self) -> bool {
-        let per_second = f64::from(self.sound.rate) * f64::from(self.sound.channels);
-        lock(&self.feed).samples as f64 >= AHEAD * per_second
+        lock(&self.feed).is_full(usize::from(self.sound.channels), f64::from(self.sound.rate))
+    }
+
+    fn set_wake(&self, wake: Arc<OwnedEvent>) {
+        let prev = lock(&self.wake).replace(wake);
+        drop(prev);
+    }
+
+    fn clear_wake(&self, wake: &Arc<OwnedEvent>) {
+        let prev = {
+            let mut slot = lock(&self.wake);
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, wake)) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(prev);
     }
 }
 
-/// A clip's sound output; dropping it stops the WASAPI stream and thread while leaving its
-/// [`Queue`] intact for a prompt unmute.
+/// A clip's sound output; dropping it fades out and stops the WASAPI stream and thread while
+/// leaving its [`Queue`] intact for a prompt unmute.
 pub(super) struct Output {
     feed: Arc<Mutex<Feed>>,
+    queue_wake: Arc<Mutex<Option<Arc<OwnedEvent>>>>,
     clock: Arc<Clock>,
+    wake: Arc<OwnedEvent>,
     stream: u64,
 }
 
 impl Output {
     pub(super) fn open(queue: &Queue, clock: Arc<Clock>) -> Result<Self, String> {
+        let wake = create_wake_event()?;
         let stream = {
             let mut feed = lock(&queue.feed);
             feed.stream = feed.stream.wrapping_add(1).max(1);
             feed.cursor = None;
             feed.stream
         };
-        let (thread_feed, thread_clock, sound) = (queue.feed.clone(), clock.clone(), queue.sound);
+        queue.set_wake(wake.clone());
+        clock.set_wake(wake.clone());
+        let (thread_feed, thread_clock, thread_wake, sound) =
+            (queue.feed.clone(), clock.clone(), wake.clone(), queue.sound);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("rune-video-sound".into())
-            .spawn(move || {
-                // SAFETY: COM for this thread, matched below.
-                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                match Stream::new(sound) {
-                    Ok(s) if ready.send(Ok(())).is_ok() => {
-                        s.run(&thread_feed, stream, &thread_clock, sound);
+        let spawned = std::thread::Builder::new().name("rune-video-sound".into()).spawn(move || {
+            let _com = match ComGuard::init() {
+                Ok(com) => com,
+                Err(e) => {
+                    thread_clock.clear_wake(&thread_wake);
+                    ready.send(Err(e)).ok();
+                    return;
+                }
+            };
+            {
+                match DeviceMonitor::new(thread_wake.clone()) {
+                    Ok(monitor) => {
+                        monitor.set_disconnected(true);
+                        let initial = match monitor.open_stream(sound) {
+                            Ok(s) => Ok(Ok(s)),
+                            Err(err) if should_start_detached(err.kind) => Ok(Err(err.kind)),
+                            Err(err) => Err(err.message),
+                        };
+                        match initial {
+                            Ok(init) if ready.send(Ok(())).is_ok() => run_worker(
+                                monitor, init, &thread_feed, stream, &thread_clock, sound,
+                                &thread_wake,
+                            ),
+                            Ok(_) => {}
+                            Err(e) => {
+                                ready.send(Err(e)).ok();
+                            }
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         ready.send(Err(e)).ok();
                     }
                 }
-                if com {
-                    // SAFETY: matches the initialisation above.
-                    unsafe { CoUninitialize() };
-                }
-            })
-            .map_err(|e| e.to_string())?;
+            }
+            thread_clock.clear_wake(&thread_wake);
+        });
+        if let Err(e) = spawned {
+            queue.clear_wake(&wake);
+            clock.clear_wake(&wake);
+            return Err(e.to_string());
+        }
         match started.recv_timeout(Duration::from_millis(750)) {
-            Ok(Ok(())) => Ok(Self { feed: queue.feed.clone(), clock, stream }),
-            Ok(Err(e)) => Err(e),
+            Ok(Ok(())) => Ok(Self {
+                feed: queue.feed.clone(),
+                queue_wake: queue.wake.clone(),
+                clock,
+                wake,
+                stream,
+            }),
+            Ok(Err(e)) => {
+                queue.clear_wake(&wake);
+                clock.clear_wake(&wake);
+                Err(e)
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let mut feed = lock(&queue.feed);
-                if feed.stream == stream {
-                    feed.stream = feed.stream.wrapping_add(1);
+                {
+                    let mut feed = lock(&queue.feed);
+                    if feed.stream == stream {
+                        feed.stream = feed.stream.wrapping_add(1);
+                    }
                 }
+                queue.clear_wake(&wake);
+                clock.clear_wake(&wake);
+                signal_event(&wake);
                 Err("opening sound output timed out".into())
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                queue.clear_wake(&wake);
+                clock.clear_wake(&wake);
                 Err("the sound thread stopped".into())
             }
         }
@@ -237,7 +284,17 @@ impl Drop for Output {
                 feed.stream = feed.stream.wrapping_add(1);
             }
         }
-        self.clock.changed.notify_all();
+        let prev_wake = {
+            let mut slot = lock(&self.queue_wake);
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.wake)) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(prev_wake);
+        self.clock.clear_wake(&self.wake);
+        signal_event(&self.wake);
     }
 }
 
@@ -249,280 +306,480 @@ fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
         let buffer = sample.ConvertToContiguousBuffer().ok()?;
         let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
         buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
-        let bytes: &[u8] = if base.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(base, len as usize) };
+        let bytes: &[u8] = if base.is_null() || len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(base, len as usize)
+        };
         let values = decode_f32_samples(bytes);
         buffer.Unlock().ok();
         Some(values)
     }
 }
 
-/// The stream's wake event, closed when dropped so no return path leaks it.
-struct OwnedEvent(HANDLE);
+enum FillOutcome {
+    Exit,
+    Flushed,
+    Filled(Option<f64>),
+}
 
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` came from `CreateEventW` and is closed only here.
-        unsafe { CloseHandle(self.0).ok() };
+enum RenderStep {
+    Exit,
+    Flushed,
+    Fault(StreamFault),
+    Committed { off: Option<f64>, write_epoch: u64 },
+}
+
+struct WorkerState<'a> {
+    monitor: DeviceMonitor,
+    device: Option<Stream>,
+    feed: &'a Mutex<Feed>,
+    stream_id: u64,
+    clock: &'a Clock,
+    wake: &'a OwnedEvent,
+    channels: usize,
+    rate: f64,
+    started: bool,
+    written: u64,
+    since: Option<Instant>,
+    drift: Drift,
+    playout: Playout,
+    scratch: Vec<f32>,
+    recovery: EndpointRecovery,
+    epoch: StreamEpoch,
+}
+
+impl WorkerState<'_> {
+    fn clock_pos(&self, now: Instant) -> Option<f64> {
+        self.clock
+            .get()
+            .filter(|a| (a.rate - 1.0).abs() < 1e-6)
+            .map(|a| a.position(now))
     }
-}
 
-struct Stream {
-    client: IAudioClient,
-    render: IAudioRenderClient,
-    frames: u32,
-    latency: Duration,
-    /// The device's position counter and its ticks per second, when available.
-    position: Option<(IAudioClock, u64)>,
-    /// Declared last, so the audio interfaces that signal it are released before it closes.
-    event: OwnedEvent,
-}
-
-/// Smoothed audio-vs-clock drift and learned start-latency bias.
-#[derive(Default)]
-struct Drift {
-    /// Exponentially smoothed `cursor - want` offset, in seconds.
-    avg: f64,
-    /// Start-latency correction learned during the first `SETTLE` after `Start()`.
-    bias: f64,
-}
-
-impl Drift {
-    fn reset(&mut self) {
-        self.avg = 0.0;
-    }
-
-    /// Folds one write's offset (`Some(cursor - want)` within `SLOP`, or `None` on jump).
-    /// Returns `Some(nudge)` once the smoothed offset passes `NUDGE`, updating `bias` while
-    /// `since_start` is within `SETTLE`.
-    fn observe(&mut self, off: Option<f64>, since_start: Option<Duration>) -> Option<f64> {
-        let Some(off) = off else {
-            self.avg = 0.0;
-            return None;
-        };
-        self.avg += (off - self.avg) * SMOOTH;
-        if self.avg.abs() > NUDGE {
-            let nudge = self.avg;
-            if since_start.is_some_and(|d| d < SETTLE) {
-                self.bias = (self.bias - nudge).clamp(-POSITION_SLACK, POSITION_SLACK);
-            }
-            self.avg = 0.0;
-            return Some(nudge);
-        }
-        None
-    }
-}
-
-impl Stream {
-    fn new(sound: Sound) -> Result<Self, String> {
-        // SAFETY: COM calls on this thread's objects; the format describes interleaved float.
-        unsafe {
-            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message())?;
-            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|_| "no sound output device".to_string())?;
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|e| e.message())?;
-            let block = 4 * sound.channels;
-            let format = WAVEFORMATEX {
-                wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-                nChannels: sound.channels,
-                nSamplesPerSec: sound.rate,
-                nAvgBytesPerSec: sound.rate * u32::from(block),
-                nBlockAlign: block,
-                wBitsPerSample: 32,
-                cbSize: 0,
-            };
-            let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER.as_nanos() as i64 / 100, 0, &format, None).map_err(|e| e.message())?;
-            let event = OwnedEvent(CreateEventW(None, false, false, None).map_err(|e| e.message())?);
-            client.SetEventHandle(event.0).map_err(|e| e.message())?;
-            let render: IAudioRenderClient = client.GetService().map_err(|e| e.message())?;
-            let frames = client.GetBufferSize().map_err(|e| e.message())?;
-            let latency = Duration::from_nanos(client.GetStreamLatency().unwrap_or(0).max(0) as u64 * 100);
-            let position = client
-                .GetService::<IAudioClock>()
-                .ok()
-                .and_then(|c| c.GetFrequency().ok().filter(|f| *f > 0).map(|f| (c, f)));
-            Ok(Self { client, render, event, frames, latency, position })
+    fn clear_feed_cursor(&self) {
+        let mut guard = lock(self.feed);
+        if guard.stream == self.stream_id {
+            guard.cursor = None;
         }
     }
 
-    /// When the next sample written will be heard. Running, uses `IAudioClock::GetPosition`
-    /// (written frames minus played, extrapolated with QPC); else falls back to the buffer
-    /// padding, stream latency, and learned start bias.
-    fn heard(&self, now: Instant, written: u64, padding: u32, rate: f64, running: bool, bias: f64) -> Instant {
-        let reading = self.position.as_ref().filter(|_| running).and_then(|(clock, frequency)| {
-            let (mut position, mut counter) = (0u64, 0u64);
-            // SAFETY: reads into locals from this stream's clock.
-            unsafe { clock.GetPosition(&mut position, Some(&mut counter)) }.ok()?;
-            Some((position, *frequency, counter))
-        });
-        let qpc = reading.map(|_| query_performance_counter());
-        let wait = heard_wait(self.latency, padding, rate, bias, written, reading, qpc);
-        now + Duration::from_secs_f64(wait)
+    fn reset_render_state(&mut self, reset_bias: bool) {
+        self.started = false;
+        self.written = 0;
+        self.since = None;
+        if reset_bias {
+            self.drift = Drift::default();
+        } else {
+            self.drift.reset();
+        }
+        self.playout.reset_for_start();
+        self.clear_feed_cursor();
     }
 
-    fn run(&self, feed: &Mutex<Feed>, stream: u64, clock: &Clock, sound: Sound) {
-        let channels = usize::from(sound.channels);
-        let rate = f64::from(sound.rate);
-        let mut started = false;
-        let mut written = 0u64;
-        let mut since: Option<Instant> = None;
-        let mut drift = Drift::default();
-        loop {
-            if !started {
-                // Stopped: sleep until the clock runs, not on the device's period.
-                clock.wait_while_stopped(Duration::from_secs(1));
-            }
-            // SAFETY: a wait on this stream's own event.
-            let woke = started && unsafe { WaitForSingleObject(self.event.0, 20) } == WAIT_OBJECT_0;
-            if lock(feed).stream != stream {
-                break;
-            }
-            let anchor = clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
-            let Some(anchor) = anchor else {
-                if started {
-                    // SAFETY: stops and empties this stream.
-                    unsafe {
-                        self.client.Stop().ok();
-                        self.client.Reset().ok();
-                    }
-                    started = false;
-                    written = 0;
-                    since = None;
-                    let mut guard = lock(feed);
-                    if guard.stream == stream {
-                        guard.cursor = None;
-                    }
+    fn detach_stream(&mut self, fade_if_healthy: bool, now_pos: Option<f64>) {
+        if let Some(mut old) = self.device.take()
+            && self.started
+        {
+            let ramp = fade_if_healthy
+                && should_fade_out_on_stop(old.broken, false, self.recovery.is_degraded());
+            let cancel = self.monitor.default_changed_flag();
+            let _interrupted = old.fade_out_and_stop(ramp, false, self.wake, cancel);
+        }
+        let _ = self.monitor.take_endpoint_available();
+        self.monitor.set_disconnected(true);
+        self.reset_render_state(true);
+        self.epoch.on_endpoint_drop(now_pos);
+    }
+
+    fn handle_fault(&mut self, fault: StreamFault, now: Instant, now_pos: Option<f64>) {
+        match self.recovery.on_stream_fault(fault, now) {
+            FaultAction::WaitCancelable { wait_ms } => {
+                if wait_ms > 0 {
+                    wait_control(self.wake, wait_ms);
                 }
-                drift.reset();
-                continue;
-            };
-            if started && !woke {
-                continue;
             }
-            // SAFETY: buffer calls on this stream; the device buffer holds `free` frames.
-            let (alive, off) = unsafe {
-                let padding = self.client.GetCurrentPadding().unwrap_or(self.frames);
-                let free = self.frames.saturating_sub(padding);
-                if free == 0 {
+            FaultAction::InvalidateAndBackoff => {
+                if let Some(s) = self.device.as_mut() {
+                    s.broken = true;
+                }
+                self.detach_stream(false, now_pos);
+            }
+        }
+    }
+
+    fn discard_disconnected(&mut self, now_pos: f64) {
+        let mut guard = lock(self.feed);
+        if guard.stream == self.stream_id {
+            let _discarded = self.epoch.discard_disconnected_samples(
+                &mut guard,
+                now_pos,
+                self.channels,
+                self.rate,
+            );
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(mut s) = self.device.take()
+            && self.started
+        {
+            let ramp = should_fade_out_on_stop(
+                s.broken,
+                self.monitor.default_changed(),
+                self.recovery.is_degraded(),
+            );
+            let cancel = self.monitor.default_changed_flag();
+            let _interrupted = s.fade_out_and_stop(ramp, false, self.wake, cancel);
+        }
+    }
+}
+
+fn run_worker(
+    monitor: DeviceMonitor,
+    initial: Result<Stream, WasapiErrorKind>,
+    feed: &Mutex<Feed>,
+    stream_id: u64,
+    clock: &Clock,
+    sound: Sound,
+    wake: &OwnedEvent,
+) {
+    let channels = usize::from(sound.channels);
+    let rate = f64::from(sound.rate);
+    let (device, recovery) = match initial {
+        Ok(stream) => {
+            monitor.set_disconnected(false);
+            let _ = monitor.take_endpoint_available();
+            (Some(stream), EndpointRecovery::new(true))
+        }
+        Err(kind) => {
+            monitor.set_disconnected(true);
+            (None, EndpointRecovery::from_initial_open_failure(rune_core::time::now(), kind))
+        }
+    };
+    let has_stream = device.is_some();
+    let mut seen_flush = lock(feed).flush_gen;
+    let mut state = WorkerState {
+        monitor,
+        device,
+        feed,
+        stream_id,
+        clock,
+        wake,
+        channels,
+        rate,
+        started: false,
+        written: 0,
+        since: None,
+        drift: Drift::default(),
+        playout: Playout::new(channels, rate),
+        scratch: Vec::new(),
+        recovery,
+        epoch: StreamEpoch::new(has_stream),
+    };
+
+    loop {
+        let (alive, flushed) = {
+            let mut guard = lock(state.feed);
+            if guard.stream != state.stream_id {
+                (false, false)
+            } else if guard.flush_gen != seen_flush {
+                seen_flush = guard.flush_gen;
+                guard.cursor = None;
+                (true, true)
+            } else {
+                (true, false)
+            }
+        };
+        if !alive {
+            break;
+        }
+
+        let now = rune_core::time::now();
+
+        if flushed {
+            let mut went_broken = false;
+            if let Some(s) = state.device.as_mut()
+                && state.started
+            {
+                let cancel = state.monitor.default_changed_flag();
+                let _interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
+                went_broken = s.broken;
+            }
+            state.epoch.on_flush();
+            if went_broken {
+                state.handle_fault(StreamFault::Hresult(AUDCLNT_E_DEVICE_INVALIDATED), now, None);
+            } else {
+                state.reset_render_state(false);
+            }
+        }
+
+        let default_changed = state.monitor.take_default_changed();
+        if default_changed && state.device.is_some() {
+            let current_id = state.device.as_ref().and_then(|s| s.device_id.as_deref());
+            if state.monitor.default_endpoint_differs(current_id) {
+                let now_pos = state.clock_pos(now);
+                state.detach_stream(true, now_pos);
+                state.recovery.on_device_switch_requested(now);
+            } else {
+                let _ = state.monitor.take_endpoint_available();
+            }
+        }
+
+        let anchor = state.clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
+        let Some(anchor) = anchor else {
+            let mut interrupted = false;
+            let mut went_broken = false;
+            if let Some(s) = state.device.as_mut()
+                && state.started
+            {
+                let cancel = state.monitor.default_changed_flag();
+                interrupted = s.fade_out_and_stop(!s.broken, true, state.wake, cancel);
+                went_broken = s.broken;
+                state.reset_render_state(false);
+            } else {
+                state.drift.reset();
+                state.playout.reset_for_start();
+            }
+            if went_broken {
+                state.handle_fault(StreamFault::Hresult(AUDCLNT_E_DEVICE_INVALIDATED), now, None);
+            }
+            if !interrupted {
+                wait_control(state.wake, STOPPED_WAIT_MS);
+            }
+            continue;
+        };
+
+        if state.device.is_none() {
+            let endpoint_notified = state.monitor.take_endpoint_available() || default_changed;
+            let now_pos = anchor.position(now);
+            match state.recovery.poll_reopen(now, endpoint_notified) {
+                ReopenDecision::Attempt => match state.monitor.open_stream(sound) {
+                    Ok(stream) => {
+                        state.device = Some(stream);
+                        state.monitor.set_disconnected(false);
+                        state.reset_render_state(true);
+                        state.epoch.on_endpoint_attached(now_pos);
+                        state.recovery.on_stream_opened();
+                    }
+                    Err(err) => {
+                        let wait_ms = state.recovery.on_open_failed(now, err.kind);
+                        state.discard_disconnected(now_pos);
+                        wait_control(state.wake, wait_ms);
+                        continue;
+                    }
+                },
+                ReopenDecision::Wait { wait_ms } => {
+                    state.discard_disconnected(now_pos);
+                    wait_control(state.wake, wait_ms);
                     continue;
                 }
-                let Ok(data) = self.render.GetBuffer(free) else { continue };
-                let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), free as usize * channels);
-                let (alive, off) = {
-                    let mut guard = lock(feed);
-                    if guard.stream != stream {
-                        out.fill(0.0);
-                        (false, None)
-                    } else {
-                        let heard = self.heard(rune_core::time::now(), written, padding, rate, started, drift.bias);
-                        let off = fill(&mut guard, out, channels, rate, anchor.position(heard));
-                        (true, off)
-                    }
-                };
-                if self.render.ReleaseBuffer(free, 0).is_ok() {
-                    written += u64::from(free);
-                }
-                if alive && !started {
-                    started = self.client.Start().is_ok();
-                    if started {
-                        since = Some(rune_core::time::now());
-                    }
-                }
-                (alive, off)
+            }
+        }
+
+        let mut waited_timeout = false;
+        let anchor = if state.started {
+            let Some(audio_event) = state.device.as_ref().map(|s| s.event.0) else {
+                continue;
             };
-            if !alive {
-                break;
+            match wait_audio_or_control(audio_event, state.wake.0, ACTIVE_WAIT_MS) {
+                WaitResult::AudioReady => {}
+                WaitResult::ControlWake => continue,
+                WaitResult::TimedOut => {
+                    waited_timeout = true;
+                }
             }
-            let since_start = since.map(|t| rune_core::time::now().saturating_duration_since(t));
-            if let Some(nudge) = drift.observe(off, since_start) {
-                clock.nudge(anchor, nudge);
+            let (still_alive, same_flush) = {
+                let guard = lock(state.feed);
+                (guard.stream == state.stream_id, guard.flush_gen == seen_flush)
+            };
+            if !still_alive || !same_flush || state.monitor.default_changed() {
+                continue;
             }
-        }
-        // SAFETY: stops this stream; dropping it closes its event.
-        unsafe { self.client.Stop().ok() };
-    }
-}
-
-/// Current performance counter and its frequency, for extrapolating `IAudioClock::GetPosition`.
-fn query_performance_counter() -> (i64, i64) {
-    let (mut count, mut frequency) = (0i64, 0i64);
-    // SAFETY: plain reads of the performance counter into locals.
-    unsafe {
-        QueryPerformanceCounter(&mut count);
-        QueryPerformanceFrequency(&mut frequency);
-    }
-    (count, frequency)
-}
-
-/// Seconds until the next sample written to the device buffer is heard. Running, computes
-/// `written / rate - position / frequency - age` from `IAudioClock::GetPosition`
-/// (`qpc_100ns` is in 100 ns units) and QPC; falls back to `(latency + padding / rate + bias).max(0)`
-/// when stopped, unavailable, or outside `[0, buffered + POSITION_SLACK]`.
-fn heard_wait(
-    latency: Duration,
-    padding: u32,
-    rate: f64,
-    bias: f64,
-    written: u64,
-    reading: Option<(u64, u64, u64)>,
-    qpc: Option<(i64, i64)>,
-) -> f64 {
-    let buffered = (latency.as_secs_f64() + f64::from(padding) / rate + bias).max(0.0);
-    let (Some((position, frequency, qpc_100ns)), Some((qpc_now, qpc_freq))) = (reading, qpc) else {
-        return buffered;
-    };
-    if frequency == 0 || qpc_freq <= 0 {
-        return buffered;
-    }
-    let played = position as f64 / frequency as f64;
-    let now_100ns = (i128::from(qpc_now) * 10_000_000) / i128::from(qpc_freq);
-    let age = (now_100ns - i128::from(qpc_100ns)) as f64 / 1e7;
-    let wait = written as f64 / rate - played - age;
-    if (0.0..=buffered + POSITION_SLACK).contains(&wait) { wait } else { buffered }
-}
-
-/// Writes `out` with the sound from media time `want` on. Within `SLOP` of the last write's
-/// end, continues seamlessly and returns `Some(cursor - want)`; further off (start, seek,
-/// stall), jumps to `want` and returns `None`.
-fn fill(feed: &mut Feed, out: &mut [f32], channels: usize, rate: f64, want: f64) -> Option<f64> {
-    let (mut cursor, off) = match feed.cursor {
-        Some(c) if (c - want).abs() < SLOP => (c, Some(c - want)),
-        _ => (want, None),
-    };
-    let frames = out.len() / channels;
-    let mut written = 0;
-    while written < frames {
-        while let Some(c) = feed.chunks.front() {
-            let end = c.pts + (c.samples.len() / channels) as f64 / rate;
-            if end > cursor + 0.5 / rate {
-                break;
-            }
-            feed.samples -= c.samples.len();
-            feed.chunks.pop_front();
-        }
-        let Some(chunk) = feed.chunks.front() else {
-            out[written * channels..].fill(0.0);
-            cursor += (frames - written) as f64 / rate;
-            break;
-        };
-        let start = ((cursor - chunk.pts) * rate).round() as i64;
-        let n = if start < 0 {
-            let n = ((-start) as usize).min(frames - written);
-            out[written * channels..(written + n) * channels].fill(0.0);
-            n
+            let Some(fresh) = state.clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6) else {
+                continue;
+            };
+            fresh
         } else {
-            let start = start as usize;
-            let n = (chunk.samples.len() / channels - start).min(frames - written);
-            let gain = feed.gain;
-            for (o, s) in out[written * channels..(written + n) * channels].iter_mut().zip(&chunk.samples[start * channels..]) {
-                *o = s * gain;
-            }
-            n
+            anchor
         };
-        written += n;
-        cursor += n as f64 / rate;
+
+        let Some((frames, format, padding_res)) =
+            state.device.as_ref().map(|s| (s.frames, s.format, s.current_padding()))
+        else {
+            continue;
+        };
+        if frames == 0 {
+            let now = rune_core::time::now();
+            state.handle_fault(StreamFault::ZeroBufferCapacity, now, Some(anchor.position(now)));
+            continue;
+        }
+        let padding = match padding_res {
+            Ok(p) => p,
+            Err(err) => {
+                let now = rune_core::time::now();
+                state.handle_fault(
+                    StreamFault::Hresult(err.code().0),
+                    now,
+                    Some(anchor.position(now)),
+                );
+                continue;
+            }
+        };
+        let free = frames.saturating_sub(padding);
+        if free == 0 {
+            let now = rune_core::time::now();
+            let fault = if waited_timeout {
+                StreamFault::StalledWaitTimeout
+            } else {
+                StreamFault::ZeroFree
+            };
+            state.handle_fault(fault, now, Some(anchor.position(now)));
+            continue;
+        }
+        let Ok(layout) = format.f32_buffer_layout(free as usize) else {
+            let now = rune_core::time::now();
+            state.handle_fault(StreamFault::BufferWriteRejected, now, Some(anchor.position(now)));
+            continue;
+        };
+        state.scratch.resize(layout.samples, 0.0);
+
+        let write_epoch = state.epoch.id();
+        let step = {
+            let Some(s) = state.device.as_ref() else {
+                continue;
+            };
+            // SAFETY: `s.render` is owned by this thread and `free` is within `s.frames`.
+            match unsafe { s.render.GetBuffer(free) } {
+                Err(err) => RenderStep::Fault(StreamFault::Hresult(err.code().0)),
+                Ok(data) => {
+                    let buf_guard = RenderBufferGuard::new(&s.render);
+                    if data.is_null() {
+                        drop(buf_guard);
+                        RenderStep::Fault(StreamFault::NullRenderBuffer)
+                    } else {
+                        let outcome = {
+                            let mut guard = lock(state.feed);
+                            if guard.stream != state.stream_id {
+                                FillOutcome::Exit
+                            } else if guard.flush_gen != seen_flush {
+                                FillOutcome::Flushed
+                            } else {
+                                let now = rune_core::time::now();
+                                let heard = s.heard(
+                                    now,
+                                    state.written,
+                                    padding,
+                                    state.rate,
+                                    state.started,
+                                    state.drift.bias,
+                                );
+                                let want = anchor.position(heard);
+                                let heard_pos = anchor.position(now);
+                                let off = guard.fill(
+                                    &mut state.playout,
+                                    &mut state.scratch,
+                                    state.channels,
+                                    state.rate,
+                                    want,
+                                    heard_pos,
+                                );
+                                FillOutcome::Filled(off)
+                            }
+                        };
+                        match outcome {
+                            FillOutcome::Exit => {
+                                drop(buf_guard);
+                                RenderStep::Exit
+                            }
+                            FillOutcome::Flushed => {
+                                drop(buf_guard);
+                                RenderStep::Flushed
+                            }
+                            FillOutcome::Filled(off) => {
+                                // SAFETY: `GetBuffer(free)` succeeded for `format`, so non-null
+                                // `data` points to `free * format.block_align` writable bytes
+                                // valid until `buf_guard` releases it, disjoint from initialized
+                                // `state.scratch`. Never forms `&mut [f32]` over uninitialized or
+                                // potentially unaligned WASAPI memory.
+                                if unsafe {
+                                    write_wasapi_f32_buffer(
+                                        data,
+                                        free as usize,
+                                        format,
+                                        &state.scratch,
+                                    )
+                                }
+                                .is_err()
+                                {
+                                    drop(buf_guard);
+                                    RenderStep::Fault(StreamFault::BufferWriteRejected)
+                                } else {
+                                    match buf_guard.release(free, 0) {
+                                        Ok(()) => RenderStep::Committed { off, write_epoch },
+                                        Err(err) => {
+                                            RenderStep::Fault(StreamFault::Hresult(err.code().0))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let (off, write_epoch) = match step {
+            RenderStep::Exit => break,
+            RenderStep::Flushed => continue,
+            RenderStep::Fault(fault) => {
+                let now = rune_core::time::now();
+                state.handle_fault(fault, now, Some(anchor.position(now)));
+                continue;
+            }
+            RenderStep::Committed { off, write_epoch } => {
+                state.written += u64::from(free);
+                (off, write_epoch)
+            }
+        };
+
+        if !state.started {
+            let Some(start_res) = state.device.as_ref().map(|s| {
+                // SAFETY: Starts playback on this thread's initialized WASAPI client.
+                unsafe { s.client.Start() }
+            }) else {
+                continue;
+            };
+            match start_res {
+                Ok(()) => {
+                    state.started = true;
+                    state.since = Some(rune_core::time::now());
+                    state.recovery.on_stream_healthy();
+                }
+                Err(err) => {
+                    let now = rune_core::time::now();
+                    state.handle_fault(
+                        StreamFault::Hresult(err.code().0),
+                        now,
+                        Some(anchor.position(now)),
+                    );
+                    continue;
+                }
+            }
+        } else {
+            state.recovery.on_write_committed();
+        }
+
+        if state.epoch.allows_clock_nudge(write_epoch) {
+            let since_start =
+                state.since.map(|t| rune_core::time::now().saturating_duration_since(t));
+            if let Some(nudge) = state.drift.observe(off, since_start) {
+                state.clock.nudge(anchor, nudge);
+            }
+        }
     }
-    feed.cursor = Some(cursor);
-    off
+
+    state.shutdown();
 }
 
 #[cfg(test)]

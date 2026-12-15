@@ -8,15 +8,23 @@ use std::cell::RefCell;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::time::Duration;
 
+thread_local!(static CLOCK: RefCell<Monotonic> = const { RefCell::new(Monotonic::new()) });
+
 /// A monotonic reading of the page clock, in the same terms as `std::time::Instant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instant(Duration);
 
 impl Instant {
     pub fn now() -> Self {
-        thread_local!(static CLOCK: RefCell<Monotonic> = const { RefCell::new(Monotonic::new()) });
         let ms = CLOCK.with(|clock| clock.borrow_mut().read(js::performance_now()));
         Instant(Duration::from_secs_f64(ms / 1000.0))
+    }
+
+    /// Recovers the raw `performance.now()` millisecond reading corresponding to this monotonic
+    /// instant (subtracting any offset added after a fake-clock jump), without crossing JS FFI.
+    #[doc(hidden)]
+    pub fn as_raw_page_ms(self) -> Option<f64> {
+        CLOCK.with(|clock| clock.borrow().raw_ms(self.0.as_secs_f64() * 1000.0))
     }
 
     pub fn duration_since(&self, earlier: Instant) -> Duration { self.saturating_duration_since(earlier) }
@@ -26,7 +34,7 @@ impl Instant {
     pub fn checked_add(&self, duration: Duration) -> Option<Instant> { self.0.checked_add(duration).map(Instant) }
     pub fn checked_sub(&self, duration: Duration) -> Option<Instant> { self.0.checked_sub(duration).map(Instant) }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fn to_web_time(self) -> web_time::Instant {
         let now = Instant::now();
         match self.checked_duration_since(now) {
@@ -76,15 +84,20 @@ impl Monotonic {
         if t < self.last { self.offset = self.last - source; } else { self.last = t; }
         self.last
     }
+
+    pub(crate) fn raw_ms(&self, instant_ms: f64) -> Option<f64> {
+        let raw = instant_ms - self.offset;
+        (raw.is_finite() && raw > 0.0).then_some(raw)
+    }
 }
 
 /// How long the page has existed: `performance.now()` counts from the start of its navigation
 /// (`performance.timeOrigin`). Read raw, not kept monotonic as [`Instant`] is. `None` for a reading
 /// that isn't a finite, non-negative time.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) fn page_age() -> Option<Duration> { Duration::try_from_secs_f64(js::performance_now() / 1000.0).ok() }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod js {
     use wasm_bindgen::prelude::*;
     use wasm_bindgen::JsCast;
@@ -102,7 +115,7 @@ mod js {
     pub(super) fn performance_now() -> f64 { js_sys::global().unchecked_into::<Global>().performance().now() }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod js {
     pub(super) fn performance_now() -> f64 { 0.0 }
 }

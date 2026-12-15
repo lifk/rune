@@ -69,28 +69,28 @@ pub(crate) fn set_hdr_status(status: HdrStatus) {
 /// KWin maps SDR content against it; a UI drawn at 1.0 would be a dim 80 cd/m² otherwise.
 pub const HDR_WHITE_SCALE: f32 = 203.0 / 80.0;
 
-pub(crate) fn format_name(format: wgpu::TextureFormat) -> &'static str {
+pub(crate) fn format_name(format: rune_gpu::TextureFormat) -> &'static str {
     match format {
-        wgpu::TextureFormat::Rgba16Float => "Rgba16Float",
-        wgpu::TextureFormat::Rgb10a2Unorm => "Rgb10a2Unorm",
-        wgpu::TextureFormat::Bgra8Unorm => "Bgra8Unorm",
-        wgpu::TextureFormat::Bgra8UnormSrgb => "Bgra8UnormSrgb",
-        wgpu::TextureFormat::Rgba8Unorm => "Rgba8Unorm",
-        wgpu::TextureFormat::Rgba8UnormSrgb => "Rgba8UnormSrgb",
+        rune_gpu::TextureFormat::Rgba16Float => "Rgba16Float",
+        rune_gpu::TextureFormat::Rgb10a2Unorm => "Rgb10a2Unorm",
+        rune_gpu::TextureFormat::Bgra8Unorm => "Bgra8Unorm",
+        rune_gpu::TextureFormat::Bgra8UnormSrgb => "Bgra8UnormSrgb",
+        rune_gpu::TextureFormat::Rgba8Unorm => "Rgba8Unorm",
+        rune_gpu::TextureFormat::Rgba8UnormSrgb => "Rgba8UnormSrgb",
         _ => "other",
     }
 }
 
-pub(crate) fn color_space_name(color_space: wgpu::SurfaceColorSpace) -> &'static str {
+pub(crate) fn color_space_name(color_space: rune_gpu::SurfaceColorSpace) -> &'static str {
     match color_space {
-        wgpu::SurfaceColorSpace::Auto => "Auto",
-        wgpu::SurfaceColorSpace::Srgb => "Srgb",
-        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => "ExtendedSrgbLinear (scRGB)",
-        wgpu::SurfaceColorSpace::ExtendedSrgb => "ExtendedSrgb",
-        wgpu::SurfaceColorSpace::DisplayP3 => "DisplayP3",
-        wgpu::SurfaceColorSpace::ExtendedDisplayP3 => "ExtendedDisplayP3",
-        wgpu::SurfaceColorSpace::Bt2100Pq => "Bt2100Pq (HDR10)",
-        wgpu::SurfaceColorSpace::Bt2100Hlg => "Bt2100Hlg",
+        rune_gpu::SurfaceColorSpace::Auto => "Auto",
+        rune_gpu::SurfaceColorSpace::Srgb => "Srgb",
+        rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear => "ExtendedSrgbLinear (scRGB)",
+        rune_gpu::SurfaceColorSpace::ExtendedSrgb => "ExtendedSrgb",
+        rune_gpu::SurfaceColorSpace::DisplayP3 => "DisplayP3",
+        rune_gpu::SurfaceColorSpace::ExtendedDisplayP3 => "ExtendedDisplayP3",
+        rune_gpu::SurfaceColorSpace::Bt2100Pq => "Bt2100Pq (HDR10)",
+        rune_gpu::SurfaceColorSpace::Bt2100Hlg => "Bt2100Hlg",
     }
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn color_space_name(color_space: wgpu::SurfaceColorSpace) -> &'static
 /// app's settings and diagnostics. A window that asked for HDR and got SDR keeps the blend mode
 /// the app chose; one that asked for nothing leaves an existing macOS wide-color surface alone.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn apply_hdr_output(rt: &mut crate::runtime::RuntimeCore, config: &wgpu::SurfaceConfiguration) {
+pub(crate) fn apply_hdr_output(rt: &mut crate::runtime::RuntimeCore, config: &rune_gpu::SurfaceConfiguration) {
     let requested = rt.hdr();
     if requested == Hdr::Off {
         // A surface that stopped asking for HDR returns to the app's blend mode.

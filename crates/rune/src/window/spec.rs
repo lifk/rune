@@ -11,7 +11,7 @@ mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
-pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use options::{LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
@@ -25,25 +25,26 @@ pub(crate) use display::{OpenAs, PlaceRequest};
 pub(crate) use display::macos_visible_frame_to_work_area;
 #[cfg(test)]
 pub(crate) use display::native_bounds_for;
-pub(crate) use erased::{flatten, has_opened, take_opened, validate};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use erased::flatten;
+pub(crate) use erased::{has_opened, take_opened, validate};
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
+pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use limits::{SizeLimitOp, plan_size_limit_ops};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use options::apply_unix_app_id;
-#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
-#[cfg_attr(target_os = "macos", allow(unused_imports))]
-pub(crate) use options::effective_app_id;
+pub(crate) use options::{apply_unix_app_id, effective_app_id};
 pub(crate) use options::{normalize_app_id, normalize_represented_file, sanitize_aspect_ratio};
 #[cfg(target_os = "macos")]
 pub(crate) use options::{
     LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
     MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
     MAC_COLLECTION_IGNORES_CYCLE, MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, MAC_COLLECTION_STATIONARY,
-    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, rejoin_spaces_action,
-    sanitize_collection_behavior,
+    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, TabbingEligibility, can_add_tabbed_window,
+    rejoin_spaces_action, sanitize_collection_behavior,
 };
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use options::{represented_file_title, represented_path_is_dir};
@@ -56,6 +57,7 @@ macro_rules! forward_app_builders {
     );* $(;)?) => {
         $(
             $(#[$meta])*
+            #[inline]
             pub fn $name(mut self, $($arg: $ty),*) -> Self {
                 self.app = forward_app_builders!(@call self.app, $name $(, $target)?, ($($arg),*));
                 self
@@ -87,8 +89,16 @@ impl<S: 'static> WindowSpec<S> {
     /// host CLI before factory discovery with run_windows_with_args(options, [], factory).
     /// App::accessory is process-level: use run_windows_with(RunOptions, factory) instead.
     /// AppHandle::set_dock_icon remains global.
-    pub fn from_app(key: impl Into<String>, app: App<S>) -> Self {
-        Self { key: key.into(), options: app.window_options.clone(), app, on_created: None }
+    pub fn from_app(key: impl Into<String>, mut app: App<S>) -> Self {
+        let key = key.into();
+        app.saved_state.rebind_staged_key(&key);
+        Self { key, options: app.window_options.clone(), app, on_created: None }
+    }
+
+    /// Returns any initial saved-state bytes attached to this window (via
+    /// [`Self::with_saved_state`] or staged by the platform host for this window's key).
+    pub fn initial_saved_state(&self) -> Option<&[u8]> {
+        self.app.initial_saved_state()
     }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
@@ -164,6 +174,11 @@ impl<S: 'static> WindowSpec<S> {
         ///     .app_id("io.example.Main.FileChooser");
         /// ```
         app_id(id: impl Into<String>);
+        /// Maximum time on Wayland for programmatic close or app quit to wait for a pending
+        /// [`WindowHandle::flash(true)`](crate::WindowHandle::flash) request to be processed by
+        /// the compositor, like [`App::flash_wait`]. `None` (default) and `Some(Duration::ZERO)`
+        /// disable waiting. Ignored off Wayland, headless, and on web.
+        flash_wait(wait: Option<std::time::Duration>);
         /// Open this window without taking focus from the window that has it, such as a window a
         /// tab is dragged into while the press stays with its strip. A later `open` or `focus`
         /// activates it.
@@ -172,27 +187,7 @@ impl<S: 'static> WindowSpec<S> {
         maximized(maximized: bool);
         /// Open this window full screen, like `App::full_screen`.
         full_screen(full_screen: bool);
-        /// AppKit native window policy, like [`App::macos_window`]. Ignored on other platforms.
-        ///
-        /// ```no_run
-        /// use rune::{AppSpec, MacWindowOptions, WindowSpec, el};
-        ///
-        /// let spec = WindowSpec::new("doc", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false).show_title(true));
-        /// let _ = spec;
-        /// ```
-        macos_window(options: crate::MacWindowOptions);
-        /// Win32 native window policy, like `App::windows_window`. Ignored on other platforms.
-        ///
-        /// ```no_run
-        /// use rune::{AppSpec, WindowSpec, WindowsWindowOptions, el};
-        ///
-        /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
-        ///     .windows_window(WindowsWindowOptions::default().tool_window(true));
-        /// let _ = spec;
-        /// ```
-        windows_window(options: crate::WindowsWindowOptions);
-        /// Exclude this window from screen captures on Windows and macOS, like `App::exclude_from_capture`.
+        /// Exclude this window from screen captures on Windows, macOS, and Android, like `App::exclude_from_capture`.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
@@ -212,6 +207,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         keep_awake(keep_awake: bool);
+        /// Initial mobile system chrome preferences, like [`App::system_chrome`].
+        system_chrome(chrome: crate::SystemChrome);
         /// Preferred native light or dark chrome for this window, like [`App::color_scheme`].
         ///
         /// ```no_run
@@ -232,7 +229,7 @@ impl<S: 'static> WindowSpec<S> {
         /// use rune::{AppSpec, WindowBackdrop, WindowOptions, WindowSpec, el};
         ///
         /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .options(WindowOptions { transparent: true, ..Default::default() })
+        ///     .options(WindowOptions::default().transparent(true))
         ///     .window_backdrop(WindowBackdrop::Mica);
         /// let _ = spec;
         /// ```
@@ -249,6 +246,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         media_keys();
+        /// Installs an opt-in declarative [`Keymap`](crate::Keymap) for this window, like [`App::keymap`](crate::App::keymap).
+        keymap(keymap: crate::Keymap);
         /// Tab visits every focusable control in this window, like `App::tab_visits_controls`.
         tab_visits_controls(on: bool);
         /// Release this window's GPU device and renderer when it closes, like `App::release_gpu_when_closed`.
@@ -307,22 +306,6 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         resize_sync(mode: crate::ResizeSync);
-        /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
-        /// [`App::resize_edges`].
-        ///
-        /// ```no_run
-        /// use rune::{AppSpec, ResizeEdges, WindowSpec, el};
-        ///
-        /// let spec = WindowSpec::new("editor", AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
-        ///     .resize_edges(ResizeEdges::Never);
-        /// let _ = spec;
-        /// ```
-        resize_edges(edges: crate::ResizeEdges);
-        /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
-        /// [`App::transient_for`].
-        transient_for(parent: impl Into<crate::TransientParent>);
-        /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
-        modal(modal: bool);
         /// Name the effect pipelines this window compiles ahead of their first use, like [`App::prewarm_effects`].
         ///
         /// ```no_run
@@ -333,17 +316,43 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         prewarm_effects(effects: impl Into<crate::PrewarmEffects>);
+        /// Register custom [`ShaderSpec`](crate::ShaderSpec)s this window compiles ahead of their
+        /// first use, like [`App::prewarm_shaders`].
+        prewarm_shaders(specs: impl IntoIterator<Item = crate::ShaderSpec>);
         on_focus(f: fn(&mut S, bool, &mut crate::Tx));
         on_modifiers(f: fn(&mut S, crate::Mods, &mut crate::Tx));
         /// This window going off screen and back, like `App::on_visibility`.
         on_visibility(f: fn(&mut S, bool, &mut crate::Tx));
+        /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
+        on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut crate::Tx));
         /// Called when a file drag enters (`true`) or leaves/drops on (`false`) this window, like
         /// [`App::on_file_drag`].
         on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);
+        /// Called once when a programmatic frame request lands or is superseded, like
+        /// [`App::on_frame_landed`].
+        on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Runs when the operating system reports memory pressure, like [`App::on_memory_warning`].
+        on_memory_warning(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Serializes this window's state when the OS saves instance state, like [`App::on_save_state`].
+        on_save_state(save: impl FnMut(&S) -> Vec<u8> + 'static);
+        /// Restores saved bytes before `setup` and the first `view`, like [`App::on_restore_state`].
+        on_restore_state(restore: impl FnMut(&mut S, &[u8]) + 'static);
+        /// Pairs [`Self::on_save_state`] and [`Self::on_restore_state`], like [`App::saved_state`].
+        saved_state(save: impl FnMut(&S) -> Vec<u8> + 'static, restore: impl FnMut(&mut S, &[u8]) + 'static);
+        /// Supplies an initial saved-state payload for this window, like [`App::with_saved_state`].
+        with_saved_state(bytes: Vec<u8>);
+        /// Runs periodically while this window draws continuously without resting, like
+        /// [`App::on_active_trim`].
+        on_active_trim(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Removes any [`Self::on_active_trim`] callback registered on this window, like
+        /// [`App::clear_on_active_trim`].
+        clear_on_active_trim();
         /// This window's editor's input method events, like `App::on_ime`.
         on_ime(f: fn(&mut S, &crate::Ime, &mut crate::Tx) -> bool);
+        /// Predictive back gesture handler for this window, like [`App::on_back_gesture`].
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut crate::Tx) -> bool);
         /// In-window handler for text-field menus, like [`App::on_field_menu`].
         on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut crate::Tx));
         /// In-window handler for pop-up and context menus, like [`App::on_popup_menu`].
@@ -401,6 +410,9 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
+        /// Runs once with the failure reason when initial native creation fails and the host
+        /// finishes, immediately before `on_close`, like [`App::on_open_failed`].
+        on_open_failed(f: fn(&mut S, &str, &mut crate::Tx));
         /// Runs whenever this window closes, like `App::on_close`.
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.
@@ -423,6 +435,11 @@ impl<S: 'static> WindowSpec<S> {
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, locks/unlocks the screen, or changes the active user session, like [`App::on_power`].
         on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
+        /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
+        /// [`App::on_clock_change`].
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
+        /// Runs when the OS clipboard changes, like [`App::on_clipboard_change`].
+        on_clipboard_change(f: fn(&mut S, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.
         on_open_url(f: fn(&mut S, &str, &mut crate::Tx));
         /// Receives files opened with the app, like [`App::on_open_files`].
@@ -442,9 +459,16 @@ impl<S: 'static> WindowSpec<S> {
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
+        /// Receives content shared into the app from another app, like [`App::on_share`].
+        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut crate::Tx) + 'static);
+        /// Receives macOS `NSServices` invocations for `message`, like [`App::on_service`].
+        on_service(message: impl Into<String>, handler: impl FnMut(&mut S, &crate::ServiceInput, &mut crate::Tx) + 'static);
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
         /// like [`App::recover_panics`].
         recover_panics(enabled: bool);
+        /// Opts into capturing `file:line:col` locations into [`crate::PanicReport::location`],
+        /// like [`App::capture_panic_location`].
+        capture_panic_location(enabled: bool);
         /// Opts this window into panic recovery with a custom fallback view, like
         /// [`App::recover_panics_with`].
         recover_panics_with(fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static);
@@ -457,10 +481,18 @@ impl<S: 'static> WindowSpec<S> {
         on_window_released(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Called on the event thread after the first frame is ready, once per native creation.
         on_ready(f: impl FnMut(&crate::WindowHandle) + 'static);
+        /// Intercepts native window events before Rune's widget input pipeline using host-neutral
+        /// [`WindowEvent`](crate::WindowEvent) values, like
+        /// [`App::on_window_event`](crate::App::on_window_event).
+        on_window_event(f: fn(&mut S, &crate::WindowEvent, &mut crate::Tx) -> bool);
         /// Hears this window's applied content size, scale, output presence, and
         /// maximized/full-screen state, like
         /// [`App::on_window_geometry`](crate::App::on_window_geometry).
         on_window_geometry(f: fn(&mut S, crate::WindowGeometry, &mut crate::Tx) -> bool);
+        /// Hears when this window's display Extended Dynamic Range (EDR) headroom changes,
+        /// at most once per frame while ramping, like
+        /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
+        on_edr_headroom(f: fn(&mut S, crate::EdrHeadroom, &mut crate::Tx) -> bool);
         /// Runs once on the UI thread immediately before the event loop drops windows and closes
         /// the native display connection, like [`App::on_display_close`].
         ///
@@ -510,8 +542,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Cap frame pacing (Hz) for motion no recent user input is steering in this window
         /// (`0.0`, default = uncapped display rate), like [`App::ambient_fps`].
         ///
-        /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
-        /// overlays, and headless runs.
+        /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+        /// overlays, mobile, and headless runs.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, text};
@@ -529,7 +561,7 @@ impl<S: 'static> WindowSpec<S> {
         ///
         /// Keeps streaming transcripts live on a secondary display without pausing them; live
         /// input over the unfocused window still lifts the cap immediately. Enforced on macOS
-        /// `DisplayLink` windows today.
+        /// (`DisplayLink`), Windows, and Linux/BSD windows.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, text};
@@ -542,13 +574,21 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables;
-        /// clamped to `1..=2`, default `2`), like [`App::frame_latency`]. Ignored on Windows,
-        /// Linux, and the web.
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, `.frame_latency(1)` pairs with
+        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on Android and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied at surface creation rather than live.
+        /// On Apple `CAMetalLayer` (iOS and macOS), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating surfaces.
+        /// Applied at surface creation rather than live.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
@@ -560,9 +600,16 @@ impl<S: 'static> WindowSpec<S> {
         /// .frame_latency(1);
         /// ```
         frame_latency(frames: u32);
-        /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
-        /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`]. Off by default.
+        /// Opt into wide-color extended-range sRGB output (`Rgba16Float` with
+        /// `EXTENDED_SRGB_LINEAR` by default, or `EXTENDED_SRGB` with [`Self::wide_color_blend`]),
+        /// like [`App::wide_color`]. Off by default (standard 8-bit sRGB).
         wide_color(enabled: bool);
+        /// Blending transfer space when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_blend`]. Defaults to [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
+        wide_color_blend(blend: crate::WideColorBlend);
+        /// Drawable storage format when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_depth`]. Defaults to [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
+        wide_color_depth(depth: crate::WideColorDepth);
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.
         ///
@@ -576,6 +623,9 @@ impl<S: 'static> WindowSpec<S> {
         /// .vsync(false);
         /// ```
         vsync(enabled: bool);
+        /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`), like
+        /// [`App::present_mode`].
+        present_mode(mode: rune_gpu::PresentMode);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].
@@ -585,31 +635,128 @@ impl<S: 'static> WindowSpec<S> {
         /// This window's own counters for native trace summaries, like `App::dev_stats`.
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         playground(playground: crate::Playground<S>);
     }
+    #[inline]
+    fn flush_pending_options(&mut self) {
+        self.options.apply_pending_extra(
+            &mut self.app.macos_window,
+            &mut self.app.windows_window,
+            &mut self.app.linux_window,
+            &mut self.app.resize_edges,
+            &mut self.app.transient,
+        );
+    }
+    /// AppKit native window policy, like [`App::macos_window`]. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, MacWindowOptions, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("doc", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false).show_title(true));
+    /// let _ = spec;
+    /// ```
+    #[inline]
+    pub fn macos_window(mut self, options: crate::MacWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.macos_window(options);
+        self
+    }
+    /// Win32 native window policy, like `App::windows_window`. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, WindowsWindowOptions, el};
+    ///
+    /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
+    ///     .windows_window(WindowsWindowOptions::default().tool_window(true));
+    /// let _ = spec;
+    /// ```
+    #[inline]
+    pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.windows_window(options);
+        self
+    }
+    /// Linux/BSD native window policy, like [`App::linux_window`]. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, LinuxWindowOptions, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
+    ///     .linux_window(LinuxWindowOptions::default().skip_taskbar(true));
+    /// let _ = spec;
+    /// ```
+    #[inline]
+    pub fn linux_window(mut self, options: crate::LinuxWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.linux_window(options);
+        self
+    }
+    /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
+    /// [`App::resize_edges`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, ResizeEdges, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("editor", AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .resize_edges(ResizeEdges::Never);
+    /// let _ = spec;
+    /// ```
+    #[inline]
+    pub fn resize_edges(mut self, edges: crate::ResizeEdges) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.resize_edges(edges);
+        self
+    }
+    /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
+    /// [`App::transient_for`].
+    #[inline]
+    pub fn transient_for(mut self, parent: impl Into<crate::TransientParent>) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.transient_for(parent);
+        self
+    }
+    /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
+    #[inline]
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.modal(modal);
+        self
+    }
     /// Configure the underlying `App` directly for any per-window builder not forwarded here.
+    #[inline]
     pub fn map_app(mut self, f: impl FnOnce(App<S>) -> App<S>) -> Self {
+        self.flush_pending_options();
         self.app = f(self.app);
         self
     }
+    /// Replaces this window's portable and platform options (including presets such as
+    /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
+    /// `modal` settings unless `options` sets them explicitly.
+    #[inline]
     pub fn options(mut self, options: WindowOptions) -> Self {
-        self.options = options;
+        options.apply_to(
+            &mut self.options,
+            &mut self.app.macos_window,
+            &mut self.app.windows_window,
+            &mut self.app.linux_window,
+            &mut self.app.resize_edges,
+            &mut self.app.transient,
+        );
         self.app.placement.override_from_options(&self.options);
-        self.app.macos_window = MacWindowOptions::default();
-        self.app.windows_window = WindowsWindowOptions::default();
         self
     }
-    pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
-        let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
-        self.options = options;
-        self.app.placement.override_from_options(&self.options);
-        self.app.macos_window = native;
-        self.app.windows_window = windows;
-        if let Some(edges) = resize_edges { self.app.resize_edges = edges; }
-        self.app.transient.merge_from(transient);
+    /// Build this window's initial state with `f` instead of [`AppSpec::init`], like [`App::init`].
+    pub fn init(mut self, f: impl FnOnce() -> S + 'static) -> Self {
+        self.app = self.app.init(f);
         self
     }
-    pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }
+    /// Seed this window with an already-constructed initial `state`, like [`App::with_state`].
+    pub fn state(mut self, state: S) -> Self {
+        self.app = self.app.with_state(state);
+        self
+    }
     pub fn on_created(mut self, callback: impl FnOnce(crate::window::WindowHandle) + 'static) -> Self {
         self.on_created = Some(Box::new(callback));
         self

@@ -63,7 +63,7 @@ pub fn translate(wasm: &[u8]) -> Result<String, String> {
         }
         out.push_str("        _ => trap(),\n    }\n}\n\n");
     }
-    out.push_str("}\n\npub use generated::Wasm;\n");
+    out.push_str("}\n\npub(crate) use generated::Wasm;\n");
     Ok(out)
 }
 
@@ -142,7 +142,7 @@ impl<'a> Module<'a> {
                     }
                 }
                 Payload::ImportSection(r) => {
-                    for i in r.into_imports() {
+                    for i in r {
                         let i = i.map_err(|e| e.to_string())?;
                         let TypeRef::Func(t) = i.ty else { return Err(format!("unsupported import {}", i.name)) };
                         m.imports.push((i.name.to_string(), t));

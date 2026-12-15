@@ -177,12 +177,12 @@ fn with_text_does_not_tag_measurer_with_newer_fonts_generation() {
             done.wait();
             let snapshot = MEASURER.with_borrow_mut(|m| {
                 let m = m.as_mut().expect("measurer set");
-                (m.generation, m.fonts_generation, m.text.font_cx.collection.family_id("IBM Plex Mono").is_some())
+                (m.generation, m.fonts_generation, m.text.fonts.family_id("IBM Plex Mono").is_some())
             });
             let _guard = with_families("Inter", "IBM Plex Mono");
             let override_has_plex = with_state(|f| f.as_ref().is_some_and(|f| f.fonts == with_plex));
             let adv = advance("iiiiiiiiii", mono_style);
-            let after_has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+            let after_has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
             (snapshot, override_has_plex, adv, after_has_plex)
         });
 
@@ -215,13 +215,13 @@ fn scoped_fonts_generations_do_not_collide_across_guards() {
     {
         let _g1 = with_families("Inter", "Inter");
         note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-        let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
         assert!(has_plex);
     }
     {
         let _g2 = with_families("Inter", "Inter");
         note_fonts(&[base[0]], ("Inter", "Inter"));
-        let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
         assert!(!has_plex, "second guard loaded different fonts and must not reuse the first guard's measurer");
     }
 }
@@ -300,7 +300,7 @@ fn thread_fonts_preserve_scope_and_seed_with_families() {
 
         // with_families seeds from this thread's THREAD_FONTS (still containing PLEX), not global FONTS.
         let _fam = with_families("Inter", "IBM Plex Mono");
-        let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
         assert!(has_plex, "with_families must preserve this thread's fonts");
         assert_eq!(measure("iiiiiiiiii", &[], mono_style, None).0, plex_w);
     })
@@ -464,4 +464,451 @@ fn dropping_override_guards_at_thread_exit_after_override_destroyed_does_not_abo
     })
     .join()
     .expect("thread with TLS FontsGuard exited cleanly");
+}
+
+#[test]
+fn rest_drops_fallback_measurer_and_rebuilds_cleanly() {
+    assert_eq!(EVICT_EVERY, 64);
+    let style = TextStyle::new(14.0, 400.0);
+
+    std::thread::spawn(move || {
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+        assert!(MEASURER.with_borrow(Option::is_none));
+        let before = measure("Fallback measurer rest drop check", &[], style, None);
+        assert!(before.0 > 50.0 && before.1 > 0.0);
+        assert!(MEASURER.with_borrow(Option::is_some), "measure populates thread-local MEASURER");
+
+        rest();
+        assert!(MEASURER.with_borrow(Option::is_none), "measure::rest drops fallback MEASURER");
+
+        let after = measure("Fallback measurer rest drop check", &[], style, None);
+        assert_eq!(after.0.to_bits(), before.0.to_bits());
+        assert_eq!(after.1.to_bits(), before.1.to_bits());
+        assert!(MEASURER.with_borrow(Option::is_some), "subsequent measure rebuilds MEASURER");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
+    assert_eq!(TRIM_EVERY, 256);
+    let run = || {
+        let style = TextStyle::new(14.0, 400.0);
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+        rest();
+        assert!(MEASURER.with_borrow(Option::is_none));
+
+        // 255 distinct short measurements fit well below STALE_BYTES so end_commit() alone keeps all 255.
+        for i in 0..255 {
+            let _ = measure(&format!("worker item {i}"), &[], style, None);
+        }
+        let (count_before, calls_before) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer initialized");
+            (m.text.cached_layout_count(), m.calls)
+        });
+        assert_eq!(count_before, 255, "all 255 fallback layouts accumulate before the 256th call");
+        assert_eq!(calls_before, 255);
+
+        // Call 256 runs end_commit() + trim_unused_local(), dropping prior commits' 191 layouts and
+        // keeping only the latest 64-call commit plus call 256 itself (65 total).
+        let _ = measure("worker item 255", &[], style, None);
+        let (count_after, calls_after, shapes_valid) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer stays live across trim_unused_local");
+            (
+                m.text.cached_layout_count(),
+                m.calls,
+                m.text.shapes.values().all(|k| m.text.layouts.contains_key(k)),
+            )
+        });
+        assert_eq!(calls_after, 256);
+        assert_eq!(count_after, 65, "256th call trims prior commits down to latest window + current");
+        assert!(shapes_valid, "shapes map stays consistent with surviving layouts");
+
+        // Another 256 distinct measurements remain bounded to 65 at call 512.
+        for i in 256..512 {
+            let _ = measure(&format!("worker item {i}"), &[], style, None);
+        }
+        let (count_second, calls_second) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer stays live");
+            (m.text.cached_layout_count(), m.calls)
+        });
+        assert_eq!(calls_second, 512);
+        assert_eq!(count_second, 65, "subsequent 256-call window stays bounded");
+        rest();
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(run).join().unwrap();
+    #[cfg(target_arch = "wasm32")]
+    run();
+}
+
+#[test]
+fn measure_line_metrics_exposes_parley_vertical_bounds_and_custom_measurer() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+    let style = TextStyle::new(13.0, 400.0).mono().lh(19.6);
+    assert!(measure_line_metrics("", style, None).is_empty());
+
+    let sample = "first line\nsecond line\nthird line";
+    let mut ts = TextSystem::default();
+    let metrics = lend(&mut ts, || {
+        measure_line_metrics_with(
+            sample,
+            style,
+            None,
+            RichLayoutOptions::new().direction(crate::Direction::Ltr),
+        )
+    });
+    let layout = ts.layout_rich_with(
+        sample,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::new().direction(crate::Direction::Ltr),
+    );
+    let parley_bounds: Vec<(f32, f32, f32)> = layout
+        .lines()
+        .map(|l| {
+            let m = l.metrics();
+            (m.baseline, m.block_min_coord, m.block_max_coord)
+        })
+        .collect();
+    assert_eq!(metrics.len(), parley_bounds.len());
+    assert_eq!(metrics.len(), 3);
+    for (got, (baseline, min_y, max_y)) in metrics.iter().zip(parley_bounds) {
+        assert_eq!(got.baseline.to_bits(), baseline.to_bits());
+        assert_eq!(got.block_min.to_bits(), min_y.to_bits());
+        assert_eq!(got.block_max.to_bits(), max_y.to_bits());
+        assert!(got.block_max > got.block_min);
+    }
+
+    // Legacy measure_lines_with stays consistent with measure_line_metrics_with.
+    let legacy = lend(&mut ts, || {
+        measure_lines_with(
+            sample,
+            style,
+            None,
+            RichLayoutOptions::new().direction(crate::Direction::Ltr),
+        )
+    });
+    let projected: Vec<(std::ops::Range<usize>, f32)> =
+        metrics.iter().map(|m| (m.range.clone(), m.baseline)).collect();
+    assert_eq!(legacy, projected);
+}
+
+#[test]
+fn measure_byte_x_with_tracks_ascii_tabs_cjk_and_clamping() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+    let style = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+
+    assert_eq!(measure_byte_x_with("", 0, style, opts), 0.0);
+    assert_eq!(measure_byte_x_with("", 10, style, opts), 0.0);
+
+    let line = "abcdef";
+    let x0 = measure_byte_x_with(line, 0, style, opts);
+    let x1 = measure_byte_x_with(line, 1, style, opts);
+    let x3 = measure_byte_x_with(line, 3, style, opts);
+    let x6 = measure_byte_x_with(line, 6, style, opts);
+    let x_oob = measure_byte_x_with(line, 999, style, opts);
+    assert_eq!(x0, 0.0);
+    assert!(x1 > 0.0 && x3 > x1 && x6 > x3);
+    assert!((x3 - 3.0 * x1).abs() < 0.5, "mono x3={x3} vs 3*x1={}", 3.0 * x1);
+    assert_eq!(x_oob.to_bits(), x6.to_bits());
+
+    // Monospace tabs expand to 4-column tab stops.
+    let tabbed = "\t\tx";
+    let t1 = measure_byte_x_with(tabbed, 1, style, opts);
+    let t2 = measure_byte_x_with(tabbed, 2, style, opts);
+    let t3 = measure_byte_x_with(tabbed, 3, style, opts);
+    assert!(t1 > 2.0 * x1 && t2 > t1 && t3 > t2, "tab stops: t1={t1} t2={t2} t3={t3} x1={x1}");
+    assert!((t2 - 2.0 * t1).abs() < 0.5, "second tab stop should double first: t1={t1} t2={t2}");
+
+    // Multi-byte UTF-8 / CJK floors mid-character byte offsets safely.
+    let cjk = "你好世界";
+    let c0 = measure_byte_x_with(cjk, 0, style, opts);
+    let c_mid = measure_byte_x_with(cjk, 1, style, opts);
+    let c1 = measure_byte_x_with(cjk, 3, style, opts);
+    let c2 = measure_byte_x_with(cjk, 6, style, opts);
+    let c_end = measure_byte_x_with(cjk, cjk.len(), style, opts);
+    assert_eq!(c0, 0.0);
+    assert_eq!(c_mid, 0.0);
+    assert!(c1 > 0.0 && c2 > c1 && c_end > c2);
+}
+
+#[test]
+fn active_measurer_and_measure_byte_x_with_measurer_stay_scoped_to_capture() {
+    struct FixedCellMeasurer(f32);
+    impl crate::TextMeasurer for FixedCellMeasurer {
+        fn layout(&self, req: &crate::TextMeasureRequest<'_>) -> Option<crate::MeasuredText> {
+            let mut x = 0.0f32;
+            let mut carets = vec![crate::CaretStop {
+                byte: 0,
+                side: crate::CaretSide::Downstream,
+                x: 0.0,
+            }];
+            let mut clusters = Vec::new();
+            for (i, ch) in req.display.char_indices() {
+                let end = i + ch.len_utf8();
+                clusters.push(crate::VisualCluster { bytes: i..end, x: x..x + self.0 });
+                x += self.0;
+                carets.push(crate::CaretStop {
+                    byte: end,
+                    side: crate::CaretSide::Downstream,
+                    x,
+                });
+            }
+            Some(crate::MeasuredText {
+                lines: vec![crate::MeasuredLine {
+                    bytes: 0..req.display.len(),
+                    end: crate::LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 18.0,
+                    baseline: 14.0,
+                    advance: x,
+                    full_advance: x,
+                    clusters,
+                    carets,
+                }],
+            })
+        }
+    }
+
+    let style = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+    assert!(active_measurer().is_none());
+
+    let mut ts_a = TextSystem::default().with_measurer(Rc::new(FixedCellMeasurer(13.0)));
+    let parley_x = measure_byte_x_with_measurer("abcd", 3, style, opts, None);
+    let captured = lend(&mut ts_a, || {
+        assert!(active_measurer().is_some());
+        let _override = with_families("Inter", "ui-monospace");
+        assert!(active_measurer().is_none(), "font/family override bypasses lent measurer");
+        drop(_override);
+        active_measurer()
+    })
+    .expect("lent measurer captured");
+
+    assert!(active_measurer().is_none());
+    assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, Some(&*captured)), 39.0);
+
+    let mut ts_b = TextSystem::default().with_measurer(Rc::new(FixedCellMeasurer(23.0)));
+    lend(&mut ts_b, || {
+        assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, Some(&*captured)), 39.0);
+        assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, None).to_bits(), parley_x.to_bits());
+    });
+}
+
+#[test]
+fn measure_line_metrics_styled_empty_spans_matches_plain_and_preserves_custom_measurer() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMeasurer {
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::TextMeasurer for CountingMeasurer {
+        fn layout(&self, req: &crate::TextMeasureRequest<'_>) -> Option<crate::MeasuredText> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Some(crate::MeasuredText {
+                lines: vec![crate::MeasuredLine {
+                    bytes: 0..req.display.len(),
+                    end: crate::LineEnd::EndOfText,
+                    top: 2.0,
+                    height: 20.0,
+                    baseline: 15.5,
+                    advance: 48.0,
+                    full_advance: 48.0,
+                    clusters: Vec::new(),
+                    carets: Vec::new(),
+                }],
+            })
+        }
+    }
+
+    let style = TextStyle::new(14.0, 400.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+
+    {
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+
+        // Empty input returns no visual lines even when spans are passed.
+        assert!(measure_line_metrics_styled("", &[], style, None, opts).is_empty());
+        assert!(measure_line_metrics_styled("", &[Span::new(0, 0).bold()], style, None, opts).is_empty());
+        assert!(measure_lines_styled("", &[], style, None, opts).is_empty());
+        assert!(measure_lines_styled("", &[Span::new(0, 0).bold()], style, None, opts).is_empty());
+
+        // Empty spans match `measure_line_metrics_with` / `measure_lines_with` across unwrapped,
+        // wrapped, and multi-line inputs.
+        for (sample, max_w) in [
+            ("hello world", None),
+            ("alpha beta gamma delta epsilon", Some(90.0)),
+            ("first line\nsecond line\r\nthird line", None),
+        ] {
+            assert_eq!(
+                measure_line_metrics_styled(sample, &[], style, max_w, opts),
+                measure_line_metrics_with(sample, style, max_w, opts),
+                "empty spans should match plain metrics for {sample:?} at {max_w:?}",
+            );
+            assert_eq!(
+                measure_lines_styled(sample, &[], style, max_w, opts),
+                measure_lines_with(sample, style, max_w, opts),
+                "empty spans should match plain lines for {sample:?} at {max_w:?}",
+            );
+        }
+
+        // Stabilized `primary_extents` resolves positive per-em extents for built-in sans.
+        let (ascent, descent) = primary_extents(style).expect("built-in Inter primary extents");
+        assert!(ascent > 0.0 && descent > 0.0, "expected positive per-em extents: ({ascent}, {descent})");
+    }
+
+    // Empty spans preserve the active `TextMeasurer` fast path; non-empty spans bypass it and
+    // shape through Parley. (Runs outside `with_fonts` so `lend` is active.)
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut ts = TextSystem::default().with_measurer(Rc::new(CountingMeasurer {
+        calls: Arc::clone(&calls),
+    }));
+    lend(&mut ts, || {
+        let plain_metrics = measure_line_metrics_styled("hello", &[], style, None, opts);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            plain_metrics,
+            vec![MeasuredLineMetrics {
+                range: 0..5,
+                baseline: 15.5,
+                block_min: 2.0,
+                block_max: 22.0,
+                line_height: 20.0,
+            }]
+        );
+
+        let plain_lines = measure_lines_styled("hello", &[], style, None, opts);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(plain_lines, vec![(0..5, 15.5)]);
+
+        let styled_metrics =
+            measure_line_metrics_styled("hello", &[Span::new(0, 5).size(24.0).bold()], style, None, opts);
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "styled spans must bypass plain TextMeasurer");
+        assert_eq!(styled_metrics.len(), 1);
+        assert_eq!(styled_metrics[0].range, 0..5);
+        assert_ne!(styled_metrics[0].baseline.to_bits(), 15.5f32.to_bits());
+    });
+}
+
+#[test]
+fn measure_line_metrics_styled_reflects_span_weight_size_and_wrap_points() {
+    let style = TextStyle::new(14.0, 400.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+    let sample = "alpha beta gamma delta epsilon";
+
+    // Unwrapped (`max_width: None`): larger bold span keeps one visual line but increases
+    // vertical line metrics relative to plain text.
+    let large_spans = [Span::new(6, 16).size(28.0).bold()];
+    let mut ts = TextSystem::default();
+    let plain_unwrapped = lend(&mut ts, || measure_line_metrics_styled(sample, &[], style, None, opts));
+    let large_unwrapped = lend(&mut ts, || measure_line_metrics_styled(sample, &large_spans, style, None, opts));
+    assert_eq!(plain_unwrapped.len(), 1);
+    assert_eq!(large_unwrapped.len(), 1);
+    assert_eq!(large_unwrapped[0].range, 0..sample.len());
+    assert!(
+        large_unwrapped[0].line_height > plain_unwrapped[0].line_height,
+        "larger span should increase line_height: {} vs {}",
+        large_unwrapped[0].line_height,
+        plain_unwrapped[0].line_height,
+    );
+    assert!(
+        large_unwrapped[0].baseline > plain_unwrapped[0].baseline,
+        "larger span should increase baseline: {} vs {}",
+        large_unwrapped[0].baseline,
+        plain_unwrapped[0].baseline,
+    );
+    assert!(
+        (large_unwrapped[0].block_max - large_unwrapped[0].block_min)
+            > (plain_unwrapped[0].block_max - plain_unwrapped[0].block_min),
+    );
+
+    // Wrapped (`max_width: Some(...)`): a bold-only span widens text enough to force wrapping at
+    // a width where plain text still fits on one line.
+    let bold_spans = [Span::new(0, sample.len()).weight(700.0)];
+    let (plain_w, _) = lend(&mut ts, || measure_with(sample, &[], style, None, opts));
+    let (bold_w, _) = lend(&mut ts, || measure_with(sample, &bold_spans, style, None, opts));
+    assert!(bold_w > plain_w, "bold span should widen text: bold={bold_w} plain={plain_w}");
+    let mid_w = (plain_w + bold_w) * 0.5;
+    let plain_wrapped = lend(&mut ts, || measure_line_metrics_styled(sample, &[], style, Some(mid_w), opts));
+    let bold_wrapped = lend(&mut ts, || measure_line_metrics_styled(sample, &bold_spans, style, Some(mid_w), opts));
+    assert_eq!(plain_wrapped.len(), 1);
+    assert!(bold_wrapped.len() >= 2, "bold span should wrap at mid_w={mid_w}: {bold_wrapped:?}");
+
+    // Larger span also wraps at a width where plain text stays single-line and matches Parley
+    // `layout_rich_with` bit-for-bit.
+    let large_wrapped = lend(&mut ts, || measure_line_metrics_styled(sample, &large_spans, style, Some(plain_w + 1.0), opts));
+    let large_lines = lend(&mut ts, || measure_lines_styled(sample, &large_spans, style, Some(plain_w + 1.0), opts));
+    assert!(large_wrapped.len() >= 2, "large span should wrap at plain width: {large_wrapped:?}");
+    let layout = ts.layout_rich_with(sample, &large_spans, style, 1.0, Some(plain_w + 1.0), opts);
+    assert_eq!(large_wrapped.len(), layout.lines().count());
+    for (got, expected_line) in large_wrapped.iter().zip(layout.lines()) {
+        let m = expected_line.metrics();
+        assert_eq!(got.baseline.to_bits(), m.baseline.to_bits());
+        assert_eq!(got.block_min.to_bits(), m.block_min_coord.to_bits());
+        assert_eq!(got.block_max.to_bits(), m.block_max_coord.to_bits());
+        assert_eq!(got.line_height.to_bits(), m.line_height.to_bits());
+        assert!(got.block_max > got.block_min);
+    }
+    let projected: Vec<(std::ops::Range<usize>, f32)> =
+        large_wrapped.iter().map(|m| (m.range.clone(), m.baseline)).collect();
+    assert_eq!(large_lines, projected);
+}
+
+#[test]
+fn measure_line_metrics_styled_strips_crlf_and_lf_and_honors_rich_layout_options() {
+    use std::num::NonZeroU8;
+
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+    let style = TextStyle::new(14.0, 400.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+
+    // Mixed CRLF and LF line breaks are stripped from every visual line's byte range.
+    let text = "first\r\nsecond\nthird";
+    let spans = [Span::new(0, 5).bold(), Span::new(7, 13).size(22.0)];
+    let metrics = measure_line_metrics_styled(text, &spans, style, None, opts);
+    let lines = measure_lines_styled(text, &spans, style, None, opts);
+    assert_eq!(metrics.len(), 3);
+    assert_eq!(&text[metrics[0].range.clone()], "first");
+    assert_eq!(&text[metrics[1].range.clone()], "second");
+    assert_eq!(&text[metrics[2].range.clone()], "third");
+    for m in &metrics {
+        let slice = &text[m.range.clone()];
+        assert!(!slice.ends_with('\r') && !slice.ends_with('\n'));
+    }
+    assert!(metrics[1].line_height > metrics[0].line_height);
+    assert_eq!(
+        lines,
+        metrics.iter().map(|m| (m.range.clone(), m.baseline)).collect::<Vec<_>>(),
+    );
+
+    // `RichLayoutOptions::mono_tab_columns` controls tab-stop expansion for styled text.
+    let mono = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let tabbed = "\talpha\tbeta";
+    let tab_spans = [Span::new(1, 6).bold()];
+    let opts_2 = RichLayoutOptions::new()
+        .direction(crate::Direction::Ltr)
+        .mono_tab_columns(NonZeroU8::new(2).unwrap());
+    let opts_8 = RichLayoutOptions::new()
+        .direction(crate::Direction::Ltr)
+        .mono_tab_columns(NonZeroU8::new(8).unwrap());
+    let (w2, _) = measure_with(tabbed, &tab_spans, mono, None, opts_2);
+    let (w8, _) = measure_with(tabbed, &tab_spans, mono, None, opts_8);
+    assert!(w8 > w2, "8-column tabs should widen styled text: w2={w2} w8={w8}");
+    let tab_mid = (w2 + w8) * 0.5;
+    assert_eq!(measure_lines_styled(tabbed, &tab_spans, mono, Some(tab_mid), opts_2).len(), 1);
+    assert!(measure_lines_styled(tabbed, &tab_spans, mono, Some(tab_mid), opts_8).len() >= 2);
+
+    // `RichLayoutOptions::wrap_anywhere` breaks unbroken styled tokens within `max_width`.
+    let token = "unbreakable_styled_identifier_1234567890";
+    let token_spans = [Span::new(0, 11).bold()];
+    let word_only = measure_lines_styled(token, &token_spans, style, Some(80.0), opts);
+    let anywhere = measure_lines_styled(token, &token_spans, style, Some(80.0), opts.wrap_anywhere());
+    assert_eq!(word_only.len(), 1);
+    assert!(anywhere.len() >= 2, "wrap_anywhere should split unbroken styled token: {anywhere:?}");
 }

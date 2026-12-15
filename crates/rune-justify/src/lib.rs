@@ -14,6 +14,8 @@
 //! Not yet ported: dictionary hyphenation, breaks after a source hyphen, and font-measured
 //! optical margins. Punctuation hanging and quote openings are here, off unless asked for.
 
+#![forbid(unsafe_code)]
+
 mod solve;
 
 pub use solve::solve;
@@ -153,9 +155,15 @@ impl Paragraph {
                 p.push_gap(p.space, 1);
             }
             let width = measure(word);
-            let end = word.trim_end_matches(|c| ".,;:!?…’”'\"".contains(c));
-            let start_quote = word.chars().next().filter(|c| "“‘\"'«‹".contains(*c));
-            p.push_word(width, word.chars().count() as f64, 0);
+            let end = word.trim_end_matches(|c| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | '’' | '”' | '\'' | '"')
+            });
+            let start_quote = word
+                .chars()
+                .next()
+                .filter(|c| matches!(*c, '“' | '‘' | '"' | '\'' | '«' | '‹'));
+            let char_count = if word.is_ascii() { word.len() } else { word.chars().count() };
+            p.push_word(width, char_count as f64, 0);
             let n = p.len() - 1;
             if end.len() < word.len() {
                 p.end_hangs[n] = measure(&word[end.len()..]).min(width);

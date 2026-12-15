@@ -1,6 +1,7 @@
-use alloc::vec::Vec;
-use core::{mem, ops::Range};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::{fmt, mem, ops::Range};
 
+use parking_lot::Mutex;
 use windows::{
     core::Interface as _,
     Win32::{
@@ -36,10 +37,44 @@ const COMMAND_SHRINK_FACTOR: u32 = 4;
 /// Consecutive cooled-down resets required before releasing and recreating a
 /// bloated `ID3D12CommandAllocator`. Prevents recreation churn on alternating
 /// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
-const COOLDOWN_RESETS: u32 = 32;
-/// Scratch-buffer capacities retained across allocator recreation without churn.
+const COOLDOWN_RESETS: u32 = 16;
+/// Retained scratch-buffer capacity floors for steady-frame DX12 command recording.
+/// Oversized burst allocations shrink with 4x/2x hysteresis (`cap > max(used * 4, floor)`
+/// -> `shrink_to(max(used * 2, floor))`) so steady workloads avoid per-frame reallocations
+/// while one-off bursts reclaim host memory cleanly.
 const TEMP_BARRIER_RETAIN_CAPACITY: usize = 64;
+const TEMP_MARKER_RETAIN_CAPACITY: usize = 64;
+const TEMP_LABEL_RETAIN_CAPACITY: usize = 64;
 const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;
+const PASS_DYNAMIC_OFFSETS_RETAIN_CAPACITY: usize = 16;
+const TEMP_RTV_RETAIN_CAPACITY: usize = 8;
+/// Maximum number of cleared `BarrierBatch` structs cached per `CommandEncoder`.
+const FREE_BARRIER_BATCH_RETAIN: usize = 8;
+
+/// Clears a scratch `Vec` (dropping all elements / GPU references) and shrinks oversized
+/// capacity with 4x/2x hysteresis around `retain_floor`.
+#[inline]
+fn clear_vec_with_hysteresis<T>(buf: &mut Vec<T>, used: usize, retain_floor: usize) {
+    buf.clear();
+    let shrink_trigger = used.saturating_mul(4).max(retain_floor);
+    if buf.capacity() > shrink_trigger {
+        buf.shrink_to(used.saturating_mul(2).max(retain_floor));
+    }
+}
+
+/// Clears a scratch `String` and shrinks oversized capacity with 4x/2x hysteresis.
+#[inline]
+fn clear_string_with_hysteresis(buf: &mut String, used: usize, retain_floor: usize) {
+    buf.clear();
+    let shrink_trigger = used.saturating_mul(4).max(retain_floor);
+    if buf.capacity() > shrink_trigger {
+        buf.shrink_to(used.saturating_mul(2).max(retain_floor));
+    }
+}
+/// PCI vendor ID for NVIDIA GPUs (`0x10DE`).
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+/// PCI vendor ID for Intel GPUs (`0x8086`).
+const INTEL_VENDOR_ID: u32 = 0x8086;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AllocatorPeak {
@@ -64,11 +99,23 @@ impl AllocatorPeak {
     }
 }
 
+/// Per-submission high-water marks of transient `CommandEncoder` scratch buffers.
+/// Reset on every `reset_all` so 4x/2x hysteresis tracks the submission peak rather than
+/// whatever the final pass left in each cleared vector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScratchPeaks {
+    barriers: usize,
+    marker: usize,
+    label: usize,
+    dynamic_offsets: usize,
+}
+
 /// Recorded workload counters accumulated between `reset_all` calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SubmissionStats {
     pub(super) lists: u32,
     pub(super) commands: u32,
+    scratch: ScratchPeaks,
 }
 
 impl SubmissionStats {
@@ -82,19 +129,53 @@ impl SubmissionStats {
     fn record_commands(&mut self, count: u32) {
         self.commands = self.commands.saturating_add(count);
     }
+
+    #[inline]
+    fn record_barriers(&mut self, count: usize) {
+        self.scratch.barriers = self.scratch.barriers.max(count);
+    }
+
+    #[inline]
+    fn record_marker(&mut self, len: usize) {
+        self.scratch.marker = self.scratch.marker.max(len);
+    }
+
+    #[inline]
+    fn record_label(&mut self, len: usize) {
+        self.scratch.label = self.scratch.label.max(len);
+    }
+
+    #[inline]
+    fn record_dynamic_offsets(&mut self, len: usize) {
+        self.scratch.dynamic_offsets = self.scratch.dynamic_offsets.max(len);
+    }
 }
 
 /// Rune: explicit state machine deciding when to release and recreate a DX12
 /// `ID3D12CommandAllocator`.
 ///
 /// `ID3D12CommandAllocator::Reset` intentionally retains its high-water-mark
-/// allocation forever (for example, NVIDIA `nvwgf2umx.dll` keeps multi-MiB
-/// driver slabs committed after a single busy frame). Releasing all
-/// encoder-owned command-list references and the allocator lets the driver
-/// return that memory immediately (`Queue::submit` clears its `temp_lists`
-/// scratch slot right after `ExecuteCommandLists` returns).
+/// allocation forever. On AMD/WARP, releasing all encoder-owned
+/// command-list references and the allocator lets the driver return that memory
+/// (`Queue::submit` clears its `temp_lists` scratch slot right after
+/// `ExecuteCommandLists` returns).
+///
+/// On NVIDIA D3D12 (`vendor_id == 0x10DE`), the `WC32` pushbuffer pool is a
+/// monotonic device-lifetime high-water-mark ring: dropping an allocator frees
+/// 0 bytes, and creating the replacement before dropping the old allocator
+/// raises peak `WC32` commit (+5.6 MiB measured on RTX 5070 Ti), so
+/// `AllocatorTrimState::for_vendor(0x10DE)` starts in [`Self::Disabled`].
+///
+/// On Intel D3D12 (`vendor_id == 0x8086`), destroying and recreating
+/// `ID3D12CommandAllocator` and clearing `free_lists` mid-session triggers
+/// `9-31 ms` synchronous WDDM `D3DKMTCreateAllocation`/`D3DKMTDestroyAllocation`
+/// stalls on Intel Gen9.5+ UMA every 16 cooled frames after any 1 Hz spike, so
+/// `AllocatorTrimState::for_vendor(0x8086)` also starts in [`Self::Disabled`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AllocatorTrimState {
+    /// Adapter's command-allocator backing pool should not be recreated mid-session
+    /// (NVIDIA `WC32` monotonic ring, Intel UMA synchronous WDDM alloc/destroy stalls).
+    Disabled,
     /// Normal steady-state or growing usage: reuse the current allocator.
     Steady { peak: AllocatorPeak },
     /// A previous spike raised `peak`, and `cool_resets` consecutive resets
@@ -127,8 +208,18 @@ enum AllocatorTrimEffect {
 }
 
 impl AllocatorTrimState {
+    pub(super) fn for_vendor(vendor_id: u32) -> Self {
+        if matches!(vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
+            Self::Disabled
+        } else {
+            Self::default()
+        }
+    }
+
     fn step(&mut self, event: AllocatorTrimEvent) -> AllocatorTrimEffect {
         match (*self, event) {
+            (Self::Disabled, AllocatorTrimEvent::Reset(_)) => AllocatorTrimEffect::ResetInPlace,
+            (Self::Disabled, _) => AllocatorTrimEffect::None,
             (Self::Steady { peak }, AllocatorTrimEvent::Reset(sub)) => {
                 let peak = peak.observe(sub);
                 if peak.is_cooled_by(sub) {
@@ -177,6 +268,215 @@ impl AllocatorTrimState {
             (_, AllocatorTrimEvent::Recreated | AllocatorTrimEvent::RecreateFailed) => {
                 AllocatorTrimEffect::None
             }
+        }
+    }
+}
+
+/// Deferred `D3D12_RESOURCE_BARRIER` storage recorded while a `CommandEncoder` has not yet
+/// materialized an `ID3D12GraphicsCommandList`.
+///
+/// Stores non-owning bitwise copies of `D3D12_RESOURCE_BARRIER` (`ManuallyDrop` COM pointers).
+/// `wgpu-hal` command buffers are single-use (`wgpu-core` consumes each via `take_finished`) and
+/// keep every referenced resource alive until GPU completion or `reset_all` / `Drop`; unsubmitted
+/// batches are cleared/dropped without reading the pointers.
+#[derive(Default)]
+pub(super) struct BarrierBatch {
+    barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
+    /// Exclusive end offsets for each original `transition_*` call so flushing preserves
+    /// exact `ResourceBarrier` call boundaries (preventing duplicate-subresource D3D12
+    /// validation errors if back-to-back calls transition the same subresource).
+    ends: Vec<u32>,
+    /// High-water marks recorded during the current submission cycle (reset in `reset_all`)
+    /// so batches returned mid-recording (e.g. from `materialize_list` or `discard_encoding`)
+    /// preserve steady-state capacity instead of shrinking back to the floor every frame.
+    peak_barriers: usize,
+    peak_ends: usize,
+}
+
+impl fmt::Debug for BarrierBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BarrierBatch")
+            .field("barriers", &self.barriers.len())
+            .field("calls", &self.ends.len())
+            .finish()
+    }
+}
+
+impl BarrierBatch {
+    fn push_slice(&mut self, slice: &[Direct3D12::D3D12_RESOURCE_BARRIER]) {
+        if slice.is_empty() {
+            return;
+        }
+        self.barriers.extend_from_slice(slice);
+        self.ends.push(
+            u32::try_from(self.barriers.len()).expect("D3D12 resource barrier count overflow"),
+        );
+        self.peak_barriers = self.peak_barriers.max(self.barriers.len());
+        self.peak_ends = self.peak_ends.max(self.ends.len());
+    }
+
+    pub(super) fn emit(&self, list: &Direct3D12::ID3D12GraphicsCommandList) {
+        let mut start = 0usize;
+        for &end in &self.ends {
+            let end = end as usize;
+            // SAFETY: every barrier references a resource kept alive through submission completion.
+            unsafe { list.ResourceBarrier(&self.barriers[start..end]) };
+            start = end;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.barriers.len()
+    }
+
+    fn clear_elements(&mut self) {
+        self.barriers.clear();
+        self.ends.clear();
+    }
+
+    fn trim_after_submission(&mut self) {
+        let peak_barriers = mem::take(&mut self.peak_barriers);
+        let peak_ends = mem::take(&mut self.peak_ends);
+        clear_vec_with_hysteresis(
+            &mut self.barriers,
+            peak_barriers,
+            TEMP_BARRIER_RETAIN_CAPACITY,
+        );
+        clear_vec_with_hysteresis(&mut self.ends, peak_ends, TEMP_BARRIER_RETAIN_CAPACITY);
+    }
+}
+
+/// Explicit encoding state machine for `dx12::CommandEncoder`.
+///
+/// Delays `ID3D12GraphicsCommandList::Reset` / `CreateCommandList` until the first non-barrier
+/// GPU command so empty passes (such as empty `(wgpu internal) Pre Pass` / `Transit` buffers)
+/// and barrier-only passes do not pay per-`Reset` driver pushbuffer commit (192 KiB per empty
+/// `Reset` on NVIDIA D3D12 `WC32`).
+pub(super) enum EncodingState {
+    /// Outside `begin_encoding`..`end_encoding`/`discard_encoding`.
+    Idle,
+    /// `begin_encoding` called; no commands or non-noop barriers recorded yet.
+    Lazy { has_label: bool },
+    /// Only resource barriers have been recorded so far; no command list allocated/reset yet.
+    BarriersOnly { has_label: bool, batch: BarrierBatch },
+    /// Command list is open (recording) against `CommandEncoder::allocator`.
+    Active {
+        raw: Direct3D12::ID3D12GraphicsCommandList,
+        list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+        /// Length of `CommandEncoder::intermediate_copy_bufs` when this encoding materialized,
+        /// so `discard_encoding` frees only buffers created by the abandoned list.
+        intermediate_buf_start: usize,
+    },
+    /// Deferred error from lazy `CreateCommandList` / `set_name`, returned by `end_encoding`.
+    Failed(crate::DeviceError),
+}
+
+impl EncodingState {
+    #[inline]
+    pub(super) fn active_list(&self) -> Option<&Direct3D12::ID3D12GraphicsCommandList> {
+        match self {
+            Self::Active { raw, .. } => Some(raw),
+            Self::Failed(_) => None,
+            Self::Idle | Self::Lazy { .. } | Self::BarriersOnly { .. } => {
+                unreachable!("CommandEncoder command list not materialized")
+            }
+        }
+    }
+}
+
+/// Explicit close state for a materialized `ID3D12GraphicsCommandList` owned by a `CommandBuffer`.
+///
+/// Leaving the encoder's latest materialized list `Open` across `end_encoding` lets
+/// `Queue::submit` append immediately-following `BarriersOnly` buffers (`Transit` onto
+/// `PendingWrites`, `Present` onto the final pass) without an extra `Reset()`.
+pub(super) enum ListState {
+    Open {
+        raw: Direct3D12::ID3D12GraphicsCommandList,
+        list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    },
+    Closed {
+        raw: Direct3D12::ID3D12GraphicsCommandList,
+        list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+        marker: Option<(u32, u32)>,
+    },
+    CloseFailed(crate::DeviceError),
+    Taken,
+}
+
+impl fmt::Debug for ListState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open { .. } => f.write_str("ListState::Open"),
+            Self::Closed { marker, .. } => {
+                f.debug_struct("ListState::Closed").field("marker", marker).finish()
+            }
+            Self::CloseFailed(err) => f.debug_tuple("ListState::CloseFailed").field(err).finish(),
+            Self::Taken => f.write_str("ListState::Taken"),
+        }
+    }
+}
+
+impl ListState {
+    pub(super) fn close_if_open(&mut self, drain: &super::DrainTracker) {
+        if !matches!(self, Self::Open { .. }) {
+            return;
+        }
+        let Self::Open { raw, list2 } = mem::replace(self, Self::Taken) else {
+            unreachable!()
+        };
+        if drain.is_removed() {
+            *self = Self::Closed {
+                raw,
+                list2,
+                marker: None,
+            };
+            return;
+        }
+        let marker = drain.record(list2.as_ref());
+        // SAFETY: `raw` is open against its parent allocator and guarded by `self`'s mutex.
+        match unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close") {
+            Ok(()) => {
+                *self = Self::Closed { raw, list2, marker };
+            }
+            Err(err) => {
+                *self = Self::CloseFailed(err);
+            }
+        }
+    }
+
+    pub(super) fn append_barriers_and_close(
+        &mut self,
+        batches: &[&BarrierBatch],
+        drain: &super::DrainTracker,
+    ) -> Result<(Direct3D12::ID3D12GraphicsCommandList, Option<(u32, u32)>), crate::DeviceError> {
+        match self {
+            Self::Open { .. } => {
+                let Self::Open { raw, list2 } = mem::replace(self, Self::Taken) else {
+                    unreachable!()
+                };
+                for batch in batches {
+                    batch.emit(&raw);
+                }
+                let marker = drain.record(list2.as_ref());
+                // SAFETY: `raw` is open against its parent allocator and guarded by `self`'s mutex.
+                match unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close") {
+                    Ok(()) => {
+                        let cloned = raw.clone();
+                        *self = Self::Closed { raw, list2, marker };
+                        Ok((cloned, marker))
+                    }
+                    Err(err) => {
+                        *self = Self::CloseFailed(err.clone());
+                        Err(err)
+                    }
+                }
+            }
+            Self::Closed { raw, marker, .. } => {
+                debug_assert!(batches.is_empty());
+                Ok((raw.clone(), *marker))
+            }
+            Self::CloseFailed(err) => Err(err.clone()),
+            Self::Taken => unreachable!("ListState already taken"),
         }
     }
 }
@@ -233,28 +533,260 @@ impl super::Temp {
     }
 }
 
+impl super::PassState {
+    /// Resets per-pass state and releases all GPU COM references (`resolves`, `layout.signature`)
+    /// while preserving `dynamic_storage_buffer_offsets` capacity across passes and frames.
+    fn reset_reusing_capacity(&mut self) {
+        self.has_label = false;
+        self.resolves.clear();
+        self.layout.signature = None;
+        self.layout.total_root_elements = 0;
+        self.layout.special_constants = None;
+        self.layout.immediates_info = None;
+        self.layout.sampler_heap_root_index = None;
+        self.root_elements.fill(super::RootElement::Empty);
+        self.immediates.fill(0);
+        self.dynamic_storage_buffer_offsets.clear();
+        self.dirty_root_elements = 0;
+        self.vertex_buffers.fill(Default::default());
+        self.dirty_vertex_buffers = 0;
+        self.kind = super::PassKind::Transfer;
+    }
+}
+
 impl Drop for super::CommandEncoder {
     fn drop(&mut self) {
         use crate::CommandEncoder;
         unsafe { self.discard_encoding() }
-
-        let mut rtv_pool = self.rtv_pool.lock();
-        for handle in self.temp_rtv_handles.drain(..) {
-            rtv_pool.free_handle(handle);
-        }
-        drop(rtv_pool);
+        self.close_deferred_open();
+        self.free_intermediate_copy_bufs_from(0);
+        self.free_temp_rtv_handles();
 
         self.counters.command_encoders.sub(1);
     }
 }
 
 impl super::CommandEncoder {
+    /// Releases intermediate copy buffers created at or after `start` via
+    /// `DeviceAllocationContext::free_resource`, returning placed allocations to
+    /// `gpu-allocator` and decrementing `counters.buffer_memory` while preserving
+    /// `self.intermediate_copy_bufs` capacity.
+    fn free_intermediate_copy_bufs_from(&mut self, start: usize) {
+        while self.intermediate_copy_bufs.len() > start {
+            if let Some(buf) = self.intermediate_copy_bufs.pop() {
+                super::suballocation::DeviceAllocationContext::from(&*self)
+                    .free_resource(buf.resource, buf.allocation);
+            }
+        }
+    }
+
+    /// Releases transient 3D-texture RTV handles back to the device CPU pool.
+    /// Fast-paths without locking `rtv_pool` when no transient RTVs were allocated.
+    fn free_temp_rtv_handles(&mut self) {
+        if self.temp_rtv_handles.is_empty() {
+            return;
+        }
+        let mut retired = super::descriptor::RetiredHeaps::default();
+        let mut rtv_pool = self.rtv_pool.lock();
+        for handle in self.temp_rtv_handles.drain(..) {
+            rtv_pool.free_handle_into(handle, &mut retired);
+        }
+        drop(rtv_pool);
+        drop(retired);
+    }
+
+    /// Closes the previous materialized `CommandBuffer`'s list if it was left open on
+    /// `self.allocator`. D3D12 allows at most one recording list per command allocator.
+    fn close_deferred_open(&mut self) {
+        if let Some(shared) = self.deferred_open.take() {
+            shared.lock().close_if_open(&self.shared.drain);
+        }
+    }
+
+    fn recycle_barrier_batch(&mut self, mut batch: BarrierBatch) {
+        batch.clear_elements();
+        if self.free_barrier_batches.len() < FREE_BARRIER_BATCH_RETAIN {
+            self.free_barrier_batches.push(batch);
+        }
+    }
+
+    fn recycle_command_buffer(&mut self, cmd_buf: super::CommandBuffer, removed: bool) {
+        match cmd_buf.inner {
+            super::CommandBufferInner::Empty => {}
+            super::CommandBufferInner::BarriersOnly(batch) => {
+                if !removed {
+                    self.recycle_barrier_batch(batch);
+                }
+            }
+            super::CommandBufferInner::List(shared) => {
+                let mut guard = shared.lock();
+                match mem::replace(&mut *guard, ListState::Taken) {
+                    ListState::Open { raw, list2 } => {
+                        if !removed {
+                            // Unsubmitted open list: close before `allocator.Reset()`.
+                            if unsafe { raw.Close() }.is_ok() {
+                                self.free_lists.push((raw, list2));
+                            }
+                        } else {
+                            self.free_lists.push((raw, list2));
+                        }
+                    }
+                    ListState::Closed { raw, list2, .. } => {
+                        self.free_lists.push((raw, list2));
+                    }
+                    ListState::CloseFailed(_) | ListState::Taken => {}
+                }
+            }
+        }
+    }
+
+    fn materialize_list(
+        &mut self,
+        has_label: bool,
+        pending: Option<BarrierBatch>,
+    ) -> Result<(), crate::DeviceError> {
+        if self.shared.drain.is_removed() {
+            if let Some(batch) = pending {
+                self.recycle_barrier_batch(batch);
+            }
+            self.temp.label.clear();
+            return Err(crate::DeviceError::Lost);
+        }
+        self.close_deferred_open();
+
+        let reused = loop {
+            if let Some((list, list2)) = self.free_lists.pop() {
+                let reset_result = unsafe { list.Reset(&self.allocator, None) };
+                if reset_result.is_ok() {
+                    break Some((list, list2));
+                }
+            } else {
+                break None;
+            }
+        };
+
+        let (raw, list2) = if let Some(pair) = reused {
+            pair
+        } else {
+            let list: Direct3D12::ID3D12GraphicsCommandList = unsafe {
+                self.device.CreateCommandList(
+                    0,
+                    Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &self.allocator,
+                    None,
+                )
+            }
+            .into_device_result("Create command list")?;
+            let list2 = if self.shared.drain.has_marker() {
+                list.cast::<Direct3D12::ID3D12GraphicsCommandList2>().ok()
+            } else {
+                None
+            };
+            (list, list2)
+        };
+
+        if has_label {
+            self.current_submission.record_label(self.temp.label.len());
+            let res = raw.set_name(&self.temp.label);
+            self.temp.label.clear();
+            if let Err(err) = res {
+                if unsafe { raw.Close() }.is_ok() {
+                    self.free_lists.push((raw, list2));
+                }
+                if let Some(batch) = pending {
+                    self.recycle_barrier_batch(batch);
+                }
+                return Err(err);
+            }
+        }
+
+        self.current_submission.record_list();
+        if let Some(batch) = pending {
+            batch.emit(&raw);
+            self.current_submission
+                .record_commands(u32::try_from(batch.len()).unwrap_or(u32::MAX));
+            self.recycle_barrier_batch(batch);
+        }
+
+        let intermediate_buf_start = self.intermediate_copy_bufs.len();
+        self.encoding = EncodingState::Active {
+            raw,
+            list2,
+            intermediate_buf_start,
+        };
+        Ok(())
+    }
+
+    /// Ensures `self.encoding` holds a materialized `ID3D12GraphicsCommandList`.
+    /// Returns `false` if lazy materialization failed (error stays latched in
+    /// `EncodingState::Failed` until `end_encoding` / `discard_encoding`).
+    #[inline]
+    fn ensure_list(&mut self) -> bool {
+        match self.encoding {
+            EncodingState::Active { .. } => true,
+            EncodingState::Failed(_) => false,
+            EncodingState::Lazy { .. } | EncodingState::BarriersOnly { .. } => {
+                self.ensure_list_slow()
+            }
+            EncodingState::Idle => unreachable!("CommandEncoder is not encoding"),
+        }
+    }
+
+    #[cold]
+    fn ensure_list_slow(&mut self) -> bool {
+        let prev = mem::replace(&mut self.encoding, EncodingState::Idle);
+        let (has_label, pending) = match prev {
+            EncodingState::Lazy { has_label } => (has_label, None),
+            EncodingState::BarriersOnly { has_label, batch } => (has_label, Some(batch)),
+            _ => unreachable!(),
+        };
+        match self.materialize_list(has_label, pending) {
+            Ok(()) => true,
+            Err(err) => {
+                self.encoding = EncodingState::Failed(err);
+                false
+            }
+        }
+    }
+
+    fn record_temp_barriers(&mut self) {
+        if self.temp.barriers.is_empty() {
+            return;
+        }
+        self.current_submission
+            .record_barriers(self.temp.barriers.len());
+        match &mut self.encoding {
+            EncodingState::Active { raw, .. } => {
+                unsafe { raw.ResourceBarrier(&self.temp.barriers) };
+                self.current_submission
+                    .record_commands(u32::try_from(self.temp.barriers.len()).unwrap_or(u32::MAX));
+            }
+            EncodingState::BarriersOnly { batch, .. } => {
+                batch.push_slice(&self.temp.barriers);
+            }
+            EncodingState::Lazy { has_label } => {
+                let has_label = *has_label;
+                let mut batch = self.free_barrier_batches.pop().unwrap_or_default();
+                batch.push_slice(&self.temp.barriers);
+                self.encoding = EncodingState::BarriersOnly { has_label, batch };
+            }
+            EncodingState::Failed(_) => {}
+            EncodingState::Idle => unreachable!("CommandEncoder is not encoding"),
+        }
+        self.temp.barriers.clear();
+    }
+
     unsafe fn begin_pass(&mut self, kind: super::PassKind, label: crate::Label) {
-        let list = self.list.as_ref().unwrap();
+        if !self.ensure_list() {
+            return;
+        }
+        let list = self.encoding.active_list().unwrap();
         self.pass.kind = kind;
         if let Some(label) = label {
             let (wide_label, size) = self.temp.prepare_marker(label);
+            let marker_len = wide_label.len();
             unsafe { list.BeginEvent(0, Some(wide_label.as_ptr().cast()), size) };
+            self.current_submission.record_marker(marker_len);
             self.pass.has_label = true;
         }
         self.pass.dirty_root_elements = 0;
@@ -269,17 +801,23 @@ impl super::CommandEncoder {
     }
 
     unsafe fn end_pass(&mut self) {
-        let list = self.list.as_ref().unwrap();
+        let Some(list) = self.encoding.active_list() else {
+            self.pass.reset_reusing_capacity();
+            return;
+        };
         unsafe { list.SetDescriptorHeaps(&[]) };
         if self.pass.has_label {
             unsafe { list.EndEvent() };
         }
-        self.pass.clear();
+        self.pass.reset_reusing_capacity();
     }
 
     unsafe fn prepare_vertex_buffers(&mut self) {
+        let Some(list) = self.encoding.active_list() else {
+            self.pass.dirty_vertex_buffers = 0;
+            return;
+        };
         while self.pass.dirty_vertex_buffers != 0 {
-            let list = self.list.as_ref().unwrap();
             let index = self.pass.dirty_vertex_buffers.trailing_zeros();
             self.pass.dirty_vertex_buffers ^= 1 << index;
             unsafe {
@@ -351,11 +889,14 @@ impl super::CommandEncoder {
     fn update_root_elements(&mut self) {
         use super::PassKind as Pk;
 
+        let Some(list) = self.encoding.active_list() else {
+            self.pass.dirty_root_elements = 0;
+            return;
+        };
+
         self.current_submission
             .record_commands(1 + self.pass.dirty_root_elements.count_ones());
-
         while self.pass.dirty_root_elements != 0 {
-            let list = self.list.as_ref().unwrap();
             let index = self.pass.dirty_root_elements.trailing_zeros();
             self.pass.dirty_root_elements ^= 1 << index;
 
@@ -561,14 +1102,48 @@ impl super::CommandEncoder {
     /// encoder must be in the closed state, the GPU must have finished executing
     /// every command list recorded against `self.allocator`, and `command_buffers`
     /// must yield all extant `CommandBuffer`s produced by this encoder.
+    /// Clears all transient per-frame scratch buffers (dropping any GPU handles held in
+    /// `pass`) and applies 4x/2x hysteresis around their steady-frame capacity floors.
+    fn trim_steady_scratch(&mut self, peaks: ScratchPeaks) {
+        self.pass.reset_reusing_capacity();
+        clear_vec_with_hysteresis(
+            &mut self.temp.barriers,
+            peaks.barriers,
+            TEMP_BARRIER_RETAIN_CAPACITY,
+        );
+        clear_vec_with_hysteresis(
+            &mut self.temp.marker,
+            peaks.marker,
+            TEMP_MARKER_RETAIN_CAPACITY,
+        );
+        clear_string_with_hysteresis(
+            &mut self.temp.label,
+            peaks.label,
+            TEMP_LABEL_RETAIN_CAPACITY,
+        );
+        clear_vec_with_hysteresis(
+            &mut self.pass.dynamic_storage_buffer_offsets,
+            peaks.dynamic_offsets,
+            PASS_DYNAMIC_OFFSETS_RETAIN_CAPACITY,
+        );
+    }
+
+    /// Cold-path trim invoked after allocator cooldown recreation or `CreateCommandAllocator`
+    /// OOM fallback to release scratch allocations back to the OS.
     fn shrink_oversized_scratch(&mut self) {
         self.temp.clear();
-        if self.temp.barriers.capacity() > TEMP_BARRIER_RETAIN_CAPACITY {
-            self.temp.barriers.shrink_to_fit();
-        }
+        self.temp.barriers.shrink_to_fit();
+        self.temp.marker.shrink_to_fit();
+        self.temp.label.shrink_to_fit();
+        self.pass.clear();
         if self.intermediate_copy_bufs.capacity() > INTERMEDIATE_BUF_RETAIN_CAPACITY {
             self.intermediate_copy_bufs.shrink_to_fit();
         }
+        if self.temp_rtv_handles.capacity() > TEMP_RTV_RETAIN_CAPACITY {
+            self.temp_rtv_handles.shrink_to_fit();
+        }
+        self.free_barrier_batches.clear();
+        self.free_barrier_batches.shrink_to_fit();
     }
 
     unsafe fn reset_all_with<I, F>(&mut self, command_buffers: I, create_allocator: F)
@@ -578,8 +1153,12 @@ impl super::CommandEncoder {
             &Direct3D12::ID3D12Device,
         ) -> windows::core::Result<Direct3D12::ID3D12CommandAllocator>,
     {
-        debug_assert!(self.list.is_none() && self.list2.is_none());
+        debug_assert!(matches!(self.encoding, EncodingState::Idle));
         let submission = mem::take(&mut self.current_submission);
+        self.end_of_pass_timer_query = None;
+        // Drop our extra `Arc` reference to any deferred-open list (closing if unsubmitted)
+        // before resetting or replacing `self.allocator`.
+        self.close_deferred_open();
 
         // Rune: never reset, drop, or recreate a command allocator (or release its
         // intermediate copy buffers) on a removed device; no new commands will ever be
@@ -587,17 +1166,37 @@ impl super::CommandEncoder {
         // driver unwinding a list recorded in this allocator.
         if self.shared.drain.is_removed() {
             for cmd_buf in command_buffers {
-                self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+                self.recycle_command_buffer(cmd_buf, true);
             }
             return;
         }
 
         match self.allocator_trim.step(AllocatorTrimEvent::Reset(submission)) {
             AllocatorTrimEffect::ResetInPlace | AllocatorTrimEffect::None => {
-                self.intermediate_copy_bufs.clear();
+                let intermediate_used = self.intermediate_copy_bufs.len();
+                self.free_intermediate_copy_bufs_from(0);
+                clear_vec_with_hysteresis(
+                    &mut self.intermediate_copy_bufs,
+                    intermediate_used,
+                    INTERMEDIATE_BUF_RETAIN_CAPACITY,
+                );
+                let rtv_used = self.temp_rtv_handles.len();
+                self.free_temp_rtv_handles();
+                clear_vec_with_hysteresis(
+                    &mut self.temp_rtv_handles,
+                    rtv_used,
+                    TEMP_RTV_RETAIN_CAPACITY,
+                );
                 for cmd_buf in command_buffers {
-                    self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+                    self.recycle_command_buffer(cmd_buf, false);
                 }
+                // Trim all pooled barrier batches once per submission using each batch's
+                // recorded per-submission peak (so batches returned mid-recording from
+                // `materialize_list` keep warm steady-state capacity).
+                for batch in &mut self.free_barrier_batches {
+                    batch.trim_after_submission();
+                }
+                self.trim_steady_scratch(submission.scratch);
                 // SAFETY: caller guarantees this encoder is closed and all command lists
                 // recorded against `self.allocator` have completed GPU execution.
                 if let Err(e) = unsafe { self.allocator.Reset() } {
@@ -609,7 +1208,8 @@ impl super::CommandEncoder {
                     if let Some(ref label) = self.allocator_label {
                         let _ = new_allocator.set_name(label);
                     }
-                    self.intermediate_copy_bufs.clear();
+                    self.free_intermediate_copy_bufs_from(0);
+                    self.free_temp_rtv_handles();
                     // Drop all encoder-owned command-list references bound to the old
                     // allocator BEFORE replacing `self.allocator` (`Queue::submit` clears
                     // its temporary cloned refs in `temp_lists` right after
@@ -634,7 +1234,7 @@ impl super::CommandEncoder {
                     if is_device_removed {
                         self.shared.drain.mark_removed();
                         for cmd_buf in command_buffers {
-                            self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+                            self.recycle_command_buffer(cmd_buf, true);
                         }
                         self.allocator_trim.step(AllocatorTrimEvent::RecreateFailed);
                         return;
@@ -642,13 +1242,14 @@ impl super::CommandEncoder {
                     log::warn!(
                         "ID3D12Device::CreateCommandAllocator() failed during trim, falling back to Reset(): {e}"
                     );
-                    self.intermediate_copy_bufs.clear();
+                    self.free_intermediate_copy_bufs_from(0);
+                    self.free_temp_rtv_handles();
                     // Drop unused encoder-owned pooled lists from the prior spike, reclaim
                     // oversized scratch capacity under OOM pressure, and keep only the
                     // command lists returned from this submission.
                     self.free_lists.clear();
                     for cmd_buf in command_buffers {
-                        self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+                        self.recycle_command_buffer(cmd_buf, false);
                     }
                     self.shrink_oversized_scratch();
                     self.allocator_trim.step(AllocatorTrimEvent::RecreateFailed);
@@ -667,66 +1268,65 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        let reused = loop {
-            if let Some((list, list2)) = self.free_lists.pop() {
-                // TODO: Is an error expected here and should we print it?
-                let reset_result = unsafe { list.Reset(&self.allocator, None) };
-                if reset_result.is_ok() {
-                    break Some((list, list2));
-                }
-            } else {
-                break None;
-            }
-        };
-
-        let (list, list2) = if let Some(pair) = reused {
-            pair
-        } else {
-            let list: Direct3D12::ID3D12GraphicsCommandList = unsafe {
-                self.device.CreateCommandList(
-                    0,
-                    Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &self.allocator,
-                    None,
-                )
-            }
-            .into_device_result("Create command list")?;
-            let list2 = if self.shared.drain.has_marker() {
-                list.cast::<Direct3D12::ID3D12GraphicsCommandList2>().ok()
-            } else {
-                None
-            };
-            (list, list2)
-        };
-
-        if let Some(label) = label {
-            list.set_name(label)?;
-        }
-
+        debug_assert!(matches!(self.encoding, EncodingState::Idle));
         // Ensure clean state even if the last encoding did not complete normally.
         self.temp.clear();
-        self.pass.clear();
+        self.pass.reset_reusing_capacity();
         self.end_of_pass_timer_query = None;
 
-        self.list = Some(list);
-        self.list2 = list2;
-        self.current_submission.record_list();
+        // Rune: delay `ID3D12GraphicsCommandList::Reset` / `CreateCommandList` until the first
+        // non-barrier GPU command so empty passes never pay NVIDIA's 192 KiB per-`Reset` commit.
+        let has_label = if let Some(label) = label {
+            self.temp.label.push_str(label);
+            true
+        } else {
+            false
+        };
+        self.encoding = EncodingState::Lazy { has_label };
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
-        let list2 = self.list2.take();
-        if let Some(list) = self.list.take() {
-            if unsafe { list.Close() }.is_ok() {
-                self.free_lists.push((list, list2));
+        self.temp.clear();
+        self.pass.reset_reusing_capacity();
+        self.end_of_pass_timer_query = None;
+        match mem::replace(&mut self.encoding, EncodingState::Idle) {
+            EncodingState::Idle | EncodingState::Lazy { .. } | EncodingState::Failed(_) => {}
+            EncodingState::BarriersOnly { batch, .. } => {
+                self.recycle_barrier_batch(batch);
+            }
+            EncodingState::Active {
+                raw,
+                list2,
+                intermediate_buf_start,
+            } => {
+                if unsafe { raw.Close() }.is_ok() {
+                    self.free_lists.push((raw, list2));
+                }
+                self.free_intermediate_copy_bufs_from(intermediate_buf_start);
             }
         }
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
-        let raw = self.list.take().unwrap();
-        let list2 = self.list2.take();
-        let marker = self.shared.drain.record(list2.as_ref());
-        unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
-        Ok(super::CommandBuffer { raw, list2, marker })
+        self.temp.clear();
+        self.end_of_pass_timer_query = None;
+        match mem::replace(&mut self.encoding, EncodingState::Idle) {
+            EncodingState::Idle => unreachable!("CommandEncoder is not encoding"),
+            EncodingState::Lazy { .. } => Ok(super::CommandBuffer {
+                inner: super::CommandBufferInner::Empty,
+            }),
+            EncodingState::BarriersOnly { batch, .. } => Ok(super::CommandBuffer {
+                inner: super::CommandBufferInner::BarriersOnly(batch),
+            }),
+            EncodingState::Active { raw, list2, .. } => {
+                debug_assert!(self.deferred_open.is_none());
+                let shared = Arc::new(Mutex::new(ListState::Open { raw, list2 }));
+                self.deferred_open = Some(Arc::clone(&shared));
+                Ok(super::CommandBuffer {
+                    inner: super::CommandBufferInner::List(shared),
+                })
+            }
+            EncodingState::Failed(err) => Err(err),
+        }
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
         let create = |device: &Direct3D12::ID3D12Device| {
@@ -783,16 +1383,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         }
 
-        if !self.temp.barriers.is_empty() {
-            unsafe {
-                self.list
-                    .as_ref()
-                    .unwrap()
-                    .ResourceBarrier(&self.temp.barriers)
-            };
-            self.current_submission
-                .record_commands(u32::try_from(self.temp.barriers.len()).unwrap_or(u32::MAX));
-        }
+        self.record_temp_barriers();
     }
 
     unsafe fn transition_textures<'a, T>(&mut self, barriers: T)
@@ -884,20 +1475,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         }
 
-        if !self.temp.barriers.is_empty() {
-            unsafe {
-                self.list
-                    .as_ref()
-                    .unwrap()
-                    .ResourceBarrier(&self.temp.barriers)
-            };
-            self.current_submission
-                .record_commands(u32::try_from(self.temp.barriers.len()).unwrap_or(u32::MAX));
-        }
+        self.record_temp_barriers();
     }
 
     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
-        let list = self.list.as_ref().unwrap();
+        if range.start >= range.end {
+            return;
+        }
+        if !self.ensure_list() {
+            return;
+        }
+        let list = self.encoding.active_list().unwrap();
         let mut offset = range.start;
         let mut copies = 0u32;
         while offset < range.end {
@@ -919,9 +1507,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::BufferCopy>,
     {
-        let list = self.list.as_ref().unwrap();
         let mut copies = 0u32;
         for r in regions {
+            if !self.ensure_list() {
+                return;
+            }
+            let list = self.encoding.active_list().unwrap();
             unsafe {
                 list.CopyBufferRegion(
                     &dst.resource,
@@ -933,7 +1524,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             };
             copies = copies.saturating_add(1);
         }
-        self.current_submission.record_commands(copies);
+        if copies > 0 {
+            self.current_submission.record_commands(copies);
+        }
     }
 
     unsafe fn copy_texture_to_texture<T>(
@@ -945,10 +1538,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
-        let list = self.list.as_ref().unwrap();
+        let mut staged_subrects = dst.take_copy_subrects();
         let mut copies = 0u32;
 
         for r in regions {
+            if !self.ensure_list() {
+                return;
+            }
+            let list = self.encoding.active_list().unwrap();
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { borrow_interface_temporarily(&src.resource) },
                 Type: Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -964,21 +1561,71 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 },
             };
 
-            let src_box = make_box(&r.src_base.origin, &r.size);
+            let use_subrects = !staged_subrects.is_empty()
+                && r.src_base.mip_level == 0
+                && r.dst_base.mip_level == 0
+                && r.src_base.array_layer == 0
+                && r.dst_base.array_layer == 0
+                && r.src_base.origin == wgt::Origin3d::ZERO
+                && r.dst_base.origin == wgt::Origin3d::ZERO
+                && r.src_base.aspect == r.dst_base.aspect
+                && r.size.depth == 1
+                && r.size.width == dst.size.width
+                && r.size.height == dst.size.height
+                && r.size.width == src.size.width
+                && r.size.height == src.size.height
+                && src.format.block_dimensions() == (1, 1)
+                && dst.format.block_dimensions() == (1, 1)
+                && staged_subrects.iter().all(|&[x, y, w, h]| {
+                    w > 0
+                        && h > 0
+                        && x.checked_add(w).is_some_and(|x1| x1 <= r.size.width)
+                        && y.checked_add(h).is_some_and(|y1| y1 <= r.size.height)
+                });
 
-            unsafe {
-                list.CopyTextureRegion(
-                    &dst_location,
-                    r.dst_base.origin.x,
-                    r.dst_base.origin.y,
-                    r.dst_base.origin.z,
-                    &src_location,
-                    Some(&src_box),
-                )
-            };
-            copies = copies.saturating_add(1);
+            if use_subrects {
+                for &[x, y, w, h] in &staged_subrects {
+                    let origin = wgt::Origin3d { x, y, z: 0 };
+                    let extent = crate::CopyExtent {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    };
+                    let src_box = make_box(&origin, &extent);
+
+                    unsafe {
+                        list.CopyTextureRegion(
+                            &dst_location,
+                            x,
+                            y,
+                            0,
+                            &src_location,
+                            Some(&src_box),
+                        )
+                    };
+                    copies = copies.saturating_add(1);
+                }
+                staged_subrects.clear();
+            } else {
+                staged_subrects.clear();
+                let src_box = make_box(&r.src_base.origin, &r.size);
+
+                unsafe {
+                    list.CopyTextureRegion(
+                        &dst_location,
+                        r.dst_base.origin.x,
+                        r.dst_base.origin.y,
+                        r.dst_base.origin.z,
+                        &src_location,
+                        Some(&src_box),
+                    )
+                };
+                copies = copies.saturating_add(1);
+            }
         }
-        self.current_submission.record_commands(copies);
+        if copies > 0 {
+            self.current_submission.record_commands(copies);
+        }
     }
 
     unsafe fn copy_buffer_to_texture<T>(
@@ -993,6 +1640,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let mut copies = 0u32;
 
         for naive_copy_region in regions {
+            if !self.ensure_list() {
+                return;
+            }
             let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
             let (final_copy_region, src) = if is_offset_aligned {
                 (naive_copy_region, src)
@@ -1018,7 +1668,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 (intermediate_to_dst_region, intermediate_buf)
             };
 
-            let list = self.list.as_ref().unwrap();
+            let list = self.encoding.active_list().unwrap();
 
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { borrow_interface_temporarily(&src.resource) },
@@ -1065,7 +1715,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                             src: &super::Texture,
                             dst: &super::Buffer,
                             r: crate::BufferTextureCopy| {
-            let list = this.list.as_ref().unwrap();
+            let list = this.encoding.active_list().unwrap();
 
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                 pResource: unsafe { borrow_interface_temporarily(&src.resource) },
@@ -1092,6 +1742,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
 
         for r in regions {
+            if !self.ensure_list() {
+                return;
+            }
             let is_offset_aligned = r.buffer_layout.offset % offset_alignment == 0;
             if is_offset_aligned {
                 copy_aligned(self, src, dst, r)
@@ -1122,24 +1775,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
+        if !self.ensure_list() {
+            return;
+        }
         unsafe {
-            self.list
-                .as_ref()
+            self.encoding
+                .active_list()
                 .unwrap()
                 .BeginQuery(&set.raw, set.raw_ty, index)
         };
     }
     unsafe fn end_query(&mut self, set: &super::QuerySet, index: u32) {
+        if !self.ensure_list() {
+            return;
+        }
         unsafe {
-            self.list
-                .as_ref()
+            self.encoding
+                .active_list()
                 .unwrap()
                 .EndQuery(&set.raw, set.raw_ty, index)
         };
     }
     unsafe fn write_timestamp(&mut self, set: &super::QuerySet, index: u32) {
+        if !self.ensure_list() {
+            return;
+        }
         unsafe {
-            self.list.as_ref().unwrap().EndQuery(
+            self.encoding.active_list().unwrap().EndQuery(
                 &set.raw,
                 Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP,
                 index,
@@ -1151,9 +1813,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         acceleration_structure: &super::AccelerationStructure,
         buf: &super::Buffer,
     ) {
+        if !self.ensure_list() {
+            return;
+        }
         let list = self
-            .list
-            .as_ref()
+            .encoding
+            .active_list()
             .unwrap()
             .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
             .unwrap();
@@ -1180,8 +1845,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         _stride: wgt::BufferSize,
     ) {
+        if !self.ensure_list() {
+            return;
+        }
         unsafe {
-            self.list.as_ref().unwrap().ResolveQueryData(
+            self.encoding.active_list().unwrap().ResolveQueryData(
                 &set.raw,
                 set.raw_ty,
                 range.start,
@@ -1199,6 +1867,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
     ) -> Result<(), crate::DeviceError> {
         unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
+        if let EncodingState::Failed(ref err) = self.encoding {
+            return Err(err.clone());
+        }
 
         // Start timestamp if any (before all other commands but after debug marker)
         if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
@@ -1207,9 +1878,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     self.write_timestamp(timestamp_writes.query_set, index);
                 }
             }
-            self.end_of_pass_timer_query = timestamp_writes
-                .end_of_pass_write_index
-                .map(|index| (timestamp_writes.query_set.raw.clone(), index));
         }
 
         let mut color_views =
@@ -1248,6 +1916,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
         drop(rtv_pool);
 
+        if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
+            self.end_of_pass_timer_query = timestamp_writes
+                .end_of_pass_write_index
+                .map(|index| (timestamp_writes.query_set.raw.clone(), index));
+        }
+
         let ds_view = desc.depth_stencil_attachment.as_ref().map(|ds| {
             if ds.target.usage == wgt::TextureUses::DEPTH_STENCIL_WRITE {
                 ds.target.view.handle_dsv_rw.as_ref().unwrap().raw
@@ -1256,7 +1930,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         });
 
-        let list = self.list.as_ref().unwrap();
+        let list = self.encoding.active_list().unwrap();
         unsafe {
             list.OMSetRenderTargets(
                 desc.color_attachments.len() as u32,
@@ -1350,7 +2024,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn end_render_pass(&mut self) {
         if !self.pass.resolves.is_empty() {
-            let list = self.list.as_ref().unwrap();
+            let Some(list) = self.encoding.active_list() else {
+                self.pass.reset_reusing_capacity();
+                return;
+            };
             self.temp.barriers.clear();
 
             // All the targets are expected to be in `COLOR_TARGET` state,
@@ -1416,8 +2093,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 mem::swap(&mut transition.StateBefore, &mut transition.StateAfter);
             }
             if !self.temp.barriers.is_empty() {
+                self.current_submission
+                    .record_barriers(self.temp.barriers.len());
                 profiling::scope!("ID3D12GraphicsCommandList::ResourceBarrier");
                 unsafe { list.ResourceBarrier(&self.temp.barriers) };
+                self.temp.barriers.clear();
             }
         }
 
@@ -1453,6 +2133,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .dynamic_storage_buffer_offsets
                     .resize(range.end, 0);
             }
+            self.current_submission
+                .record_dynamic_offsets(self.pass.dynamic_storage_buffer_offsets.len());
 
             offsets_index += range.start;
 
@@ -1520,29 +2202,44 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn insert_debug_marker(&mut self, label: &str) {
+        if !self.ensure_list() {
+            return;
+        }
         let (wide_label, size) = self.temp.prepare_marker(label);
+        let marker_len = wide_label.len();
         unsafe {
-            self.list
-                .as_ref()
+            self.encoding
+                .active_list()
                 .unwrap()
                 .SetMarker(0, Some(wide_label.as_ptr().cast()), size)
         };
+        self.current_submission.record_marker(marker_len);
     }
     unsafe fn begin_debug_marker(&mut self, group_label: &str) {
+        if !self.ensure_list() {
+            return;
+        }
         let (wide_label, size) = self.temp.prepare_marker(group_label);
+        let marker_len = wide_label.len();
         unsafe {
-            self.list
-                .as_ref()
+            self.encoding
+                .active_list()
                 .unwrap()
                 .BeginEvent(0, Some(wide_label.as_ptr().cast()), size)
         };
+        self.current_submission.record_marker(marker_len);
     }
     unsafe fn end_debug_marker(&mut self) {
-        unsafe { self.list.as_ref().unwrap().EndEvent() }
+        if !self.ensure_list() {
+            return;
+        }
+        unsafe { self.encoding.active_list().unwrap().EndEvent() }
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
-        let list = self.list.clone().unwrap();
+        let Some(list) = self.encoding.active_list().cloned() else {
+            return;
+        };
 
         if self.pass.layout.signature != pipeline.layout.signature {
             // D3D12 requires full reset on signature change
@@ -1580,7 +2277,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             Format: auxil::dxgi::conv::map_index_format(format),
         };
 
-        unsafe { self.list.as_ref().unwrap().IASetIndexBuffer(Some(&ibv)) }
+        if let Some(list) = self.encoding.active_list() {
+            unsafe { list.IASetIndexBuffer(Some(&ibv)) }
+        }
     }
     unsafe fn set_vertex_buffer<'a>(
         &mut self,
@@ -1594,6 +2293,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let raw_vp = Direct3D12::D3D12_VIEWPORT {
             TopLeftX: rect.x,
             TopLeftY: rect.y,
@@ -1602,32 +2304,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
             MinDepth: depth_range.start,
             MaxDepth: depth_range.end,
         };
-        unsafe {
-            self.list
-                .as_ref()
-                .unwrap()
-                .RSSetViewports(core::slice::from_ref(&raw_vp))
-        }
+        unsafe { list.RSSetViewports(core::slice::from_ref(&raw_vp)) }
     }
     unsafe fn set_scissor_rect(&mut self, rect: &crate::Rect<u32>) {
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let raw_rect = Foundation::RECT {
             left: rect.x as i32,
             top: rect.y as i32,
             right: (rect.x + rect.w) as i32,
             bottom: (rect.y + rect.h) as i32,
         };
-        unsafe {
-            self.list
-                .as_ref()
-                .unwrap()
-                .RSSetScissorRects(core::slice::from_ref(&raw_rect))
-        }
+        unsafe { list.RSSetScissorRects(core::slice::from_ref(&raw_rect)) }
     }
     unsafe fn set_stencil_reference(&mut self, value: u32) {
-        unsafe { self.list.as_ref().unwrap().OMSetStencilRef(value) }
+        if let Some(list) = self.encoding.active_list() {
+            unsafe { list.OMSetStencilRef(value) }
+        }
     }
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]) {
-        unsafe { self.list.as_ref().unwrap().OMSetBlendFactor(Some(color)) }
+        if let Some(list) = self.encoding.active_list() {
+            unsafe { list.OMSetBlendFactor(Some(color)) }
+        }
     }
 
     unsafe fn draw(
@@ -1638,13 +2337,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         instance_count: u32,
     ) {
         unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
-        unsafe {
-            self.list.as_ref().unwrap().DrawInstanced(
-                vertex_count,
-                instance_count,
-                first_vertex,
-                first_instance,
-            )
+        if let Some(list) = self.encoding.active_list() {
+            unsafe {
+                list.DrawInstanced(
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                )
+            }
         }
     }
     unsafe fn draw_indexed(
@@ -1656,14 +2357,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
         instance_count: u32,
     ) {
         unsafe { self.prepare_draw(base_vertex, first_instance) };
-        unsafe {
-            self.list.as_ref().unwrap().DrawIndexedInstanced(
-                index_count,
-                instance_count,
-                first_index,
-                base_vertex,
-                first_instance,
-            )
+        if let Some(list) = self.encoding.active_list() {
+            unsafe {
+                list.DrawIndexedInstanced(
+                    index_count,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                )
+            }
         }
     }
     unsafe fn draw_mesh_tasks(
@@ -1673,8 +2376,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group_count_z: u32,
     ) {
         self.prepare_dispatch([group_count_x, group_count_y, group_count_z]);
-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
-            self.list.as_ref().unwrap().cast().unwrap();
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
+        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 = list.cast().unwrap();
         unsafe {
             cmd_list6.DispatchMesh(group_count_x, group_count_y, group_count_z);
         }
@@ -1699,6 +2404,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe { self.prepare_draw(0, 0) };
         }
 
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let cmd_signature = &self
             .pass
             .layout
@@ -1708,7 +2416,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
             .draw;
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            list.ExecuteIndirect(
                 cmd_signature,
                 draw_count,
                 &buffer.resource,
@@ -1738,6 +2446,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe { self.prepare_draw(0, 0) };
         }
 
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let cmd_signature = &self
             .pass
             .layout
@@ -1747,7 +2458,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
             .draw_indexed;
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            list.ExecuteIndirect(
                 cmd_signature,
                 draw_count,
                 &buffer.resource,
@@ -1764,8 +2475,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         self.prepare_dispatch([0; 3]);
-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
-            self.list.as_ref().unwrap().cast().unwrap();
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
+        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 = list.cast().unwrap();
         let Some(cmd_signature) = &self.shared.cmd_signatures.get(&self.device).draw_mesh else {
             panic!("Feature `MESH_SHADING` not enabled");
         };
@@ -1782,15 +2495,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         unsafe { self.prepare_draw(0, 0) };
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                &self.shared.cmd_signatures.get(&self.device).draw,
-                max_count,
-                &buffer.resource,
-                offset,
-                &count_buffer.resource,
-                count_offset,
-            )
+        if let Some(list) = self.encoding.active_list() {
+            unsafe {
+                list.ExecuteIndirect(
+                    &self.shared.cmd_signatures.get(&self.device).draw,
+                    max_count,
+                    &buffer.resource,
+                    offset,
+                    &count_buffer.resource,
+                    count_offset,
+                )
+            }
         }
     }
     unsafe fn draw_indexed_indirect_count(
@@ -1802,15 +2517,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         unsafe { self.prepare_draw(0, 0) };
-        unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
-                &self.shared.cmd_signatures.get(&self.device).draw_indexed,
-                max_count,
-                &buffer.resource,
-                offset,
-                &count_buffer.resource,
-                count_offset,
-            )
+        if let Some(list) = self.encoding.active_list() {
+            unsafe {
+                list.ExecuteIndirect(
+                    &self.shared.cmd_signatures.get(&self.device).draw_indexed,
+                    max_count,
+                    &buffer.resource,
+                    offset,
+                    &count_buffer.resource,
+                    count_offset,
+                )
+            }
         }
     }
     unsafe fn draw_mesh_tasks_indirect_count(
@@ -1822,8 +2539,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         max_count: u32,
     ) {
         self.prepare_dispatch([0; 3]);
-        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
-            self.list.as_ref().unwrap().cast().unwrap();
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
+        let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 = list.cast().unwrap();
         let Some(ref command_signature) = self.shared.cmd_signatures.get(&self.device).draw_mesh else {
             panic!("Feature `MESH_SHADING` not enabled");
         };
@@ -1864,7 +2583,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
-        let list = self.list.clone().unwrap();
+        let Some(list) = self.encoding.active_list().cloned() else {
+            return;
+        };
 
         if self.pass.layout.signature != pipeline.layout.signature {
             // D3D12 requires full reset on signature change
@@ -1877,7 +2598,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
         self.prepare_dispatch(count);
-        unsafe { self.list.as_ref().unwrap().Dispatch(x, y, z) }
+        if let Some(list) = self.encoding.active_list() {
+            unsafe { list.Dispatch(x, y, z) }
+        }
     }
 
     unsafe fn dispatch_workgroups_indirect(
@@ -1898,6 +2621,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.prepare_dispatch([0; 3]);
         }
 
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let cmd_signature = &self
             .pass
             .layout
@@ -1907,7 +2633,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
             .dispatch;
         unsafe {
-            self.list.as_ref().unwrap().ExecuteIndirect(
+            list.ExecuteIndirect(
                 cmd_signature,
                 1,
                 &buffer.resource,
@@ -1932,11 +2658,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
             >,
         >,
     {
+        if !self.ensure_list() {
+            return;
+        }
         // Implement using `BuildRaytracingAccelerationStructure`:
         // https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#buildraytracingaccelerationstructure
         let list = self
-            .list
-            .as_ref()
+            .encoding
+            .active_list()
             .unwrap()
             .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
             .unwrap();
@@ -2100,10 +2829,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         _barriers: crate::AccelerationStructureBarrier,
     ) {
+        if !self.ensure_list() {
+            return;
+        }
         // TODO: This is not very optimal, we should be using [enhanced barriers](https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html) if possible
         let list = self
-            .list
-            .as_ref()
+            .encoding
+            .active_list()
             .unwrap()
             .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
             .unwrap();
@@ -2126,9 +2858,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         dst: &super::AccelerationStructure,
         copy: wgt::AccelerationStructureCopy,
     ) {
+        if !self.ensure_list() {
+            return;
+        }
         let list = self
-            .list
-            .as_ref()
+            .encoding
+            .active_list()
             .unwrap()
             .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
             .unwrap();
@@ -2178,7 +2913,11 @@ mod allocator_trim_tests {
     use super::*;
 
     fn stats(lists: u32, commands: u32) -> SubmissionStats {
-        SubmissionStats { lists, commands }
+        SubmissionStats {
+            lists,
+            commands,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2456,6 +3195,8 @@ mod allocator_trim_tests {
             // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
             unsafe {
                 encoder.begin_encoding(None).unwrap();
+                // Record a real command so lazy command-list allocation materializes a list.
+                encoder.insert_debug_marker("tick");
                 buffers.push(encoder.end_encoding().unwrap());
             }
         }
@@ -2469,6 +3210,10 @@ mod allocator_trim_tests {
         let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
             return;
         };
+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
+        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
+            return;
+        }
 
         let spike_lists = LIST_SPIKE_MIN as usize + 4;
         let initial_ptr = encoder.allocator.as_raw();
@@ -2495,11 +3240,12 @@ mod allocator_trim_tests {
             assert_eq!(encoder.free_lists.len(), 1);
         }
 
-        // `discard_encoding` retains recorded list count in the allocator peak.
+        // `discard_encoding` retains recorded list count in the allocator peak once materialized.
         for _ in 0..spike_lists {
             // SAFETY: encoder is closed before `begin_encoding` and open before `discard_encoding`.
             unsafe {
                 encoder.begin_encoding(None).unwrap();
+                encoder.insert_debug_marker("tick");
                 encoder.discard_encoding();
             }
         }
@@ -2525,6 +3271,7 @@ mod allocator_trim_tests {
         // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
         let buf = unsafe {
             encoder.begin_encoding(None).unwrap();
+            encoder.insert_debug_marker("tick");
             encoder.end_encoding().unwrap()
         };
         // SAFETY: encoder is closed and `buf` was never submitted to a GPU queue.
@@ -2551,6 +3298,7 @@ mod allocator_trim_tests {
         // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
         let buf = unsafe {
             encoder.begin_encoding(None).unwrap();
+            encoder.insert_debug_marker("tick");
             encoder.end_encoding().unwrap()
         };
         // SAFETY: encoder is closed and `buf` was never submitted to a GPU queue.
@@ -2619,6 +3367,10 @@ mod allocator_trim_tests {
         let Some((_instance, open, mut encoder)) = open_test_encoder() else {
             return;
         };
+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
+        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
+            return;
+        }
 
         // SAFETY: creating a fence on a live DX12 device with no external handles.
         let fence = unsafe { open.device.create_fence() }.unwrap();
@@ -2632,6 +3384,7 @@ mod allocator_trim_tests {
                 // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
                 unsafe {
                     encoder.begin_encoding(None).unwrap();
+                    encoder.insert_debug_marker("tick");
                     buffers.push(encoder.end_encoding().unwrap());
                 }
             }
@@ -2700,5 +3453,429 @@ mod allocator_trim_tests {
         unsafe { open.device.destroy_fence(fence) };
         assert!(matches!(err, Err(crate::DeviceError::Lost)));
         assert!(empty_after_lost);
+    }
+
+    #[test]
+    fn allocator_trim_disabled_on_nvidia_and_intel_enabled_elsewhere() {
+        for vendor in [NVIDIA_VENDOR_ID, INTEL_VENDOR_ID] {
+            let mut state = AllocatorTrimState::for_vendor(vendor);
+            assert_eq!(
+                state,
+                AllocatorTrimState::Disabled,
+                "vendor 0x{vendor:04x} should start with allocator trimming disabled"
+            );
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+            for _ in 0..(COOLDOWN_RESETS * 2) {
+                assert_eq!(
+                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                    AllocatorTrimEffect::ResetInPlace
+                );
+            }
+            assert_eq!(state, AllocatorTrimState::Disabled);
+        }
+
+        for vendor in [0x1002_u32, 0x1414, 0x0000] {
+            let mut state = AllocatorTrimState::for_vendor(vendor);
+            assert_eq!(
+                state,
+                AllocatorTrimState::default(),
+                "vendor 0x{vendor:04x} should keep allocator trimming enabled"
+            );
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+            assert!(matches!(state, AllocatorTrimState::Steady { .. }));
+            for cool in 1..COOLDOWN_RESETS {
+                assert_eq!(
+                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                    AllocatorTrimEffect::ResetInPlace
+                );
+                assert!(matches!(
+                    state,
+                    AllocatorTrimState::Cooling { cool_resets, .. } if cool_resets == cool
+                ));
+            }
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                AllocatorTrimEffect::RecreateAllocator
+            );
+            assert!(matches!(state, AllocatorTrimState::Recreating { .. }));
+        }
+    }
+
+    #[test]
+    fn dx12_lazy_empty_and_noop_barriers_skip_command_list_allocation() {
+        use crate::{CommandEncoder as _, Device as _, Queue as _};
+        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+        let fence = unsafe { open.device.create_fence() }.unwrap();
+        let buf = unsafe {
+            open.device.create_buffer(&crate::BufferDescriptor {
+                label: Some("noop-barrier-buf"),
+                size: 256,
+                usage: wgt::BufferUses::COPY_DST | wgt::BufferUses::VERTEX,
+                memory_flags: crate::MemoryFlags::empty(),
+            })
+        }
+        .unwrap();
+
+        let mut cbs = Vec::new();
+        for _ in 0..16 {
+            unsafe {
+                encoder.begin_encoding(Some("(wgpu internal) Pre Pass")).unwrap();
+                // Same-state transition produces zero D3D12 barriers and must remain Empty.
+                encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                    buffer: &buf,
+                    usage: crate::StateTransition {
+                        from: wgt::BufferUses::COPY_DST,
+                        to: wgt::BufferUses::COPY_DST,
+                    },
+                }));
+                let cb = encoder.end_encoding().unwrap();
+                assert!(matches!(cb.inner, super::super::CommandBufferInner::Empty));
+                cbs.push(cb);
+            }
+        }
+        // Discarding a lazy encoding allocates nothing and leaves submission stats at zero.
+        unsafe {
+            encoder.begin_encoding(Some("discarded")).unwrap();
+            encoder.discard_encoding();
+        }
+        assert_eq!(encoder.current_submission, SubmissionStats::default());
+        assert!(encoder.free_lists.is_empty());
+
+        let refs: Vec<&super::super::CommandBuffer> = cbs.iter().collect();
+        unsafe { open.queue.submit(&refs, &[], (&fence, 1)) }.unwrap();
+        unsafe { open.queue.wait_for_idle() }.unwrap();
+        unsafe { encoder.reset_all(cbs.into_iter()) };
+
+        assert!(encoder.free_lists.is_empty(), "empty lists must never materialize");
+        let pool = open.queue.barrier_pool.lock();
+        assert!(pool.free.is_empty() && pool.in_flight.is_empty());
+        drop(pool);
+
+        unsafe {
+            open.device.destroy_buffer(buf);
+            open.device.destroy_fence(fence);
+        }
+    }
+
+    #[test]
+    fn dx12_barriers_only_absorbs_into_open_list_and_coalesces_standalone_runs() {
+        use crate::{CommandEncoder as _, Device as _, Queue as _};
+        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+        let fence = unsafe { open.device.create_fence() }.unwrap();
+        let buf = unsafe {
+            open.device.create_buffer(&crate::BufferDescriptor {
+                label: Some("barrier-buf"),
+                size: 256,
+                usage: wgt::BufferUses::COPY_DST | wgt::BufferUses::VERTEX | wgt::BufferUses::COPY_SRC,
+                memory_flags: crate::MemoryFlags::empty(),
+            })
+        }
+        .unwrap();
+
+        // 1. Open active list followed by Empty + two BarriersOnly lists: both barriers must be
+        //    absorbed directly into the open list with ZERO `BarrierPool` allocator creation!
+        let (cb_clear, cb_empty, cb_b1, cb_b2) = unsafe {
+            encoder.begin_encoding(Some("clear")).unwrap();
+            encoder.clear_buffer(&buf, 0..256);
+            let cb_clear = encoder.end_encoding().unwrap();
+
+            encoder.begin_encoding(Some("empty")).unwrap();
+            let cb_empty = encoder.end_encoding().unwrap();
+
+            encoder.begin_encoding(Some("transit-1")).unwrap();
+            encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &buf,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::COPY_DST,
+                    to: wgt::BufferUses::VERTEX,
+                },
+            }));
+            let cb_b1 = encoder.end_encoding().unwrap();
+
+            encoder.begin_encoding(Some("transit-2")).unwrap();
+            encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &buf,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::VERTEX,
+                    to: wgt::BufferUses::COPY_SRC,
+                },
+            }));
+            let cb_b2 = encoder.end_encoding().unwrap();
+
+            (cb_clear, cb_empty, cb_b1, cb_b2)
+        };
+        assert!(matches!(cb_clear.inner, super::super::CommandBufferInner::List(_)));
+        assert!(matches!(cb_empty.inner, super::super::CommandBufferInner::Empty));
+        assert!(matches!(cb_b1.inner, super::super::CommandBufferInner::BarriersOnly(_)));
+        assert!(matches!(cb_b2.inner, super::super::CommandBufferInner::BarriersOnly(_)));
+
+        unsafe {
+            open.queue
+                .submit(&[&cb_clear, &cb_empty, &cb_b1, &cb_b2], &[], (&fence, 1))
+                .unwrap();
+            open.queue.wait_for_idle().unwrap();
+            encoder.reset_all([cb_clear, cb_empty, cb_b1, cb_b2].into_iter());
+        }
+        assert_eq!(encoder.free_lists.len(), 1, "only the single clear list should materialize");
+        assert_eq!(encoder.free_barrier_batches.len(), 2, "barrier batches should recycle");
+        {
+            let pool = open.queue.barrier_pool.lock();
+            assert!(
+                pool.free.is_empty() && pool.in_flight.is_empty(),
+                "trailing BarriersOnly after an open list must not touch BarrierPool"
+            );
+        }
+
+        // 2. Standalone consecutive BarriersOnly run (no preceding open list) coalesces into ONE
+        //    list inside `BarrierPool` while preserving per-call `ResourceBarrier` boundaries.
+        let (cb_s1, cb_s2) = unsafe {
+            encoder.begin_encoding(Some("standalone-1")).unwrap();
+            encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &buf,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::COPY_SRC,
+                    to: wgt::BufferUses::VERTEX,
+                },
+            }));
+            let cb_s1 = encoder.end_encoding().unwrap();
+
+            encoder.begin_encoding(Some("standalone-2")).unwrap();
+            encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &buf,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::VERTEX,
+                    to: wgt::BufferUses::COPY_DST,
+                },
+            }));
+            let cb_s2 = encoder.end_encoding().unwrap();
+            (cb_s1, cb_s2)
+        };
+        unsafe {
+            open.queue.submit(&[&cb_s1, &cb_s2], &[], (&fence, 2)).unwrap();
+            open.queue.wait_for_idle().unwrap();
+            encoder.reset_all([cb_s1, cb_s2].into_iter());
+        }
+        {
+            let pool = open.queue.barrier_pool.lock();
+            assert_eq!(pool.free.len(), 1, "wait_for_idle must retire the barrier allocator");
+            assert_eq!(
+                pool.free[0].free_lists.len(),
+                1,
+                "consecutive BarriersOnly buffers must coalesce into one command list"
+            );
+            assert!(pool.in_flight.is_empty());
+        }
+
+        // 3. Multi-pass recording on one encoder closes the first list before opening the second,
+        //    and a barrier buffered before a real command flushes cleanly on materialization.
+        let (cb_p1, cb_p2) = unsafe {
+            encoder.begin_encoding(Some("pass-1")).unwrap();
+            encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &buf,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::COPY_DST,
+                    to: wgt::BufferUses::VERTEX,
+                },
+            }));
+            encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &buf,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::VERTEX,
+                    to: wgt::BufferUses::COPY_DST,
+                },
+            }));
+            encoder.clear_buffer(&buf, 0..128);
+            let cb_p1 = encoder.end_encoding().unwrap();
+
+            encoder.begin_encoding(Some("pass-2")).unwrap();
+            encoder.clear_buffer(&buf, 128..256);
+            let cb_p2 = encoder.end_encoding().unwrap();
+            (cb_p1, cb_p2)
+        };
+        if let super::super::CommandBufferInner::List(ref s1) = cb_p1.inner {
+            assert!(matches!(*s1.lock(), ListState::Closed { .. }));
+        } else {
+            panic!("expected List for pass-1");
+        }
+        if let super::super::CommandBufferInner::List(ref s2) = cb_p2.inner {
+            assert!(matches!(*s2.lock(), ListState::Open { .. }));
+        } else {
+            panic!("expected List for pass-2");
+        }
+        unsafe {
+            open.queue.submit(&[&cb_p1, &cb_p2], &[], (&fence, 3)).unwrap();
+            open.queue.wait_for_idle().unwrap();
+            encoder.reset_all([cb_p1, cb_p2].into_iter());
+        }
+        assert_eq!(encoder.free_lists.len(), 2);
+
+        unsafe {
+            open.device.destroy_buffer(buf);
+            open.device.destroy_fence(fence);
+        }
+    }
+
+    #[test]
+    fn dx12_barrier_pool_uses_private_fence_caps_idle_and_removed_fails_early() {
+        use crate::{CommandEncoder as _, Device as _, Queue as _};
+        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+        let caller_fence = unsafe { open.device.create_fence() }.unwrap();
+        let buf = unsafe {
+            open.device.create_buffer(&crate::BufferDescriptor {
+                label: Some("bp-fence-buf"),
+                size: 256,
+                usage: wgt::BufferUses::COPY_DST | wgt::BufferUses::VERTEX,
+                memory_flags: crate::MemoryFlags::empty(),
+            })
+        }
+        .unwrap();
+
+        // Direct HAL caller passing `(&caller_fence, 0)` must still advance BarrierPool's
+        // private monotonic fence (values 1, 2, ...), never retiring prematurely against 0.
+        for i in 0..3u64 {
+            let (from, to) = if i % 2 == 0 {
+                (wgt::BufferUses::COPY_DST, wgt::BufferUses::VERTEX)
+            } else {
+                (wgt::BufferUses::VERTEX, wgt::BufferUses::COPY_DST)
+            };
+            let cb = unsafe {
+                encoder.begin_encoding(Some("zero-fence-barrier")).unwrap();
+                encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                    buffer: &buf,
+                    usage: crate::StateTransition { from, to },
+                }));
+                encoder.end_encoding().unwrap()
+            };
+            unsafe {
+                open.queue.submit(&[&cb], &[], (&caller_fence, 0)).unwrap();
+                open.queue.wait_for_idle().unwrap();
+                encoder.reset_all(core::iter::once(cb));
+            }
+            let pool = open.queue.barrier_pool.lock();
+            assert!(pool.fence.is_some());
+            assert_eq!(pool.next_fence_value, i + 1);
+            assert!(pool.in_flight.is_empty());
+        }
+
+        // Idle free list is capped at `MAX_IDLE_BARRIER_ALLOCATORS` after a multi-batch burst.
+        {
+            let mut pool = open.queue.barrier_pool.lock();
+            let burst = super::super::MAX_IDLE_BARRIER_ALLOCATORS + 3;
+            let mut batches = Vec::with_capacity(burst);
+            for _ in 0..burst {
+                let (b, _) = pool.acquire(&open.queue.drain).unwrap();
+                batches.push(b);
+            }
+            for b in batches {
+                pool.recycle_unsubmitted(b, &open.queue.drain);
+            }
+            assert_eq!(pool.free.len(), super::super::MAX_IDLE_BARRIER_ALLOCATORS);
+        }
+
+        // Materializing on a removed device latches `DeviceError::Lost` immediately.
+        open.queue.drain.mark_removed();
+        let err = unsafe {
+            encoder.begin_encoding(Some("after-loss")).unwrap();
+            encoder.clear_buffer(&buf, 0..256);
+            encoder.end_encoding()
+        };
+        assert!(matches!(err, Err(crate::DeviceError::Lost)));
+
+        unsafe {
+            open.device.destroy_buffer(buf);
+            open.device.destroy_fence(caller_fence);
+        }
+    }
+
+    #[test]
+    fn scratch_vec_and_string_hysteresis_reuse_steady_and_shrink_after_burst() {
+        // Steady small usage stays below floor without shrinking.
+        let mut buf: Vec<u32> = Vec::with_capacity(TEMP_BARRIER_RETAIN_CAPACITY);
+        buf.extend(0..16);
+        let floor_cap = buf.capacity();
+        clear_vec_with_hysteresis(&mut buf, 16, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), floor_cap);
+
+        // Steady workload above floor (100 in cap 128) retains capacity without thrashing.
+        buf.reserve_exact(128);
+        let steady_cap = buf.capacity();
+        buf.resize(100, 1);
+        clear_vec_with_hysteresis(&mut buf, 100, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), steady_cap);
+
+        // Holding at cap / 4 keeps capacity; dropping below cap / 4 shrinks smoothly to 2x/floor.
+        let quarter = steady_cap.div_ceil(4);
+        buf.resize(quarter, 2);
+        clear_vec_with_hysteresis(&mut buf, quarter, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert_eq!(buf.capacity(), steady_cap);
+
+        buf.resize(8, 3);
+        clear_vec_with_hysteresis(&mut buf, 8, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
+
+        // Large burst steps down to 2x on moderate follow-up, then floor on idle.
+        buf.reserve_exact(1024);
+        buf.resize(1000, 4);
+        clear_vec_with_hysteresis(&mut buf, 1000, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.capacity() >= 1000);
+
+        buf.resize(100, 5);
+        clear_vec_with_hysteresis(&mut buf, 100, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= 200);
+
+        clear_vec_with_hysteresis(&mut buf, 0, TEMP_BARRIER_RETAIN_CAPACITY);
+        assert!(buf.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
+
+        // String scratch hysteresis follows the same 4x/2x policy.
+        let mut label = String::with_capacity(512);
+        label.push_str("short");
+        clear_string_with_hysteresis(&mut label, 5, TEMP_LABEL_RETAIN_CAPACITY);
+        assert!(label.is_empty());
+        assert!(label.capacity() <= TEMP_LABEL_RETAIN_CAPACITY);
+
+        // PassState::reset_reusing_capacity clears offsets while preserving heap allocation.
+        let mut pass = super::super::PassState::new();
+        pass.dynamic_storage_buffer_offsets.resize(24, 7);
+        let ptr_before = pass.dynamic_storage_buffer_offsets.as_ptr();
+        let cap_before = pass.dynamic_storage_buffer_offsets.capacity();
+        pass.reset_reusing_capacity();
+        assert!(pass.dynamic_storage_buffer_offsets.is_empty());
+        assert_eq!(pass.dynamic_storage_buffer_offsets.as_ptr(), ptr_before);
+        assert_eq!(pass.dynamic_storage_buffer_offsets.capacity(), cap_before);
+
+        // BarrierBatch returned mid-recording preserves steady-state capacity at reset_all,
+        // then shrinks back to the steady floor on an idle submission.
+        let mut batch = BarrierBatch::default();
+        let steady_barriers = alloc::vec![
+            Direct3D12::D3D12_RESOURCE_BARRIER::default();
+            TEMP_BARRIER_RETAIN_CAPACITY + 32
+        ];
+        batch.push_slice(&steady_barriers);
+        let warm_cap = batch.barriers.capacity();
+        assert!(warm_cap >= steady_barriers.len());
+        // Simulate mid-recording return from `materialize_list` before `reset_all`.
+        batch.clear_elements();
+        assert!(batch.barriers.is_empty());
+        batch.trim_after_submission();
+        assert_eq!(batch.barriers.capacity(), warm_cap);
+        // Next submission does not touch this pooled batch -> shrinks back to floor.
+        batch.trim_after_submission();
+        assert!(batch.barriers.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
     }
 }

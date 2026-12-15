@@ -354,7 +354,7 @@ fn window_handle_close_focus_hide_open_and_tx_close_window_work() {
                     col().w_full().h_full().child(
                         el().key("done")
                             .size(100.0, 44.0)
-                            .on_press_tx(|_: &mut PageB, tx: &mut Tx| tx.close_window()),
+                            .on_press(|_: &mut PageB, tx: &mut Tx| tx.close_window()),
                     )
                 },
             ),
@@ -808,7 +808,7 @@ fn lifecycle_reaches_on_focus_el_window_focus_and_on_visibility_once_per_transit
     drive_lifecycle(
         &mut machine,
         &mut stack,
-        Event::FrameDone { animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
+        Event::FrameDone { drew: true, animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
     );
     assert_eq!(*log.lock().unwrap(), ["app:focus(true)", "el:focus(true)"]);
     log.lock().unwrap().clear();
@@ -823,7 +823,7 @@ fn lifecycle_reaches_on_focus_el_window_focus_and_on_visibility_once_per_transit
     drive_lifecycle(
         &mut machine,
         &mut stack,
-        Event::FrameDone { animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
+        Event::FrameDone { drew: true, animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
     );
     assert_eq!(
         *log.lock().unwrap(),
@@ -934,4 +934,45 @@ fn page_push_and_pop_respect_host_visibility_and_focus_without_notifying_buried_
     stack.set_host_visible(true);
     stack.set_host_focused(true);
     assert_eq!(*log.lock().unwrap(), ["r:v+", "r:f+"]);
+}
+
+#[test]
+fn accent_and_reduced_transparency_sync_into_top_page_runtime() {
+    clear_thread_opened();
+    let default_env = super::page::StackEnv::default();
+    assert_eq!(default_env.accent, crate::SystemAccent::DEFAULT);
+    assert!(!default_env.reduced_transparency);
+
+    let app = App::new(AppSpec::new("Main", (360.0, 800.0), || (), |_, _| el().w_full().h_full()));
+    let (mut stack, _) = make_stack();
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    assert_eq!(stack.top_runtime_core().unwrap().system_accent(), crate::SystemAccent::DEFAULT);
+    assert!(!stack.top_runtime_core().unwrap().host.system_reduced_transparency());
+
+    let custom = crate::platform::accent::android_accent_from_argb(
+        Some(0xff1a_73e8),
+        Some(0x661a_73e8),
+    );
+    stack.set_accent(custom);
+    stack.set_reduced_transparency(true);
+    let core = stack.top_runtime_core().unwrap();
+    assert_eq!(core.system_accent(), custom);
+    assert!(core.host.system_reduced_transparency());
+}
+
+#[test]
+fn touch_controls_defaults_true_and_syncs_tv_mode_without_stomping_touch() {
+    clear_thread_opened();
+    assert!(super::page::StackEnv::default().touch_controls);
+    let app = App::new(AppSpec::new("TV", (960.0, 540.0), || (), |_, _| el().w_full().h_full()));
+    let (mut stack, _) = make_stack();
+    stack.set_touch_controls(false);
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    assert!(!stack.top_runtime_core().unwrap().touch_controls());
+
+    // Actual touch event flips modality dynamically; unrelated dark-mode sync preserves it.
+    stack.touch(1, TouchPhase::Started, 20.0, 20.0, 0.0);
+    assert!(stack.top_runtime_core().unwrap().touch_controls());
+    stack.set_dark(false);
+    assert!(stack.top_runtime_core().unwrap().touch_controls());
 }

@@ -571,11 +571,31 @@ fn post_step_reacquire_miss_reports_stepped_true() {
 }
 
 #[test]
-fn post_step_reacquire_is_capped_at_two_passes() {
-    let mut phase = Phase::PostStepChecking { reacquired: 2 };
+fn post_step_reacquire_is_capped_at_max_passes() {
+    let mut phase = Phase::PostStepChecking { reacquired: MAX_POST_STEP_REACQUIRES };
     let effects = step(&mut phase, Event::PostStepReacquire(ReacquireReason::Reblend));
     assert_eq!(phase, Phase::Syncing);
     assert_eq!(effects, Effects::one(Effect::Sync));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn post_step_surface_usage_upgrade_presents_even_after_other_reacquires() {
+    let start = crate::time::now();
+    let mut host = FakeHost::new(start);
+    host.acquires = VecDeque::from([Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
+    host.post_checks = VecDeque::from([
+        PostStepCheck::Reacquire(ReacquireReason::ContentResize),
+        PostStepCheck::Reacquire(ReacquireReason::NativeMaterials),
+        PostStepCheck::Reacquire(ReacquireReason::Reblend),
+        PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage),
+        PostStepCheck::Keep,
+    ]);
+    assert_eq!(run(&mut host), Outcome::Presented);
+    let log = host.events();
+    assert!(log.iter().any(|e| e == "prepare_reacquire:SurfaceUsage:true"));
+    assert!(log.iter().any(|e| e == "submit_and_present:5"));
+    assert_eq!(log.iter().filter(|e| e.starts_with("drop_drawable:")).count(), 4);
 }
 
 #[test]
@@ -593,45 +613,102 @@ fn post_step_hold_drops_drawable_and_skips_without_missing() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn should_poll_after_encoder_only_on_live_vulkan() {
-    assert!(should_poll_after_encoder(wgpu::Backend::Vulkan, false));
-    assert!(!should_poll_after_encoder(wgpu::Backend::Vulkan, true));
+fn encoder_poll_order_matches_backend_and_vendor() {
+    for vendor in [0x10de_u32, 0x1002, 0x8086, 0x1414, 0] {
+        assert_eq!(encoder_poll_order(rune_gpu::Backend::Vulkan, vendor, false), EncoderPoll::AfterCreate);
+        assert_eq!(encoder_poll_order(rune_gpu::Backend::Vulkan, vendor, true), EncoderPoll::Skip);
+    }
+    for vendor in [0x10de_u32, 0x1002, 0x1414, 0] {
+        assert_eq!(
+            encoder_poll_order(rune_gpu::Backend::Dx12, vendor, false),
+            EncoderPoll::BeforeCreate,
+            "non-Intel D3D12 vendor 0x{vendor:04x} must poll before encoder creation"
+        );
+        assert_eq!(encoder_poll_order(rune_gpu::Backend::Dx12, vendor, true), EncoderPoll::Skip);
+    }
+    assert_eq!(
+        encoder_poll_order(rune_gpu::Backend::Dx12, INTEL_VENDOR_ID, false),
+        EncoderPoll::Periodic(INTEL_DX12_POLL_INTERVAL),
+        "Intel D3D12 must poll periodically every 60 frames"
+    );
+    assert_eq!(encoder_poll_order(rune_gpu::Backend::Dx12, INTEL_VENDOR_ID, true), EncoderPoll::Skip);
+
     for backend in [
-        wgpu::Backend::Dx12,
-        wgpu::Backend::Metal,
-        wgpu::Backend::Gl,
-        wgpu::Backend::BrowserWebGpu,
-        wgpu::Backend::Noop,
+        rune_gpu::Backend::Metal,
+        rune_gpu::Backend::Gl,
+        rune_gpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::Noop,
     ] {
-        assert!(!should_poll_after_encoder(backend, false), "{backend:?} must skip post-encoder poll");
-        assert!(!should_poll_after_encoder(backend, true), "lost {backend:?} must skip post-encoder poll");
+        assert_eq!(encoder_poll_order(backend, 0x10de, false), EncoderPoll::Skip, "{backend:?} must skip poll");
+        assert_eq!(encoder_poll_order(backend, 0x10de, true), EncoderPoll::Skip, "lost {backend:?} must skip poll");
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn create_frame_encoder_polls_after_encoder_on_live_vulkan_and_skips_lost_or_other_backends() {
+fn create_frame_encoder_poll_ordering_and_skip_cases() {
+    use std::sync::atomic::AtomicU32;
+
+    let counter = AtomicU32::new(0);
     let events = RefCell::new(Vec::new());
     let encoder = create_frame_encoder_with(
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
+        0x10de,
         false,
+        &counter,
         || {
             events.borrow_mut().push("create");
             7u32
         },
         || {
             events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         },
         || events.borrow_mut().push("mark_lost"),
     );
     assert_eq!(encoder, 7);
-    assert_eq!(*events.borrow(), vec!["create", "poll"], "poll must run strictly after encoder creation");
+    assert_eq!(*events.borrow(), vec!["create", "poll"], "Vulkan poll must run strictly after encoder creation");
+
+    events.borrow_mut().clear();
+    let dx_enc = create_frame_encoder_with(
+        rune_gpu::Backend::Dx12,
+        0x10de,
+        false,
+        &counter,
+        || {
+            events.borrow_mut().push("create");
+            9u32
+        },
+        || {
+            events.borrow_mut().push("poll");
+            Ok(rune_gpu::PollStatus::QueueEmpty)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(dx_enc, 9);
+    assert_eq!(*events.borrow(), vec!["poll", "create"], "non-Intel D3D12 poll must run before encoder creation");
 
     events.borrow_mut().clear();
     create_frame_encoder_with(
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Dx12,
+        0x10de,
         false,
+        &counter,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Err(rune_gpu::health::PollFailed::Lost)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(*events.borrow(), vec!["poll", "mark_lost", "create"]);
+
+    events.borrow_mut().clear();
+    create_frame_encoder_with(
+        rune_gpu::Backend::Vulkan,
+        0x10de,
+        false,
+        &counter,
         || events.borrow_mut().push("create"),
         || {
             events.borrow_mut().push("poll");
@@ -641,50 +718,173 @@ fn create_frame_encoder_polls_after_encoder_on_live_vulkan_and_skips_lost_or_oth
     );
     assert_eq!(*events.borrow(), vec!["create", "poll", "mark_lost"]);
 
-    events.borrow_mut().clear();
-    create_frame_encoder_with(
-        wgpu::Backend::Vulkan,
-        true,
-        || events.borrow_mut().push("create"),
-        || {
-            events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
-        },
-        || events.borrow_mut().push("mark_lost"),
-    );
-    assert_eq!(*events.borrow(), vec!["create"], "lost Vulkan device must skip poll");
-
-    for backend in [wgpu::Backend::Dx12, wgpu::Backend::Metal, wgpu::Backend::Gl, wgpu::Backend::Noop] {
+    for (backend, vendor, lost) in [
+        (rune_gpu::Backend::Vulkan, 0x10de, true),
+        (rune_gpu::Backend::Dx12, 0x10de, true),
+        (rune_gpu::Backend::Dx12, INTEL_VENDOR_ID, true),
+        (rune_gpu::Backend::Metal, 0x106b, false),
+        (rune_gpu::Backend::Gl, 0x10de, false),
+        (rune_gpu::Backend::Noop, 0, false),
+    ] {
         events.borrow_mut().clear();
         create_frame_encoder_with(
             backend,
-            false,
+            vendor,
+            lost,
+            &counter,
             || events.borrow_mut().push("create"),
             || {
                 events.borrow_mut().push("poll");
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || events.borrow_mut().push("mark_lost"),
         );
-        assert_eq!(*events.borrow(), vec!["create"], "{backend:?} must skip poll");
+        assert_eq!(*events.borrow(), vec!["create"], "{backend:?} vendor=0x{vendor:04x} lost={lost} must skip poll");
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn create_frame_encoder_caches_backend_and_retires_finished_vulkan_work() {
+fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
+    use std::sync::atomic::AtomicU32;
+
+    let counter = AtomicU32::new(0);
+    let mut polls_1_to_59 = 0u32;
+    for frame in 1..INTEL_DX12_POLL_INTERVAL {
+        let events = RefCell::new(Vec::new());
+        create_frame_encoder_with(
+            rune_gpu::Backend::Dx12,
+            INTEL_VENDOR_ID,
+            false,
+            &counter,
+            || events.borrow_mut().push("create"),
+            || {
+                events.borrow_mut().push("poll");
+                polls_1_to_59 += 1;
+                Ok(rune_gpu::PollStatus::QueueEmpty)
+            },
+            || events.borrow_mut().push("mark_lost"),
+        );
+        assert_eq!(*events.borrow(), vec!["create"], "Intel DX12 frame {frame} must skip poll");
+    }
+    assert_eq!(polls_1_to_59, 0, "frames 1..59 must issue 0 polls");
+
+    // Frame 60: polls once before encoder creation.
+    let events = RefCell::new(Vec::new());
+    create_frame_encoder_with(
+        rune_gpu::Backend::Dx12,
+        INTEL_VENDOR_ID,
+        false,
+        &counter,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Ok(rune_gpu::PollStatus::QueueEmpty)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(*events.borrow(), vec!["poll", "create"], "Intel DX12 frame 60 must poll before create");
+
+    // Frames 61..119: 0 polls.
+    let mut polls_61_to_119 = 0u32;
+    for frame in (INTEL_DX12_POLL_INTERVAL + 1)..(INTEL_DX12_POLL_INTERVAL * 2) {
+        let events = RefCell::new(Vec::new());
+        create_frame_encoder_with(
+            rune_gpu::Backend::Dx12,
+            INTEL_VENDOR_ID,
+            false,
+            &counter,
+            || events.borrow_mut().push("create"),
+            || {
+                events.borrow_mut().push("poll");
+                polls_61_to_119 += 1;
+                Ok(rune_gpu::PollStatus::QueueEmpty)
+            },
+            || events.borrow_mut().push("mark_lost"),
+        );
+        assert_eq!(*events.borrow(), vec!["create"], "Intel DX12 frame {frame} must skip poll");
+    }
+    assert_eq!(polls_61_to_119, 0, "frames 61..119 must issue 0 polls");
+
+    // Frame 120: polls once before encoder creation and marks lost on PollFailed::Lost.
+    events.borrow_mut().clear();
+    create_frame_encoder_with(
+        rune_gpu::Backend::Dx12,
+        INTEL_VENDOR_ID,
+        false,
+        &counter,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Err(rune_gpu::health::PollFailed::Lost)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec!["poll", "mark_lost", "create"],
+        "Intel DX12 frame 120 must poll and mark lost before create",
+    );
+
+    // Lost Intel DX12 skips polling even on a 60th-frame boundary.
+    let at_boundary = AtomicU32::new(INTEL_DX12_POLL_INTERVAL - 1);
+    events.borrow_mut().clear();
+    create_frame_encoder_with(
+        rune_gpu::Backend::Dx12,
+        INTEL_VENDOR_ID,
+        true,
+        &at_boundary,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Ok(rune_gpu::PollStatus::QueueEmpty)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(*events.borrow(), vec!["create"], "lost Intel DX12 must skip periodic poll");
+
+    // Non-Intel DX12 keeps per-frame BeforeCreate polling on every frame.
+    let non_intel_counter = AtomicU32::new(0);
+    for frame in 1..=3u32 {
+        events.borrow_mut().clear();
+        create_frame_encoder_with(
+            rune_gpu::Backend::Dx12,
+            0x10de,
+            false,
+            &non_intel_counter,
+            || events.borrow_mut().push("create"),
+            || {
+                events.borrow_mut().push("poll");
+                Ok(rune_gpu::PollStatus::QueueEmpty)
+            },
+            || events.borrow_mut().push("mark_lost"),
+        );
+        assert_eq!(*events.borrow(), vec!["poll", "create"], "non-Intel DX12 frame {frame} must poll before create");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn create_frame_encoder_caches_backend_and_retires_finished_work() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    assert_eq!(gpu.backend(), gpu.adapter.get_info().backend);
+    let info = gpu.adapter.get_info();
+    let limits = gpu.device.limits();
+    assert_eq!(gpu.backend(), info.backend);
+    assert_eq!(gpu.vendor(), info.vendor);
+    assert_eq!(gpu.device_type(), info.device_type);
+    assert_eq!(gpu.device_type(), info.device_type);
+    assert_eq!(gpu.max_texture_dimension_2d(), limits.max_texture_dimension_2d);
+    assert_eq!(gpu.max_texture_dimension_2d(), limits.max_texture_dimension_2d);
 
     let enc = create_frame_encoder(&gpu);
     gpu.queue.submit([enc.finish()]);
 
-    if gpu.backend() == wgpu::Backend::Vulkan {
+    if encoder_poll_order(gpu.backend(), info.vendor, false) != EncoderPoll::Skip {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
         gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
@@ -695,7 +895,11 @@ fn create_frame_encoder_caches_backend_and_retires_finished_vulkan_work() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        assert!(done.load(Ordering::Acquire), "create_frame_encoder must retire finished Vulkan work via PollType::Poll");
+        assert!(
+            done.load(Ordering::Acquire),
+            "create_frame_encoder must retire finished {:?} work via PollType::Poll",
+            gpu.backend()
+        );
     }
 
     gpu.mark_lost();
@@ -703,3 +907,83 @@ fn create_frame_encoder_caches_backend_and_retires_finished_vulkan_work() {
     assert!(gpu.is_lost());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
+    use crate::render::{
+        BackdropFilterDraw, ElementShaderDraw, LayerMaskDraw, LayerMotionBlurDraw,
+        LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, ScrollFadeBlurEdge, ScrollFadeExemptRange,
+    };
+    use rune_render::ShaderSpec;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    let shader = ElementShaderDraw::new(
+        1,
+        ShaderSpec::new("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4(1.0); }"),
+        [64.0, 64.0],
+        [0.0, 0.0, 64.0, 64.0],
+        1.0,
+        0.25,
+        [[0.0; 4]; 16],
+        0,
+    );
+    let mask = LayerMaskDraw::new(2, [0.0, 0.0, 64.0, 64.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    let mb = LayerMotionBlurDraw::new(
+        3,
+        [0.0, 0.0, 64.0, 64.0],
+        [32.0, 32.0],
+        [8.0, 0.0],
+        [0.0; 4],
+        16.0,
+        true,
+    )
+    .expect("active motion blur");
+    let mut sfb = LayerScrollFadeBlurDraw::new(
+        4,
+        [0.0, 0.0, 128.0, 128.0],
+        [
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge { strip_width_px: 20.0, sigma_edge_px: 3.0 },
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge::default(),
+        ],
+    )
+    .expect("active scroll fade blur");
+    sfb.exempt_ranges.push(ScrollFadeExemptRange { start: 5, end: 8, edge_mask: 0b0010 });
+    sfb.refresh_hash();
+    let bf = BackdropFilterDraw::new(9, crate::ColorMatrix::brightness(1.2));
+
+    renderer.core.sync_effect_slices(
+        std::slice::from_ref(&shader),
+        std::slice::from_ref(&mask),
+        std::slice::from_ref(&mb),
+        std::slice::from_ref(&sfb), &[],
+        std::slice::from_ref(&bf),
+    );
+    let exempt_ptr_before = renderer.core.layers.pending_scroll_fade_blurs[0].exempt_ranges.as_ptr();
+
+    // Identical second sync (as between `prepare_gpu_resources_with` and `draw_default_ui`) skips cloning.
+    renderer.core.sync_effect_slices(
+        std::slice::from_ref(&shader),
+        std::slice::from_ref(&mask),
+        std::slice::from_ref(&mb),
+        std::slice::from_ref(&sfb), &[],
+        std::slice::from_ref(&bf),
+    );
+    assert_eq!(
+        renderer.core.layers.pending_scroll_fade_blurs[0].exempt_ranges.as_ptr(),
+        exempt_ptr_before,
+        "identical sync_effect_slices must not re-clone LayerScrollFadeBlurDraw::exempt_ranges",
+    );
+
+    // Mutating any slice propagates immediately.
+    let mask2 = LayerMaskDraw::new(2, [0.0, 0.0, 64.0, 64.0], 1.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    renderer.core.sync_effect_slices(&[], &[mask2.clone()], &[], &[], &[], &[]);
+    assert!(renderer.core.layers.pending_shaders.is_empty());
+    assert_eq!(renderer.core.layers.pending_masks, vec![mask2]);
+    assert!(renderer.core.layers.pending_motion_blurs.is_empty());
+    assert!(renderer.core.layers.pending_scroll_fade_blurs.is_empty());
+    assert!(renderer.core.layers.pending_backdrop_filters.is_empty());
+}

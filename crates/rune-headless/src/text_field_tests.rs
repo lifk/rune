@@ -669,3 +669,261 @@ fn edit_acts_pill_field_menu_and_secondary_press_handlers_respect_disabled() {
         ["pill:on:tag:rust", "pill_sec:on:tag:rust", "menu:on:custom-op", "sec:on"]
     );
 }
+
+#[test]
+fn text_field_on_edit_opt_edits_some_and_drops_none() {
+    struct State {
+        field: Option<TextEdit>,
+        acts: Option<TextEdit>,
+        fallback: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut acts = EditActs::new();
+        acts.edit_opt(|s: &mut State| s.acts.as_mut());
+        col()
+            .size(260.0, 120.0)
+            .child(
+                TextField::input(s.field.as_ref().unwrap_or(&s.fallback), style())
+                    .key("f")
+                    .on_edit_opt(|s: &mut State| s.field.as_mut())
+                    .build()
+                    .size(220.0, 32.0),
+            )
+            .child(
+                TextField::input(s.acts.as_ref().unwrap_or(&s.fallback), style())
+                    .key("a")
+                    .with_edits(acts)
+                    .build()
+                    .size(220.0, 32.0),
+            )
+    }
+    let mut f = TextEdit::new("hi");
+    f.focused = true;
+    f.set_caret(2);
+    let mut rt = Runtime::new(
+        State { field: Some(f), acts: Some(TextEdit::new("yo")), fallback: TextEdit::new("snap") },
+        view,
+        (260.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Text("!".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.as_ref().unwrap().text, "hi!");
+
+    rt.state.field = None;
+    rt.state.acts = None;
+    rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+    rt.paste("dropped");
+    let a = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("a")).unwrap().rect;
+    rt.pointer_down(a[0] + 8.0, a[1] + a[3] * 0.5);
+    rt.pointer_up(a[0] + 8.0, a[1] + a[3] * 0.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.fallback.text, "snap");
+    assert!(!rt.state.fallback.focused);
+}
+
+#[test]
+fn text_field_and_edit_acts_forward_multi_caret_click_and_default_off() {
+    struct State {
+        default_off: TextEdit,
+        primary: TextEdit,
+        alt_acts: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut acts = EditActs::new();
+        acts.edit(|s: &mut State| &mut s.alt_acts);
+        acts.multi_caret_click(rune::MultiCaretClick::Alt);
+        col()
+            .size(320.0, 140.0)
+            .gap(6.0)
+            .child(
+                TextField::input(&s.default_off, style())
+                    .key("off")
+                    .on_edit(|s: &mut State| &mut s.default_off)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.primary, style())
+                    .key("primary")
+                    .multi_caret_click(true)
+                    .on_edit(|s: &mut State| &mut s.primary)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.alt_acts, style())
+                    .key("alt")
+                    .with_edits(acts)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            default_off: TextEdit::new("alpha beta gamma"),
+            primary: TextEdit::new("alpha beta gamma"),
+            alt_acts: TextEdit::new("alpha beta gamma"),
+        },
+        view,
+        (320.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_key_platform(rune::KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    let click = |rt: &mut Runtime<State>, key: &str, dx: f32, mods: Mods| {
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let (x, y) = (r[0] + dx, r[1] + r[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0);
+    };
+    let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    click(&mut rt, "off", 2.0, Mods::default());
+    click(&mut rt, "off", 70.0, ctrl);
+    assert_eq!(rt.state.default_off.carets().len(), 1, "TextField defaults to MultiCaretClick::Off");
+
+    click(&mut rt, "primary", 2.0, Mods::default());
+    click(&mut rt, "primary", 70.0, ctrl);
+    assert_eq!(rt.state.primary.carets().len(), 2, "TextField::multi_caret_click(true) enables Primary");
+
+    click(&mut rt, "alt", 2.0, Mods::default());
+    click(&mut rt, "alt", 70.0, ctrl);
+    assert_eq!(rt.state.alt_acts.carets().len(), 1, "Alt mode ignores Ctrl+click");
+    click(&mut rt, "alt", 2.0, alt);
+    assert_eq!(rt.state.alt_acts.carets().len(), 2, "EditActs::multi_caret_click(Alt) enables Alt+click");
+}
+
+#[test]
+fn headless_text_field_required_and_required_opt_forward_and_toggle() {
+    struct State {
+        unset: TextEdit,
+        req_input: TextEdit,
+        req_area: TextEdit,
+        opt_field: TextEdit,
+        wrapped_keep: TextEdit,
+        wrapped_clear: TextEdit,
+        ortho: TextEdit,
+        required: bool,
+        opt_required: Option<bool>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let st = style();
+        col()
+            .size(320.0, 260.0)
+            .child(
+                TextField::input(&s.unset, st)
+                    .key("unset")
+                    .label("Unset")
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::input(&s.req_input, st)
+                    .key("req-input")
+                    .label("Email")
+                    .required(s.required)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::area(&s.req_area, st)
+                    .key("req-area")
+                    .label("Summary")
+                    .required(true)
+                    .build()
+                    .size(200.0, 48.0),
+            )
+            .child(
+                TextField::input(&s.opt_field, st)
+                    .key("opt-field")
+                    .label("Optional")
+                    .required_opt(s.opt_required)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::wrap(text_input(&s.wrapped_keep, st).single_line().required(true))
+                    .key("wrapped-keep")
+                    .label("Keep")
+                    .required_opt(None)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::wrap(text_input(&s.wrapped_clear, st).single_line().required(true))
+                    .key("wrapped-clear")
+                    .label("Clear")
+                    .required_opt(Some(false))
+                    .build()
+                    .size(200.0, 24.0),
+            )
+            .child(
+                TextField::input(&s.ortho, st)
+                    .key("ortho")
+                    .label("Locked")
+                    .required(true)
+                    .invalid(true)
+                    .read_only(true)
+                    .disabled(true)
+                    .build()
+                    .size(200.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            unset: TextEdit::default(),
+            req_input: TextEdit::default(),
+            req_area: TextEdit::default(),
+            opt_field: TextEdit::default(),
+            wrapped_keep: TextEdit::default(),
+            wrapped_clear: TextEdit::default(),
+            ortho: TextEdit::default(),
+            required: true,
+            opt_required: Some(true),
+        },
+        view,
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "unset").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "req-input").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "req-area").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+    assert!(has_state(find_a11y(&tree, "wrapped-keep").unwrap(), "required"));
+    assert!(!has_state(find_a11y(&tree, "wrapped-clear").unwrap(), "required"));
+
+    let ortho = find_a11y(&tree, "ortho").unwrap();
+    assert!(has_state(ortho, "required"));
+    assert!(has_state(ortho, "invalid"));
+    assert!(has_state(ortho, "read-only"));
+    assert!(has_state(ortho, "disabled"));
+
+    // Toggle `required(false)` and `required_opt(Some(false))` / `required_opt(None)`.
+    rt.update(|s, _| {
+        s.required = false;
+        s.opt_required = Some(false);
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "req-input").unwrap(), "required"));
+    assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+
+    rt.update(|s, _| s.opt_required = None);
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(!has_state(find_a11y(&tree, "opt-field").unwrap(), "required"));
+}

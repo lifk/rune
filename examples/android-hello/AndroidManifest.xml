@@ -8,6 +8,8 @@
         android:minSdkVersion="26"
         android:targetSdkVersion="35" />
 
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <application
         android:label="Rune Hello"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
@@ -19,7 +21,7 @@
             android:name="dev.rune.RuneActivity"
             android:exported="true"
             android:windowSoftInputMode="adjustNothing"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
             <meta-data
                 android:name="dev.rune.lib_name"
                 android:value="android_hello" />

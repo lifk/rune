@@ -1,792 +1,707 @@
 //! One element as an AccessKit node: its role, name, value, states, actions and bounds, and
 //! the fingerprint of everything those read, which tells an update whether to build it again.
 
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Action as Ak, Affine, Live, Node as AkNode, Role, Toggled};
+use rune_a11y::{
+    Action as Ak, Affine, AriaCurrent as AkCurrent, AutoComplete as AkAuto, HasPopup as AkPopup,
+    Live, Node as AkNode, Orientation as AkOrient, Role, Toggled,
+};
 
 use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
-use super::tree::{Walk, element_id, hash_str, mix, rect};
+use super::text;
+use super::tree::{self, Walk, element_id, mix, rect};
 use crate::el::Checked;
-use crate::runtime::RuntimeCore;
+use crate::runtime::Node;
+use crate::runtime::semantic::SemanticView;
+use crate::{AutoComplete, Current, HasPopup, Orientation};
 
-/// Text named from an element's content stops here.
-const NAME_MAX: usize = 400;
+mod relations;
 
-/// Which nodes stay visible in the accessibility tree and web mirror while an `El::modal` is
-/// open. Active modal members and (for anchored popup modals such as `menu` or `listbox`)
-/// their anchor trigger subtrees are in `included`; `outer_modal` marks enclosing outer modals
-/// that contain a kept trigger; `ancestor` marks all strict ancestors of `included` nodes.
-pub(crate) struct A11yModalMask {
-    pub(crate) included: Vec<bool>,
-    pub(crate) outer_modal: Vec<bool>,
-    pub(crate) ancestor: Vec<bool>,
+pub(crate) use relations::{
+    A11yModalMask, active_descendant, help_description, help_name, keyed, modal_mask, portal_owned,
+    related_target, words,
+};
+#[cfg(debug_assertions)]
+pub(crate) use relations::warn_nameless;
+pub(crate) use relations::in_tree_visible;
+pub(super) use relations::{content_name, in_tree};
+
+/// Explicit author accessible name: `El::label`, else the words of `El::labelled_by`.
+pub(crate) fn acc_author_name<'a>(n: &'a Node, lookup: impl FnOnce(&str) -> Option<String>) -> Option<Cow<'a, str>> {
+    n.label.as_deref().filter(|l| !l.trim().is_empty()).map(Cow::Borrowed).or_else(|| {
+        let key = n.a11y.more.as_deref()?.labelled_by.as_deref()?;
+        lookup(key).filter(|w| !w.trim().is_empty()).map(Cow::Owned)
+    })
 }
 
-impl A11yModalMask {
-    #[inline]
-    pub(crate) fn visible(&self, i: usize) -> bool {
-        self.included[i] || self.ancestor[i]
-    }
+/// WAI-ARIA AccName 1.2 accessible-name cascade shared by AccessKit and the web DOM mirror:
+/// explicit `author`, else non-blank `content`, else non-truncation `El::help` tooltip.
+pub(crate) fn resolve_acc_name<'a, 'b>(
+    view: SemanticView<'a>, i: usize, author: Option<Cow<'b, str>>, content: Option<Cow<'b, str>>,
+) -> (Option<Cow<'b, str>>, bool) where 'a: 'b {
+    if let Some(name) = author.or_else(|| content.filter(|s| !s.trim().is_empty())) { return (Some(name), false); }
+    match help_name(view, i) { Some(w_help) => (Some(w_help), true), None => (None, false) }
 }
 
-impl RuntimeCore {
-    /// Node `i`'s role in the tree, or `None` when it joins its parent.
-    pub(crate) fn a11y_role(&self, i: usize) -> Option<Role> {
-        let n = &self.tree.nodes[i];
-        let handlers = n.handlers.get();
-        let input = n.input.as_deref();
-        let text = n.text.as_deref().filter(|_| input.is_none());
-        // A group that takes its own keys and no press (a game's surface: arrows, Space) is
-        // no button even when it steers by drag: Return or Space doesn't press it. As the web
-        // mirror has it, a labelled one stays a group.
-        let owns_keys = n.role == "group" && n.focus.key.is_some() && handlers.is_none_or(|h| h.on_press.is_none() && h.on_double_press.is_none());
-        let cx = RoleCtx {
-            pressable: handlers.is_some_and(|h| h.has_primary()) && !owns_keys,
-            focusable: self.takes_focus(n),
-            input: input.is_some(),
-            multiline: input.is_some_and(|i| !i.single_line),
-            secure: n.is_secure(),
-            scrolls: n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id),
-            modal: handlers.is_some_and(|h| h.modal.is_some()),
-            default_button: n.focus.default,
-            labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
-            keyed: n.key.is_some(),
-            has_text: text.is_some_and(|t| !super::text::spoken_text(t).trim().is_empty() || t.redacted),
-            image: n.vis.pixels.is_some() || n.vis.surface.is_some(),
-        };
-        // A control the keyboard reaches, declares custom accessibility actions, is an explicit
-        // `role("group")` with a role description, or clips/scrolls as an AccessKit proxy viewport
-        // (`El::a11y_clip`, `El::a11y_scroll_y`) always enters the tree.
-        let has_custom_actions = handlers.is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
-        roles::map(n.role, &cx).or_else(|| {
-            let more = n.a11y.more.as_deref();
-            let explicit_group_rd = n.role == "group"
-                && n.a11y.explicit_group
-                && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
-            let viewport = n.role == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
-            (input.is_some() || self.can_focus(i) || explicit_group_rd || has_custom_actions || viewport).then_some(Role::Group)
-        })
+/// Computed accessible name for node `i`, matching what AccessKit exposes (`El::label`,
+/// `El::labelled_by`, spoken text, descendant content for content-named roles, or
+/// non-truncation `El::help` fallback). Returns `None` for secure nodes and their
+/// descendants.
+pub(crate) fn accessible_name(
+    view: SemanticView<'_>,
+    i: usize,
+    rels: &Relations<'_>,
+) -> Option<String> {
+    if view.node_is_secure(i) {
+        return None;
     }
-
-    /// Node `i`'s effective role description (`El::role_description` / `El::role_description_static`),
-    /// or `None` when unset, empty/whitespace-only, or the element has no valid accessible role
-    /// (WAI-ARIA 1.2 `aria-roledescription`).
-    pub(crate) fn a11y_role_description(&self, i: usize) -> Option<&str> {
-        let n = &self.tree.nodes[i];
-        let desc = n.a11y.more.as_deref()?.role_description.as_deref()?;
-        if desc.trim().is_empty() {
-            return None;
-        }
-        let role = self.a11y_role(i)?;
-        if matches!(role, Role::GenericContainer) {
-            return None;
-        }
-        let has_role = if n.role == "group" {
-            n.a11y.explicit_group || !matches!(role, Role::Group | Role::ScrollView)
-        } else {
-            n.input.is_some() || roles::spec(n.role).is_some()
-        };
-        has_role.then_some(desc)
+    let n = view.nodes().get(i)?;
+    let input = n.input.as_deref();
+    let text_spec = n.text_spec().filter(|_| input.is_none());
+    let resolved_role = role(view, i);
+    let lookup_words = |k: &str| rels.keyed(view, i, k).map(|j| words(view, j));
+    let author = acc_author_name(n, &lookup_words);
+    let has_author = author.is_some();
+    let spoken = text_spec.map(text::spoken_text);
+    let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
+    let named_from_children = resolved_role
+        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_accesskit(r));
+    let cname = (!has_author && text_spec.is_none() && named_from_children)
+        .then(|| content_name(view, i))
+        .filter(|s| !s.is_empty());
+    let read_through =
+        resolved_role == Some(Role::ListItem) && !view.can_focus(i) && !n.focus.selected;
+    let (acc_name, help_as_name) = resolve_acc_name(
+        view,
+        i,
+        author,
+        spoken_non_blank.or(cname.as_deref()).map(Cow::Borrowed),
+    );
+    if read_through && !has_author && !help_as_name {
+        return None;
     }
+    acc_name.map(Cow::into_owned)
+}
 
-    /// A hash of everything [`Self::a11y_node`] and its text's lines and links read of node
-    /// `i`, besides its children and the text inside it ([`Self::a11y_content_prints`]).
-    pub(super) fn a11y_print(&self, i: usize, role: Role, w: &Walk, rels: &Relations<'_>) -> u64 {
-        let n = &self.tree.nodes[i];
-        let mut h = rustc_hash::FxHasher::default();
-        (role as u8).hash(&mut h);
-        n.role.hash(&mut h);
-        n.key.hash(&mut h);
-        n.label.hash(&mut h);
-        n.help.hash(&mut h);
-        n.help_cut.hash(&mut h);
-        n.a11y.level.hash(&mut h);
-        n.a11y.expanded.hash(&mut h);
-        n.a11y.checked.hash(&mut h);
-        self.node_disabled(i).hash(&mut h);
-        self.has_image_menu(i).hash(&mut h);
-        n.a11y.live.hash(&mut h);
-        n.a11y.explicit_group.hash(&mut h);
-        if let Some(m) = n.a11y.more.as_deref() {
-            (&m.description, &m.value, &m.set, &m.shortcut, m.invalid, m.read_only, m.sorted, m.busy,
-                m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
-            (m.row_span, m.column_span).hash(&mut h);
-            (&m.role_description, m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
-            [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j))).hash(&mut h);
-            (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
-                m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.delegated_a11y).hash(&mut h);
-            if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
-            rels.active_descendant(self, i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-            m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-            m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-        }
-        n.text_cut(self.env.scale).hash(&mut h);
-        let secure = n.is_secure();
-        let long_field = self.a11y_uses_long_field(i);
-        (secure, long_field).hash(&mut h);
-        let long_key = long_field.then(|| {
-            n.text.as_deref().and_then(|t| t.shape.map(|(_, k)| k))
-                .or_else(|| n.text_layout.as_ref().and_then(crate::text::TextLayout::content_key))
-        }).flatten();
-        if let Some(t) = n.text.as_deref() {
-            if !secure {
-                if let Some(pt) = t.positioned() {
-                    (
-                        pt.id(),
-                        pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
-                        n.inset.map(f32::to_bits),
-                    ).hash(&mut h);
-                } else {
-                    match long_key {
-                        Some(k) => (k, t.content.len()).hash(&mut h),
-                        None => {
-                            t.content.hash(&mut h);
-                            if t.source.is_some() { t.source_text().hash(&mut h); }
-                        }
-                    }
-                }
-            }
-            (
-                t.redacted,
-                t.selectable,
-                t.flags.has(crate::el::TextFlags::NO_LINK_MENU),
-                t.cold.on_link.is_some(),
-                t.cold.on_link_secondary.is_some(),
-                !t.cold.links.is_empty() && self.ancestor_has_secondary_press(i),
-                t.cold.links.len(),
-            ).hash(&mut h);
-            for l in &t.cold.links { (l.start, l.end, &l.id, &l.href, l.role, &l.label).hash(&mut h); }
-            for p in &t.cold.pills {
-                if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
-            }
-            if !secure {
-                t.cold.uncopied.hash(&mut h);
-                t.cold.source_uncopied.hash(&mut h);
-                t.cold.blocks.hash(&mut h);
-                t.cold.soft_breaks.hash(&mut h);
-                crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);
-            }
-        }
-        // A text's lines come from its layout and where it scrolled; a long field's drawn lines
-        // live under `lines_box_id`, whose own fingerprint tracks its layout and scroll band.
-        if !long_field && !secure {
-            n.text_layout.as_ref().map(crate::text::TextLayout::address).hash(&mut h);
-        }
-        if !secure {
-            n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
-        }
-        if let Some(input) = n.input.as_deref() {
-            let e = &input.edit;
-            if !secure {
-                if long_key.is_none() || e.preedit().is_some() {
-                    if long_field {
-                        // During IME composition on a long field, `t.content` is the display string and
-                        // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
-                        e.text.len().hash(&mut h);
-                    } else {
-                        e.text.hash(&mut h);
-                    }
-                }
-                (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
-                if e.has_concealed() { e.concealed().hash(&mut h); }
-                if e.has_replacements() { e.replacements().hash(&mut h); }
-                if !long_field {
-                    self.edit.input_scroll.get(&n.path).map(|v| v.to_bits()).hash(&mut h);
-                }
-            }
-            (e.focused, &input.placeholder, input.single_line, input.access.is_some(), self.is_node_read_only(i)).hash(&mut h);
-        }
-        let handlers = n.handlers.get();
-        (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
-            handlers.is_some_and(|h| h.modal.is_some()), self.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
-        if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
-            actions.len().hash(&mut h);
-            for action in actions {
-                (&action.id, &action.label).hash(&mut h);
-            }
-        } else {
-            0usize.hash(&mut h);
-        }
-        (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, n.focus.opt_out, self.focus_group(i).is_some()).hash(&mut h);
-        // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
-        // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
-        // changes) alongside the scope that turns it off.
-        (n.selection_off, self.is_caret_browsing_node(n)).hash(&mut h);
-        if n.input.is_none() && self.is_caret_browsing_node(n) {
-            self.a11y_caret_selection(i)
-                .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
-                .hash(&mut h);
-        }
-        (self.allowed(i), self.can_focus(i), n.inert, w.delegated_a11y && roles::composite_item(role)).hash(&mut h);
-        if let Some(st) = self.scroll.scrolls.get(&n.id).filter(|_| n.scroll.is_some()) {
-            [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()].hash(&mut h);
-            [st.drawn_x, st.drawn.y()].map(f32::to_bits).hash(&mut h);
-            if w.clip.is_some() {
-                self.content_to_window(i, [st.drawn_x, st.drawn.y()]).map(f32::to_bits).hash(&mut h);
-            }
-        }
-        // Its box in its viewport's content space, which scrolling leaves alone.
-        let r = rect(self.paint.drawn[i], w.shift);
-        [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
-        w.hash_clip(&mut h);
-        w.scrolled.hash(&mut h);
-        self.env.scale.to_bits().hash(&mut h);
-        self.paint.drawn_scale.get(i).map(|v| v.to_bits()).hash(&mut h);
-        (n.vis.pixels.is_some(), n.vis.surface.is_some()).hash(&mut h);
-        // A grid's rows, each kept while unchanged.
-        if let Some(g) = n.vis.grid.as_deref() {
-            g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));
-            g.caret.hash(&mut h);
-        }
-        h.finish()
+/// Computed accessible name for an inline text link (`El::link`), matching AccessKit
+/// (`a11y/text.rs`): explicit `Link::label` as-is (including blank labels), else the spoken slice,
+/// never falling back to `Link::help`. Returns `None` for redacted text.
+pub(crate) fn inline_link_accessible_name(
+    spec: &crate::el::TextSpec,
+    input: Option<&crate::el::InputSpec>,
+    link: &crate::text::Link,
+) -> Option<String> {
+    if spec.redacted {
+        return None;
     }
+    Some(match link.label.as_deref() {
+        Some(label) => label.to_owned(),
+        None => text::spoken_slice_with(spec, input, link.start, link.end).into_owned(),
+    })
+}
 
-    /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
-    /// independent of layout geometry. `None` when the element is not an active live root.
-    pub(super) fn a11y_live_sig(&self, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
-        let n = &self.tree.nodes[i];
-        let live = n.a11y.live.or_else(|| roles::default_live(n.role))?;
-        if live == crate::LiveRegion::Off { return None; }
-        let mut h = rustc_hash::FxHasher::default();
-        live.hash(&mut h);
-        let secure = n.is_secure();
-        secure.hash(&mut h);
-        n.label.hash(&mut h);
-        if let Some(m) = n.a11y.more.as_deref() {
-            m.value.hash(&mut h);
-            m.labelled_by.as_deref().and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j)).hash(&mut h);
-            if let Some(r) = m.range { r.value.to_bits().hash(&mut h); }
-        }
-        if !secure {
-            if let Some(input) = n.input.as_deref() {
-                input.edit.text.hash(&mut h);
-            } else if let Some(t) = n.text.as_deref() {
-                super::text::spoken_text(t).hash(&mut h);
-            }
-        }
-        content_print.hash(&mut h);
-        Some(h.finish())
+/// WAI-ARIA AccName 1.2 accessible-description cascade shared by AccessKit and the web DOM mirror:
+/// `El::description`, else `El::described_by` target words, else `El::help` when `!help_as_name`.
+pub(crate) fn resolve_acc_description<'a>(
+    n: &'a Node, name: Option<&str>, help_as_name: bool,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    help_desc: impl FnOnce(Option<&str>) -> Option<Cow<'a, str>>,
+    trim_desc: bool,
+) -> Option<Cow<'a, str>> {
+    let more = n.a11y.more.as_deref();
+    if let Some(desc) = more.and_then(|m| m.description.as_deref()) {
+        let empty = if trim_desc { desc.trim().is_empty() } else { desc.is_empty() };
+        return (!empty).then_some(Cow::Borrowed(desc));
     }
-
-    /// Per node, a hash of the text its name could be taken from (`a11y_content_name`): its
-    /// own text or label, and its descendants', folded bottom-up. Zero for nodes whose role
-    /// doesn't read it.
-    pub(super) fn a11y_content_prints(&self) -> Vec<u64> {
-        let mut sub = vec![0u64; self.tree.nodes.len()];
-        for j in (0..self.tree.nodes.len()).rev() {
-            let n = &self.tree.nodes[j];
-            let own = if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() { 0 }
-                else if let Some(l) = n.label.as_deref() { hash_str(l) }
-                else { n.text.as_deref().filter(|_| n.input.is_none()).map_or(0, |t| hash_str(&super::text::spoken_text(t))) };
-            sub[j] = mix(sub[j], own);
-            if let Some(p) = n.parent { sub[p] = mix(sub[p], sub[j]); }
-        }
-        sub
+    if let Some(w) = more.and_then(|m| m.described_by.as_deref()).and_then(lookup).filter(|w| !w.trim().is_empty()) {
+        return Some(Cow::Owned(w));
     }
+    if help_as_name { return None; }
+    help_desc(name).filter(|d| !d.is_empty())
+}
 
-    /// Node `i` as an AccessKit node of `role`, without its children.
-    pub(super) fn a11y_node(&self, i: usize, role: Role, w: &Walk, rels: &Relations<'_>) -> AkNode {
-        let n = &self.tree.nodes[i];
-        let handlers = n.handlers.get();
-        let input = n.input.as_deref();
-        let secure = n.is_secure();
-        let text = n.text.as_deref().filter(|_| input.is_none());
-        let scroll = self.scroll.scrolls.get(&n.id).filter(|_| n.scroll.is_some());
-        let modal = handlers.is_some_and(|h| h.modal.is_some());
-        let focusable = self.can_focus(i);
-        let mut node = AkNode::new(role);
-        // Disabled is what the app says (or an inert subtree); an element that only contains an
-        // open modal isn't. Actions go only where input may.
-        let enabled = !self.node_disabled(i) && !n.inert;
-        let actionable = enabled && self.allowed(i);
-        if let Some(key) = &n.key { node.set_author_id(key.as_str()); }
+/// Node `i`'s role in the tree, or `None` when it joins its parent.
+pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
+    let n = &view.nodes()[i];
+    let text_spec = n.text_spec().filter(|_| n.input.is_none());
+    let has_text = text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted);
+    role_with_text(view, i, has_text, None)
+}
+
+/// `O(1)` role resolution without reading text content: agrees identically with [`role`] for
+/// every non-text container and for every `roles::leaf_control` check.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(super) fn role_without_text(view: SemanticView<'_>, i: usize) -> Option<Role> {
+    role_with_text(view, i, false, None)
+}
+
+/// Like [`role_without_text`], using a caller-supplied `can_focus_here` precomputed top-down
+/// during Step 1 to avoid walking ancestors via `view.can_focus(i)`.
+#[inline]
+pub(super) fn role_without_text_s1(
+    view: SemanticView<'_>,
+    i: usize,
+    can_focus_here: bool,
+) -> Option<Role> {
+    role_with_text(view, i, false, Some(can_focus_here))
+}
+
+fn role_with_text(
+    view: SemanticView<'_>,
+    i: usize,
+    has_text: bool,
+    can_focus_override: Option<bool>,
+) -> Option<Role> {
+    let n = &view.nodes()[i];
+    let handlers = n.handlers.get();
+    let input = n.input.as_deref();
+    // A group that takes its own keys and no press (a game's surface: arrows, Space) is
+    // no button even when it steers by drag: Return or Space doesn't press it. As the web
+    // mirror has it, a labelled one stays a group.
+    let owns_keys = n.role() == "group" && n.focus.key.is_some() && handlers.is_none_or(|h| h.on_press.is_none() && h.on_double_press.is_none());
+    let cx = RoleCtx {
+        pressable: handlers.is_some_and(|h| h.has_primary()) && !owns_keys,
+        focusable: view.takes_focus(n),
+        input: input.is_some(),
+        multiline: input.is_some_and(|i| !i.single_line),
+        secure: n.is_secure(),
+        scrolls: n.scroll.is_some() && view.has_scroll(n.id),
+        modal: handlers.is_some_and(|h| h.modal.is_some()),
+        default_button: n.focus.default,
+        labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
+        keyed: n.key.is_some(),
+        has_text,
+        image: n.vis.pixels.is_some() || n.vis.has_surface(),
+    };
+    // A control the keyboard reaches, declares custom accessibility actions, is an explicit
+    // `role("group")` with a role description, or clips/scrolls as an AccessKit proxy viewport
+    // (`El::a11y_clip`, `El::a11y_scroll_y`) always enters the tree.
+    let has_custom_actions = handlers.is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
+    roles::map(n.role(), &cx).or_else(|| {
         let more = n.a11y.more.as_deref();
-        // `El::labelled_by` and `El::described_by` read the words of the element they name, so
-        // the relation holds wherever that element is, in or out of the tree sent.
-        let related = |k: Option<&str>| k.and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j)).filter(|w| !w.is_empty());
-        let labelled = related(more.and_then(|m| m.labelled_by.as_deref()));
-        let label = n.label.as_deref().filter(|l| !l.trim().is_empty()).or(labelled.as_deref());
-        if let Some(label) = label { node.set_label(label); }
-        let spoken = text.filter(|_| !secure).map(super::text::spoken_text);
-        let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
-        // A secret's text never reaches the tree; its label must describe it instead.
-        match (spoken.as_deref(), role) {
-            (Some(s), Role::Label) => node.set_value(s),
-            (Some(s), _) if label.is_none() => node.set_label(s),
-            _ => {}
+        let explicit_group_rd = n.role() == "group"
+            && n.a11y.explicit_group
+            && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
+        let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
+        let can_focus = can_focus_override.unwrap_or_else(|| view.can_focus(i));
+        (input.is_some() || can_focus || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
+    })
+}
+
+/// Node `i`'s effective role description (`El::role_description` / `El::role_description_static`),
+/// or `None` when unset, empty/whitespace-only, or the element has no valid accessible role
+/// (WAI-ARIA 1.2 `aria-roledescription`).
+pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&'a str> {
+    let n = &view.nodes()[i];
+    let desc = n.a11y.more.as_deref()?.role_description.as_deref()?;
+    if desc.trim().is_empty() {
+        return None;
+    }
+    let resolved = role(view, i)?;
+    if matches!(resolved, Role::GenericContainer) {
+        return None;
+    }
+    let has_role = if n.role() == "group" {
+        n.a11y.explicit_group || !matches!(resolved, Role::Group | Role::ScrollView)
+    } else {
+        n.input.is_some() || roles::spec(n.role()).is_some()
+    };
+    has_role.then_some(desc)
+}
+
+/// Hashes a terminal grid's row pointers and caret cell for accessibility node change tracking.
+pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rune_core::fx::FxHasher) {
+    g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(h));
+    g.caret.hash(h);
+}
+
+/// Hashes everything [`build_node`] and its text/grid sub-nodes read of node `i` (besides its
+/// children and [`content_prints`]), paired with a narrower `text_sub_print` covering only the
+/// inputs read by [`text::text_nodes`] (`0` when `i` has no reusable non-`lines_box` sub-nodes).
+pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> (u64, u64) {
+    let nodes = view.nodes();
+    let n = &nodes[i];
+    let mut h = rune_core::fx::FxHasher::default();
+    (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
+    (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
+        n.a11y.live, n.a11y.explicit_group).hash(&mut h);
+    if let Some(m) = n.a11y.more.as_deref() {
+        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.read_only, m.sorted, m.busy,
+            m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
+        (m.row_span, m.column_span).hash(&mut h);
+        (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
+        [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
+        (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
+            m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.delegated_a11y).hash(&mut h);
+        if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
+        [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| nodes[j].id.0)).hash(&mut h);
+    }
+    if n.owns_portal() && !n.is_secure() {
+        for j in rels.portal_owned(view, i) {
+            nodes[j].id.0.hash(&mut h);
         }
-        let content_name = (label.is_none()
-            && text.is_none()
-            && (roles::named_from_content(role) || roles::named_by_accesskit(role)))
-            .then(|| self.a11y_content_name(i))
-            .filter(|s| !s.is_empty());
-        // A list item nothing lands on (a document's list) is read through its children, as ARIA
-        // names a listitem from its author alone: named from them too, a reader hears each item
-        // twice. One that takes focus or is the selected one (a sidebar's row) is named.
-        let read_through = role == Role::ListItem && !focusable && !n.focus.selected;
-        if let Some(named) = content_name.as_deref().filter(|_| roles::named_from_content(role) && !read_through) {
-            node.set_label(named);
-        }
-        let name = label.or(spoken_non_blank).or(content_name.as_deref());
-        // Following HTML's `title` / AccName 1.2: an element with no accessible name yet takes
-        // its non-blank tooltip (unless truncation-only) as its name instead of its description.
-        let help_as_name = if name.is_none() {
-            if let Some(words) = self.a11y_help_name(i) {
-                node.set_label(words.as_ref());
-                true
+    }
+    rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
+    n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
+    let secure = n.is_secure();
+    let long_field = text::uses_long_field(view, i);
+    (secure, long_field).hash(&mut h);
+    let long_key = long_field.then(|| {
+        n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
+            .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
+    }).flatten();
+    let mut text_content_hash = 0u64;
+    if let Some(t) = n.text_spec() {
+        if !secure {
+            if let Some(pt) = t.positioned() {
+                (
+                    pt.id(),
+                    pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
+                    view.node_inset(n).map(f32::to_bits),
+                ).hash(&mut h);
             } else {
-                false
+                match long_key {
+                    Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
+                    None => {
+                        let mut ch = rune_core::fx::FxHasher::default();
+                        t.display_str(n.input.as_deref()).hash(&mut ch);
+                        if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut ch); }
+                        text_content_hash = ch.finish();
+                        text_content_hash.hash(&mut h);
+                    }
+                }
             }
-        } else {
-            false
+        }
+        (
+            t.redacted,
+            t.selectable,
+            t.flags.has(crate::el::TextFlags::NO_LINK_MENU),
+            t.cold.on_link.is_some(),
+            t.cold.on_link_secondary.is_some(),
+            !t.cold.links.is_empty() && view.ancestor_has_secondary_press(i),
+            t.cold.links.len(),
+        ).hash(&mut h);
+        for l in &t.cold.links { (l.start, l.end, &l.id, &l.href, l.role, &l.label).hash(&mut h); }
+        for p in &t.cold.pills {
+            if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
+        }
+        if !secure {
+            t.cold.uncopied.hash(&mut h);
+            t.cold.source_uncopied.hash(&mut h);
+            (&t.cold.a11y_replacements, &t.cold.source_a11y_replacements).hash(&mut h);
+            t.cold.blocks.hash(&mut h);
+            t.cold.soft_breaks.hash(&mut h);
+            crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);
+        }
+    }
+    // A text's lines come from its layout and where it scrolled; a long field's drawn lines
+    // live under `lines_box_id`, whose own fingerprint tracks its layout and scroll band.
+    if !long_field && !secure {
+        n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
+    }
+    if !secure {
+        n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
+    }
+    if let Some(input) = n.input.as_deref() {
+        crate::runtime::hooks::a11y_hash_input_node_print(
+            view,
+            i,
+            input,
+            secure,
+            long_field,
+            long_key.is_some(),
+            &mut h,
+            &mut text_content_hash,
+        );
+    }
+    let handlers = n.handlers.get();
+    (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
+        handlers.is_some_and(|h| h.modal.is_some()), view.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+    if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
+        actions.len().hash(&mut h);
+        for action in actions {
+            (&action.id, &action.label).hash(&mut h);
+        }
+    } else {
+        0usize.hash(&mut h);
+    }
+    (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, n.focus.caret_row_stops, n.focus.opt_out, view.focus_group(i).is_some()).hash(&mut h);
+    // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
+    // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
+    // changes) alongside the scope that turns it off.
+    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
+    if n.input.is_none() && view.is_caret_browsing_node(n) {
+        text::caret_selection(view, i)
+            .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
+            .hash(&mut h);
+    }
+    (view.allowed(i), view.can_focus(i), n.inert(), w.delegated_a11y && roles::composite_item(resolved_role)).hash(&mut h);
+    if let Some(st) = view.scroll_state(n.id).filter(|_| n.scroll.is_some()) {
+        [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()].hash(&mut h);
+        [f64::from(st.drawn_x), st.drawn.y()].map(f64::to_bits).hash(&mut h);
+        if w.clip.is_some() {
+            view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]).map(f64::to_bits).hash(&mut h);
+        }
+    }
+    // Its box in its container/viewport's local space, which scrolling and ancestor container
+    // translations leave alone. Transform containers also hash their exact parent-space origin.
+    let d = view.drawn()[i];
+    let r = rect(d, w.shift);
+    [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
+    let is_tf = tree::is_transform_container(view, i, resolved_role, w);
+    is_tf.hash(&mut h);
+    if is_tf {
+        [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]]
+            .map(f64::to_bits)
+            .hash(&mut h);
+    }
+    w.hash_clip(&mut h);
+    w.scrolled.hash(&mut h);
+    view.scale().to_bits().hash(&mut h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
+    (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
+    // A grid's rows, each kept while unchanged.
+    if let Some(g) = n.vis.grid.as_deref() {
+        crate::runtime::hooks::a11y_hash_grid_node(g, &mut h);
+    }
+    let sub_print = text::text_sub_print(view, i, w, long_field, text_content_hash);
+    (h.finish(), sub_print)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_input_node_print_impl(
+    view: SemanticView<'_>,
+    i: usize,
+    input: &crate::el::InputSpec,
+    secure: bool,
+    long_field: bool,
+    has_long_key: bool,
+    h: &mut rune_core::fx::FxHasher,
+    text_content_hash: &mut u64,
+) {
+    let n = &view.nodes()[i];
+    let e = &input.edit;
+    if !secure {
+        if !has_long_key || e.preedit().is_some() {
+            if long_field {
+                // During IME composition on a long field, `t.display_str` owns the spliced text and
+                // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
+                e.text.len().hash(h);
+            } else {
+                let mut eh = rune_core::fx::FxHasher::default();
+                e.text.hash(&mut eh);
+                let e_hash = eh.finish();
+                e_hash.hash(h);
+                *text_content_hash = mix(*text_content_hash, e_hash);
+            }
+        }
+        (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(h);
+        if e.has_concealed() { e.concealed().hash(h); }
+        if e.has_replacements() { e.replacements().hash(h); }
+        if !long_field {
+            view.input_scroll(&n.path).map(f32::to_bits).hash(h);
+        }
+        input.spellcheck.hash(h);
+        if input.spellcheck && !long_field {
+            input.spellcheck_skip.hash(h);
+            crate::runtime::hooks::spell_revision().hash(h);
+            if e.focused {
+                view.spell_pause_caret(&n.path, e.range()).hash(h);
+            }
+            if !e.is_plain() {
+                for (r, _) in e.pills() {
+                    (r.start, r.end).hash(h);
+                }
+            }
+        }
+    }
+    (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(h);
+}
+
+pub(crate) fn hash_input_text_impl(input: &crate::el::InputSpec, h: &mut rune_core::fx::FxHasher) {
+    input.edit.text.hash(h);
+}
+
+/// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
+/// independent of layout geometry. `None` when the element is not an active live root.
+pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
+    let n = &view.nodes()[i];
+    let live = n.a11y.live.or_else(|| roles::default_live(n.role()))?;
+    if live == crate::LiveRegion::Off { return None; }
+    let mut h = rune_core::fx::FxHasher::default();
+    live.hash(&mut h);
+    let secure = n.is_secure();
+    secure.hash(&mut h);
+    n.label.hash(&mut h);
+    if let Some(m) = n.a11y.more.as_deref() {
+        m.value.hash(&mut h);
+        m.labelled_by.as_deref().and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j)).hash(&mut h);
+        if let Some(r) = m.range { r.value.to_bits().hash(&mut h); }
+    }
+    if !secure {
+        if let Some(input) = n.input.as_deref() {
+            crate::runtime::hooks::a11y_hash_input_text(input, &mut h);
+        } else if let Some(t) = n.text_spec() {
+            text::spoken_text(t).hash(&mut h);
+        }
+    }
+    content_print.hash(&mut h);
+    Some(h.finish())
+}
+
+/// Per node, a hash of the text its name could be taken from ([`content_name`]): its
+/// own text or label, and its descendants', folded bottom-up. Zero for nodes whose role
+/// doesn't read it.
+pub(super) fn content_prints(view: SemanticView<'_>) -> Vec<u64> {
+    let nodes = view.nodes();
+    let mut sub = vec![0u64; nodes.len()];
+    for j in (0..nodes.len()).rev() {
+        let n = &nodes[j];
+        sub[j] = mix(sub[j], tree::own_content_print(n));
+        if let Some(p) = n.parent() { sub[p] = mix(sub[p], sub[j]); }
+    }
+    sub
+}
+
+/// Node `i` as an AccessKit node of `resolved_role`, without its children.
+pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> AkNode {
+    let nodes = view.nodes();
+    let n = &nodes[i];
+    let handlers = n.handlers.get();
+    let input = n.input.as_deref();
+    let secure = n.is_secure();
+    let text_spec = n.text_spec().filter(|_| input.is_none());
+    let scroll = view.scroll_state(n.id).filter(|_| n.scroll.is_some());
+    let modal = handlers.is_some_and(|h| h.modal.is_some());
+    let focusable = view.can_focus(i);
+    let mut node = AkNode::new(resolved_role);
+    // Disabled is what the app says (or an inert subtree); an element that only contains an
+    // open modal isn't. Actions go only where input may.
+    let enabled = !view.node_disabled(i) && !n.inert();
+    let actionable = enabled && view.allowed(i);
+    if let Some(key) = n.key.as_deref() { node.set_author_id(key); }
+    let more = n.a11y.more.as_deref();
+    macro_rules! set_ak_enum {
+        ($node:expr, $opt:expr, $set:ident, $src:ident => $dst:ident { $($v:ident),+ }) => {
+            if let Some(x) = $opt { $node.$set(match x { $($src::$v => $dst::$v,)+ }); }
         };
-        let described = related(more.and_then(|m| m.described_by.as_deref()));
-        // A tooltip describes the element unless it already supplied its name, only repeats its
-        // name, or shows only while the text is cut short and it isn't.
-        let help = (!help_as_name).then(|| self.a11y_help_description(i, name)).flatten();
-        match more.and_then(|m| m.description.as_deref()).or(described.as_deref()).or(help.as_deref()) {
-            Some(d) if !d.is_empty() => node.set_description(d),
-            _ => {}
+    }
+    // `El::labelled_by` and `El::described_by` read the words of the element they name, so
+    // the relation holds wherever that element is, in or out of the tree sent.
+    let lookup_words = |k: &str| rels.keyed(view, i, k).map(|j| words(view, j));
+    let author = acc_author_name(n, &lookup_words);
+    if let Some(label) = author.as_deref() { node.set_label(label); }
+    let spoken = text_spec.filter(|_| !secure).map(text::spoken_text);
+    let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
+    // A secret's text never reaches the tree; its label must describe it instead.
+    match (spoken.as_deref(), resolved_role) {
+        (Some(s), Role::Label) => node.set_value(s),
+        (Some(s), _) if author.is_none() => node.set_label(s),
+        _ => {}
+    }
+    let cname = (author.is_none()
+        && text_spec.is_none()
+        && (roles::named_from_content(resolved_role) || roles::named_by_accesskit(resolved_role)))
+        .then(|| content_name(view, i))
+        .filter(|s| !s.is_empty());
+    // A list item nothing lands on (a document's list) is read through its children, as ARIA
+    // names a listitem from its author alone: named from them too, a reader hears each item
+    // twice. One that takes focus or is the selected one (a sidebar's row) is named.
+    let read_through = resolved_role == Role::ListItem && !focusable && !n.focus.selected;
+    if let Some(named) = cname.as_deref().filter(|_| roles::named_from_content(resolved_role) && !read_through) {
+        node.set_label(named);
+    }
+    // Following HTML's `title` / AccName 1.2: an element with no accessible name yet takes
+    // its non-blank tooltip (unless truncation-only) as its name instead of its description.
+    let (acc_name, help_as_name) = resolve_acc_name(view, i, author, spoken_non_blank.or(cname.as_deref()).map(Cow::Borrowed));
+    if help_as_name && let Some(w_help) = acc_name.as_deref() { node.set_label(w_help); }
+    if let Some(d) = resolve_acc_description(n, acc_name.as_deref(), help_as_name, &lookup_words, |name| help_description(view, i, name), false) {
+        node.set_description(d.as_ref());
+    }
+    if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
+    if let Some(m) = more {
+        if m.invalid() { node.set_invalid(rune_a11y::Invalid::True); }
+        if m.read_only { node.set_read_only(); }
+        if let Some(asc) = m.sorted {
+            node.set_sort_direction(if asc { rune_a11y::SortDirection::Ascending } else { rune_a11y::SortDirection::Descending });
         }
-        if let Some(rd) = self.a11y_role_description(i) {
-            node.set_role_description(rd);
+        if m.busy { node.set_busy(); }
+        if m.multiselectable() { node.set_multiselectable(); }
+        if m.required() { node.set_required(); }
+        set_ak_enum!(node, m.has_popup, set_has_popup, HasPopup => AkPopup { Menu, Listbox, Tree, Grid, Dialog });
+        set_ak_enum!(node, m.orientation, set_orientation, Orientation => AkOrient { Horizontal, Vertical });
+        set_ak_enum!(node, m.auto_complete, set_auto_complete, AutoComplete => AkAuto { Inline, List, Both });
+        set_ak_enum!(node, m.current, set_aria_current, Current => AkCurrent { Page, Step, Location, Date, Time, True });
+        if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(view, i, k)) {
+            node.set_controls(vec![element_id(nodes[j].id)]);
         }
-        if let Some(m) = more {
-            if m.invalid { node.set_invalid(accesskit::Invalid::True); }
-            if m.read_only { node.set_read_only(); }
-            match m.sorted {
-                Some(true) => node.set_sort_direction(accesskit::SortDirection::Ascending),
-                Some(false) => node.set_sort_direction(accesskit::SortDirection::Descending),
-                None => {}
-            }
-            if let Some(j) = rels.active_descendant(self, i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
-            if m.busy { node.set_busy(); }
-            if m.multiselectable { node.set_multiselectable(); }
-            if m.required { node.set_required(); }
-            if let Some(hp) = m.has_popup {
-                node.set_has_popup(match hp {
-                    crate::HasPopup::Menu => accesskit::HasPopup::Menu,
-                    crate::HasPopup::Listbox => accesskit::HasPopup::Listbox,
-                    crate::HasPopup::Tree => accesskit::HasPopup::Tree,
-                    crate::HasPopup::Grid => accesskit::HasPopup::Grid,
-                    crate::HasPopup::Dialog => accesskit::HasPopup::Dialog,
-                });
-            }
-            if let Some(o) = m.orientation {
-                node.set_orientation(match o {
-                    crate::Orientation::Horizontal => accesskit::Orientation::Horizontal,
-                    crate::Orientation::Vertical => accesskit::Orientation::Vertical,
-                });
-            }
-            if let Some(ac) = m.auto_complete {
-                node.set_auto_complete(match ac {
-                    crate::AutoComplete::Inline => accesskit::AutoComplete::Inline,
-                    crate::AutoComplete::List => accesskit::AutoComplete::List,
-                    crate::AutoComplete::Both => accesskit::AutoComplete::Both,
-                });
-            }
-            if let Some(cur) = m.current {
-                node.set_aria_current(match cur {
-                    crate::Current::Page => accesskit::AriaCurrent::Page,
-                    crate::Current::Step => accesskit::AriaCurrent::Step,
-                    crate::Current::Location => accesskit::AriaCurrent::Location,
-                    crate::Current::Date => accesskit::AriaCurrent::Date,
-                    crate::Current::Time => accesskit::AriaCurrent::Time,
-                    crate::Current::True => accesskit::AriaCurrent::True,
-                });
-            }
-            if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)) {
-                node.set_controls(vec![element_id(self.tree.nodes[j].id)]);
-            }
-            if let Some(j) = m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)) {
-                node.set_owns(vec![element_id(self.tree.nodes[j].id)]);
-            }
-        }
-        if let Some(v) = more.and_then(|m| m.value.as_deref()) { node.set_value(v); }
-        if let Some(r) = more.and_then(|m| m.range) {
+        if let Some(v) = m.value.as_deref() { node.set_value(v); }
+        if let Some(r) = m.range {
             if r.value.is_finite() { node.set_numeric_value(r.value); }
             node.set_min_numeric_value(r.min);
             node.set_max_numeric_value(r.max);
             if let Some(step) = r.step { node.set_numeric_value_step(step); }
         }
-        if let Some(keys) = more.and_then(|m| m.shortcut.as_deref()) { node.set_keyboard_shortcut(keys); }
-        if let Some((pos, _)) = more.and_then(|m| m.set) { node.set_position_in_set(pos.saturating_sub(1)); }
-        if let Some(m) = more {
-            if let Some(rows) = m.row_count { node.set_row_count(rows); }
-            if let Some(cols) = m.column_count { node.set_column_count(cols); }
-            if let Some(r) = m.row_index { node.set_row_index(r.saturating_sub(1)); }
-            if let Some(c) = m.column_index { node.set_column_index(c.saturating_sub(1)); }
-            if let Some(r) = m.row_span { node.set_row_span(r); }
-            if let Some(c) = m.column_span { node.set_column_span(c); }
-        }
-        if let Some(level) = n.a11y.level { node.set_level(level.saturating_sub(1) as usize); }
-        if let Some(open) = n.a11y.expanded { node.set_expanded(open); }
-        let checked = n.a11y.checked.or_else(|| (role == Role::RadioButton).then(|| if n.focus.selected { Checked::True } else { Checked::False }));
-        // An item of a group reports whether it's the selected one; elsewhere only a selected
-        // item says so (a tree whose container keeps focus). `El::a11y_selected` overrides both
-        // without changing focus groups, and also reaches buttons.
-        let selectable = roles::selectable_item(role);
-        let mut selected = more.and_then(|m| m.proxy.selected)
-            .filter(|_| selectable || matches!(role, Role::Button | Role::DefaultButton))
-            .or_else(|| (selectable && (n.focus.selected || self.focus_group(i).is_some())).then_some(n.focus.selected));
-        if let Some(c) = checked {
-            if roles::checked_as_selected(role) {
-                selected = Some(c == Checked::True);
-            } else {
-                node.set_toggled(match c { Checked::False => Toggled::False, Checked::True => Toggled::True, Checked::Mixed => Toggled::Mixed });
-            }
-        }
-        if let Some(sel) = selected {
-            node.set_selected(sel);
-        }
-        let live = n.a11y.live.or_else(|| roles::default_live(n.role));
-        match live {
-            Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
-                if self.a11y_live_muted(element_id(n.id)) => node.set_live(Live::Off),
-            Some(crate::LiveRegion::Polite) => node.set_live(Live::Polite),
-            Some(crate::LiveRegion::Assertive) => node.set_live(Live::Assertive),
-            Some(crate::LiveRegion::Off) => node.set_live(Live::Off),
-            None => {}
-        }
-        // Per WAI-ARIA 1.2 and Chromium Blink (`AXObject::IsModal`), only `dialog` and
-        // `alertdialog` carry the modal state; popup widgets (`menu`, `listbox`, `tree`,
-        // `grid`, `treegrid`) do not. `El::a11y_modal` marks a caller-owned modal outright.
-        if (modal && !self.is_scoped_modal(i) && matches!(role, Role::Dialog | Role::AlertDialog))
-            || more.is_some_and(|m| m.proxy.modal)
-        {
-            node.set_modal();
-        }
-        if !enabled { node.set_disabled(); }
-        // Bounds: a scroll viewport's own box sits in the space its offset moves.
-        let mut shift = w.shift;
-        if let Some(st) = scroll {
-            let [x, y] = self.content_to_window(i, [st.drawn_x, st.drawn.y()]);
-            shift = [shift[0] + x, shift[1] + y];
-            node.set_transform(Affine::translate((-f64::from(x), -f64::from(y))));
-            if st.x.max > 0.0 {
-                node.set_scroll_x(st.x.offset);
-                node.set_scroll_x_min(0.0);
-                node.set_scroll_x_max(st.x.max);
-            }
-        }
-        if scroll.is_some() || more.is_some_and(|m| m.proxy.clip) { node.set_clips_children(); }
-        if let Some([offset, min, max]) = scroll.map(|st| [st.offset, 0.0, st.max.max(0.0)])
-            .or_else(|| more.and_then(|m| m.proxy.scroll_y))
-        {
-            node.set_scroll_y(offset);
-            node.set_scroll_y_min(min);
-            node.set_scroll_y_max(max);
-        }
-        if !more.is_some_and(|m| m.proxy.omit_bounds)
-            && let Some(bounds) = w.clip_bounds(rect(self.paint.drawn[i], shift), shift)
-        {
-            node.set_bounds(bounds);
-        }
-        if let Some(input) = input {
-            self.a11y_input(i, input, &mut node);
-        } else if self.is_caret_browsing_node(n) {
-            node.set_read_only();
-            if !secure && let Some(sel) = self.a11y_caret_selection(i) {
-                node.set_text_selection(sel);
-            }
-        }
-        // `El::a11y_actions` replaces every default action; `El::a11y_action` custom actions stay.
-        if let Some(bits) = more.and_then(|m| m.proxy.actions) {
-            if actionable {
-                if w.delegated_a11y {
-                    for (action, on) in super::actions::EXPLICIT.into_iter().zip(bits) {
-                        if on { node.add_action(action); }
-                    }
-                }
-                super::actions::push_custom_actions(handlers, &mut node);
-            }
-            return node;
-        }
-        // A disabled-but-focusable control (`El::aria_disabled`) can still take assistive focus
-        // while activation actions stay gated behind `actionable`.
-        if focusable && !n.inert && self.allowed(i) {
-            node.add_action(Ak::Focus);
-        }
-        // What a pointer or keyboard user can do to it, routed to the same handlers.
-        if actionable {
-            if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.delegated_a11y && roles::composite_item(role)) { node.add_action(Ak::Click); }
-            if handlers.is_some_and(|h| h.on_secondary_press.is_some()) || self.has_image_menu(i) { node.add_action(Ak::ShowContextMenu); }
-            super::actions::push_custom_actions(handlers, &mut node);
-            if n.a11y.expanded.is_some() && handlers.is_some_and(|h| h.on_press.is_some()) {
-                node.add_action(if n.a11y.expanded == Some(true) { Ak::Collapse } else { Ak::Expand });
-            }
-            if n.focus.step.is_some() {
-                node.add_action(Ak::Increment);
-                node.add_action(Ak::Decrement);
-                if more.and_then(|m| m.range).is_some_and(|r| r.usable_step().is_some()) { node.add_action(Ak::SetValue); }
-            }
-            if n.focus.set_value.is_some() && more.and_then(|m| m.range).is_none_or(|r| r.usable_bounds().is_some()) {
-                node.add_action(Ak::SetValue);
-            }
-            if input.is_some_and(|inp| inp.access.is_some()) {
-                if !self.is_node_read_only(i) {
-                    node.add_action(Ak::SetValue);
-                    node.add_action(Ak::ReplaceSelectedText);
-                }
-                if !secure { node.add_action(Ak::SetTextSelection); }
-            } else if self.is_caret_browsing_node(n) && !secure {
-                node.add_action(Ak::SetTextSelection);
-            }
-            if scroll.is_some() {
-                node.add_action(Ak::ScrollUp);
-                node.add_action(Ak::ScrollDown);
-                node.add_action(Ak::SetScrollOffset);
-                if scroll.is_some_and(|st| st.x.max > 0.0) {
-                    node.add_action(Ak::ScrollLeft);
-                    node.add_action(Ak::ScrollRight);
-                }
-            }
-        }
-        if w.scrolled && self.allowed(i) { node.add_action(Ak::ScrollIntoView); }
-        node
+        if let Some(keys) = m.shortcut.as_deref() { node.set_keyboard_shortcut(keys); }
+        if let Some((pos, _)) = m.set { node.set_position_in_set(pos.saturating_sub(1)); }
+        if let Some(rows) = m.row_count { node.set_row_count(rows as usize); }
+        if let Some(cols) = m.column_count { node.set_column_count(cols as usize); }
+        if let Some(r) = m.row_index { node.set_row_index((r as usize).saturating_sub(1)); }
+        if let Some(c) = m.column_index { node.set_column_index((c as usize).saturating_sub(1)); }
+        if let Some(r) = m.row_span { node.set_row_span(r.get() as usize); }
+        if let Some(c) = m.column_span { node.set_column_span(c.get() as usize); }
     }
-
-    /// The element node `i`'s `El::active_descendant` names, if it is in the tree.
-    pub(crate) fn a11y_active_descendant(&self, i: usize) -> Option<usize> {
-        let key = self.tree.nodes[i].a11y.more.as_deref()?.active.as_deref()?;
-        // Its own rows first: a row id may also key something elsewhere.
-        let inside = |j: &usize| std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i);
-        let own = (i + 1..self.tree.nodes.len())
-            .take_while(inside)
-            .find(|&j| self.tree.nodes[j].named(key) && !self.subtree_exiting(j));
-        own.or_else(|| self.live_named(None, key))
+    let mut owns = Vec::new();
+    if let Some(j) = more.and_then(|m| m.owns.as_deref()).and_then(|k| rels.related_target(view, i, k)) {
+        owns.push(element_id(nodes[j].id));
     }
-
-    /// The live, accessible element node `i`'s `El::controls` or `El::owns` names: nearest
-    /// scope first (own subtree, then enclosing ancestors), falling back to root-attached
-    /// overlays and keyed paths via `live_named`. Never resolves to `i` itself or to a node
-    /// omitted from the accessibility tree.
-    pub(crate) fn a11y_related_target(&self, i: usize, key: &str) -> Option<usize> {
-        if key.is_empty() { return None; }
-        let usable = |j: usize| j != i && !self.subtree_exiting(j) && self.a11y_in_tree(j);
-        let mut scope = Some(i);
-        while let Some(s) = scope {
-            let inside = |j: &usize| std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == s);
-            if let Some(j) = (s + 1..self.tree.nodes.len())
-                .take_while(inside)
-                .find(|&j| self.tree.nodes[j].named(key) && usable(j))
-            {
-                return Some(j);
-            }
-            scope = self.tree.nodes[s].parent;
-        }
-        self.live_named(None, key).filter(|&j| usable(j))
-    }
-
-    /// Whether modal node `i` is an anchored popup widget (`menu`, `listbox`, `tree`,
-    /// `grid`, or `treegrid`) that keeps its trigger readable in the accessibility tree.
-    fn is_anchored_popup_modal(&self, i: usize) -> bool {
-        self.has_anchor(i) && self.a11y_role(i).is_some_and(roles::popup_modal)
-    }
-
-    /// Accessibility visibility mask while an `El::modal` is active, or `None` when no modal
-    /// is open. Modal dialogs keep only their members and ancestors; anchored popup modals
-    /// (`menu`, `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtree
-    /// and any enclosing outer modal readable (inert to actions).
-    pub(crate) fn a11y_modal_mask(&self) -> Option<A11yModalMask> {
-        let modals = self.active_modals();
-        if modals.is_empty() { return None; }
-        let n_nodes = self.tree.nodes.len();
-        let mut included = (0..n_nodes).map(|i| self.modal_member(i)).collect::<Vec<_>>();
-        let mut outer_modal = vec![false; n_nodes];
-        let mut queue: Vec<usize> = modals.into_iter()
-            .filter(|&i| self.is_anchored_popup_modal(i))
-            .collect();
-        if !queue.is_empty() {
-            let mut followed = vec![false; n_nodes];
-            let mut steps = 0usize;
-            while let Some(overlay) = queue.pop() {
-                if followed[overlay] || steps >= crate::runtime::anchor::MAX_ANCHOR_CHAIN {
-                    continue;
-                }
-                followed[overlay] = true;
-                steps += 1;
-                let Some(anchor) = self.anchor_of(overlay) else { continue };
-                let end = self.subtree_end(anchor);
-                for slot in &mut included[anchor..end] {
-                    *slot = true;
-                }
-                let mut p = self.tree.nodes[anchor].parent;
-                while let Some(a) = p {
-                    let an = &self.tree.nodes[a];
-                    let is_modal = an.handlers.get().is_some_and(|h| h.modal.is_some());
-                    if is_modal && !self.modal_member(a) {
-                        outer_modal[a] = true;
-                    }
-                    if self.has_anchor(a)
-                        && !followed[a]
-                        && (!is_modal || self.is_anchored_popup_modal(a))
-                    {
-                        queue.push(a);
-                    }
-                    p = an.parent;
-                }
-            }
-        }
-        let mut ancestor = vec![false; n_nodes];
-        for (i, &inc) in included.iter().enumerate() {
-            if !inc { continue; }
-            let mut p = self.tree.nodes[i].parent;
-            while let Some(j) = p.filter(|&j| !ancestor[j]) {
-                ancestor[j] = true;
-                p = self.tree.nodes[j].parent;
-            }
-        }
-        Some(A11yModalMask { included, outer_modal, ancestor })
-    }
-
-    /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
-    pub(super) fn a11y_in_tree_visible(&self, j: usize) -> bool {
-        let n = &self.tree.nodes[j];
-        if n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || self.is_exiting(n.id) || !self.scene.contains(n.id) {
-            return false;
-        }
-        let mut p = n.parent;
-        while let Some(a) = p {
-            let an = &self.tree.nodes[a];
-            if an.is_moved_stub() || an.a11y.hidden || an.vis.opacity <= 0.01 || an.is_secure() || self.is_exiting(an.id) || !self.scene.contains(an.id) {
-                return false;
-            }
-            p = an.parent;
-        }
-        true
-    }
-
-    /// Whether node `j` appears in the accessibility tree (not hidden, exiting, unmounted,
-    /// transparent, inside a secure ancestor, occluded by a modal, or role-omitted).
-    pub(super) fn a11y_in_tree(&self, j: usize) -> bool {
-        if !self.a11y_in_tree_visible(j) {
-            return false;
-        }
-        if self.active_modal().is_some()
-            && !self.modal_member(j)
-            && !self.a11y_modal_mask().is_some_and(|m| m.visible(j))
-        {
-            return false;
-        }
-        self.a11y_role(j).is_some()
-    }
-
-    /// Debug builds: warns once per site about a control a screen reader would say only by its
-    /// role ("button", "edit"): focusable, shown, and named by nothing (no `El::label`, no
-    /// `El::labelled_by` that finds words, no text of its own or, for a role named from its
-    /// content, inside it; a text field's placeholder isn't a name). Runs after a commit, every
-    /// sixteenth, so it costs a debug build little and a release build nothing.
-    /// `RUNE_A11Y_WARN=0` silences it.
-    #[cfg(debug_assertions)]
-    pub(crate) fn a11y_warn_nameless(&self) {
-        use std::{collections::HashSet, sync::{Mutex, OnceLock}};
-        static ON: OnceLock<bool> = OnceLock::new();
-        static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-        if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
-        let rels = Relations::lazy();
-        for i in 0..self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            let field = n.input.is_some();
-            if n.path.is_empty() || n.a11y.hidden || n.inert || !(field || roles::warn_nameless(n.role)) || !self.can_focus(i) { continue; }
-            if n.label.as_deref().is_some_and(|l| !l.trim().is_empty()) { continue; }
-            let more = n.a11y.more.as_deref();
-            if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(self, i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
-            if !field && (n.text.as_deref().is_some_and(|t| !super::text::spoken_text(t).trim().is_empty()) || !self.a11y_content_name(i).is_empty()) { continue; }
-            if self.a11y_help_name(i).is_some() { continue; }
-            let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-            if !WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(site) { continue; }
-            let what = if field { "text field" } else { n.role };
-            eprintln!("rune: a focusable {what} has no name a screen reader can say (give it El::label or El::labelled_by): {} (debug builds only; RUNE_A11Y_WARN=0 silences)", n.path);
+    if n.owns_portal() && !secure {
+        for j in rels.portal_owned(view, i) {
+            let id = element_id(nodes[j].id);
+            if !owns.contains(&id) { owns.push(id); }
         }
     }
-    /// The element keyed `key` nearest node `i`, which isn't leaving: the first inside its
-    /// parent, else inside its grandparent, and so on out, as a component's own `"title"` is
-    /// the one a control inside it means. What `El::labelled_by` and `El::described_by` name.
-    pub(crate) fn a11y_keyed(&self, i: usize, key: &str) -> Option<usize> {
-        let mut scope = self.tree.nodes[i].parent;
-        while let Some(s) = scope {
-            let inside = |j: &usize| std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == s);
-            if let Some(j) = (s + 1..self.tree.nodes.len())
-                .take_while(inside)
-                .find(|&j| j != i && self.tree.nodes[j].named(key) && !self.subtree_exiting(j))
-            {
-                return Some(j);
-            }
-            scope = self.tree.nodes[s].parent;
+    if !owns.is_empty() { node.set_owns(owns); }
+    if let Some(level) = n.a11y.level { node.set_level(level.saturating_sub(1) as usize); }
+    if let Some(open) = n.a11y.expanded { node.set_expanded(open); }
+    let checked = n.a11y.checked.or_else(|| (resolved_role == Role::RadioButton).then(|| if n.focus.selected { Checked::True } else { Checked::False }));
+    // An item of a group reports whether it's the selected one; elsewhere only a selected
+    // item says so (a tree whose container keeps focus). `El::a11y_selected` overrides both
+    // without changing focus groups, and also reaches buttons.
+    let selectable = roles::selectable_item(resolved_role);
+    let mut selected = more.and_then(|m| m.proxy.selected)
+        .filter(|_| selectable || matches!(resolved_role, Role::Button | Role::DefaultButton))
+        .or_else(|| (selectable && (n.focus.selected || view.focus_group(i).is_some())).then_some(n.focus.selected));
+    if let Some(c) = checked {
+        if roles::checked_as_selected(resolved_role) {
+            selected = Some(c == Checked::True);
+        } else {
+            node.set_toggled(match c { Checked::False => Toggled::False, Checked::True => Toggled::True, Checked::Mixed => Toggled::Mixed });
         }
+    }
+    if let Some(sel) = selected { node.set_selected(sel); }
+    let live = n.a11y.live.or_else(|| roles::default_live(n.role()));
+    match live {
+        Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
+            if tree::live_muted(view, element_id(n.id)) => node.set_live(Live::Off),
+        Some(crate::LiveRegion::Polite) => node.set_live(Live::Polite),
+        Some(crate::LiveRegion::Assertive) => node.set_live(Live::Assertive),
+        Some(crate::LiveRegion::Off) => node.set_live(Live::Off),
+        None => {}
+    }
+    // Per WAI-ARIA 1.2 and Chromium Blink (`AXObject::IsModal`), only `dialog` and
+    // `alertdialog` carry the modal state; popup widgets (`menu`, `listbox`, `tree`,
+    // `grid`, `treegrid`) do not. `El::a11y_modal` marks a caller-owned modal outright.
+    if (modal && !view.is_scoped_modal(i) && matches!(resolved_role, Role::Dialog | Role::AlertDialog))
+        || more.is_some_and(|m| m.proxy.modal)
+    {
+        node.set_modal();
+    }
+    if !enabled { node.set_disabled(); }
+    // Bounds: a transform-origin container emits `Affine::translate((origin_x, origin_y))`
+    // (combined with `(-scroll_x, -scroll_y)` on scroll viewports) so rigid pane slides update
+    // only the container node without invalidating descendant bounds or `Role::TextRun` leaves.
+    let mut shift = w.shift;
+    let origin = if tree::is_transform_container(view, i, resolved_role, w) {
+        let d = view.drawn()[i];
+        let ox = f64::from(d[0]) + shift[0];
+        let oy = f64::from(d[1]) + shift[1];
+        shift = [-f64::from(d[0]), -f64::from(d[1])];
+        Some([ox, oy])
+    } else {
         None
-    }
-
-    /// Node `j`'s words as a name: its label, else its text, else the text inside it.
-    pub(crate) fn a11y_words(&self, j: usize) -> String {
-        let n = &self.tree.nodes[j];
-        if n.is_secure() { return String::new(); }
-        n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
-            .or_else(|| n.text.as_deref().filter(|_| n.input.is_none()).map(|t| super::text::spoken_text(t).trim().to_owned()))
-            .unwrap_or_else(|| self.a11y_content_name(j))
-    }
-
-    /// Tooltip words that can serve as node `i`'s fallback accessible name (HTML `title` /
-    /// AccName 1.2): non-blank `help_words(help)` when `help_cut` is not set.
-    pub(crate) fn a11y_help_name(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
-        let n = &self.tree.nodes[i];
-        if n.help_cut { return None; }
-        let words = crate::el::help_words(n.help.as_deref()?);
-        (!words.trim().is_empty()).then_some(words)
-    }
-
-    /// Tooltip words that describe node `i`, omitted when blank, truncation-only while not
-    /// cut, or starting with the element's accessible `name`.
-    pub(crate) fn a11y_help_description(&self, i: usize, name: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
-        let n = &self.tree.nodes[i];
-        if n.help_cut && !n.text_cut(self.env.scale) { return None; }
-        let words = crate::el::help_words(n.help.as_deref()?);
-        let trimmed = words.trim();
-        if trimmed.is_empty() || name.is_some_and(|name| trimmed.starts_with(name.trim())) {
-            return None;
+    };
+    if let Some(st) = scroll {
+        let [x, y] = view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]);
+        shift = [shift[0] + x, shift[1] + y];
+        let [ox, oy] = origin.unwrap_or([0.0, 0.0]);
+        node.set_transform(Affine::translate((ox - x, oy - y)));
+        if st.x.max > 0.0 {
+            node.set_scroll_x(st.x.offset);
+            node.set_scroll_x_min(0.0);
+            node.set_scroll_x_max(st.x.max);
         }
-        Some(words)
+    } else if let Some([ox, oy]) = origin
+        && (ox != 0.0 || oy != 0.0)
+    {
+        node.set_transform(Affine::translate((ox, oy)));
     }
-
-    /// The text inside node `i`, labels first, for a role a reader names from its content.
-    pub(super) fn a11y_content_name(&self, i: usize) -> String {
-        let mut out = String::new();
-        let mut j = i + 1;
-        let mut skip: Option<usize> = None;
-        // Its subtree is contiguous: a node after it is inside it while its parent is.
-        let mut inside = vec![i];
-        while j < self.tree.nodes.len() {
-            let Some(p) = self.tree.nodes[j].parent else { break };
-            while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
-            if inside.is_empty() { break; }
-            inside.push(j);
-            let n = &self.tree.nodes[j];
-            if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
-            skip = None;
-            if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
-                skip = Some(j);
-            } else if let Some(l) = n.label.as_deref().filter(|l| !l.trim().is_empty()) {
-                push_words(&mut out, l);
-                skip = Some(j);
-            } else if let Some(t) = n.text.as_deref().filter(|_| n.input.is_none()) {
-                push_words(&mut out, &super::text::spoken_text(t));
+    if scroll.is_some() || more.is_some_and(|m| m.proxy.clip) { node.set_clips_children(); }
+    if let Some([offset, min, max]) = scroll.map(|st| [st.offset, 0.0, st.max.max(0.0)])
+        .or_else(|| more.and_then(|m| m.proxy.scroll_y))
+    {
+        node.set_scroll_y(offset);
+        node.set_scroll_y_min(min);
+        node.set_scroll_y_max(max);
+    }
+    if !more.is_some_and(|m| m.proxy.omit_bounds)
+        && let Some(bounds) = w.clip_bounds(rect(view.drawn()[i], shift), shift)
+    {
+        node.set_bounds(bounds);
+    }
+    if let Some(j) = rels.active_descendant(view, i) { node.set_active_descendant(element_id(nodes[j].id)); }
+    if let Some(input) = input {
+        text::input_props(view, i, input, &mut node);
+    } else if view.is_caret_browsing_node(n) {
+        node.set_read_only();
+        if !secure && let Some(sel) = text::caret_selection(view, i) {
+            node.set_text_selection(sel);
+        }
+    }
+    // `El::a11y_actions` replaces every default action; `El::a11y_action` custom actions stay.
+    if let Some(bits) = more.and_then(|m| m.proxy.actions) {
+        if actionable {
+            if w.delegated_a11y {
+                for (action, on) in super::actions::EXPLICIT.into_iter().zip(bits) {
+                    if on { node.add_action(action); }
+                }
             }
-            if out.len() >= NAME_MAX { break; }
-            j += 1;
+            super::actions::push_custom_actions(handlers, &mut node);
         }
-        out
+        return node;
     }
-}
-
-fn push_words(out: &mut String, text: &str) {
-    let text = text.trim();
-    if text.is_empty() { return; }
-    if !out.is_empty() { out.push(' '); }
-    let room = NAME_MAX.saturating_sub(out.len());
-    let mut end = text.len().min(room);
-    while !text.is_char_boundary(end) { end -= 1; }
-    out.push_str(&text[..end]);
+    // A disabled-but-focusable control (`El::aria_disabled`) can still take assistive focus
+    // while activation actions stay gated behind `actionable`.
+    if focusable && !n.inert() && view.allowed(i) { node.add_action(Ak::Focus); }
+    // What a pointer or keyboard user can do to it, routed to the same handlers.
+    if actionable {
+        if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.delegated_a11y && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
+        if handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i) { node.add_action(Ak::ShowContextMenu); }
+        super::actions::push_custom_actions(handlers, &mut node);
+        if n.a11y.expanded.is_some() && handlers.is_some_and(|h| h.on_press.is_some()) {
+            node.add_action(if n.a11y.expanded == Some(true) { Ak::Collapse } else { Ak::Expand });
+        }
+        if n.focus.step.is_some() {
+            node.add_action(Ak::Increment);
+            node.add_action(Ak::Decrement);
+            if more.and_then(|m| m.range).is_some_and(|r| r.usable_step().is_some()) { node.add_action(Ak::SetValue); }
+        }
+        if n.focus.set_value.is_some() && more.and_then(|m| m.range).is_none_or(|r| r.usable_bounds().is_some()) {
+            node.add_action(Ak::SetValue);
+        }
+        if input.is_some_and(|inp| inp.access.is_some()) {
+            if !view.is_node_read_only(i) {
+                node.add_action(Ak::SetValue);
+                node.add_action(Ak::ReplaceSelectedText);
+            }
+            if !secure { node.add_action(Ak::SetTextSelection); }
+        } else if view.is_caret_browsing_node(n) && !secure {
+            node.add_action(Ak::SetTextSelection);
+        }
+        if scroll.is_some() {
+            node.add_action(Ak::ScrollUp);
+            node.add_action(Ak::ScrollDown);
+            node.add_action(Ak::SetScrollOffset);
+            if scroll.is_some_and(|st| st.x.max > 0.0) {
+                node.add_action(Ak::ScrollLeft);
+                node.add_action(Ak::ScrollRight);
+            }
+        }
+    }
+    if w.scrolled && view.allowed(i) { node.add_action(Ak::ScrollIntoView); }
+    node
 }

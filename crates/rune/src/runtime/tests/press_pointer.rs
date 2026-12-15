@@ -117,13 +117,13 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             .child(
                 el().key("btn").size(120.0, 40.0)
                     .focusable(true).press_on_return()
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("press", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
-                    .on_double_press_tx(|s: &mut State, tx| {
+                    .on_double_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("double", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
-                    .on_middle_press(|s: &mut State, tx| {
+                    .on_middle_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("middle", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
                     .on_hover_change(|s: &mut State, _, tx| {
@@ -132,21 +132,21 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             )
             .child(
                 el().key("bg").size(120.0, 40.0)
-                    .on_background_press_tx(|s: &mut State, tx| {
+                    .on_background_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("bg", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )
             .child(
                 el().key("down").size(120.0, 40.0)
                     .press_on_down()
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("down", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )
             .child(
                 el().key("extra").size(120.0, 40.0)
                     .pointer_buttons([crate::PointerButton::Back])
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("extra", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
                     .on_drag(|s: &mut State, _, tx| {
@@ -156,7 +156,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             .child(
                 el().key("default").size(120.0, 30.0)
                     .default_button()
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.events.push(("default", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )
@@ -254,7 +254,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
 
     // 9. Accessibility Invoke -> None.
     let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
-    rt.core_mut().queue_a11y_press(btn_path);
+    rt.core_mut().queue_a11y_press(btn_path.to_string());
     rt.frame(0.0);
     assert_eq!(rt.state.events.pop(), Some(("press", None, false, crate::PointerButton::Primary)));
 }
@@ -271,7 +271,7 @@ fn press_point_follows_scroll_and_zoom() {
             .child(el().size(200.0, 80.0))
             .child(
                 el().key("target").size(160.0, 50.0)
-                    .on_press_tx(|s: &mut State, tx| s.point = tx.press_point()),
+                    .on_press(|s: &mut State, tx: &mut Tx| s.point = tx.press_point()),
             )
             .child(el().size(200.0, 200.0))
     }
@@ -668,7 +668,7 @@ fn pointer_event_size_populates_across_secondary_any_press_press_point_touch_and
                 el().key("card").absolute(20.0, 30.0).size(120.0, 60.0)
                     .on_secondary_press_local(|s: &mut State, p, _| s.secondary = Some(p))
                     .on_any_press(|s: &mut State, _, p, _| s.any_press = Some(p))
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if let Some(p) = tx.press_point() { s.press.push(p); }
                     })
                     .on_drop_move(|s: &mut State, p, _| s.drop_move = Some(p))
@@ -719,4 +719,166 @@ fn pointer_event_size_populates_across_secondary_any_press_press_point_touch_and
     rt.frame(0.0);
     let dp = rt.state.drop_point.expect("drop_point populated");
     assert_eq!((dp.x, dp.y, dp.w, dp.h), (60.0, 30.0, 120.0, 60.0));
+}
+
+#[test]
+fn on_link_and_on_link_secondary_distinguish_touch_tap_mouse_keyboard_and_a11y() {
+    #[derive(Default)]
+    struct State {
+        links: Vec<(String, bool, Option<PointerEvent>, crate::PointerButton, u32)>,
+        secondary: Vec<(String, PointerPress, bool, Option<PointerEvent>, crate::PointerButton, u32)>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(300.0, 160.0).padding(16.0).child(
+            text("Open the guide now")
+                .key("doc")
+                .font(crate::TextStyle::new(14.0, 400.0).lh(20.0))
+                .link(crate::Link::new(9..14, "guide"))
+                .on_link(|s: &mut State, id, tx| {
+                    s.links.push((id.to_owned(), tx.touch_tap(), tx.press_point(), tx.button(), tx.press_clicks()));
+                })
+                .on_link_secondary(|s: &mut State, id, press, tx| {
+                    s.secondary.push((
+                        id.to_owned(),
+                        press,
+                        tx.touch_tap(),
+                        tx.press_point(),
+                        tx.button(),
+                        tx.press_clicks(),
+                    ));
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (300.0, 160.0), Env::new(true, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.frame(0.0);
+
+    let (lx, ly) = rt.core().find_link("guide").expect("guide link drawn");
+    let doc_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
+
+    // 1. Primary mouse click on link -> touch_tap == false, press_point == Some(!touch), Primary, clicks == 1.
+    rt.frame.test_clock_mut().unwrap().seek(0.0);
+    rt.pointer_move(lx, ly);
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(0.0);
+    let (id, touch, pt, btn, clicks) = rt.state.links.pop().expect("primary mouse link");
+    let p = pt.expect("primary mouse link carries press_point");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", false, crate::PointerButton::Primary, 1));
+    assert!(!p.touch());
+    assert!((p.window_x - lx).abs() < 0.01 && (p.window_y - ly).abs() < 0.01);
+
+    // 2. Middle mouse click on link -> touch_tap == false, press_point == Some(!touch), Middle, clicks == 1.
+    rt.frame.test_clock_mut().unwrap().seek(1.0);
+    rt.button_down(lx, ly, crate::PointerButton::Middle);
+    rt.button_up(lx, ly, crate::PointerButton::Middle);
+    rt.frame(0.0);
+    let (id, touch, pt, btn, clicks) = rt.state.links.pop().expect("middle mouse link");
+    let p = pt.expect("middle mouse link carries press_point");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", false, crate::PointerButton::Middle, 1));
+    assert!(!p.touch());
+
+    // 3. Touch tap on link -> touch_tap == true, press_point == Some(touch), Primary, clicks == 1.
+    rt.frame.test_clock_mut().unwrap().seek(2.0);
+    rt.touch(1, crate::TouchPhase::Started, lx, ly, 2.0);
+    rt.touch(1, crate::TouchPhase::Ended, lx, ly, 2.03);
+    rt.frame(0.0);
+    let (id, touch, pt, btn, clicks) = rt.state.links.pop().expect("touch tap link");
+    let p = pt.expect("touch tap link carries press_point");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", true, crate::PointerButton::Primary, 1));
+    assert!(p.touch());
+    assert!((p.window_x - lx).abs() < 0.01 && (p.window_y - ly).abs() < 0.01);
+
+    // 4. Keyboard Enter and Space on focused link -> touch_tap == false, press_point == None, clicks == 0.
+    rt.update(|_, tx| tx.focus("guide", true));
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: crate::Key::Enter, mods: crate::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.links.pop(),
+        Some(("guide".to_owned(), false, None, crate::PointerButton::Primary, 0))
+    );
+    rt.key(crate::KeyEvent { key: crate::Key::Text(" ".into()), mods: crate::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.links.pop(),
+        Some(("guide".to_owned(), false, None, crate::PointerButton::Primary, 0))
+    );
+
+    // 5. AccessKit Click (both role query and direct queue_a11y_link) and web a11y_link -> (false, None, 0).
+    assert_eq!(
+        rt.accessibility_action_by_role("link", "guide", rune_a11y::Action::Click, None),
+        Ok(true)
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.links.pop(),
+        Some(("guide".to_owned(), false, None, crate::PointerButton::Primary, 0))
+    );
+    rt.core_mut().queue_a11y_link(doc_path.to_string(), 0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.links.pop(),
+        Some(("guide".to_owned(), false, None, crate::PointerButton::Primary, 0))
+    );
+    assert!(rt.web_a11y_action(&serde_json::json!({
+        "kind": "a11y_link",
+        "path": doc_path.as_str(),
+        "link": 0,
+    })));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.links.pop(),
+        Some(("guide".to_owned(), false, None, crate::PointerButton::Primary, 0))
+    );
+
+    // 6. Mouse secondary click on link -> Secondary, touch_tap == false, press_point == Some(!touch), clicks 1 then 2.
+    rt.frame.test_clock_mut().unwrap().seek(4.0);
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.0);
+    let (id, press, touch, pt, btn, clicks) = rt.state.secondary.pop().expect("mouse secondary link 1");
+    let p = pt.expect("mouse secondary link carries press_point");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", false, crate::PointerButton::Secondary, 1));
+    assert!(!p.touch());
+    assert_eq!(press, p.window());
+
+    rt.frame.test_clock_mut().unwrap().seek(4.1);
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.0);
+    let (_, _, touch, pt, btn, clicks) = rt.state.secondary.pop().expect("mouse secondary link 2");
+    assert_eq!((touch, btn, clicks), (false, crate::PointerButton::Secondary, 2));
+    assert!(pt.is_some_and(|p| !p.touch()));
+
+    // 7. Touch secondary on link -> Secondary, touch_tap == true, press_point == Some(touch), clicks == 1.
+    rt.frame.test_clock_mut().unwrap().seek(4.2);
+    rt.core_mut().secondary_down_touch(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.0);
+    let (id, press, touch, pt, btn, clicks) = rt.state.secondary.pop().expect("touch secondary link");
+    let p = pt.expect("touch secondary link carries press_point");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", true, crate::PointerButton::Secondary, 1));
+    assert!(p.touch());
+    assert_eq!(press, p.window());
+
+    // 8. Keyboard ContextMenu on focused link -> synthesized PointerPress, touch_tap == false, press_point == None, clicks == 0.
+    rt.update(|_, tx| tx.focus("guide", true));
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: crate::Key::ContextMenu, mods: crate::Mods::default() });
+    rt.frame(0.0);
+    let (id, press, touch, pt, _, clicks) = rt.state.secondary.pop().expect("keyboard menu link");
+    assert_eq!((id.as_str(), touch, pt, clicks), ("guide", false, None, 0));
+    assert!(press.x > 0.0 && press.y > 0.0, "synthesized menu coords: {press:?}");
+
+    // 9. AccessKit ShowContextMenu on link -> synthesized PointerPress, touch_tap == false, press_point == None, clicks == 0.
+    assert_eq!(
+        rt.accessibility_action_by_role("link", "guide", rune_a11y::Action::ShowContextMenu, None),
+        Ok(true)
+    );
+    rt.frame(0.0);
+    let (id, press, touch, pt, _, clicks) = rt.state.secondary.pop().expect("a11y ShowContextMenu link");
+    assert_eq!((id.as_str(), touch, pt, clicks), ("guide", false, None, 0));
+    assert!(press.x > 0.0 && press.y > 0.0, "synthesized a11y coords: {press:?}");
 }

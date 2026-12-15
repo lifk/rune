@@ -6,7 +6,7 @@ use rune::{Align, Color, TextStyle};
 use super::draw::{Edge, Head, Line};
 use super::route::{Ctx, Route};
 use crate::canvas::parts::{Kind, Part};
-use crate::canvas::{Canvas, Measured, arrowhead, diamond_head, ellipse, lerp, over_color, rounded_rect, smooth, unit};
+use crate::canvas::{Canvas, Measured, arrowhead, diamond_head, ellipse, over_color, rounded_rect, smooth, unit};
 use crate::{DiagramStyle, adapt_stroke};
 
 /// An arrowhead's length past its line's width, about Mermaid's 8 px marker.
@@ -90,7 +90,13 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
         match &routes[i] {
             None => {
                 let s = labels[i].as_ref().map_or(0.0, |m| label_box(m)[0]);
-                let at = self_loop(c, e, ctx.screen(ctx.placed.centers[e.from]), ctx.sizes[e.from], paint);
+                let ctr = ctx.screen(ctx.placed.centers[e.from]);
+                let size = ctx.sizes[e.from];
+                let anchor_x = [
+                    ctx.right_outline_x(e.from, ctr[1] - size[1] / 4.0),
+                    ctx.right_outline_x(e.from, ctr[1] + size[1] / 4.0),
+                ];
+                let at = self_loop(c, e, ctr, size, anchor_x, paint);
                 if let Some(m) = &labels[i] {
                     let b = label_box(m);
                     lit_label = Some((c.labels.len(), [at[0], at[1] - b[1] / 2.0, at[0] + b[0], at[1] + b[1] / 2.0], back));
@@ -105,13 +111,41 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                     curve_box[2] >= rect[0] && curve_box[0] <= rect[2] && curve_box[3] >= rect[1] && curve_box[1] <= rect[3]
                 };
                 let others = all_gaps.iter().filter(|&&(j, _)| j != i).map(|&(_, g)| g);
-                let mut runs = vec![r.curve.clone()];
-                for rect in gap.iter().copied().chain(titles.iter().copied()).chain(others) {
-                    if hits_curve(rect) {
-                        runs = runs.iter().flat_map(|run| outside(run, rect)).collect();
+                // Cut the edge's own label first. Further cuts (titles and other labels)
+                // and dash expansion must preserve which side of this gap owns each op.
+                let mut runs = match *gap {
+                    Some(g) if hits_curve(g) => outside(&r.curve, g),
+                    _ => vec![r.curve.clone()],
+                };
+                // Keep the material joins before any other cuts or dashing.
+                let joins = match runs.as_slice() {
+                    [left, right] => Some([left[0], *left.last().unwrap(), right[0], *right.last().unwrap()]),
+                    [line] if gap.is_none() && !line.is_empty() => {
+                        let (a, b) = (line[0], *line.last().unwrap());
+                        Some([a, a, b, b])
                     }
+                    _ => None,
+                };
+                let mut split = (runs.len() == 2).then_some(1);
+                let mut cut = Vec::new();
+                for rect in titles.iter().copied().chain(others).filter(|&r| hits_curve(r)) {
+                    let mut before = 0;
+                    for (j, run) in runs.iter().enumerate() {
+                        cut.extend(outside(run, rect));
+                        if split.is_some_and(|n| j < n) {
+                            before = cut.len();
+                        }
+                    }
+                    split = split.map(|_| before);
+                    std::mem::swap(&mut runs, &mut cut);
+                    cut.clear();
                 }
-                connector(c, &runs, [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)], e, paint);
+                let tips = [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)];
+                let (far, end_head) = draw_connector(c, &runs, tips, e, paint, split);
+                if let Some(joins) = joins && end_head.start > 0 {
+                    let ink = crate::canvas::model::RouteInk { tips, end_head, joins };
+                    c.routes.push((start, far, ink));
+                }
                 if let (Some(m), Some(at), Some(g)) = (&labels[i], r.label, *gap) {
                     // Every label sits on a chip a shade off what's behind it, so it reads as the
                     // edge's tag (and hides a subgraph's border it lands on, as the line does).
@@ -129,63 +163,40 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
     c.part(None);
 }
 
-/// The runs of `curve` outside `rect` (`[x0, y0, x1, y1]`), cut where they cross its edge.
-pub(crate) fn outside(curve: &[[f32; 2]], rect: [f32; 4]) -> Vec<Vec<[f32; 2]>> {
-    let mut runs: Vec<Vec<[f32; 2]>> = vec![Vec::new()];
-    for w in curve.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let run = runs.last_mut().unwrap();
-        if run.is_empty() {
-            run.push(a);
-        }
-        match inside_span(a, b, rect) {
-            None => run.push(b),
-            Some((t0, t1)) => {
-                if t0 > 0.0 {
-                    run.push(lerp(a, b, t0));
-                }
-                let mut next = Vec::new();
-                if t1 < 1.0 {
-                    next.extend([lerp(a, b, t1), b]);
-                }
-                runs.push(next);
-            }
-        }
-    }
-    runs.retain(|r| r.len() >= 2);
-    runs
-}
-
-/// The part of `a`→`b` inside `rect`, as a range of `t` (Liang–Barsky).
-fn inside_span(a: [f32; 2], b: [f32; 2], rect: [f32; 4]) -> Option<(f32, f32)> {
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for (p, q) in [(-d[0], a[0] - rect[0]), (d[0], rect[2] - a[0]), (-d[1], a[1] - rect[1]), (d[1], rect[3] - a[1])] {
-        if p.abs() < 1e-9 {
-            if q < 0.0 {
-                return None;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 { t0 = t0.max(r) } else { t1 = t1.min(r) }
-        }
-    }
-    (t0 < t1).then_some((t0, t1))
-}
+pub(crate) use crate::canvas::model::cut::outside;
 
 /// Draws `e` along `runs` (its curve, broken where a label sits) with its heads at `tips`
 /// (`[start, end]`, each a tip and the unit direction it points).
 pub(crate) fn connector(c: &mut Canvas, runs: &[Vec<[f32; 2]>], tips: [([f32; 2], [f32; 2]); 2], e: &Edge, paint: &DiagramStyle) {
+    draw_connector(c, runs, tips, e, paint, None);
+}
+
+fn draw_connector(
+    c: &mut Canvas, runs: &[Vec<[f32; 2]>], tips: [([f32; 2], [f32; 2]); 2],
+    e: &Edge, paint: &DiagramStyle, split: Option<usize>,
+) -> (Option<std::ops::Range<usize>>, std::ops::Range<usize>) {
+    if e.line == Line::Invisible { return (None, 0..0); }
+    let start = c.ops.len();
     let (color, width) = pen(e, paint);
-    for run in runs {
-        match e.line {
-            Line::Invisible => return,
-            Line::Dotted => c.dashed(run, width, color, 3.0, 3.0),
-            _ => c.stroke(run.clone(), false, width, color),
+    let mut far = None;
+    for (i, run) in runs.iter().enumerate() {
+        if split == Some(i) {
+            far = Some(c.ops.len() - start);
+        }
+        if e.line == Line::Dotted {
+            c.dashed(run, width, color, 3.0, 3.0);
+        } else {
+            c.stroke(run.clone(), false, width, color);
         }
     }
+    if split == Some(runs.len()) {
+        far = Some(c.ops.len() - start);
+    }
+    let shaft = c.ops.len() - start;
     head(c, e.end, tips[1].0, tips[1].1, width, color, paint);
+    let end = c.ops.len() - start;
     head(c, e.start, tips[0].0, tips[0].1, width, color, paint);
+    (far.map(|first| first..end), shaft..end)
 }
 
 fn head(c: &mut Canvas, h: Head, tip: [f32; 2], d: [f32; 2], width: f32, color: Color, paint: &DiagramStyle) {
@@ -237,9 +248,16 @@ fn crow(c: &mut Canvas, h: Head, tip: [f32; 2], d: [f32; 2], width: f32, color: 
 }
 
 /// A loop off the node's right side; returns the left middle of where its label goes.
-fn self_loop(c: &mut Canvas, e: &Edge, ctr: [f32; 2], size: [f32; 2], paint: &DiagramStyle) -> [f32; 2] {
+fn self_loop(
+    c: &mut Canvas,
+    e: &Edge,
+    ctr: [f32; 2],
+    size: [f32; 2],
+    anchor_x: [f32; 2],
+    paint: &DiagramStyle,
+) -> [f32; 2] {
     let x = ctr[0] + size[0] / 2.0;
-    let (a, b) = ([x, ctr[1] - size[1] / 4.0], [x, ctr[1] + size[1] / 4.0]);
+    let (a, b) = ([anchor_x[0], ctr[1] - size[1] / 4.0], [anchor_x[1], ctr[1] + size[1] / 4.0]);
     let mut path = [a, [x + 18.0, a[1] - 4.0], [x + 26.0, ctr[1]], [x + 18.0, b[1] + 4.0], b];
     let n = path.len();
     let (dir_end, dir_start) = (unit(path[n - 2], path[n - 1]), unit(path[1], path[0]));

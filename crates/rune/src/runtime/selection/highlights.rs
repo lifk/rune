@@ -11,6 +11,73 @@ impl RuntimeCore {
         self.highlight_boxes_where(nodes, i, rect, z, |_, _| true)
     }
 
+    /// Window-point rect `[x0, y0, x1, y1]` for a collapsed caret [`TextHighlight`] `h` inside
+    /// border box `rect` drawn at scale `z`, matching the painted caret geometry (including
+    /// single-line field horizontal scroll, UTF-8 clamping, soft-wrap affinity, and elision).
+    pub(super) fn highlight_caret_box(
+        &self,
+        n: &Node,
+        spec: &TextSpec,
+        rect: [f32; 4],
+        z: f32,
+        h: &crate::text::TextHighlight,
+    ) -> Option<[f32; 4]> {
+        if !h.is_caret() {
+            return None;
+        }
+        let z = z.max(1e-4);
+        let s = self.env.scale.max(1e-4);
+        let style = crate::runtime::paint::helpers::highlight_caret_style(h);
+        let w_pt = crate::runtime::paint::helpers::caret_width_px(Some(style), z, s) / s;
+        let half_pt = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), w_pt);
+        let ins = self.tree.tables.node_inset(n);
+        if let Some(pt) = spec.positioned() {
+            #[cfg(test)]
+            super::links::note_span_box_query();
+            let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
+            let [cx_s, cy_s, _, ch_s] = pt.caret(h.start as usize)?;
+            let local_x = if half_pt > 0.0 { (cx_s * tf.sx - half_pt).max(0.0) } else { cx_s * tf.sx };
+            let x0 = tf.ox + local_x;
+            let raw_h_px = (ch_s * tf.sy * s).max(1.0);
+            let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
+                (tf.oy + cy_s * tf.sy) * s,
+                raw_h_px,
+                z,
+                s,
+                Some(style),
+            );
+            return Some([x0, y0_px / s, x0 + w_pt, (y0_px + h_px) / s]);
+        }
+        let laid = n.text_layout()?;
+        let flow = laid.view();
+        let [mut ox, oy] = super::links::origin(ins, spec, flow, rect, s, z);
+        if let Some(inp) = n.input.as_deref()
+            && inp.single_line
+        {
+            ox -= self.edit.single_line_scroll(&n.path) * z;
+        }
+        let content = spec.display_str(n.input.as_deref());
+        let content_len = content.len();
+        let clamped = content.floor_char_boundary((h.start as usize).min(content_len));
+        let drawn_byte = n.elided.map_or(Some(clamped), |e| e.caret_byte(clamped, content_len))?;
+        #[cfg(test)]
+        super::links::note_span_box_query();
+        let bb = flow.caret(drawn_byte, h.caret_affinity(), style.width * s);
+        let line_h_px = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let px = s / z;
+        let unshifted_x = bb.x0 as f32 / px;
+        let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
+        let x0 = ox + local_x;
+        let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
+            oy * s + bb.y0 as f32 * z,
+            line_h_px * z,
+            z,
+            s,
+            Some(style),
+        );
+        Some([x0, y0_px / s, x0 + w_pt, (y0_px + h_px) / s])
+    }
+
     /// Like [`Self::highlight_boxes_in`], laying out only highlights `wanted` selects.
     fn highlight_boxes_where(
         &self,
@@ -21,14 +88,31 @@ impl RuntimeCore {
         mut wanted: impl FnMut(usize, &crate::text::TextHighlight) -> bool,
     ) -> Vec<(usize, [f32; 4])> {
         let n = &nodes[i];
-        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.highlights.is_empty() || n.is_secure() { return Vec::new(); }
-        self.span_boxes_indexed(
-            n,
-            rect,
-            z,
-            spec.cold.highlights.iter().enumerate().filter_map(|(k, h)| wanted(k, h).then_some((k, h.start, h.end))),
-        )
+        let mut ranges = Vec::new();
+        let mut carets = Vec::new();
+        for (k, h) in spec.cold.highlights.iter().enumerate() {
+            if !wanted(k, h) {
+                continue;
+            }
+            if h.is_caret() {
+                carets.push((k, h));
+            } else {
+                ranges.push((k, h.start, h.end));
+            }
+        }
+        let mut out = if ranges.is_empty() {
+            Vec::with_capacity(carets.len())
+        } else {
+            self.span_boxes_indexed(n, rect, z, ranges)
+        };
+        for (k, h) in carets {
+            if let Some(r) = self.highlight_caret_box(n, spec, rect, z, h) {
+                out.push((k, r));
+            }
+        }
+        out
     }
 
     /// Unscrolled inline font-metric target rect `[x0, y0, x1, y1]` (in window points) and first
@@ -40,20 +124,31 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
             if !super::in_scope(&n.path, scope) {
                 return;
             }
-            for (_, r) in self.span_inline_boxes(
-                n,
-                n.target,
-                1.0,
-                spec.cold.highlights.iter()
-                    .filter(|h| h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey)))
-                    .map(|h| (h.start, h.end)),
-            ) {
+            let mut ranges = Vec::new();
+            let mut carets = Vec::new();
+            for h in &spec.cold.highlights {
+                if !h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey)) {
+                    continue;
+                }
+                if h.is_caret() {
+                    carets.push(h);
+                } else {
+                    ranges.push((h.start, h.end));
+                }
+            }
+            for (_, r) in self.span_inline_boxes(n, n.target, 1.0, ranges) {
                 first_node.get_or_insert(i);
                 union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+            }
+            for h in carets {
+                if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
+                    first_node.get_or_insert(i);
+                    union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+                }
             }
         };
         match index {
@@ -75,7 +170,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -106,7 +201,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
             if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
             for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
@@ -185,7 +280,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
         (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
             let n = &self.tree.nodes[i];
-            let k = n.text.as_ref()?.cold.highlights.iter().position(|h| {
+            let k = n.text()?.cold.highlights.iter().position(|h| {
                 h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))
             })?;
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -201,12 +296,13 @@ impl RuntimeCore {
 
     /// Reports each text highlight as its own `"mark"` element after its text.
     pub(in crate::runtime) fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
-        if !self.tree.nodes.iter().any(|n| n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
-        let text_elements: std::collections::HashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+        if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
+        let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
+            if self.tree.node_is_secure(i) { continue; }
             let n = &self.tree.nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty()) else { continue };
-            let Some(&at) = text_elements.get(&n.path) else { continue };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
+            let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
             let boxes = self.highlight_boxes(i, self.drawn_box(i));
             let targets = self.highlight_boxes_in(&self.tree.nodes, i, n.target, 1.0);
@@ -224,13 +320,17 @@ impl RuntimeCore {
                 let v = text.visible;
                 let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
-                let words = spec.inner_source_slice(h.start, h.end).map(str::to_owned);
+                let words = if h.is_caret() {
+                    None
+                } else {
+                    spec.inner_source_slice_with(n.input.as_deref(), h.start, h.end).map(str::to_owned)
+                };
                 elements.push(ElementInfo {
-                    backdrop_blur: 0.0, stuck: 0.0,
+                    backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
                     border_color: None,
                     description: None,
-                    inset: [0.0; 4],
+                    inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,
                     text_size: None,
                     wrap: false,
                     truncate: false,
@@ -243,13 +343,16 @@ impl RuntimeCore {
                     test_id: None,
                     role: "mark",
                     label: words.clone(),
+                    accessible_name: words.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                     text: words,
                     rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                     target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],
                     visible: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)],
                     fill: h.bg,
+                    effective_fill: (h.bg.a > 0.0005).then_some(h.bg),
+                    disabled: false,
                     text_color: h.fg.or(text.text_color),
-                    radius: 4.0,
+                    radius: if h.is_caret() { h.radius } else { 4.0 },
                     focusable: false,
                     focused: false,
                     focus_visible: false,
@@ -257,6 +360,8 @@ impl RuntimeCore {
                     press: 0.0,
                     parent: Some(i),
                     caret: None,
+                    preedit_range: None,
+                    single_line_scroll: 0.0,
                     selected: None,
                     level: None,
                     expanded: None,
@@ -264,6 +369,59 @@ impl RuntimeCore {
                     busy: false,
                     ..text.clone()
                 });
+            }
+        }
+    }
+}
+
+/// Emits window-point rects for any positive-width `El::inline` boxes anchored on a zero-advance
+/// `U+2060` display-projection placeholder inside drawn byte range `a..b`, so highlight queries
+/// (`read_highlights_after_layout`, `find_highlight_box`, `Cx::layout`, `"mark"` elements) stay
+/// addressable when a match falls inside an inline replacement such as a shortcut keycap group.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_replaced_inline_boxes(
+    n: &Node,
+    spec: &TextSpec,
+    flow: TextFlow<'_>,
+    a: usize,
+    b: usize,
+    ox: f32,
+    oy: f32,
+    px: f32,
+    k: usize,
+    out: &mut Vec<(usize, [f32; 4])>,
+) {
+    if spec.cold.inline_boxes.is_empty() || spec.cold.source.is_none() || a >= b {
+        return;
+    }
+    let content = spec.display_str(n.input.as_deref());
+    for piece in flow.pieces() {
+        for li in piece.line_range() {
+            let Some(line) = piece.layout.get(li) else { continue };
+            for item in line.items() {
+                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
+                    continue;
+                }
+                let Some(meta) = piece.layout.inline_boxes().find(|m| m.id == ib.id) else {
+                    continue;
+                };
+                let at = piece.content(meta.index);
+                if at < a || at >= b {
+                    continue;
+                }
+                let orig_at = n.elided.map_or(at, |e| e.content(at));
+                if content.get(orig_at..).is_some_and(|s| s.starts_with('\u{2060}')) {
+                    out.push((
+                        k,
+                        [
+                            ox + (piece.x + ib.x) / px,
+                            oy + (piece.y + ib.y) / px,
+                            ox + (piece.x + ib.x + ib.width) / px,
+                            oy + (piece.y + ib.y + ib.height) / px,
+                        ],
+                    ));
+                }
             }
         }
     }

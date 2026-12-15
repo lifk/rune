@@ -1,16 +1,27 @@
 //! Placement and input policy for native overlays. Coordinates inside a display are points.
 
-use crate::{Align, OverlaySpec, ScreenEdge};
+use crate::{Align, Cx, El, ScreenEdge};
 
 #[path = "configured.rs"]
 mod configured;
 
-/// An opaque display identity, valid for this event-loop session. Obtain it from `Display::id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DisplayId(pub(crate) winit::monitor::MonitorHandle, Option<NativeDisplayId>);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DisplayIdInner {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    Monitor {
+        handle: winit::monitor::MonitorHandle,
+        native: Option<NativeDisplayId>,
+    },
+    Synthetic(u64),
+}
+
+/// An opaque display identity, valid for this event-loop session. Obtain it from `Display::id`,
+/// or construct deterministic synthetic identities for tests with [`DisplayId::from_raw`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DisplayId(DisplayIdInner);
 
 /// Native display identity. Windows handles retain their full pointer width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeDisplayId {
     MacOS(u32), Windows(isize),
     /// winit identifies X11 monitors by RandR CRTC. Output IDs can also be targeted below.
@@ -19,9 +30,99 @@ pub enum NativeDisplayId {
     Wayland(u32),
 }
 
-impl DisplayId {
-    pub fn native_id(&self) -> Option<NativeDisplayId> { self.1 }
+impl NativeDisplayId {
+    #[inline]
+    const fn raw_u64(self) -> u64 {
+        match self {
+            Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as u64,
+            Self::Windows(n) => n as u64,
+        }
+    }
 
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+    pub(crate) const fn virtual_id(self) -> i64 {
+        match self {
+            Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as i64,
+            Self::Windows(n) => n as i64,
+        }
+    }
+}
+
+impl DisplayId {
+    /// Constructs a synthetic [`DisplayId`] from a caller-chosen raw integer, for unit tests and
+    /// headless virtual displays.
+    ///
+    /// Synthetic IDs compare equal when built with the same `raw` value, never compare equal to
+    /// a live OS monitor's [`DisplayId`], and resolve by numeric ID against headless virtual
+    /// displays when wrapped in [`DisplayTarget::Id`]. Passing a synthetic ID to a live native
+    /// event loop matches no connected monitor (falling back to primary or reporting the output
+    /// gone, just like a disconnected display).
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(DisplayIdInner::Synthetic(raw))
+    }
+
+    /// Underlying numeric identifier, when present: the raw value for [`DisplayId::from_raw`],
+    /// or the platform native identifier's raw integer on desktop platforms (`None` on platforms
+    /// without a numeric native display ID).
+    #[inline]
+    pub const fn raw(&self) -> Option<u64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => Some(*id),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            DisplayIdInner::Monitor { native: Some(native), .. } => Some((*native).raw_u64()),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            DisplayIdInner::Monitor { native: None, .. } => None,
+        }
+    }
+
+    /// The underlying OS native display identity, when this [`DisplayId`] comes from a live
+    /// desktop monitor. Synthetic IDs from [`DisplayId::from_raw`] return `None`.
+    #[inline]
+    pub const fn native_id(&self) -> Option<NativeDisplayId> {
+        match &self.0 {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            DisplayIdInner::Monitor { native, .. } => *native,
+            DisplayIdInner::Synthetic(_) => None,
+        }
+    }
+
+    /// The live winit monitor handle, when this [`DisplayId`] came from an OS monitor.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn monitor(&self) -> Option<&winit::monitor::MonitorHandle> {
+        match &self.0 {
+            DisplayIdInner::Monitor { handle, .. } => Some(handle),
+            DisplayIdInner::Synthetic(_) => None,
+        }
+    }
+
+    /// The raw identifier when this [`DisplayId`] was constructed via [`DisplayId::from_raw`].
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) const fn synthetic_id(&self) -> Option<u64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => Some(*id),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            DisplayIdInner::Monitor { .. } => None,
+        }
+    }
+
+    /// Numeric display ID for headless virtual-desktop matching (`VirtualDisplay::id`): matches
+    /// either a synthetic ID or a live monitor's native ID.
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+    pub(crate) fn virtual_id(&self) -> Option<i64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => i64::try_from(*id).ok(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            DisplayIdInner::Monitor { native, .. } => (*native).map(NativeDisplayId::virtual_id),
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn from_monitor(monitor: winit::monitor::MonitorHandle, _wayland: bool) -> Self {
         #[cfg(target_os = "macos")]
         let native = { use winit::platform::macos::MonitorHandleExtMacOS; Some(NativeDisplayId::MacOS(monitor.native_id())) };
@@ -40,7 +141,7 @@ impl DisplayId {
         let native = { use winit::platform::wayland::MonitorHandleExtWayland; Some(NativeDisplayId::Wayland(monitor.native_id())) };
         #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
         let native = None;
-        Self(monitor, native)
+        Self(DisplayIdInner::Monitor { handle: monitor, native })
     }
 }
 
@@ -73,7 +174,7 @@ pub enum OverlayPlacement {
     ///
     /// On Windows, `Rect` stays in full display coordinates for both placement and
     /// [`ContentSizing`](crate::ContentSizing) (unlike `Edge`, it does not clamp to
-    /// [`crate::Display::work_area`]); pass [`ConfiguredOverlay::max_size`] if a
+    /// [`crate::Display::work_area`]); pass [`OverlaySpec::max_size`] if a
     /// content-sized `Rect` overlay should stay within the work area.
     Rect { x: f32, y: f32, width: f32, height: f32 },
     /// Covers the entire selected display (including taskbar/menu-bar areas).
@@ -84,6 +185,87 @@ pub enum OverlayPlacement {
     /// pointer position observed on any Rune window or layer-shell surface on that output; when
     /// no pointer position is known on the selected display, centers on the display.
     AtPointer { offset: (f32, f32) },
+    /// Continuously tracks the pointer's logical position on the resolved display while shown,
+    /// shifted by `offset` (`(dx, dy)` in logical points) and clamped inside the display's
+    /// logical bounds (or work area on Windows).
+    ///
+    /// Unlike [`Self::AtPointer`], which places the overlay once when shown or re-placed,
+    /// `FollowPointer` repositions the overlay on every pointer movement without rebuilding or
+    /// redrawing the view, including when [`OverlayInput::None`] is active. Pairing it with
+    /// [`DisplayTarget::UnderPointer`] and `OverlayOptions::follow_pointer == true` also migrates
+    /// and rescales the overlay onto the new display when the cursor crosses monitors; otherwise,
+    /// moving onto another monitor pins the overlay smoothly against the nearest edge of its
+    /// display instead of centering (centering occurs only when no pointer position is known).
+    ///
+    /// On platforms without global pointer tracking (Wayland, web), degrades to [`Self::AtPointer`]
+    /// placement semantics; headless runs re-resolve against the virtual desktop pointer while
+    /// visible. One-shot `WindowHandle::place` / `AppHandle::place` treats `FollowPointer` like
+    /// `AtPointer`.
+    FollowPointer { offset: (f32, f32) },
+}
+
+impl OverlayPlacement {
+    /// Whether this placement continuously tracks the pointer while the overlay is shown.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn is_follow_pointer(self) -> bool {
+        matches!(self, Self::FollowPointer { .. })
+    }
+
+    /// Pointer offset `(dx, dy)` for pointer-anchored placements (`AtPointer` or `FollowPointer`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn pointer_offset(self) -> Option<(f32, f32)> {
+        match self {
+            Self::AtPointer { offset } | Self::FollowPointer { offset } => Some(offset),
+            Self::Edge { .. } | Self::Rect { .. } | Self::FullScreen => None,
+        }
+    }
+}
+
+/// How a pointer-anchored overlay ([`OverlayPlacement::FollowPointer`] or
+/// [`OverlayPlacement::AtPointer`]) behaves when its preferred offset position crosses a display
+/// edge.
+///
+/// Configured via [`OverlaySpec::pointer_edge`] and updated live via
+/// [`OverlayHandle::set_pointer_edge`](crate::OverlayHandle::set_pointer_edge). Ignored by
+/// non-pointer placements (`Edge`, `Rect`, `FullScreen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerEdgePolicy {
+    /// Keep the entire overlay inside the display's usable bounds (work area on Windows), sliding
+    /// it inward along any overflowing axis (the default).
+    #[default]
+    Clamp,
+    /// Try the preferred side (`pointer + offset`) on each axis independently; if that overflows
+    /// the display's usable bounds (work area on Windows), mirror that axis to the opposite side
+    /// (`pointer - offset - size`), falling back to clamping when neither side fits.
+    Flip,
+    /// Preserve exact 1:1 `pointer + offset` alignment right up to all four display edges
+    /// (including over the Windows taskbar) so the overlay may partially extend past the monitor
+    /// boundary. Clamps the pointer coordinate itself to the display's bounds so overlays pinned
+    /// to a fixed display do not drift onto adjacent monitors.
+    AllowOverflow,
+}
+
+impl PointerEdgePolicy {
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Clamp => 0,
+            Self::Flip => 1,
+            Self::AllowOverflow => 2,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Flip,
+            2 => Self::AllowOverflow,
+            _ => Self::Clamp,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,7 +322,6 @@ pub enum OverlayInput {
     All,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OverlayInput {
     pub(crate) fn resolved(self, interactive: bool) -> Self {
         match self { Self::Legacy => if interactive { Self::All } else { Self::None }, other => other }
@@ -169,7 +350,7 @@ pub struct OverlayOptions {
     pub input: OverlayInput,
     /// Create and warm a hidden native host on the event thread at startup. Desktop hosts
     /// retain their window and GPU surface across hide/show (unless
-    /// `ConfiguredOverlay::release_gpu_when_hidden`); Wayland must recreate on hide.
+    /// `OverlaySpec::release_gpu_when_hidden`); Wayland must recreate on hide.
     /// macOS orders the panel in at alpha zero only for a scoped prewarm, then orders it out.
     /// Initial preparation settles the view, and a prewarmed overlay keeps its CPU glyph and icon
     /// masks across hides even with `release_gpu_when_hidden` or `release_gpu_after`. Later
@@ -218,7 +399,7 @@ impl Default for OverlayOptions {
     }
 }
 
-/// Wayland surface role requested by an overlay (`ConfiguredOverlay::wayland`).
+/// Wayland surface role requested by an overlay (`OverlaySpec::wayland`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WaylandSurface {
@@ -232,9 +413,26 @@ pub enum WaylandSurface {
     SessionLock,
 }
 
-/// Keeps existing exhaustive `OverlaySpec` literals source compatible.
-pub struct ConfiguredOverlay<T: 'static> {
-    pub spec: OverlaySpec<T>,
+/// Description and configuration for a standalone transparent overlay surface.
+///
+/// Construct with [`OverlaySpec::new`] and customize with chainable builder methods.
+#[non_exhaustive]
+pub struct OverlaySpec<T: 'static> {
+    /// The window title, or the layer-shell namespace on Wayland.
+    pub name: &'static str,
+    /// In points.
+    pub size: (f32, f32),
+    pub edge: ScreenEdge,
+    /// Distance from the edge, in points.
+    pub margin: f32,
+    /// Along the edge: centred, or at the start (left) or end (right) `inset` points in.
+    pub align: Align,
+    pub inset: f32,
+    /// Clicks reach the view (meeting capsule buttons); otherwise they pass through.
+    pub interactive: bool,
+    /// The overlay's view. Its root should have no fill: whatever it leaves clear stays
+    /// transparent.
+    pub view: fn(&T, &mut Cx<T>) -> El,
     pub options: OverlayOptions,
     pub on_key: Option<fn(&mut T, &crate::KeyEvent, &mut crate::Tx) -> bool>,
     pub on_created: Option<Box<dyn FnMut(OverlayCreated)>>,
@@ -254,13 +452,18 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) window_backdrop: crate::WindowBackdrop,
     pub(crate) frame_latency: Option<u32>,
     pub(crate) wide_color: bool,
+    pub(crate) wide_color_blend: crate::WideColorBlend,
+    pub(crate) wide_color_depth: crate::WideColorDepth,
     pub(crate) vsync: bool,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
     pub(crate) animate_reveal: bool,
+    pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,
     pub(crate) renderer: crate::RendererKind,
+    pub(crate) pointer_edge: PointerEdgePolicy,
     pub(crate) sizing: crate::ContentSizing,
     pub(crate) min_size: Option<(f32, f32)>,
     pub(crate) max_size: Option<(f32, f32)>,
@@ -271,11 +474,14 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) prewarm_shaders: Option<Vec<crate::ShaderSpec>>,
+    pub(crate) scenes: &'static [(&'static str, fn(&mut T))],
 }
 
 /// Coordinate frame for [`OutsideArea::holes`] on a Wayland layer-shell outside-press catcher.
 ///
-/// Set via [`ConfiguredOverlay::outside_hole_frame`] (default [`Self::Catcher`]).
+/// Set via [`OverlaySpec::outside_hole_frame`] (default [`Self::Catcher`]).
 /// [`OutsideArea::bands`] always stay in the catcher surface's own frame either way, and
 /// [`OutsideArea::holes`] still apply only to the overlay's own output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -306,7 +512,7 @@ pub enum OutsideHoleFrame {
 ///
 /// By default both [`Self::holes`] and [`Self::bands`] are expressed in the **catcher surface's
 /// own frame** in compositor logical (output/window) points — not view points scaled by
-/// [`Cx::zoom`](crate::Cx::zoom). Use [`ConfiguredOverlay::outside_hole_frame`] with
+/// [`Cx::zoom`](crate::Cx::zoom). Use [`OverlaySpec::outside_hole_frame`] with
 /// [`OutsideHoleFrame::Overlay`] to supply [`Self::holes`] relative to the overlay surface's own
 /// top-left corner instead; [`Self::bands`] always stay in the catcher's frame. If you derive a
 /// hole or band from layout inside a zoomed view, multiply by that view's zoom factor first.
@@ -331,7 +537,7 @@ pub struct OutsideArea {
     /// Rectangles (`[x, y, width, height]` in logical output/window points, relative to the
     /// catcher surface by default or the overlay surface under [`OutsideHoleFrame::Overlay`]) left
     /// click-through on the overlay's own output catcher (for example the overlay card). When
-    /// [`ConfiguredOverlay::outside_all_outputs`] is `true`, holes apply only to the overlay's own
+    /// [`OverlaySpec::outside_all_outputs`] is `true`, holes apply only to the overlay's own
     /// output. Each positive-area rectangle is grown outward to whole points and clipped to the
     /// catcher's bounds; non-finite or non-positive ones are ignored.
     pub holes: Vec<[f32; 4]>,
@@ -339,7 +545,7 @@ pub struct OutsideArea {
     /// [`Cx::safe_area`](crate::Cx::safe_area) and [`El::border_sides`](crate::El::border_sides)),
     /// measured inward from each edge of the catcher's configured size in logical output/window
     /// points (for example an auto-hiding bar's reveal strip along the bottom or right edge of the
-    /// clear area). When [`ConfiguredOverlay::outside_all_outputs`] is `true`, bands apply to
+    /// clear area). When [`OverlaySpec::outside_all_outputs`] is `true`, bands apply to
     /// every output's catcher. Each positive finite band is grown inward to whole points via
     /// `ceil` and clamped to the catcher's configured size; non-finite or non-positive values are
     /// ignored.
@@ -390,7 +596,7 @@ pub struct OverlayCapabilities {
     /// [`KeyPolicy`]). `Unknown` until a surface exists; reading it binds nothing.
     pub shortcuts_inhibit: OverlaySupport,
     /// Whether this overlay can host a Wayland layer-shell outside-press catcher
-    /// (`ConfiguredOverlay::outside` + `OverlayHandle::set_outside`). `Supported` only for a
+    /// (`OverlaySpec::outside` + `OverlayHandle::set_outside`). `Supported` only for a
     /// Wayland layer-shell overlay built with `outside` when the compositor advertises
     /// `wp_viewporter` and either `wp_single_pixel_buffer_manager_v1` or `wl_shm` (probed on
     /// connect without binding); `Unsupported` elsewhere.
@@ -407,9 +613,37 @@ impl OverlayCapabilities {
     }
 }
 
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
+#[inline]
+fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: PointerEdgePolicy) -> f32 {
+    match policy {
+        PointerEdgePolicy::Clamp => (p + d).clamp(0.0, max_pos),
+        PointerEdgePolicy::Flip => {
+            let primary = p + d;
+            if primary >= 0.0 && primary + len <= area_len {
+                primary
+            } else {
+                let flipped = p - d - len;
+                if flipped >= 0.0 && flipped + len <= area_len {
+                    flipped
+                } else {
+                    primary.clamp(0.0, max_pos)
+                }
+            }
+        }
+        PointerEdgePolicy::AllowOverflow => p.clamp(0.0, area_len) + d,
+    }
+}
+
+/// Places an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`
+/// according to `policy`. Falls back to centering inside `area` when `pointer` is absent or
+/// non-finite.
+pub(crate) fn place_at_pointer(
+    size: (f32, f32),
+    offset: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    area: (f32, f32),
+    policy: PointerEdgePolicy,
+) -> (f32, f32) {
     let w = if size.0.is_finite() { size.0.max(1.0) } else { 1.0 };
     let h = if size.1.is_finite() { size.1.max(1.0) } else { 1.0 };
     let aw = if area.0.is_finite() && area.0 > 0.0 { area.0 } else { 0.0 };
@@ -420,21 +654,30 @@ pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Op
         Some((px, py)) if px.is_finite() && py.is_finite() => {
             let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
             let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
-            ((px + dx).clamp(0.0, max_x), (py + dy).clamp(0.0, max_y))
+            (
+                place_axis(px, dx, w, aw, max_x, policy),
+                place_axis(py, dy, h, ah, max_y, policy),
+            )
         }
         _ => (max_x / 2.0, max_y / 2.0),
     }
 }
 
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
-/// for `OverlayPlacement::AtPointer`.
-pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
+/// and `policy` for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer`.
+pub(crate) fn local_rect_with_pointer_policy(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    policy: PointerEdgePolicy,
+) -> [f32; 4] {
     let (edge, margin, align, inset) = match placement {
         Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0, area.1],
         Some(OverlayPlacement::Rect { x, y, width, height }) => return [x, y, width.max(1.0), height.max(1.0)],
-        Some(OverlayPlacement::AtPointer { offset }) => {
+        Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
             let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
-            let (x, y) = clamp_at_pointer((w, h), offset, pointer, area);
+            let (x, y) = place_at_pointer((w, h), offset, pointer, area, policy);
             return [x, y, w, h];
         }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => (edge, margin, align, inset),
@@ -460,6 +703,12 @@ pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: 
         ),
     };
     [x, y, w, h]
+}
+
+/// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
+/// for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer` with `PointerEdgePolicy::Clamp`.
+pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
+    local_rect_with_pointer_policy(at, placement, area, pointer, PointerEdgePolicy::Clamp)
 }
 
 /// Bounds in logical points, local to a display. Also shared by native placement tests.

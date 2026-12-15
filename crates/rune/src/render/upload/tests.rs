@@ -15,7 +15,7 @@ fn scene(frame: usize) -> Vec<Instance> {
 }
 
 #[cfg(feature = "test-gpu-counters")]
-fn live_buffers(device: &wgpu::Device) -> isize {
+fn live_buffers(device: &rune_gpu::Device) -> isize {
     device.get_internal_counters().hal.buffers.read()
 }
 
@@ -42,14 +42,15 @@ fn a_steady_animating_frame_creates_no_buffers_and_skips_unchanged_globals() {
         let created = live_buffers(device) - buffers;
         if frame == 23 { target.copy(&mut encoder); }
         renderer.submit(queue, encoder);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         if frame < 4 { continue; }
         let now = renderer.uploads.stats();
         assert_eq!(created, 0, "frame {frame} created buffers");
         assert_eq!(now.chunks, stats.chunks, "frame {frame} made a staging chunk");
         assert_eq!(renderer.uploads.globals_writes, globals, "frame {frame} rewrote unchanged globals");
-        assert_eq!((now.writes - stats.writes, now.bytes - stats.bytes), (1, size_of::<Instance>() as u64),
-            "frame {frame} writes only the instance that moved");
+        assert_eq!((now.writes - stats.writes, now.bytes - stats.bytes), (1, (scene(frame).len() * size_of::<Instance>()) as u64),
+            "frame {frame} writes only the changed block");
+        assert_eq!(renderer.uploads.shadow_capacity(), 0, "non-UI prepare holds no Instance CPU shadow");
         // Written in place where the backend can (`rune_staging::set_direct`), else staged.
         let staged = u64::from(now.direct == stats.direct);
         assert_eq!((now.flushes - stats.flushes, now.submits - stats.submits), (staged, 0), "recorded into the frame");
@@ -69,9 +70,9 @@ fn instances_are_written_in_the_spans_that_changed() {
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let target = Offscreen::new(device, SIZE.0, SIZE.1);
     let hidden = square(-100.0, -100.0);
-    // Two short of a power of two, so the instances added below fit the buffer.
-    let (far, last) = (2 * BLOCK + 10, 4 * BLOCK - 3);
-    let mut instances = vec![hidden; last + 1];
+    // Five full blocks (blocks 0, 2, 4 separated by unchanged blocks 1, 3); fits 512-slot buffer when extended.
+    let (far, last) = (2 * BLOCK + 10, 4 * BLOCK + 5);
+    let mut instances = vec![hidden; 5 * BLOCK];
     let mut frame = |instances: &[Instance]| {
         let stats = renderer.uploads.stats();
         renderer.prepare(device, queue, &mut text.atlas, instances, SIZE);
@@ -85,19 +86,20 @@ fn instances_are_written_in_the_spans_that_changed() {
     frame(&instances);
     (instances[3], instances[far], instances[last]) = (square(0.0, 0.0), square(20.0, 0.0), square(40.0, 0.0));
     let (written, pixels) = frame(&instances);
-    assert_eq!(written, (3, 3), "three far apart instances, written alone");
+    assert_eq!(written, (3, 3 * BLOCK as u64), "three separated blocks, written alone");
     for x in [4, 24, 44] { assert_eq!(pixel(&pixels, x, 4), RED, "the square at {x} landed"); }
     (instances[far], instances[far + 10], instances[far + 25]) = (hidden, square(20.0, 20.0), square(40.0, 20.0));
     let (written, pixels) = frame(&instances);
-    assert_eq!(written, (1, 26), "close together, one span from the first to the last");
+    assert_eq!(written, (1, BLOCK as u64), "changes within one block write one block");
     assert_eq!(pixel(&pixels, 24, 4), CLEAR, "the square that left");
     for x in [24, 44] { assert_eq!(pixel(&pixels, x, 24), RED, "the square at {x}, 24 landed"); }
     instances.extend([square(56.0, 0.0), hidden]);
     let (written, pixels) = frame(&instances);
-    assert_eq!(written, (1, 2), "added instances");
+    assert_eq!(written, (1, 2), "added tail block writes only the added instances");
     assert_eq!(pixel(&pixels, 60, 4), RED);
     instances.iter_mut().for_each(|i| i.rect[1] += 1.0);
-    assert_eq!(frame(&instances).0, (1, last as u64 + 3), "everything moved: one span");
+    assert_eq!(frame(&instances).0, (1, instances.len() as u64), "everything moved: one merged span");
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "non-UI prepare diffs via block hashes only");
 }
 
 /// The upload has no encoder to go into when the first draw is into a caller's pass, and a
@@ -113,11 +115,11 @@ fn uploads_land_before_a_draw_into_a_callers_pass() {
         renderer.prepare(device, queue, &mut text.atlas, &[square(x, 4.0)], SIZE);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
@@ -160,11 +162,11 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
-    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: None, size: 16, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
     });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size: 32, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: None, size: 32, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false,
     });
     for frame in 0..12u32 {
         let buffers = live_buffers(device);
@@ -178,10 +180,10 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
         let second = crate::tooling::test_alloc::allocs() - allocs;
         encoder.copy_buffer_to_buffer(&uniforms, 0, &readback, 16, 16);
         let created = live_buffers(device) - buffers;
-        renderer.submit(queue, encoder);
+        let idx = renderer.submit(queue, encoder);
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        device.poll(rune_gpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
         let words: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         readback.unmap();
         assert_eq!(words, [[frame; 4], [frame + 100; 4]].concat(), "frame {frame}: each write before the copy after it");
@@ -203,8 +205,8 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.upload_images(device, queue, &mut ImageAtlas::default());
     assert!(renderer.uploads.staging.is_none(), "no images, no staging");
-    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: None, size: 16, usage: rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     renderer.write_buffer(device, queue, &mut encoder, &uniforms, 0, bytemuck::cast_slice(&[1u32; 4]));
@@ -222,19 +224,19 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
 /// draw with `set_immediates`, no buffer written.
 #[test]
 fn a_device_asked_for_immediates_draws_with_them() {
-    let Some(gpu) = Gpu::test_with_features(wgpu::Features::IMMEDIATES) else { return };
+    let Some(gpu) = Gpu::test_with_features(rune_gpu::Features::IMMEDIATES) else { return };
     let device = &gpu.device;
-    if !device.features().contains(wgpu::Features::IMMEDIATES) { return; }
+    if !device.features().contains(rune_gpu::Features::IMMEDIATES) { return; }
     assert!(device.limits().max_immediate_size >= 16, "the limit came with the feature");
     let Some(plain) = Gpu::test_headless() else { return };
     if crate::gpu::backend::native(&plain.device) {
-        assert!(plain.device.features().contains(wgpu::Features::IMMEDIATES), "free on the native backend, so always there");
+        assert!(plain.device.features().contains(rune_gpu::Features::IMMEDIATES), "free on the native backend, so always there");
     } else {
         assert_eq!(plain.device.limits().max_immediate_size, 0, "only when asked");
     }
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl("
+        source: rune_gpu::ShaderSource::Wgsl("
             // A struct: naga's HLSL output has no immediates of other types (wgpu#5683).
             struct Fill { colour: vec4<f32> }
             var<immediate> fill: Fill;
@@ -244,11 +246,11 @@ fn a_device_asked_for_immediates_draws_with_them() {
             @fragment fn fs() -> @location(0) vec4<f32> { return fill.colour; }
         ".into()),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 16 });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 16 });
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: None, layout: Some(&layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-        fragment: Some(wgpu::FragmentState {
+        vertex: rune_gpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(rune_gpu::FragmentState {
             module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
             targets: &[Some(OFFSCREEN_FORMAT.into())],
         }),
@@ -257,11 +259,11 @@ fn a_device_asked_for_immediates_draws_with_them() {
     let target = Offscreen::new(device, SIZE.0, SIZE.1);
     let mut encoder = device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view, resolve_target: None, depth_slice: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             ..Default::default()
         });
@@ -364,17 +366,17 @@ fn patched_glyph_rotation_keeps_batches() {
         square(0.0, 0.0),
         Instance { params: [0.0, KIND_GLYPH, 0.0, 1.0], uv: [0.0, 0.0, 18.0, 18.0], ..square(8.0, 8.0) },
     ];
-    renderer.next_instances(1, None);
+    renderer.next_instances(1, None, &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
     let runs_before = renderer.uploads.batch_runs;
 
     instances[1].params[0] = 1.25;
-    renderer.next_instances(1, Some(vec![1]));
+    renderer.next_instances(1, Some(vec![1]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
     assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle change must not rebatch");
 
     instances[1].params[2] = 1.0;
-    renderer.next_instances(1, Some(vec![1]));
+    renderer.next_instances(1, Some(vec![1]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
     assert_eq!(renderer.uploads.batch_runs, runs_before + 1, "glyph atlas page change must rebatch");
 }
@@ -391,14 +393,14 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("arm-loop-layer-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -416,20 +418,22 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
         Instance::end_layer(),
     ];
 
-    // Frame 0: establish kept frame and held instances for paint 1.
-    renderer.next_instances(1, None);
-    renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
-    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    let mut enc = device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_armed(&mut enc, &view));
-    renderer.submit(queue, enc);
-    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    // Frames 0..2: prime then establish kept frame and held instances for paint 1.
+    for _ in 0..2 {
+        renderer.next_instances(1, None, &instances);
+        renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+        renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view));
+        renderer.submit(queue, enc);
+        assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    }
     let runs_before = renderer.uploads.batch_runs;
     let edges_upright = renderer.layers.plan_edges(0);
 
     // Frame 1: rotate glyph to 45 deg inside the open opacity layer via arm_loop.
     instances[2].params[0] = std::f32::consts::FRAC_PI_4;
-    renderer.next_instances(1, Some(vec![2]));
+    renderer.next_instances(1, Some(vec![2]), &instances);
     let rects = renderer
         .arm_loop(device, queue, 1, &instances, &[2], clear, size, OFFSCREEN_FORMAT, true)
         .expect("opacity layer with rotating glyph must arm partial loop draw");
@@ -557,7 +561,7 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
     rt.images.rest();
     renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
     gpu.queue.submit(std::iter::empty());
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     renderer.trim_uploads();
     assert!(!renderer.has_images(), "give_back(true) drops all GPU image textures");
     assert_eq!(renderer.image_texture_count(), 0);
@@ -616,7 +620,7 @@ fn give_back_truncates_trailing_empty_image_pages_at_rest() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0; 4]);
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     };
 
     // Frame 1: shelf page 0 uploaded (1024xIMAGE_PAGE_START_ROWS).
@@ -665,7 +669,8 @@ fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let target = Offscreen::new(device, 8, 8);
 
-    let count = IMAGE_ATLAS_MAX_PAGES + 4;
+    let overflow = (IMAGE_ATLAS_MAX_PAGES / 2).clamp(1, 4);
+    let count = IMAGE_ATLAS_MAX_PAGES + overflow;
     let (w, h) = (900u32, 900u32);
     let imgs: Vec<Pixels> = (0..count)
         .map(|i| {
@@ -715,9 +720,10 @@ fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
         );
     }
 
-    // Shrink to 10 visible images (6 from 0..16 + the 4 overflow images 16..20): overflow images
-    // relocate onto freed pages < 16 and GPU texture count drops from 20 to 10.
-    let kept: Vec<usize> = (0..6).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
+    // Shrink to IMAGE_ATLAS_MAX_PAGES visible images (head pages + all overflow images): overflow
+    // images relocate onto freed pages < IMAGE_ATLAS_MAX_PAGES.
+    let keep_head = IMAGE_ATLAS_MAX_PAGES - overflow;
+    let kept: Vec<usize> = (0..keep_head).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
     for _ in 0..2 {
         for &i in &kept {
             images.place(&imgs[i], [w as f32, h as f32]).unwrap();
@@ -824,7 +830,7 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
     let out1 = draw(&mut renderer, &mut images, &mut atlas);
     assert_eq!(images.backing(), Backing::Gpu);
     assert_eq!(images.cpu_bytes(), 0, "GPU upload must release all CPU ImagePage::data buffers");
-    assert!(images.pages.iter().all(|p| p.data.is_empty() && p.data.capacity() == 0));
+    assert!(images.pages.iter().all(|p| p.data().is_empty() && p.data_capacity() == 0));
     near(&out1, 4, [220, 40, 30, 255], "initial left");
     near(&out1, 12, [30, 210, 60, 255], "initial right");
     near(&out1, 20, [40, 80, 230, 255], "initial mip");
@@ -893,16 +899,16 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
 #[test]
 fn write_rows_handles_multi_aspect_format_without_panicking() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    assert_eq!(wgpu::TextureFormat::Depth24PlusStencil8.block_copy_size(None), None);
+    assert_eq!(rune_gpu::TextureFormat::Depth24PlusStencil8.block_copy_size(None), None);
     let staging = Staging::new(&gpu.device, &gpu.queue);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("depth-stencil-write-rows-test"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth24PlusStencil8,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Depth24PlusStencil8,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let data = [0u8; 64];
@@ -946,4 +952,46 @@ fn upload_images_reads_shared_pixels_arc_with_zero_cpu_atlas_copy() {
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     assert_eq!(images.cpu_bytes(), 0);
     assert_eq!(std::sync::Arc::strong_count(&next), 2);
+}
+
+#[test]
+fn prepare_matches_expected_ui_slice_and_offscreen_invalidates_baseline() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    use crate::window::damage::{Damage, GlyphAtlas, Plan};
+    let mut damage = Damage::default();
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let ga = GlyphAtlas::default();
+    let mut ui = vec![square(10.0, 10.0)];
+    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, [0.0; 2], true, false), Plan::All(_)));
+    renderer.next_instances(1, None, &ui);
+    renderer.prepare(device, queue, &mut atlas, &ui, SIZE);
+    assert!(renderer.last_instances().is_some(), "matching prepare keeps UI baseline for Compositor::partial_frames");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(renderer.held_instances(1, ui.len()).is_some());
+    ui[0] = square(30.0, 10.0);
+    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, [0.0; 2], true, false), Plan::Part { .. }));
+    // Second prepare without next_instances (or with a custom slice) invalidates the baseline.
+    renderer.prepare(device, queue, &mut atlas, &ui, SIZE);
+    assert!(renderer.last_instances().is_none());
+    assert_eq!(damage.can_patch_loop_with(renderer.last_instances(), &ui, &[0], SIZE, clear, 1, ga, [0.0; 2], false), Err("no previous frame"));
+    let other = vec![square(0.0, 0.0)];
+    renderer.next_instances(2, None, &ui);
+    renderer.prepare(device, queue, &mut atlas, &other, SIZE);
+    assert!(renderer.last_instances().is_none(), "mismatched slice must invalidate UI baseline");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(renderer.held_instances(2, other.len()).is_none());
+    // Offscreen render on the same Renderer must clear the retained window baseline.
+    renderer.next_instances(3, None, &ui);
+    renderer.prepare_ui(device, queue, &mut atlas, &ui, SIZE);
+    assert!(renderer.last_instances().is_some());
+    let mut off_rt = crate::Runtime::new((), |_, _| crate::el().size(32.0, 32.0), (32.0, 32.0), crate::Env::new(true, 1.0));
+    off_rt.frame(0.0);
+    let target = Offscreen::new(device, 32, 32);
+    renderer.render_runtime_to_offscreen(device, queue, &target, &mut off_rt);
+    assert!(renderer.last_instances().is_none(), "offscreen render must invalidate UI baseline");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(renderer.held_instances(3, ui.len()).is_none());
 }

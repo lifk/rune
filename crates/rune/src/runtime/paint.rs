@@ -7,7 +7,7 @@ pub(super) mod blend;
 pub(super) mod border;
 pub(super) mod build;
 pub use build::scaled::ScaledPaint;
-pub(crate) use build::subtree::SubtreeCapture;
+pub use build::snapshot::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 pub(super) mod cache_layer;
 pub(super) mod content;
 pub(super) mod exit_mask;
@@ -15,9 +15,12 @@ pub(super) mod grid;
 pub(super) mod helpers;
 pub(super) mod inh;
 pub(super) mod keep;
+pub(crate) use keep::cycle::dot_cycle::HostDotCycleDraw;
+pub(super) mod native_view;
 pub(super) mod pixel_snap;
 pub(super) mod quads;
 pub(super) mod raster_check;
+pub(super) mod retained;
 pub(super) mod shadow;
 pub(super) mod shape;
 pub(super) mod slots;
@@ -27,5 +30,7 @@ pub(super) mod text_flights;
 pub(super) mod tracks;
 pub(super) mod web_image;
 
+#[cfg(test)]
+mod grid_reshape_tests;
 #[cfg(test)]
 mod rigid_snap_tests;

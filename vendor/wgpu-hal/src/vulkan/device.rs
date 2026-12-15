@@ -1,5 +1,14 @@
-use alloc::{borrow::ToOwned as _, collections::BTreeMap, ffi::CString, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::ToOwned as _,
+    boxed::Box,
+    collections::BTreeMap,
+    ffi::CString,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
+    cell::RefCell,
     ffi::CStr,
     mem::{self, MaybeUninit},
     num::NonZeroU32,
@@ -14,6 +23,61 @@ use parking_lot::{Mutex, RwLock};
 
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
+
+type WeakNagaShader = Weak<RwLock<Option<crate::NagaShader>>>;
+
+std::thread_local! {
+    static SHADER_IR_CAPTURES: RefCell<Vec<Vec<WeakNagaShader>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ShaderIrCaptureGuard {
+    active: bool,
+}
+
+impl ShaderIrCaptureGuard {
+    fn push() -> Self {
+        SHADER_IR_CAPTURES.with(|stack| stack.borrow_mut().push(Vec::new()));
+        Self { active: true }
+    }
+
+    fn pop(mut self) -> Vec<WeakNagaShader> {
+        self.active = false;
+        SHADER_IR_CAPTURES.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
+    }
+}
+
+impl Drop for ShaderIrCaptureGuard {
+    fn drop(&mut self) {
+        if self.active {
+            SHADER_IR_CAPTURES.with(|stack| {
+                let popped = stack.borrow_mut().pop();
+                drop(popped);
+            });
+        }
+    }
+}
+
+fn record_shader_ir(slot: &Arc<RwLock<Option<crate::NagaShader>>>) {
+    SHADER_IR_CAPTURES.with(|stack| {
+        if let Some(frame) = stack.borrow_mut().last_mut() {
+            frame.push(Arc::downgrade(slot));
+        }
+    });
+}
+
+fn release_shader_ir(captured: Vec<WeakNagaShader>) -> usize {
+    let mut released = 0usize;
+    for weak in captured {
+        if let Some(slot) = weak.upgrade() {
+            let dropped = slot.write().take();
+            if dropped.is_some() {
+                released += 1;
+                drop(dropped);
+            }
+        }
+    }
+    released
+}
 
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
@@ -300,6 +364,33 @@ impl super::Device {
         drop_callback: Option<crate::DropCallback>,
         memory: super::TextureMemory,
     ) -> super::Texture {
+        unsafe {
+            self.texture_from_raw_with_components(
+                vk_image,
+                desc,
+                drop_callback,
+                memory,
+                vk::ComponentMapping::default(),
+            )
+        }
+    }
+
+    /// Rune: like [`Self::texture_from_raw`], attaching a `vk::ComponentMapping` applied to every
+    /// `VkImageView` created from the returned texture (for example, forcing alpha to `ONE` on
+    /// direct-sampled `SAMPLED`-only `R8G8B8X8_UNORM` Android `AHardwareBuffer`s).
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::texture_from_raw`], plus `view_components` must be legal
+    /// for every view usage allowed by `desc.usage` (non-identity swizzles require sampled-only
+    /// views, never `STORAGE_BINDING` or `RENDER_ATTACHMENT`).
+    pub unsafe fn texture_from_raw_with_components(
+        &self,
+        vk_image: vk::Image,
+        desc: &crate::TextureDescriptor,
+        drop_callback: Option<crate::DropCallback>,
+        memory: super::TextureMemory,
+        view_components: vk::ComponentMapping,
+    ) -> super::Texture {
         let identity = self.shared.texture_identity_factory.next();
         let drop_guard = crate::DropGuard::from_option(drop_callback);
 
@@ -311,9 +402,11 @@ impl super::Device {
             raw: vk_image,
             drop_guard,
             memory,
+            dedicated_slot: false,
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
+            view_components,
         }
     }
 
@@ -709,79 +802,88 @@ impl super::Device {
                 ref naga_shader,
                 runtime_checks,
             } => {
-                let pipeline_options = naga::back::spv::PipelineOptions {
-                    entry_point: stage.entry_point.to_owned(),
-                    shader_stage: naga_stage,
-                };
-                let needs_temp_options = !runtime_checks.bounds_checks
-                    || !runtime_checks.force_loop_bounding
-                    || !runtime_checks.ray_query_initialization_tracking
-                    || !binding_map.is_empty()
-                    || naga_shader.debug_source.is_some()
-                    || !stage.zero_initialize_workgroup_memory
-                    || !runtime_checks.task_shader_dispatch_tracking
-                    || !runtime_checks.mesh_shader_primitive_indices_clamp
-                    || !runtime_checks.int_div_checks;
-
-                let mut temp_options;
-                let options = if needs_temp_options {
-                    temp_options = self.naga_options.clone();
-                    if !runtime_checks.bounds_checks {
-                        temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
-                            index: naga::proc::BoundsCheckPolicy::Unchecked,
-                            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
-                            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
-                            binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
-                        };
-                    }
-                    if !runtime_checks.force_loop_bounding {
-                        temp_options.force_loop_bounding = false;
-                    }
-                    if !runtime_checks.ray_query_initialization_tracking {
-                        temp_options.ray_query_initialization_tracking = false;
-                    }
-                    if !binding_map.is_empty() {
-                        temp_options.binding_map = binding_map.clone();
-                    }
-
-                    if let Some(ref debug) = naga_shader.debug_source {
-                        temp_options.debug_info = Some(naga::back::spv::DebugInfo {
-                            source_code: &debug.source_code,
-                            file_name: debug.file_name.as_ref(),
-                            language: naga::back::spv::SourceLanguage::WGSL,
-                        })
-                    }
-                    if !stage.zero_initialize_workgroup_memory {
-                        temp_options.zero_initialize_workgroup_memory =
-                            naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
-                    }
-                    if !runtime_checks.task_shader_dispatch_tracking {
-                        temp_options.task_dispatch_limits = None;
-                    }
-                    temp_options.mesh_shader_primitive_indices_clamp =
-                        runtime_checks.mesh_shader_primitive_indices_clamp;
-                    temp_options.emit_int_div_checks = runtime_checks.int_div_checks;
-
-                    &temp_options
-                } else {
-                    &self.naga_options
-                };
-
-                let (module, info) = naga::back::pipeline_constants::process_overrides(
-                    &naga_shader.module,
-                    &naga_shader.info,
-                    Some((naga_stage, stage.entry_point)),
-                    stage.constants,
-                )
-                .map_err(|e| {
-                    crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
-                })?;
-
                 let spv = {
-                    profiling::scope!("naga::spv::write_vec");
-                    naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
-                }
-                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                    let guard = naga_shader.read();
+                    let Some(ref naga_shader) = *guard else {
+                        return Err(crate::PipelineError::Linkage(
+                            stage_flags,
+                            String::from("shader module Naga IR was already released"),
+                        ));
+                    };
+                    let pipeline_options = naga::back::spv::PipelineOptions {
+                        entry_point: stage.entry_point.to_owned(),
+                        shader_stage: naga_stage,
+                    };
+                    let needs_temp_options = !runtime_checks.bounds_checks
+                        || !runtime_checks.force_loop_bounding
+                        || !runtime_checks.ray_query_initialization_tracking
+                        || !binding_map.is_empty()
+                        || naga_shader.debug_source.is_some()
+                        || !stage.zero_initialize_workgroup_memory
+                        || !runtime_checks.task_shader_dispatch_tracking
+                        || !runtime_checks.mesh_shader_primitive_indices_clamp
+                        || !runtime_checks.int_div_checks;
+
+                    let mut temp_options;
+                    let options = if needs_temp_options {
+                        temp_options = self.naga_options.clone();
+                        if !runtime_checks.bounds_checks {
+                            temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
+                                index: naga::proc::BoundsCheckPolicy::Unchecked,
+                                buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+                                image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+                                binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+                            };
+                        }
+                        if !runtime_checks.force_loop_bounding {
+                            temp_options.force_loop_bounding = false;
+                        }
+                        if !runtime_checks.ray_query_initialization_tracking {
+                            temp_options.ray_query_initialization_tracking = false;
+                        }
+                        if !binding_map.is_empty() {
+                            temp_options.binding_map = binding_map.clone();
+                        }
+
+                        if let Some(ref debug) = naga_shader.debug_source {
+                            temp_options.debug_info = Some(naga::back::spv::DebugInfo {
+                                source_code: &debug.source_code,
+                                file_name: debug.file_name.as_ref(),
+                                language: naga::back::spv::SourceLanguage::WGSL,
+                            })
+                        }
+                        if !stage.zero_initialize_workgroup_memory {
+                            temp_options.zero_initialize_workgroup_memory =
+                                naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
+                        }
+                        if !runtime_checks.task_shader_dispatch_tracking {
+                            temp_options.task_dispatch_limits = None;
+                        }
+                        temp_options.mesh_shader_primitive_indices_clamp =
+                            runtime_checks.mesh_shader_primitive_indices_clamp;
+                        temp_options.emit_int_div_checks = runtime_checks.int_div_checks;
+
+                        &temp_options
+                    } else {
+                        &self.naga_options
+                    };
+
+                    let (module, info) = naga::back::pipeline_constants::process_overrides(
+                        &naga_shader.module,
+                        &naga_shader.info,
+                        Some((naga_stage, stage.entry_point)),
+                        stage.constants,
+                    )
+                    .map_err(|e| {
+                        crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
+                    })?;
+
+                    {
+                        profiling::scope!("naga::spv::write_vec");
+                        naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
+                    }
+                    .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?
+                };
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -829,6 +931,29 @@ impl super::Device {
 
     pub fn raw_physical_device(&self) -> vk::PhysicalDevice {
         self.shared.physical_device
+    }
+
+    /// Captures weak handles to the Naga IR of any `ShaderModule::Intermediate`
+    /// instances created on the current thread while `f` executes.
+    ///
+    /// Returns `f`'s output together with an optional `Send + Sync` callback that
+    /// frees each still-live captured module's `NagaShader` (`naga::Module` and
+    /// `naga::valid::ModuleInfo`) outside any lock and returns the number of
+    /// modules whose IR was freed. Already-compiled `vk::Pipeline` objects remain
+    /// valid; invoking the callback after the `Device` or pipelines drop is a
+    /// safe no-op.
+    pub fn capture_shader_ir<R>(
+        f: impl FnOnce() -> R,
+    ) -> (R, Option<Box<dyn FnOnce() -> usize + Send + Sync>>) {
+        let guard = ShaderIrCaptureGuard::push();
+        let out = f();
+        let captured = guard.pop();
+        let releaser: Option<Box<dyn FnOnce() -> usize + Send + Sync>> = if captured.is_empty() {
+            None
+        } else {
+            Some(Box::new(move || release_shader_ir(captured)))
+        };
+        (out, releaser)
     }
 
     pub fn raw_queue(&self) -> vk::Queue {
@@ -1029,32 +1154,85 @@ impl crate::Device for super::Device {
                 .max(self.shared.private_caps.scratch_buffer_alignment as u64);
         }
 
-        let allocation = self
-            .mem_allocator
-            .lock()
-            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
-                name,
-                requirements: vk::MemoryRequirements {
-                    memory_type_bits: requirements.memory_type_bits & self.valid_ash_memory_types,
-                    ..requirements
-                },
+        let alloc_requirements = vk::MemoryRequirements {
+            memory_type_bits: requirements.memory_type_bits & self.valid_ash_memory_types,
+            ..requirements
+        };
+        let wants_dedicated = matches!(
+            host_buffer_allocation_scheme(
+                raw,
                 location,
-                linear: true, // Buffers are always linear
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-            })
-            .inspect_err(|_| {
-                unsafe { self.shared.raw.destroy_buffer(raw, None) };
-            })?;
+                requirements.size,
+                self.shared.private_caps.dedicated_allocation,
+            ),
+            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(_)
+        );
+        let mut reserved_dedicated_slot = wants_dedicated
+            && try_reserve_dedicated_slot(
+                &self.shared.dedicated_host_buffers,
+                self.shared.dedicated_host_buffer_cap,
+            );
 
-        unsafe {
+        let allocation = {
+            let mut allocator = self.mem_allocator.lock();
+            if reserved_dedicated_slot {
+                match allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                    name,
+                    requirements: alloc_requirements,
+                    location,
+                    linear: true, // Buffers are always linear
+                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(
+                        raw,
+                    ),
+                }) {
+                    Ok(allocation) => allocation,
+                    Err(_) => {
+                        release_dedicated_slot(&self.shared.dedicated_host_buffers);
+                        reserved_dedicated_slot = false;
+                        allocator
+                            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                                name,
+                                requirements: alloc_requirements,
+                                location,
+                                linear: true, // Buffers are always linear
+                                allocation_scheme:
+                                    gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                            })
+                            .inspect_err(|_| {
+                                unsafe { self.shared.raw.destroy_buffer(raw, None) };
+                            })?
+                    }
+                }
+            } else {
+                allocator
+                    .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                        name,
+                        requirements: alloc_requirements,
+                        location,
+                        linear: true, // Buffers are always linear
+                        allocation_scheme:
+                            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    })
+                    .inspect_err(|_| {
+                        unsafe { self.shared.raw.destroy_buffer(raw, None) };
+                    })?
+            }
+        };
+
+        if let Err(err) = unsafe {
             self.shared
                 .raw
                 .bind_buffer_memory(raw, allocation.memory(), allocation.offset())
-        }
-        .map_err(super::map_host_device_oom_and_ioca_err)
-        .inspect_err(|_| {
+        } {
             unsafe { self.shared.raw.destroy_buffer(raw, None) };
-        })?;
+            if let Err(free_err) = self.mem_allocator.lock().free(allocation) {
+                log::warn!("Failed to free buffer allocation after bind failure: {free_err}");
+            }
+            if reserved_dedicated_slot {
+                release_dedicated_slot(&self.shared.dedicated_host_buffers);
+            }
+            return Err(super::map_host_device_oom_and_ioca_err(err));
+        }
 
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };
@@ -1066,7 +1244,10 @@ impl crate::Device for super::Device {
         Ok(super::Buffer {
             raw,
             ownership: super::BufferOwnership::Managed(Mutex::new(
-                super::BufferMemoryBacking::Managed(allocation),
+                super::BufferMemoryBacking::Managed {
+                    allocation,
+                    dedicated_host: reserved_dedicated_slot,
+                },
             )),
         })
     }
@@ -1077,10 +1258,16 @@ impl crate::Device for super::Device {
                 let allocation = allocation.into_inner();
                 self.counters.buffer_memory.sub(allocation.size() as isize);
                 match allocation {
-                    super::BufferMemoryBacking::Managed(allocation) => {
+                    super::BufferMemoryBacking::Managed {
+                        allocation,
+                        dedicated_host,
+                    } => {
                         let result = self.mem_allocator.lock().free(allocation);
                         if let Err(err) = result {
                             log::warn!("Failed to free buffer allocation: {err}");
+                        }
+                        if dedicated_host {
+                            release_dedicated_slot(&self.shared.dedicated_host_buffers);
                         }
                     }
                     super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
@@ -1113,7 +1300,10 @@ impl crate::Device for super::Device {
             crate::hal_usage_error("tried to map external buffer")
         };
         let mut allocation = allocation.lock();
-        let super::BufferMemoryBacking::Managed(ref mut allocation) = *allocation else {
+        let super::BufferMemoryBacking::Managed {
+            ref mut allocation, ..
+        } = *allocation
+        else {
             crate::hal_usage_error("tried to map externally created buffer")
         };
         let is_coherent = allocation
@@ -1189,44 +1379,97 @@ impl crate::Device for super::Device {
 
         let name = desc.label.unwrap_or("Unlabeled texture");
 
-        let allocation = self
-            .mem_allocator
-            .lock()
-            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
-                name,
-                requirements: vk::MemoryRequirements {
-                    memory_type_bits: image.requirements.memory_type_bits
-                        & self.valid_ash_memory_types,
-                    ..image.requirements
-                },
-                location: gpu_allocator::MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-            })
-            .inspect_err(|_| {
-                unsafe { self.shared.raw.destroy_image(image.raw, None) };
-            })?;
+        let alloc_requirements = vk::MemoryRequirements {
+            memory_type_bits: image.requirements.memory_type_bits & self.valid_ash_memory_types,
+            ..image.requirements
+        };
+        let wants_dedicated = matches!(
+            device_image_allocation_scheme(
+                image.raw,
+                image.requirements.size,
+                self.shared.private_caps.dedicated_allocation,
+            ),
+            gpu_allocator::vulkan::AllocationScheme::DedicatedImage(_)
+        );
+        let mut reserved_dedicated_slot = wants_dedicated
+            && try_reserve_dedicated_slot(
+                &self.shared.dedicated_device_images,
+                self.shared.dedicated_device_image_cap,
+            );
 
-        self.counters.texture_memory.add(allocation.size() as isize);
+        let allocation = {
+            let mut allocator = self.mem_allocator.lock();
+            if reserved_dedicated_slot {
+                match allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                    name,
+                    requirements: alloc_requirements,
+                    location: gpu_allocator::MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::DedicatedImage(
+                        image.raw,
+                    ),
+                }) {
+                    Ok(allocation) => allocation,
+                    Err(_) => {
+                        release_dedicated_slot(&self.shared.dedicated_device_images);
+                        reserved_dedicated_slot = false;
+                        allocator
+                            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                                name,
+                                requirements: alloc_requirements,
+                                location: gpu_allocator::MemoryLocation::GpuOnly,
+                                linear: false,
+                                allocation_scheme:
+                                    gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                            })
+                            .inspect_err(|_| {
+                                unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                            })?
+                    }
+                }
+            } else {
+                allocator
+                    .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                        name,
+                        requirements: alloc_requirements,
+                        location: gpu_allocator::MemoryLocation::GpuOnly,
+                        linear: false,
+                        allocation_scheme:
+                            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    })
+                    .inspect_err(|_| {
+                        unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                    })?
+            }
+        };
 
-        unsafe {
+        if let Err(err) = unsafe {
             self.shared
                 .raw
                 .bind_image_memory(image.raw, allocation.memory(), allocation.offset())
-        }
-        .map_err(super::map_host_device_oom_err)
-        .inspect_err(|_| {
+        } {
             unsafe { self.shared.raw.destroy_image(image.raw, None) };
-        })?;
+            if let Err(free_err) = self.mem_allocator.lock().free(allocation) {
+                log::warn!("Failed to free texture allocation after bind failure: {free_err}");
+            }
+            if reserved_dedicated_slot {
+                release_dedicated_slot(&self.shared.dedicated_device_images);
+            }
+            return Err(super::map_host_device_oom_err(err));
+        }
 
-        Ok(unsafe {
+        self.counters.texture_memory.add(allocation.size() as isize);
+
+        let mut texture = unsafe {
             self.texture_from_raw(
                 image.raw,
                 desc,
                 None,
                 super::TextureMemory::Allocation(allocation),
             )
-        })
+        };
+        texture.dedicated_slot = reserved_dedicated_slot;
+        Ok(texture)
     }
 
     unsafe fn destroy_texture(&self, texture: super::Texture) {
@@ -1246,6 +1489,9 @@ impl crate::Device for super::Device {
                 self.shared.raw.free_memory(memory, None);
             },
             super::TextureMemory::External => {}
+        }
+        if texture.dedicated_slot {
+            release_dedicated_slot(&self.shared.dedicated_device_images);
         }
 
         self.counters.textures.sub(1);
@@ -1267,6 +1513,7 @@ impl crate::Device for super::Device {
             .image(texture.raw)
             .view_type(conv::map_view_dimension(desc.dimension))
             .format(raw_format)
+            .components(texture.view_components)
             .subresource_range(subresource_range);
         let layers =
             NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
@@ -1394,6 +1641,8 @@ impl crate::Device for super::Device {
             temp: super::Temp::default(),
             free: Vec::new(),
             discarded: Vec::new(),
+            pool_trim: super::command::PoolTrimState::default(),
+            current_submission_commands: 0,
             rpass_debug_marker_active: false,
             end_of_pass_timer_query: None,
             framebuffers: Default::default(),
@@ -1865,6 +2114,8 @@ impl crate::Device for super::Device {
                     .contains(super::Workarounds::SEPARATE_ENTRY_POINTS)
                     || !naga_shader.module.overrides.is_empty() =>
             {
+                let naga_shader = Arc::new(RwLock::new(Some(naga_shader)));
+                record_shader_ir(&naga_shader);
                 super::ShaderModule::Intermediate {
                     naga_shader,
                     runtime_checks: desc.runtime_checks,
@@ -3110,7 +3361,419 @@ impl super::DeviceShared {
     }
 }
 
+/// Rune: minimum memory-requirement size (256 KiB) at which host-visible Vulkan
+/// buffers (`CpuToGpu` / `GpuToCpu`) use `AllocationScheme::DedicatedBuffer`
+/// instead of `gpu-allocator` suballocation.
+///
+/// `gpu-allocator` 0.28.0 scans `memory_blocks` in reverse (`.rev()`), so tiny
+/// long-lived host buffers can land inside transient 8 MiB burst blocks and pin
+/// them indefinitely. Keeping `< 256 KiB` buffers suballocated stays well below
+/// Vulkan's 4096 minimum `maxMemoryAllocationCount` and Linux `vm.max_map_count`,
+/// while `>= 256 KiB` staging and readback burst buffers immediately
+/// `vkUnmapMemory` + `vkFreeMemory` on drop.
+const DEDICATED_HOST_BUFFER_THRESHOLD: u64 = 256 * 1024;
+
+/// Rune: upper bound on simultaneous dedicated host-visible buffers (`4096 / 8 = 512`
+/// on minimum-spec Vulkan devices), keeping live `vkAllocateMemory` objects and host
+/// mappings well below `maxMemoryAllocationCount` and Linux `vm.max_map_count`.
+pub(super) const MAX_DEDICATED_HOST_BUFFERS: u32 = 512;
+
+/// Rune: computes the per-device cap on concurrent dedicated host-visible buffers.
+pub(super) fn dedicated_host_buffer_cap(max_memory_allocation_count: u32) -> u32 {
+    (max_memory_allocation_count / 8).min(MAX_DEDICATED_HOST_BUFFERS)
+}
+
+/// Rune: minimum memory-requirement size (256 KiB) at which device-local Vulkan
+/// textures (`GpuOnly`) use `AllocationScheme::DedicatedImage` instead of
+/// `gpu-allocator` suballocation.
+///
+/// `gpu-allocator` 0.28.0 scans `memory_blocks` in reverse (`.rev()`), so a small
+/// long-lived texture re-created by an open surface while another window's block
+/// is newest can land inside that transient 4–8 MiB block and pin it after the
+/// window closes. Dedicating `>= 256 KiB` textures immediately returns a closed
+/// window's textures to the driver on drop while keeping `< 256 KiB` textures
+/// suballocated well below Vulkan's `maxMemoryAllocationCount`.
+const DEDICATED_DEVICE_IMAGE_THRESHOLD: u64 = 256 * 1024;
+
+/// Rune: upper bound on simultaneous dedicated device-local textures
+/// (`4096 / 4 = 1024` on minimum-spec Vulkan devices), keeping combined dedicated
+/// host-buffer (`512`) and device-image (`1024`) allocations (`1536`) well below
+/// `maxMemoryAllocationCount` (`4096`).
+pub(super) const MAX_DEDICATED_DEVICE_IMAGES: u32 = 1024;
+
+/// Rune: computes the per-device cap on concurrent dedicated device-local textures.
+pub(super) fn dedicated_device_image_cap(max_memory_allocation_count: u32) -> u32 {
+    (max_memory_allocation_count / 4).min(MAX_DEDICATED_DEVICE_IMAGES)
+}
+
+/// Rune: atomically reserves one dedicated allocation slot if below `cap`.
+fn try_reserve_dedicated_slot(
+    counter: &core::sync::atomic::AtomicU32,
+    cap: u32,
+) -> bool {
+    use core::sync::atomic::Ordering;
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Rune: releases one previously reserved dedicated allocation slot without underflow.
+fn release_dedicated_slot(counter: &core::sync::atomic::AtomicU32) {
+    use core::sync::atomic::Ordering;
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_sub(1) else {
+            debug_assert!(false, "dedicated allocation slot counter underflow");
+            return;
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Rune: chooses the `gpu-allocator` allocation scheme for a Vulkan buffer.
+///
+/// `gpu-allocator` 0.28.0 unconditionally chains `vk::MemoryDedicatedAllocateInfo`
+/// onto `VkMemoryAllocateInfo::pNext` for `DedicatedBuffer`, which is only valid
+/// when `supports_dedicated` is true (Vulkan 1.1+ on both instance and device, or
+/// `VK_KHR_dedicated_allocation` enabled). `GpuOnly` buffers stay suballocated.
+fn host_buffer_allocation_scheme(
+    raw: vk::Buffer,
+    location: gpu_allocator::MemoryLocation,
+    size: u64,
+    supports_dedicated: bool,
+) -> gpu_allocator::vulkan::AllocationScheme {
+    match location {
+        gpu_allocator::MemoryLocation::CpuToGpu | gpu_allocator::MemoryLocation::GpuToCpu
+            if supports_dedicated && size >= DEDICATED_HOST_BUFFER_THRESHOLD =>
+        {
+            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
+        }
+        _ => gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+    }
+}
+
+/// Rune: chooses the `gpu-allocator` allocation scheme for a Vulkan device-local image.
+///
+/// `gpu-allocator` 0.28.0 unconditionally chains `vk::MemoryDedicatedAllocateInfo`
+/// onto `VkMemoryAllocateInfo::pNext` for `DedicatedImage`, which is only valid
+/// when `supports_dedicated` is true (Vulkan 1.1+ on both instance and device, or
+/// `VK_KHR_dedicated_allocation` enabled).
+fn device_image_allocation_scheme(
+    raw: vk::Image,
+    size: u64,
+    supports_dedicated: bool,
+) -> gpu_allocator::vulkan::AllocationScheme {
+    if supports_dedicated && size >= DEDICATED_DEVICE_IMAGE_THRESHOLD {
+        gpu_allocator::vulkan::AllocationScheme::DedicatedImage(raw)
+    } else {
+        gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+    }
+}
+
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+}
+
+#[cfg(test)]
+mod host_buffer_allocation_scheme_tests {
+    use super::{host_buffer_allocation_scheme, DEDICATED_HOST_BUFFER_THRESHOLD};
+    use ash::vk::{self, Handle as _};
+    use gpu_allocator::{vulkan::AllocationScheme, MemoryLocation};
+
+    #[test]
+    fn host_visible_buffers_dedicate_at_and_above_threshold_when_supported() {
+        let buf = vk::Buffer::from_raw(0x1234);
+        for location in [MemoryLocation::CpuToGpu, MemoryLocation::GpuToCpu] {
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 0, true),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 4, true),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD - 1,
+                    true,
+                ),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD,
+                    true,
+                ),
+                AllocationScheme::DedicatedBuffer(buf)
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 8 * 1024 * 1024, true),
+                AllocationScheme::DedicatedBuffer(buf)
+            );
+        }
+    }
+
+    #[test]
+    fn host_visible_buffers_stay_managed_without_dedicated_support() {
+        let buf = vk::Buffer::from_raw(0x5678);
+        for location in [MemoryLocation::CpuToGpu, MemoryLocation::GpuToCpu] {
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD,
+                    false,
+                ),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 16 * 1024 * 1024, false),
+                AllocationScheme::GpuAllocatorManaged
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_only_and_unknown_buffers_stay_managed() {
+        let buf = vk::Buffer::from_raw(0x9abc);
+        for location in [MemoryLocation::GpuOnly, MemoryLocation::Unknown] {
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD,
+                    true,
+                ),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 64 * 1024 * 1024, true),
+                AllocationScheme::GpuAllocatorManaged
+            );
+        }
+    }
+
+    #[test]
+    fn dedicated_host_buffer_slot_cap_reserves_up_to_cap_and_releases() {
+        use super::{
+            dedicated_host_buffer_cap, release_dedicated_slot, try_reserve_dedicated_slot,
+            MAX_DEDICATED_HOST_BUFFERS,
+        };
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        assert_eq!(dedicated_host_buffer_cap(0), 0);
+        assert_eq!(dedicated_host_buffer_cap(64), 8);
+        assert_eq!(dedicated_host_buffer_cap(4096), MAX_DEDICATED_HOST_BUFFERS);
+        assert_eq!(
+            dedicated_host_buffer_cap(u32::MAX),
+            MAX_DEDICATED_HOST_BUFFERS
+        );
+
+        let zero = AtomicU32::new(0);
+        assert!(!try_reserve_dedicated_slot(&zero, 0));
+        assert_eq!(zero.load(Ordering::Relaxed), 0);
+
+        let counter = AtomicU32::new(0);
+        let cap = 3;
+        for expected in 1..=cap {
+            assert!(try_reserve_dedicated_slot(&counter, cap));
+            assert_eq!(counter.load(Ordering::Relaxed), expected);
+        }
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
+        assert_eq!(counter.load(Ordering::Relaxed), cap);
+
+        release_dedicated_slot(&counter);
+        assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
+        assert!(try_reserve_dedicated_slot(&counter, cap));
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
+
+        for _ in 0..cap {
+            release_dedicated_slot(&counter);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn device_images_dedicate_at_and_above_threshold_when_supported() {
+        use super::{device_image_allocation_scheme, DEDICATED_DEVICE_IMAGE_THRESHOLD};
+
+        let img = vk::Image::from_raw(0x1234);
+        assert_eq!(
+            device_image_allocation_scheme(img, 0, true),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, 4, true),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD - 1, true),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD, true),
+            AllocationScheme::DedicatedImage(img)
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, 8 * 1024 * 1024, true),
+            AllocationScheme::DedicatedImage(img)
+        );
+    }
+
+    #[test]
+    fn device_images_stay_managed_without_dedicated_support() {
+        use super::{device_image_allocation_scheme, DEDICATED_DEVICE_IMAGE_THRESHOLD};
+
+        let img = vk::Image::from_raw(0x5678);
+        assert_eq!(
+            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD, false),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, 16 * 1024 * 1024, false),
+            AllocationScheme::GpuAllocatorManaged
+        );
+    }
+
+    #[test]
+    fn dedicated_device_image_slot_cap_exhaustion_fallback_and_release() {
+        use super::{
+            dedicated_device_image_cap, dedicated_host_buffer_cap, release_dedicated_slot,
+            try_reserve_dedicated_slot, MAX_DEDICATED_DEVICE_IMAGES,
+        };
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        assert_eq!(dedicated_device_image_cap(0), 0);
+        assert_eq!(dedicated_device_image_cap(64), 16);
+        assert_eq!(dedicated_device_image_cap(4096), MAX_DEDICATED_DEVICE_IMAGES);
+        assert_eq!(
+            dedicated_device_image_cap(u32::MAX),
+            MAX_DEDICATED_DEVICE_IMAGES
+        );
+        assert!(dedicated_host_buffer_cap(4096) + dedicated_device_image_cap(4096) < 4096);
+
+        let zero = AtomicU32::new(0);
+        assert!(!try_reserve_dedicated_slot(&zero, 0));
+        assert_eq!(zero.load(Ordering::Relaxed), 0);
+
+        let counter = AtomicU32::new(0);
+        let cap = 4;
+        for expected in 1..=cap {
+            assert!(try_reserve_dedicated_slot(&counter, cap));
+            assert_eq!(counter.load(Ordering::Relaxed), expected);
+        }
+        // Exhausted cap refuses further dedicated slots (caller falls back to GpuAllocatorManaged).
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
+        assert_eq!(counter.load(Ordering::Relaxed), cap);
+
+        // Releasing a slot restores capacity for the next dedicated device image.
+        release_dedicated_slot(&counter);
+        assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
+        assert!(try_reserve_dedicated_slot(&counter, cap));
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
+
+        for _ in 0..cap {
+            release_dedicated_slot(&counter);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod shader_ir_capture_tests {
+    use super::super::{Device, ShaderModule};
+    use super::record_shader_ir;
+    use alloc::sync::Arc;
+    use parking_lot::RwLock;
+
+    #[test]
+    fn capture_shader_ir_releases_recorded_modules_and_skips_dropped() {
+        let ((), none_releaser) = Device::capture_shader_ir(|| ());
+        assert!(none_releaser.is_none());
+
+        let (kept, releaser) = Device::capture_shader_ir(|| {
+            let live = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+            let dropped = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+            record_shader_ir(&live);
+            record_shader_ir(&dropped);
+            drop(dropped);
+            ShaderModule::Intermediate {
+                naga_shader: live,
+                runtime_checks: wgt::ShaderRuntimeChecks::checked(),
+            }
+        });
+        let releaser = releaser.expect("captured modules must return a releaser");
+        let ShaderModule::Intermediate { ref naga_shader, .. } = kept else {
+            panic!("expected Intermediate shader module");
+        };
+        assert!(
+            naga_shader.read().is_some(),
+            "IR stays live until releaser runs"
+        );
+        assert_eq!(releaser(), 1, "only the still-live module should be freed");
+        assert!(
+            naga_shader.read().is_none(),
+            "IR must be cleared after release"
+        );
+        drop(kept);
+    }
+
+    #[test]
+    fn capture_shader_ir_isolates_nested_scopes_and_unwinds_on_panic() {
+        let ((outer_slot, inner_slot, inner_rel), outer_rel) = Device::capture_shader_ir(|| {
+            let outer_slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+            record_shader_ir(&outer_slot);
+            let (inner_slot, inner_rel) = Device::capture_shader_ir(|| {
+                let inner_slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+                record_shader_ir(&inner_slot);
+                inner_slot
+            });
+            (outer_slot, inner_slot, inner_rel)
+        });
+        let inner_rel = inner_rel.expect("inner scope captured inner slot");
+        let outer_rel = outer_rel.expect("outer scope captured outer slot");
+
+        assert_eq!(inner_rel(), 1);
+        assert!(inner_slot.read().is_none());
+        assert!(
+            outer_slot.read().is_some(),
+            "inner release must not clear outer scope"
+        );
+        assert_eq!(outer_rel(), 1);
+        assert!(outer_slot.read().is_none());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let outcome = Device::capture_shader_ir(|| -> () {
+                let slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+                record_shader_ir(&slot);
+                panic!("simulated shader capture panic");
+            });
+            drop(outcome);
+        });
+        assert!(panicked.is_err());
+
+        // Thread-local stack must have unwound cleanly so subsequent captures remain isolated.
+        let ((), after_panic) = Device::capture_shader_ir(|| ());
+        assert!(after_panic.is_none());
+    }
 }

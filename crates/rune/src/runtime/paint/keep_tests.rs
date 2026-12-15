@@ -81,8 +81,8 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must find zero mismatches");
     for k in ["cells", "cell_a", "plain_a", "cell_b", "plain_b", "wrapped", "trunc", "clamped", "rounded_box", "rounded"] {
         let i = idx_of(&rt, k);
-        assert!(rt.core().paint.keep.fits[i], "{k} must pass static_ok");
-        assert!(rt.core().paint.keep.clean[i], "{k} must be clean when unchanged");
+        assert!(rt.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(rt.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean when unchanged");
     }
     let cells_idx = idx_of(&rt, "cells");
     let cells_subtree = rt.core().paint.keep.end[cells_idx] as usize - cells_idx;
@@ -96,9 +96,9 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
 
     assert_eq!(rt.stats.commits, commits, "LiveText::set must not trigger a commit");
     assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must stay clean after LiveText update");
-    assert!(!rt.core().paint.keep.clean[idx_of(&rt, "plain_a")], "updated LiveText must repaint");
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "plain_b")], "unchanged sibling LiveText must stay clean");
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_b")], "unchanged sibling cell must stay clean");
+    assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN), "updated LiveText must repaint");
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_b"), SCAN_CLEAN), "unchanged sibling LiveText must stay clean");
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN), "unchanged sibling cell must stay clean");
     assert!(rt.core().paint.keep.kept >= 7, "unchanged sibling cells must still be copied");
 
     let after_bytes = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
@@ -144,7 +144,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     rt.frame(dt);
     assert!(rt.core().paint.keep.on);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "plain_a")]);
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN));
     assert_eq!(rt.core().paint.keep.kept, cells_subtree);
 
     // Mutate wrapped, truncated, clamped, and rounded-clip LiveText nodes to overflowing strings.
@@ -160,10 +160,10 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     assert_eq!(rt.stats.commits, commits);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     for k in ["wrapped", "trunc", "clamped", "rounded"] {
-        assert!(!rt.core().paint.keep.clean[idx_of(&rt, k)], "{k} must repaint on update");
+        assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, k), SCAN_CLEAN), "{k} must repaint on update");
     }
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_a")]);
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_b")]);
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_a"), SCAN_CLEAN));
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN));
 
     let mut fresh2 = make_rt("987.65 bar", "200.00 bar", w_long, t_long, c_long, r_long);
     fresh2.frame(0.0);
@@ -324,6 +324,7 @@ fn held_header_after_dropping_sticky_never_copies_stale_paint() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn record_mismatch_counts_both_plain_and_scroll_and_enforces_strict_policy() {
     // Downstream debug builds (is_test = false) must never panic by default.
@@ -760,7 +761,7 @@ fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
 
         let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.clean[child],
+            strict.core().paint.keep.scan_flag(child, SCAN_CLEAN),
             expect_clean,
             "step {step} dissolving={dissolving}: clean mismatch"
         );
@@ -826,7 +827,7 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         );
         let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.clean[kept],
+            strict.core().paint.keep.scan_flag(kept, SCAN_CLEAN),
             expect_clean,
             "step {step} alpha={alpha}: clean mismatch"
         );
@@ -885,13 +886,13 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     let live_i = idx_of(&strict, "live_cjk");
     let stat_i = idx_of(&strict, "static_cjk");
     assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
-    assert!(strict.core().paint.keep.clean[live_i], "steady live CJK label is kept");
-    assert!(strict.core().paint.keep.clean[stat_i], "steady static CJK label is kept");
+    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN), "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN), "steady static CJK label is kept");
 
     let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
     let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
-    let live_layout0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().clone();
-    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().clone();
+    let live_layout0 = strict.core().tree.nodes[live_i].text_layout().unwrap().clone();
+    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout().unwrap().clone();
 
     let (orig_sans, orig_mono) = {
         let (s, m) = strict.text.families();
@@ -915,8 +916,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
     assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
     assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
-    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_layout0.address());
-    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_layout0.address());
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout().unwrap().address(), stat_layout0.address());
     #[cfg(debug_assertions)]
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
     assert_eq!(
@@ -931,8 +932,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     fresh.core_mut().paint.keep.off_once = true;
     fresh.frame(dt);
     assert!(strict.core().paint.keep.on);
-    assert!(strict.core().paint.keep.clean[live_i]);
-    assert!(strict.core().paint.keep.clean[stat_i]);
+    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN));
+    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN));
     #[cfg(debug_assertions)]
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
     assert_eq!(
@@ -942,4 +943,52 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     );
 
     let _ = strict.core_mut().text.set_families(&orig_sans, &orig_mono);
+}
+
+#[test]
+fn effective_vp_changed_edges_reuses_fixed_clip_sidebar_across_viewport_resize() {
+    let mut k = PaintKeep::default();
+    (k.prev_vp, k.vp) = ([0.0, 0.0, 400.0, 200.0], [0.0, 0.0, 500.0, 200.0]);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 120.0, 200.0], [0.0, 0.0, 120.0, 200.0]), 0);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 420.0, 200.0], [0.0, 0.0, 420.0, 200.0]), 1 << 2);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, f32::NAN, 200.0], [0.0, 0.0, 120.0, 200.0]), 1 << 2);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 120.0, f32::INFINITY], [0.0, 0.0, 120.0, 200.0]), 1 << 2);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let (card, accent) = (Color { r: 0.2, g: 0.4, b: 0.7, a: 1.0 }, Color { r: 0.7, g: 0.3, b: 0.2, a: 1.0 });
+        let iso = col().key("iso_layer").size(120.0, 24.0).opacity(0.6).blur(4.0)
+            .child(el().key("layer_overflow").absolute(430.0, 0.0).size(40.0, 20.0).fill(accent));
+        let sidebar = col().key("sidebar").size(120.0, 200.0).clip_soft(0.0)
+            .child(el().key("flush").size(120.0, 32.0).fill(card))
+            .child(el().key("unsnapped").size(120.0, 24.0).pixel_snap(false).fill(accent))
+            .child(iso);
+        row().key("root").w_full().h_full().child(sidebar).child(el().key("main").grow(1.0).h_full().fill(Color::BLACK))
+    }
+    let make = || Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+    for r in [&mut strict, &mut copy, &mut fresh] { r.frame(0.0); }
+
+    for &(w, expect_kept) in &[(500.0f32, true), (320.0, true), (80.0, false)] {
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_viewport((w, 200.0), 1.0); }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(strict.core().paint.keep.check_mismatches, 0, "w={w}: check mismatch");
+            assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "w={w}: verify mismatch");
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "w={w}: copy must match fresh paint byte-for-byte",
+        );
+        if expect_kept {
+            assert!(copy.core().paint.keep.last_kept >= 2, "w={w}: fixed-clip sidebar children must reuse PaintKeep");
+        }
+    }
 }

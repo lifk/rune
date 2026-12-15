@@ -9,29 +9,28 @@
 //! window queries, and apps that register it perform zero queries on idle or animating turns when
 //! the window did not move or change state.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position, Size};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event_loop::ActiveEventLoop;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::window::Window;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::window::WindowAttributes;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::host::Host;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::state::reopen::RestoredSize;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::surface::Win;
 use crate::el::Tx;
 use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod visibility;
-#[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use visibility::{
-    event_loop_display_areas, filter_reopen_position, size_for_plan,
-};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::window) use visibility::{event_loop_display_areas, filter_reopen_position, size_for_plan};
 
 /// `App::on_placement`'s hook.
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,16 +65,31 @@ impl<S> AppPlacement<S> {
     /// Clears any prior `logical_position` or `centered` request when a later `WindowOptions`
     /// sets an explicit physical `position`.
     pub(crate) fn override_from_options(&mut self, options: &WindowOptions) {
-        if options.position.is_some() {
-            self.logical_position = None;
-            self.centered = false;
-        }
+        override_from_options_core(
+            &mut self.logical_position, &mut self.centered,
+            options,
+        );
     }
 }
 
 pub(crate) fn placement_has_size(placement: &WindowPlacement) -> bool {
     let (w, h) = placement.restore.map(|(_, s)| s).unwrap_or(placement.content_size);
     w > 0 && h > 0
+}
+
+/// `scale` when it is positive and finite.
+fn valid_scale(scale: f64) -> Option<f64> {
+    (scale > 0.0 && scale.is_finite()).then_some(scale)
+}
+
+/// Physical `(x, y)` in logical points at `scale`.
+fn logical_point((x, y): (i32, i32), scale: f64) -> (f64, f64) {
+    (f64::from(x) / scale, f64::from(y) / scale)
+}
+
+/// Physical `(w, h)` in logical points at `scale`.
+fn logical_size((w, h): (u32, u32), scale: f64) -> (f32, f32) {
+    ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32)
 }
 
 impl WindowPlacement {
@@ -87,30 +101,22 @@ impl WindowPlacement {
     /// [`WindowHandle::set_logical_position`](crate::WindowHandle::set_logical_position). Falls
     /// back to unscaled `position` if `scale` is non-positive or non-finite.
     pub fn logical_position(&self) -> (f64, f64) {
-        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
-        (f64::from(self.position.0) / scale, f64::from(self.position.1) / scale)
+        logical_point(self.position, valid_scale(self.scale).unwrap_or(1.0))
     }
 
     /// Content size in logical points (`content_size / scale`). Falls back to unscaled
     /// `content_size` if `scale` is non-positive or non-finite.
     pub fn logical_content_size(&self) -> (f32, f32) {
-        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
-        (
-            (f64::from(self.content_size.0) / scale) as f32,
-            (f64::from(self.content_size.1) / scale) as f32,
-        )
+        logical_size(self.content_size, valid_scale(self.scale).unwrap_or(1.0))
     }
 
     /// Usable work area of the window's display in logical desktop points (`work_area / scale`).
     /// Falls back to unscaled `work_area` if `scale` is non-positive or non-finite, and returns
     /// `None` when `work_area` is absent.
     pub fn logical_work_area(&self) -> Option<((f64, f64), (f32, f32))> {
-        let ((x, y), (w, h)) = self.work_area?;
-        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
-        Some((
-            (f64::from(x) / scale, f64::from(y) / scale),
-            ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32),
-        ))
+        let (origin, size) = self.work_area?;
+        let scale = valid_scale(self.scale).unwrap_or(1.0);
+        Some((logical_point(origin, scale), logical_size(size, scale)))
     }
 }
 
@@ -168,9 +174,9 @@ impl<S: 'static> crate::App<S> {
     ///     .run();
     /// ```
     pub fn logical_position(mut self, position: (f64, f64)) -> Self {
-        self.window_options.position = None;
-        self.placement.logical_position = Some(position);
-        self.placement.centered = false;
+        apply_logical_position_core(
+            &mut self.window_options, &mut self.placement.logical_position, &mut self.placement.centered, position,
+        );
         self
     }
 
@@ -206,9 +212,9 @@ impl<S: 'static> crate::App<S> {
     ///     .run();
     /// ```
     pub fn centered(mut self) -> Self {
-        self.window_options.position = None;
-        self.placement.logical_position = None;
-        self.placement.centered = true;
+        apply_centered_core(
+            &mut self.window_options, &mut self.placement.logical_position, &mut self.placement.centered,
+        );
         self
     }
 
@@ -238,16 +244,14 @@ impl<S: 'static> crate::App<S> {
     ///     .run();
     /// ```
     pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
-        self.window_options.position = None;
-        if placement_has_size(&placement) {
-            self.window_options.physical_size = None;
-        }
-        self.placement.logical_position = None;
-        self.placement.initial_placement = Some(placement);
-        self.placement.centered = false;
-        self.open_as = OpenAs::Normal
-            .maximized(placement.maximized)
-            .full_screen(placement.full_screen);
+        apply_window_placement_core(
+            &mut self.window_options,
+            &mut self.placement.logical_position,
+            &mut self.placement.initial_placement,
+            &mut self.placement.centered,
+            &mut self.open_as,
+            placement,
+        );
         self
     }
 }
@@ -287,10 +291,7 @@ impl<S: 'static> crate::WindowSpec<S> {
     /// Reopens this window at a previously saved [`WindowPlacement`], like
     /// [`App::window_placement`](crate::App::window_placement).
     pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
-        self.options.position = None;
-        if placement_has_size(&placement) {
-            self.options.physical_size = None;
-        }
+        apply_spec_window_placement_core(&mut self.options, &placement);
         self.app = self.app.window_placement(placement);
         self
     }
@@ -307,15 +308,79 @@ impl<S: 'static> crate::AppHandle<S> {
     }
 }
 
+#[inline(never)]
+fn override_from_options_core(
+    logical_position: &mut Option<(f64, f64)>,
+    centered: &mut bool,
+    options: &WindowOptions,
+) {
+    if options.position.is_some() {
+        *logical_position = None;
+        *centered = false;
+    }
+}
+
+#[inline(never)]
+fn apply_logical_position_core(
+    window_options: &mut WindowOptions,
+    logical_position: &mut Option<(f64, f64)>,
+    centered: &mut bool,
+    position: (f64, f64),
+) {
+    window_options.position = None;
+    *logical_position = Some(position);
+    *centered = false;
+}
+
+#[inline(never)]
+fn apply_centered_core(
+    window_options: &mut WindowOptions,
+    logical_position: &mut Option<(f64, f64)>,
+    centered: &mut bool,
+) {
+    window_options.position = None;
+    *logical_position = None;
+    *centered = true;
+}
+
+#[inline(never)]
+fn apply_window_placement_core(
+    window_options: &mut WindowOptions,
+    logical_position: &mut Option<(f64, f64)>,
+    initial_placement: &mut Option<WindowPlacement>,
+    centered: &mut bool,
+    open_as: &mut OpenAs,
+    placement: WindowPlacement,
+) {
+    window_options.position = None;
+    if placement_has_size(&placement) {
+        window_options.physical_size = None;
+    }
+    *logical_position = None;
+    *initial_placement = Some(placement);
+    *centered = false;
+    *open_as = OpenAs::Normal
+        .maximized(placement.maximized)
+        .full_screen(placement.full_screen);
+}
+
+#[inline(never)]
+fn apply_spec_window_placement_core(options: &mut WindowOptions, placement: &WindowPlacement) {
+    options.position = None;
+    if placement_has_size(placement) {
+        options.physical_size = None;
+    }
+}
+
 /// Dirty-flagged coalescing watcher for `App::on_placement`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(in crate::window) struct PlacementWatch {
     dirty: bool,
     last: Option<WindowPlacement>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl PlacementWatch {
     /// Marks placement dirty so the next idle turn samples and notifies if it changed.
     #[inline]
@@ -340,24 +405,17 @@ impl PlacementWatch {
         force_dirty: bool,
         sample: impl FnOnce() -> Option<WindowPlacement>,
     ) -> Option<WindowPlacement> {
-        if !watches {
-            self.dirty = false;
+        let dirty = std::mem::take(&mut self.dirty);
+        if !watches || !(dirty || force_dirty) {
             return None;
         }
-        if !self.dirty && !force_dirty {
-            return None;
-        }
-        self.dirty = false;
         let current = sample()?;
-        if self.last == Some(current) {
-            return None;
-        }
-        self.last = Some(current);
-        Some(current)
+        (self.last.replace(current) != Some(current)).then_some(current)
     }
 }
 
 /// Usable work area for `monitor` in physical desktop pixels, falling back to full monitor bounds.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn monitor_work_area_for(
     monitor: &winit::monitor::MonitorHandle,
     #[cfg_attr(not(x11), allow(unused_variables))] wayland: bool,
@@ -386,22 +444,9 @@ fn monitor_work_area_for(
     }
 }
 
-fn monitor_work_area(
-    #[cfg_attr(not(x11), allow(unused_variables))] window: &Window,
-    monitor: &winit::monitor::MonitorHandle,
-) -> ((i32, i32), (u32, u32)) {
-    #[cfg(x11)]
-    let wayland = {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
-    };
-    #[cfg(not(x11))]
-    let wayland = false;
-    monitor_work_area_for(monitor, wayland)
-}
-
 /// Reads a live native window's [`WindowPlacement`]. Shared by `WindowHandle::placement` and
 /// `Host::idle_placement`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn sample_native_placement(
     window: &Window,
     panel: bool,
@@ -447,7 +492,14 @@ pub(in crate::window) fn sample_native_placement(
     let display = monitor
         .as_ref()
         .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
-    let work_area = monitor.as_ref().map(|m| monitor_work_area(window, m));
+    #[cfg(x11)]
+    let wayland = {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+    };
+    #[cfg(not(x11))]
+    let wayland = false;
+    let work_area = monitor.as_ref().map(|m| monitor_work_area_for(m, wayland));
     Some(WindowPlacement {
         position,
         content_position,
@@ -462,7 +514,7 @@ pub(in crate::window) fn sample_native_placement(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn sample_window_placement(w: &Win) -> Option<WindowPlacement> {
     let panel = w.is_panel();
     let flags = if panel {
@@ -473,7 +525,7 @@ fn sample_window_placement(w: &Win) -> Option<WindowPlacement> {
     sample_native_placement(&w.window, panel, Some(flags))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Host {
     /// At idle: samples and delivers `App::on_placement` when dirty and changed. Returns true
     /// when the hook finished the window (for example via `Tx::close_window`).
@@ -511,49 +563,32 @@ impl Host {
 /// Converts a saved [`WindowPlacement`] into platform-native `ReopenState` creation bounds:
 /// logical points on macOS, physical pixels (preferring `restore` on Windows/X11) elsewhere,
 /// and logical size with no position on Wayland.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn placement_to_reopen_state(
     placement: WindowPlacement,
     macos: bool,
     wayland: bool,
 ) -> (Option<Position>, Option<RestoredSize>) {
-    let (raw_pos, raw_size) = if !macos && let Some(restore) = placement.restore {
-        restore
-    } else {
-        (placement.position, placement.content_size)
-    };
-    let valid_scale = (placement.scale > 0.0 && placement.scale.is_finite()).then_some(placement.scale);
-    let position = if wayland {
-        None
-    } else if macos {
-        match valid_scale {
-            Some(scale) => Some(Position::Logical(LogicalPosition::new(
-                f64::from(raw_pos.0) / scale,
-                f64::from(raw_pos.1) / scale,
-            ))),
-            None => Some(Position::Physical(PhysicalPosition::new(raw_pos.0, raw_pos.1))),
+    let saved = (placement.position, placement.content_size);
+    let (raw_pos, raw_size) = placement.restore.filter(|_| !macos).unwrap_or(saved);
+    let scale = valid_scale(placement.scale);
+    let position = (!wayland).then(|| match scale.filter(|_| macos) {
+        Some(scale) => Position::Logical(logical_point(raw_pos, scale).into()),
+        None => Position::Physical(PhysicalPosition::new(raw_pos.0, raw_pos.1)),
+    });
+    let has_size = raw_size.0 != 0 && raw_size.1 != 0;
+    let size = has_size.then(|| match scale.filter(|_| macos || wayland) {
+        Some(scale) => {
+            let (w, h) = logical_size(raw_size, scale);
+            RestoredSize::Logical(w, h)
         }
-    } else {
-        Some(Position::Physical(PhysicalPosition::new(raw_pos.0, raw_pos.1)))
-    };
-    let size = if raw_size.0 == 0 || raw_size.1 == 0 {
-        None
-    } else if macos || wayland {
-        match valid_scale {
-            Some(scale) => Some(RestoredSize::Logical(
-                (f64::from(raw_size.0) / scale) as f32,
-                (f64::from(raw_size.1) / scale) as f32,
-            )),
-            None => Some(RestoredSize::Physical(raw_size.0, raw_size.1)),
-        }
-    } else {
-        Some(RestoredSize::Physical(raw_size.0, raw_size.1))
-    };
+        None => RestoredSize::Physical(raw_size.0, raw_size.1),
+    });
     (position, size)
 }
 
 /// One macOS display's global top-left point bounds (`CGDisplayBounds`) and backing scale factor.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MacScreenBounds {
@@ -562,42 +597,33 @@ pub(crate) struct MacScreenBounds {
     pub scale: f64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 impl MacScreenBounds {
     fn valid(self) -> bool {
-        self.scale > 0.0
-            && self.scale.is_finite()
-            && self.size_pt.0 > 0.0
-            && self.size_pt.1 > 0.0
-            && self.origin_pt.0.is_finite()
-            && self.origin_pt.1.is_finite()
-            && self.size_pt.0.is_finite()
-            && self.size_pt.1.is_finite()
+        let ((x, y), (w, h)) = (self.origin_pt, self.size_pt);
+        valid_scale(self.scale).is_some()
+            && w > 0.0
+            && h > 0.0
+            && [x, y, w, h].iter().all(|v| v.is_finite())
     }
 
     /// Physical origin matching winit's macOS `MonitorHandle::position`.
     pub(crate) fn physical_origin(self) -> (i32, i32) {
-        (
-            (self.origin_pt.0 * self.scale).round() as i32,
-            (self.origin_pt.1 * self.scale).round() as i32,
-        )
+        let px = |pt: f64| (pt * self.scale).round() as i32;
+        (px(self.origin_pt.0), px(self.origin_pt.1))
     }
 
     /// Physical size matching winit's macOS `MonitorHandle::size`.
     pub(crate) fn physical_size(self) -> (u32, u32) {
-        (
-            (self.size_pt.0 * self.scale).round().max(0.0) as u32,
-            (self.size_pt.1 * self.scale).round().max(0.0) as u32,
-        )
+        let px = |pt: f64| (pt * self.scale).round().max(0.0) as u32;
+        (px(self.size_pt.0), px(self.size_pt.1))
     }
 
     fn physical_rect(self) -> (i64, i64, i64, i64) {
-        let min_x = (self.origin_pt.0 * self.scale).round() as i64;
-        let min_y = (self.origin_pt.1 * self.scale).round() as i64;
-        let max_x = ((self.origin_pt.0 + self.size_pt.0) * self.scale).round() as i64;
-        let max_y = ((self.origin_pt.1 + self.size_pt.1) * self.scale).round() as i64;
-        (min_x, min_y, max_x, max_y)
+        let px = |pt: f64| (pt * self.scale).round() as i64;
+        let ((x, y), (w, h)) = (self.origin_pt, self.size_pt);
+        (px(x), px(y), px(x + w), px(y + h))
     }
 
     fn contains_physical(self, pos: (i32, i32)) -> bool {
@@ -618,7 +644,7 @@ impl MacScreenBounds {
 /// Logical global-point position (and optional logical size) resolved from physical coordinates on
 /// macOS so winit passes them to AppKit without dividing by `NSScreen::mainScreen` or the
 /// window's current screen scale.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ResolvedMacPlacement {
@@ -638,7 +664,7 @@ pub(crate) struct ResolvedMacPlacement {
 ///    if multiple screens overlap at `position`).
 /// 3. The nearest display in physical space (preferring `fallback_scale` on ties).
 /// 4. `fallback_scale` (or `1.0` if invalid) when no valid screens are available.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn resolve_mac_physical_position(
     position: (i32, i32),
@@ -646,11 +672,7 @@ pub(crate) fn resolve_mac_physical_position(
     screens: &[MacScreenBounds],
     fallback_scale: f64,
 ) -> ResolvedMacPlacement {
-    let fallback = if fallback_scale > 0.0 && fallback_scale.is_finite() {
-        fallback_scale
-    } else {
-        1.0
-    };
+    let fallback = valid_scale(fallback_scale).unwrap_or(1.0);
     let valid_screens = || screens.iter().copied().filter(|s| s.valid());
 
     if let Some(size) = physical_size
@@ -662,50 +684,25 @@ pub(crate) fn resolve_mac_physical_position(
         };
     }
 
-    let mut contained: Option<MacScreenBounds> = None;
-    for screen in valid_screens().filter(|s| s.contains_physical(position)) {
-        match contained {
-            None => contained = Some(screen),
-            Some(prev) if (prev.scale - fallback).abs() > f64::EPSILON
-                && (screen.scale - fallback).abs() <= f64::EPSILON =>
-            {
-                contained = Some(screen);
-            }
-            _ => {}
-        }
-    }
-
-    let scale = if let Some(screen) = contained {
-        screen.scale
-    } else {
-        let mut nearest: Option<(i128, MacScreenBounds)> = None;
-        for screen in valid_screens() {
-            let dist = screen.physical_distance_sq(position);
-            match nearest {
-                None => nearest = Some((dist, screen)),
-                Some((best_dist, best_screen))
-                    if dist < best_dist
-                        || (dist == best_dist
-                            && (best_screen.scale - fallback).abs() > f64::EPSILON
-                            && (screen.scale - fallback).abs() <= f64::EPSILON) =>
-                {
-                    nearest = Some((dist, screen));
-                }
-                _ => {}
-            }
-        }
-        nearest.map_or(fallback, |(_, s)| s.scale)
-    };
+    let preferred = |s: &MacScreenBounds| (s.scale - fallback).abs() <= f64::EPSILON;
+    let contained = || valid_screens().filter(move |s| s.contains_physical(position));
+    let nearest =
+        || valid_screens().min_by_key(|s| (s.physical_distance_sq(position), !preferred(s)));
+    let scale = contained()
+        .find(preferred)
+        .or_else(|| contained().next())
+        .or_else(nearest)
+        .map_or(fallback, |s| s.scale);
 
     ResolvedMacPlacement {
-        logical_position: (f64::from(position.0) / scale, f64::from(position.1) / scale),
+        logical_position: logical_point(position, scale),
         logical_size: physical_size.map(|(w, h)| (f64::from(w) / scale, f64::from(h) / scale)),
     }
 }
 
 /// Applies an explicit logical position or macOS screen-resolved physical position onto creation
 /// `WindowAttributes`, before `ReopenState`'s create plan overrides it if present.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn apply_initial_position_attrs(
     mut attrs: WindowAttributes,
     logical_position: Option<(f64, f64)>,
@@ -717,10 +714,7 @@ pub(in crate::window) fn apply_initial_position_attrs(
     }
     if let (Some(pos), Some((screens, fallback))) = (options.position, mac_screens) {
         let resolved = resolve_mac_physical_position(pos, options.physical_size, screens, fallback);
-        attrs = attrs.with_position(Position::Logical(LogicalPosition::new(
-            resolved.logical_position.0,
-            resolved.logical_position.1,
-        )));
+        attrs = attrs.with_position(Position::Logical(resolved.logical_position.into()));
         if let Some((w, h)) = resolved.logical_size {
             attrs = attrs.with_inner_size(Size::Logical(LogicalSize::new(w, h)));
         }
@@ -733,7 +727,7 @@ pub(in crate::window) fn apply_initial_position_attrs(
 /// Active only when `.centered()` was requested and no explicit position (`WindowOptions::position`,
 /// `App::logical_position`), overlay `PlaceRequest`, or saved/reopened position (`CreatePlan::position`)
 /// overrides it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn should_center_on_create(
     centered: bool,
     options_position: Option<(i32, i32)>,
@@ -754,7 +748,7 @@ pub(in crate::window) fn should_center_on_create(
 /// height above, clamped to the work area). Used on X11 before `map_window`, where WM decoration
 /// extents are not yet available (exact for borderless windows, approximate by frame borders for
 /// server-decorated windows).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(x11, test)), allow(dead_code))]
 pub(in crate::window) fn centered_physical_position(
     inner_size: Option<Size>,
@@ -764,19 +758,14 @@ pub(in crate::window) fn centered_physical_position(
     work_size: (u32, u32),
     scale: f64,
 ) -> (i32, i32) {
-    let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
-    let mut size: (u32, u32) = inner_size
-        .map(|s| s.to_physical::<u32>(scale).into())
-        .unwrap_or((800, 600));
-    if let Some(max) = max_inner_size {
-        let max: (u32, u32) = max.to_physical::<u32>(scale).into();
-        size.0 = size.0.min(max.0);
-        size.1 = size.1.min(max.1);
+    let scale = valid_scale(scale).unwrap_or(1.0);
+    let to_physical = |s: Size| -> (u32, u32) { s.to_physical::<u32>(scale).into() };
+    let mut size = inner_size.map_or((800, 600), to_physical);
+    if let Some(max) = max_inner_size.map(to_physical) {
+        size = (size.0.min(max.0), size.1.min(max.1));
     }
-    if let Some(min) = min_inner_size {
-        let min: (u32, u32) = min.to_physical::<u32>(scale).into();
-        size.0 = size.0.max(min.0);
-        size.1 = size.1.max(min.1);
+    if let Some(min) = min_inner_size.map(to_physical) {
+        size = (size.0.max(min.0), size.1.max(min.1));
     }
     let visible = [
         work_origin.0 as f32,

@@ -17,6 +17,37 @@ impl<S: 'static> Runtime<S> {
         out
     }
 
+    /// Advances one frame identically to [`Self::frame`], returning the final resolved
+    /// pre-rasterization semantic [`FrameSnapshot`](crate::FrameSnapshot) in logical view points
+    /// without emitting GPU instances or rasterizing into the glyph / image atlases.
+    ///
+    /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
+    /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
+    #[inline(always)]
+    pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
+        self.drain_headless_handle_updates();
+        let out = self.with_scoped_driver(|core, app| core.frame_snapshot(app, dt));
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
+        out
+    }
+
+    /// Advances one frame `gap` seconds after the previous frame using the same
+    /// `FrameClock` cap (`250 ms`) that real window hosts apply across stalls, hitches, or
+    /// covered gaps: the logical app clock advances by the full `gap`, while animation time
+    /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
+    /// `dt` to all motion after).
+    #[inline(always)]
+    pub fn frame_after_gap(&mut self, gap: f64) -> bool {
+        self.drain_headless_handle_updates();
+        let out = self.with_scoped_driver(|core, app| core.frame_after_gap(app, gap));
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
+        out
+    }
+
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.drain_headless_handle_updates();
@@ -58,36 +89,103 @@ impl<S: 'static> Runtime<S> {
 
     /// Whether the last focus notification delivered to this window reported it as focused.
     #[inline(always)]
-    pub fn window_focused(&self) -> bool { self.core().host.window_focused == Some(true) }
+    pub fn window_focused(&self) -> bool {
+        self.core().host.window_focused == Some(true)
+    }
 
     #[inline(always)]
-    pub(crate) fn keys_lost(&mut self) { self.core_mut().keys_lost(); }
+    pub(crate) fn keys_lost(&mut self) {
+        self.with_scoped_driver(|core, app| core.keys_lost(app));
+    }
 
     #[inline(always)]
-    pub(crate) fn keys_queued(&self) -> bool { self.core().keys_queued() }
+    pub(crate) fn keys_queued(&self) -> bool {
+        self.core().keys_queued()
+    }
 
     #[inline(always)]
-    pub(crate) fn needs_commit(&self) -> bool { self.core().needs_commit() }
+    pub(crate) fn needs_commit(&self) -> bool {
+        self.core().needs_commit()
+    }
 
     #[inline(always)]
-    pub(crate) fn stale(&self) -> bool { self.core().stale() }
+    pub(crate) fn stale(&self) -> bool {
+        self.core().stale()
+    }
 
     #[inline(always)]
-    pub(crate) fn patch_pending(&self) -> bool { self.core().patch_pending() }
+    pub(crate) fn patch_pending(&self) -> bool {
+        self.core().patch_pending()
+    }
 
     /// Details of the active panic when this window is currently rendering its panic-recovery
     /// fallback UI (`None` while healthy or when panic recovery is disabled).
     #[inline(always)]
-    pub fn panic_report(&self) -> Option<&crate::PanicReport> { self.core().panic_report() }
+    pub fn panic_report(&self) -> Option<&crate::PanicReport> {
+        self.core().panic_report()
+    }
 
     /// Clears this window's panicked state so the next frame rebuilds its normal view from a
     /// fresh memo cache (same as [`Tx::recover_panic`]).
     #[inline(always)]
-    pub fn recover_panic(&mut self) { self.core_mut().recover_panic(); }
+    pub fn recover_panic(&mut self) {
+        self.core_mut().recover_panic();
+    }
 
     /// Custom element shaders emitted for the current frame's `instances`.
     #[inline(always)]
-    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { self.core().element_shaders() }
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
+        self.core().element_shaders()
+    }
+    /// Linear-gradient alpha masks emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] {
+        self.core().layer_masks()
+    }
+    /// Shutter motion-blur draws emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] {
+        self.core().layer_motion_blurs()
+    }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
+        self.core().layer_scroll_fade_blurs()
+    }
+    #[inline]
+    pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
+        self.core().layer_drop_shadows()
+    }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
+        self.core().backdrop_filters()
+    }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] {
+        self.core().effect_backdrops()
+    }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
+        self.core().presence_blur_cohort()
+    }
+
+    /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
+    /// live-subscription counters.
+    #[inline(always)]
+    pub fn retained_stats(&self) -> crate::memo::retained::RetainedStats {
+        self.core().commit.retained.snapshot_stats()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn last_retained_splice_order(&self) -> &[u64] {
+        &self.core().commit.retained.last_splice_order
+    }
+
+    /// Opt-in debug staleness check across all mounted [`RetainedRegion`](crate::RetainedRegion)s.
+    ///
+    /// Re-runs each mounted region's builder under paused tracked reads without committing or
+    /// incrementing `stats.commits` / `stats.rebuilds`, returning one warning per region whose
+    /// freshly built subtree differs from its last committed snapshot. Always empty in release.
+    pub fn verify_retained_regions(&mut self) -> Vec<String> {
+        self.with_scoped_driver(|core, app| core.verify_retained_regions(app))
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]
@@ -100,23 +198,35 @@ impl<S: 'static> Runtime<S> {
 
     /// Lands every track before the next frame: growth, reveals and follow-the-end.
     #[inline(always)]
-    pub fn settle_all(&mut self) { self.core_mut().settle_all(); }
+    pub fn settle_all(&mut self) {
+        self.core_mut().settle_all();
+    }
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn settle_reveal(&mut self) { self.core_mut().settle_reveal(); }
+    pub(crate) fn settle_reveal(&mut self) {
+        self.core_mut().settle_reveal();
+    }
 
     #[inline(always)]
-    pub(crate) fn ignore_minimize(&mut self, what: &str) { self.core_mut().ignore_minimize(what); }
+    pub(crate) fn ignore_minimize(&mut self, what: &str) {
+        self.core_mut().ignore_minimize(what);
+    }
 
     #[inline(always)]
-    pub(crate) fn take_user_close_request(&mut self) -> bool { self.core_mut().take_user_close_request() }
+    pub(crate) fn take_user_close_request(&mut self) -> bool {
+        self.core_mut().take_user_close_request()
+    }
 
     #[inline(always)]
-    pub(crate) fn minimize_step(&mut self, event: crate::window::MinimizeEvent) -> bool { self.core_mut().minimize_step(event) }
+    pub(crate) fn minimize_step(&mut self, event: crate::window::MinimizeEvent) -> bool {
+        self.core_mut().minimize_step(event)
+    }
 
     #[inline(always)]
-    pub(crate) fn schedule_pending_wakes(&mut self) { self.core_mut().schedule_pending_wakes(); }
+    pub(crate) fn schedule_pending_wakes(&mut self) {
+        self.core_mut().schedule_pending_wakes();
+    }
 
     /// Next requested wake on the unscaled app clock. None lets the shell sleep indefinitely.
     #[inline(always)]
@@ -128,24 +238,83 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// The unscaled logical clock `poll` receives and handlers read via
+    /// [`Tx::clock`](crate::Tx::clock), in seconds (the sum of every [`Self::frame`]'s `dt`).
+    #[inline(always)]
+    pub fn clock(&self) -> f64 {
+        self.core().clock
+    }
+
+    /// Whether any animation, scroll momentum, reveal, or loop is still active after the last
+    /// [`Self::frame`] (`Runtime::animating`).
+    #[inline(always)]
+    pub fn animating(&self) -> bool {
+        self.core().animating
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn text_fill_only_animating(&self) -> bool {
+        self.core().text_fill_only_animating()
+    }
+
+    /// Whether the last frame's commit landed every track via [`Tx::settle`](crate::Tx::settle)
+    /// (`Runtime::settled`).
+    #[inline(always)]
+    pub fn settled(&self) -> bool {
+        self.core().settled
+    }
+
+    /// Time from [`Self::clock`] until the next wake `poll` or motion asked for, rounded to
+    /// nanoseconds but at least one nanosecond while a finite deadline is still ahead, and zero
+    /// once it is due; `None` while nothing asked (or when the deadline is non-finite). A headless
+    /// [`Self::frame`] runs `poll` at every wake inside its step, so a test can step past several
+    /// at once.
+    #[inline(always)]
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        self.core().next_wake_duration(self.wake_deadline())
+    }
+
     /// The native window or overlay's frame counts; `None` headless.
     #[inline(always)]
-    pub fn surface_stats(&self) -> Option<crate::SurfaceStats> { self.core().surface_stats() }
+    pub fn surface_stats(&self) -> Option<crate::SurfaceStats> {
+        self.core().surface_stats()
+    }
 
     #[cfg(any(test, feature = "frame-profile"))]
     #[inline(always)]
-    pub(crate) fn polled_at(&self) -> f64 { self.core().polled_at() }
+    pub(crate) fn polled_at(&self) -> f64 {
+        self.core().polled_at()
+    }
 
     #[cfg(feature = "frame-profile")]
     #[inline(always)]
-    pub(crate) fn poll_wake_deadline(&self) -> Option<f64> { self.core().poll_wake_deadline() }
+    pub(crate) fn poll_wake_deadline(&self) -> Option<f64> {
+        self.core().poll_wake_deadline()
+    }
 
     #[cfg(feature = "frame-profile")]
     #[inline(always)]
-    pub(crate) fn motion_wake_deadline(&self) -> Option<f64> { self.core().motion_wake_deadline() }
+    pub(crate) fn motion_wake_deadline(&self) -> Option<f64> {
+        self.core().motion_wake_deadline()
+    }
 
     #[inline(always)]
-    pub fn tracing(&self) -> bool { self.core().tracing() }
+    pub fn tracing(&self) -> bool {
+        self.core().tracing()
+    }
+
+    /// Attaches or replaces the scene's motion-lint trace writer.
+    #[inline(always)]
+    pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        self.core_mut().set_trace(trace);
+    }
+
+    /// Detaches and returns the scene's motion-lint trace writer, if any.
+    #[inline(always)]
+    pub fn take_trace(&mut self) -> Option<rune_motion::MotionTrace> {
+        self.core_mut().take_trace()
+    }
 
     /// A scalar from the actual draw path (e.g. `shell.width`).
     #[inline(always)]
@@ -161,11 +330,15 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(feature = "frame-profile")]
     #[inline(always)]
-    pub(crate) fn fp_loops(&self) -> Vec<String> { self.core().fp_loops() }
+    pub(crate) fn fp_loops(&self) -> Vec<String> {
+        self.core().fp_loops()
+    }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[inline(always)]
-    pub(crate) fn loops_shown(&self) -> bool { self.core().loops_shown() }
+    pub(crate) fn loops_shown(&self) -> bool {
+        self.core().loops_shown()
+    }
 
     /// The window's size in its points and its scale.
     #[inline(always)]
@@ -180,23 +353,74 @@ impl<S: 'static> Runtime<S> {
 
     /// The view's UI zoom from the last commit (`Cx::zoom`), 1 when unzoomed.
     #[inline(always)]
-    pub fn zoom(&self) -> f32 { self.core().host.zoom() }
+    pub fn zoom(&self) -> f32 {
+        self.core().host.zoom()
+    }
+
+    /// A copy of the view's current [`Env`] (`system_dark` and effective view `scale`, equal to
+    /// `window_scale() * zoom()`), matching [`Cx::env`](crate::Cx::env).
+    ///
+    /// Update `system_dark` through [`Self::set_system_dark`] and `scale` through
+    /// [`Self::set_viewport`] (or [`Cx::zoom`](crate::Cx::zoom)) so dirty flags, relayout, and
+    /// retained scene pixel scale stay synchronized. Because [`Env`] is `Copy`, copy it out
+    /// before taking a mutable borrow of `self.state` when both are needed in the same scope.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 2.0));
+    /// assert!(rt.env().system_dark);
+    /// assert_eq!(rt.env().scale, 2.0);
+    /// rt.set_system_dark(false);
+    /// assert!(!rt.env().system_dark);
+    /// ```
+    #[inline(always)]
+    pub fn env(&self) -> Env {
+        self.core().env()
+    }
+
+    /// The view's viewport in view points ([`Self::window_viewport`] divided by [`Self::zoom`]).
+    ///
+    /// Update it through [`Self::set_viewport`] so zoom, relayout, flight cancellation, layout
+    /// feedback, and retained scene pixel scale stay synchronized. Because the returned tuple is
+    /// `Copy`, copy it out before taking a mutable borrow of `self.state` when both are needed.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (320.0, 240.0), Env::default());
+    /// assert_eq!(rt.viewport(), (320.0, 240.0));
+    /// rt.set_viewport((640.0, 360.0), 2.0);
+    /// assert_eq!(rt.viewport(), (640.0, 360.0));
+    /// ```
+    #[inline(always)]
+    pub fn viewport(&self) -> (f32, f32) {
+        self.core().viewport()
+    }
 
     /// The window's size in its own points, before the view's zoom.
     #[inline(always)]
-    pub fn window_viewport(&self) -> (f32, f32) { self.core().host.window_viewport() }
+    pub fn window_viewport(&self) -> (f32, f32) {
+        self.core().host.window_viewport()
+    }
 
     /// The window's scale, before the view's zoom.
     #[inline(always)]
-    pub fn window_scale(&self) -> f32 { self.core().host.window_scale() }
+    pub fn window_scale(&self) -> f32 {
+        self.core().host.window_scale()
+    }
 
     /// Physical pixels per view point: what a host divides physical pointer coordinates by.
     #[inline(always)]
-    pub fn input_scale(&self) -> f32 { self.core().input_scale() }
+    pub fn input_scale(&self) -> f32 {
+        self.core().input_scale()
+    }
 
     /// A rect `[x, y, w, h]` from view points to window points.
     #[inline(always)]
-    pub fn to_window(&self, r: [f32; 4]) -> [f32; 4] { self.core().host.to_window(r) }
+    pub fn to_window(&self, r: [f32; 4]) -> [f32; 4] {
+        self.core().host.to_window(r)
+    }
 
     /// The root's natural height at the current width, in window points.
     #[inline(always)]
@@ -232,5 +456,115 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
         self.core_mut().set_window_origin(origin)
+    }
+
+    /// Zero-allocation per-window CPU/GPU resource residency snapshot across all 8 Rune owners.
+    ///
+    /// Native and `wasm32` web GPU hosts populate GPU owners when per-frame tracking is enabled via
+    /// [`crate::render::set_residency_tracking`] or on rest/trim. On headless or CPU-only sessions
+    /// without a GPU host snapshot, GPU owners report `0` bytes while `CpuGlyphAtlas` reflects
+    /// live CPU glyph-atlas residency.
+    #[inline]
+    pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
+        self.core().residency_snapshot()
+    }
+
+    /// Latest per-kind GPU texture and buffer byte breakdown published by this window's renderer.
+    ///
+    /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
+    /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` when no GPU
+    /// snapshot has been published yet (headless, CPU-only, or after GPU loss).
+    #[inline]
+    pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
+        self.core().gpu_resource_usage()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_gpu_resource_reads_for_test(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        self.with_scoped_driver(|core, app| core.deliver_gpu_resource_reads(app, usage))
+    }
+}
+
+impl crate::runtime::RuntimeCore {
+    #[inline(never)]
+    pub(crate) fn frame_after_gap(&mut self, app: &mut dyn AppDriver, gap: f64) -> bool {
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        let step = crate::frame::clock::split(gap, self.animating);
+        self.clock += (gap - step.total()).max(0.0);
+        self.frame_split(app, step.catch_up, step.dt)
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_wall_time_core(&mut self, at: crate::time::SystemTime) {
+        let clock = self.clock;
+        self.frame.set_virtual_wall_time(at, clock);
+    }
+
+    #[inline(never)]
+    pub(crate) fn advance_wall_time_core(&mut self, by: std::time::Duration) {
+        let clock = self.clock;
+        self.frame.advance_virtual_wall_time(by, clock);
+    }
+
+    #[inline(never)]
+    pub(crate) fn wall_time_core(&self) -> crate::time::SystemTime {
+        self.frame.wall_now(self.clock)
+    }
+
+    #[inline(never)]
+    pub(crate) fn set_system_caret_blink_secs(&mut self, period: Option<(f64, f64)>) {
+        let timing = period.and_then(|(on, off)| {
+            crate::platform::caret_blink::CaretBlinkTiming::from_secs(on, off)
+        });
+        self.set_system_caret_blink(timing);
+    }
+
+    #[inline(never)]
+    pub(crate) fn system_caret_blink_secs(&self) -> Option<(f64, f64)> {
+        self.host
+            .system_caret_blink()
+            .map(crate::platform::caret_blink::CaretBlinkTiming::as_secs_pair)
+    }
+
+    #[inline(never)]
+    pub(crate) fn next_wake_duration(&self, deadline: Option<f64>) -> Option<std::time::Duration> {
+        let deadline = deadline?;
+        if !deadline.is_finite() {
+            return None;
+        }
+        let left = deadline - self.clock;
+        if !left.is_finite() {
+            return None;
+        }
+        if left <= 0.0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
+        Some(wait.max(std::time::Duration::from_nanos(1)))
+    }
+
+    /// Nondestructive cumulative `LayoutBoundary` remount admission and seven blocker counters
+    /// tagged with this runtime's internal producer identity (excluding last-commit visit fields).
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn fast_path_remount_snapshot(&self) -> crate::RemountFastPathSnapshot {
+        let s = &self.stats;
+        crate::RemountFastPathSnapshot::new(
+            self.host.companion.runtime_id(),
+            s.bounded_remounts,
+            crate::RemountBlockerCounts {
+                multi_or_items: s.remount_blocked_multi_or_items,
+                sizing_or_epoch: s.remount_blocked_sizing_or_epoch,
+                scrollport: s.remount_blocked_scrollport,
+                boundary_style: s.remount_blocked_boundary_style,
+                interior_hazard: s.remount_blocked_interior_hazard,
+                cross_boundary: s.remount_blocked_cross_boundary,
+                cross_boundary_reasons: s.remount_cross_boundary_reasons,
+                post_check: s.remount_blocked_post_check,
+            },
+        )
     }
 }

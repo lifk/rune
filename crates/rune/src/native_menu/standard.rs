@@ -66,7 +66,20 @@ pub(crate) struct KeyDown { pub chars: String, pub cmd: bool, pub shift: bool, p
 impl Standard {
     /// Whether `key` is this item's own equivalent, so it can reach Rune as it is.
     pub(crate) fn matches(&self, key: &KeyDown) -> bool {
-        key.chars.to_lowercase() == self.key.to_string() && key.cmd && key.shift == self.shift && !key.alt && !key.ctrl
+        if !(key.cmd && key.shift == self.shift && !key.alt && !key.ctrl) {
+            return false;
+        }
+        if key.chars.is_ascii() && self.key.is_ascii() {
+            return key.chars.len() == 1
+                && key.chars.as_bytes()[0].to_ascii_lowercase() == self.key as u8;
+        }
+        let mut chars = key.chars.chars();
+        let Some(ch) = chars.next() else { return false };
+        if chars.next().is_some() {
+            return false;
+        }
+        let mut lower = ch.to_lowercase();
+        lower.next() == Some(self.key) && lower.next().is_none()
     }
 }
 
@@ -78,7 +91,8 @@ impl Equivalent {
     /// `None` for an item without one.
     pub(crate) fn new(key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> Option<Self> {
         if key.is_empty() { return None; }
-        let lower = key.to_lowercase();
+        // ASCII keys (nearly all) take the byte-wise lowercase; it matches `to_lowercase` on ASCII.
+        let lower = if key.is_ascii() { key.to_ascii_lowercase() } else { key.to_lowercase() };
         Some(Self { shift: shift || lower != key, key: lower, cmd, alt, ctrl })
     }
 }

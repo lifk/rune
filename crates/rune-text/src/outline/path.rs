@@ -78,6 +78,12 @@ pub(crate) struct Paths {
 }
 
 impl Paths {
+    /// Whether no text node is currently drawing straight from outlines (`Moving` or `Landing`).
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.now.is_empty()
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         std::mem::swap(&mut self.now, &mut self.last);
         self.now.clear();
@@ -86,15 +92,25 @@ impl Paths {
     pub(crate) fn trim(&mut self) {
         for map in [&mut self.now, &mut self.last] {
             let cap = map.len().saturating_mul(2).max(32);
-            if map.capacity() > cap {
+            if map.capacity() > crate::hash_usable_cap(cap) {
                 map.shrink_to(cap);
             }
         }
     }
 
+    /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
+    /// outline-glyph instances without calling [`Self::step`].
+    pub(crate) fn keep_moving(&mut self, node: u64) {
+        self.last.remove(&node);
+        self.now.insert(node, RasterPath::Moving);
+    }
+
     /// Steps `node`'s path once a frame; later asks in the same frame get the same path and no
     /// effects.
     pub(crate) fn step(&mut self, node: u64, frame: Frame) -> (RasterPath, Effects<PathEffect>) {
+        if frame == Frame::Resting && self.now.is_empty() && self.last.is_empty() {
+            return (RasterPath::Still, Effects::none());
+        }
         if let Some(&path) = self.now.get(&node) {
             return (path, Effects::none());
         }

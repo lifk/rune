@@ -5,11 +5,21 @@ use std::sync::{Arc, Weak};
 use crate::app::Shared;
 use crate::machine::Attempt;
 
+#[cfg(target_os = "ios")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_os = "ios")]
+use super::ios;
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+use super::linux;
 #[cfg(target_os = "macos")]
 use super::{bar_wait, default_macos, macos, standard_macos};
 #[cfg(target_os = "windows")]
 use super::win32;
-use super::{Dispatch, HubCore, MenuError, Presence, dispatch_typed, enqueue_core, validate};
+use super::{HubCore, MenuError, Presence, enqueue_core, hooks, validate};
+
+#[cfg(target_os = "ios")]
+static NEXT_IOS_GUARD: AtomicU64 = AtomicU64::new(1);
 
 /// Who holds the macOS menu bar's custom items: nobody, or the guard of the App whose window
 /// last took focus (`MenuGuard::claim`), with the items it put there.
@@ -53,22 +63,22 @@ pub(super) fn bar_state<R>(f: impl FnOnce(&mut bar_wait::BarWait) -> R) -> R {
 /// `default_macos::ensure`, once a launch's waiting menu bar is made: winit's default menu is
 /// the root it keeps.
 #[cfg(target_os = "macos")]
-pub(crate) fn ensure_default_menu(app: &objc2_app_kit::NSApplication) -> objc2::rc::Retained<objc2_app_kit::NSMenu> {
-    bar_ready();
+pub(super) fn ensure_default_menu(app: &objc2_app_kit::NSApplication) -> objc2::rc::Retained<objc2_app_kit::NSMenu> {
+    bar_ready_impl();
     default_macos::ensure(app)
 }
 
 /// `default_macos::promote`, once a launch's waiting menu bar is made.
 #[cfg(target_os = "macos")]
-pub(crate) fn promote_default_menu(app: &objc2_app_kit::NSApplication) {
-    bar_ready();
+pub(super) fn promote_default_menu_impl(app: &objc2_app_kit::NSApplication) {
+    bar_ready_impl();
     default_macos::promote(app);
 }
 
 /// The event loop starts a regular app with winit's default menu turned off: the menu bar is
-/// made once the first window's first frame is on its way (`bar_ready`).
+/// made once the first window's first frame is on its way (`bar_ready_impl`).
 #[cfg(target_os = "macos")]
-pub(crate) fn bar_waits() {
+pub(super) fn bar_waits_impl() {
     bar_state(bar_wait::BarWait::begin);
 }
 
@@ -77,7 +87,7 @@ pub(crate) fn bar_waits() {
 /// first window's first frame is on its way, at the end of a launch that drew none, and by
 /// whatever needs the menu bar before that (`ensure_default_menu`). True when this call made it.
 #[cfg(target_os = "macos")]
-pub(crate) fn bar_ready() -> bool {
+pub(super) fn bar_ready_impl() -> bool {
     let Some(owed) = bar_state(bar_wait::BarWait::end) else { return false };
     winit::platform::macos::install_default_menu();
     if let Some(opt_in) = owed.standard { standard_macos::install(opt_in); }
@@ -85,12 +95,12 @@ pub(crate) fn bar_ready() -> bool {
 }
 
 /// Lists `window` in the Window menu now, as AppKit does when a window is ordered in. The
-/// launch's first window was ordered in before its menu bar was made (`bar_ready`): AppKit
+/// launch's first window was ordered in before its menu bar was made (`bar_ready_impl`): AppKit
 /// would list it once the app is active, after the launch's later windows, where it was the
 /// first of the list.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn list_window(window: &winit::window::Window) {
+pub(super) fn list_window_impl(window: &winit::window::Window) {
     let (Some(mtm), Some(window)) = (objc2::MainThreadMarker::new(), crate::platform::macos::ns_window(window)) else { return };
     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     // SAFETY: main thread; the window and its title are retained across AppKit's own call for
@@ -103,15 +113,28 @@ pub(crate) fn list_window(window: &winit::window::Window) {
 
 pub(crate) struct MenuGuard {
     core: Weak<HubCore>,
-    dispatch: Dispatch,
     /// Whether the bar holds this guard's items.
     placed: Placed,
-    /// This guard's name in `BAR`.
-    #[cfg(target_os = "macos")]
+    /// This guard's name in the process-wide menu bar (`BAR` on macOS, `ACTIVE` on iOS); `0`
+    /// until the first hooked `drain` or `claim`.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     id: u64,
-    /// Attached per-window Win32 menu bar on standard OS-decorated Windows windows.
+    /// Type-erased `win32::Native` attached per-window Win32 menu bar so dropping an unused
+    /// `MenuGuard` never roots `win32::Native::drop`.
     #[cfg(target_os = "windows")]
-    win32: Option<win32::Native>,
+    win32: Option<Box<dyn std::any::Any>>,
+    /// Lightweight Win32 `WM_ENTERMENULOOP` modal-turn subclass kept on standard OS-decorated
+    /// windows while `NATIVE_MENU_HOOK` is unregistered (also retains the `HWND` for lazy upgrade).
+    #[cfg(target_os = "windows")]
+    win32_modal_turns: Option<win32::ModalTurnsGuard>,
+    /// Type-erased `linux::Native` attached per-window `com.canonical.dbusmenu` controller so
+    /// dropping an unused `MenuGuard` never roots `linux::Native::drop`.
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    linux: Option<Box<dyn std::any::Any>>,
+    /// `true` when `attach_window` ran on Linux before `NATIVE_MENU_HOOK` registered so
+    /// `Host::drain` lazily attaches once `AppHandle::set_menu` registers the hook.
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    needs_window_attach: bool,
 }
 
 /// Where this guard's items stand: not in the bar yet, or the set it last put there.
@@ -125,34 +148,52 @@ enum Placed {
 
 impl MenuGuard {
     pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> Self {
-        let weak = Arc::downgrade(shared);
-        let dispatch: Dispatch = Arc::new(move |revision, id| {
-            if let Some(shared) = weak.upgrade() {
-                dispatch_typed(&shared, revision, id);
-            }
-        });
-        Self::attach_core(&shared.menus.core, dispatch, headless)
+        let mut guard = Self::attach_empty(&shared.menus.core, headless);
+        hooks::attach_hooked(&mut guard, &shared.menus.core);
+        guard
     }
 
-    fn attach_core(core: &Arc<HubCore>, dispatch: Dispatch, headless: bool) -> Self {
+    fn attach_empty(core: &Arc<HubCore>, headless: bool) -> Self {
+        crate::sync::lock_unpoisoned(&core.state).presence = Presence::Running { headless };
+        Self {
+            core: Arc::downgrade(core),
+            placed: Placed::Fresh,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            id: 0,
+            #[cfg(target_os = "windows")]
+            win32: None,
+            #[cfg(target_os = "windows")]
+            win32_modal_turns: None,
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            linux: None,
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            needs_window_attach: false,
+        }
+    }
+
+    pub(super) fn attach_hooked_impl(&mut self, core: &HubCore) {
         let mut state = crate::sync::lock_unpoisoned(&core.state);
-        state.presence = Presence::Running { headless };
-        if let Err(error) = validate(&state.descriptions) {
+        if !state.descriptions.is_empty() && let Err(error) = validate(&state.descriptions) {
             state.clear();
             state.errors.push(error);
         }
         drop(state);
-        let mut guard = Self {
-            core: Arc::downgrade(core),
-            dispatch,
-            placed: Placed::Fresh,
+        self.drain_impl();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn ensure_id(&mut self) -> u64 {
+        if self.id == 0 {
             #[cfg(target_os = "macos")]
-            id: NEXT_GUARD.with(|n| n.replace(n.get() + 1)),
-            #[cfg(target_os = "windows")]
-            win32: None,
-        };
-        guard.drain();
-        guard
+            {
+                self.id = NEXT_GUARD.with(|n| n.replace(n.get() + 1));
+            }
+            #[cfg(target_os = "ios")]
+            {
+                self.id = NEXT_IOS_GUARD.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.id
     }
 
     /// Attaches a Win32 menu bar to a standard OS-decorated Windows `window` and installs any
@@ -160,13 +201,30 @@ impl MenuGuard {
     /// instead so Rune's custom chrome is not clobbered.
     #[cfg(target_os = "windows")]
     pub(crate) fn attach_window(&mut self, window: &winit::window::Window) {
+        self.win32_modal_turns = None;
+        let Some(hwnd) = crate::platform::win32::hwnd(window) else {
+            return;
+        };
+        if !hooks::attach_hwnd(self, hwnd) {
+            self.win32_modal_turns = win32::ModalTurnsGuard::new(hwnd);
+        }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(super) fn attach_hwnd(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+        hooks::register_native_menu();
+        self.win32_modal_turns = None;
+        self.attach_hwnd_impl(hwnd);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn attach_hwnd_impl(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
         self.win32 = None;
-        let Some(hwnd) = crate::platform::win32::hwnd(window) else { return };
         match win32::Native::new(hwnd) {
             Ok(native) => {
-                self.win32 = Some(native);
+                self.win32 = Some(Box::new(native));
                 self.placed = Placed::Fresh;
-                self.drain();
+                self.drain_impl();
             }
             Err(error) => {
                 eprintln!("rune: {error}");
@@ -177,54 +235,269 @@ impl MenuGuard {
         }
     }
 
-    /// Detaches any active Win32 menu bar (for window release/teardown or custom-titlebar windows).
-    #[cfg(target_os = "windows")]
+    /// Attaches a Linux `com.canonical.dbusmenu` global menu controller to `window` and syncs
+    /// any queued items immediately. `wake` wakes the window's event loop when
+    /// `com.canonical.AppMenu.Registrar` appears or disappears on the session bus.
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    pub(crate) fn attach_window(
+        &mut self,
+        window: &winit::window::Window,
+        wake: crate::runtime::Waker,
+    ) {
+        if !hooks::attach_window_linux(self, window, wake) {
+            self.needs_window_attach = true;
+            return;
+        }
+        self.needs_window_attach = false;
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline]
+    pub(crate) fn needs_window_attach(&self) -> bool {
+        self.needs_window_attach && hooks::is_registered()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    pub(super) fn attach_window_linux_impl(
+        &mut self,
+        window: &winit::window::Window,
+        wake: crate::runtime::Waker,
+    ) {
+        self.linux = None;
+        self.linux = Some(Box::new(linux::Native::new(window, wake)));
+        self.placed = Placed::Fresh;
+        self.drain_impl();
+    }
+
+    /// Detaches any active per-window native menu bar (for window release/teardown or Windows
+    /// custom-titlebar windows).
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     pub(crate) fn detach_window(&mut self) {
-        self.win32 = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.win32_modal_turns = None;
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.needs_window_attach = false;
+        }
+        self.placed = Placed::Fresh;
+        hooks::detach_window(self);
+    }
+
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    pub(super) fn detach_window_impl(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.win32 = None;
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.linux = None;
+        }
         self.placed = Placed::Fresh;
     }
 
-    /// Matches a key press against the attached Win32 menu bar's enabled `key_equivalent` items.
+    /// Detaches any active per-window native menu bar for an already-destroyed native window,
+    /// skipping dead-XID X11 property deletes while still cleaning up D-Bus and local state.
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    pub(crate) fn detach_destroyed(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.win32_modal_turns = None;
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.needs_window_attach = false;
+        }
+        self.placed = Placed::Fresh;
+        hooks::detach_destroyed(self);
+    }
+
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    pub(super) fn detach_destroyed_impl(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        if let Some(linux) = self
+            .linux
+            .as_mut()
+            .and_then(|native| native.downcast_mut::<linux::Native>())
+        {
+            linux.mark_window_destroyed();
+        }
+        self.detach_window_impl();
+    }
+
+    /// Whether an OS native menu bar is currently attached or exported and visible for this window.
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", feature = "dbus"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn has_native_menubar(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.core.upgrade().is_some_and(|core| {
+                matches!(
+                    crate::sync::lock_unpoisoned(&core.state).presence,
+                    Presence::Running { headless: false }
+                )
+            })
+        }
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        {
+            hooks::has_native_menubar(self)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", feature = "dbus"),
+        )))]
+        {
+            false
+        }
+    }
+
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    pub(super) fn has_native_menubar_impl(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.win32
+                .as_ref()
+                .and_then(|native| native.downcast_ref::<win32::Native>())
+                .is_some_and(win32::Native::has_attached_menubar)
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.linux
+                .as_ref()
+                .and_then(|native| native.downcast_ref::<linux::Native>())
+                .is_some_and(linux::Native::has_exported_menubar)
+        }
+    }
+
+    /// Matches a key press against the active native menu bar's enabled `key_equivalent` items.
     /// Returns `(run, keys_first)` when an item matches.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline]
     pub(crate) fn match_accelerator(
         &self,
         physical: Option<crate::PhysicalKeyCode>,
         logical: Option<&crate::KeyEvent>,
         mods: crate::Mods,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
-        self.win32.as_ref()?.match_accelerator(physical, logical, mods)
+        hooks::match_accelerator(self, physical, logical, mods)
+    }
+
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    pub(super) fn match_accelerator_impl(
+        &self,
+        physical: Option<crate::PhysicalKeyCode>,
+        logical: Option<&crate::KeyEvent>,
+        mods: crate::Mods,
+    ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
+        #[cfg(target_os = "windows")]
+        {
+            self.win32
+                .as_ref()
+                .and_then(|native| native.downcast_ref::<win32::Native>())?
+                .match_accelerator(physical, logical, mods)
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            let native = self
+                .linux
+                .as_ref()
+                .and_then(|native| native.downcast_ref::<linux::Native>())?;
+            if !native.has_exported_menubar() {
+                return None;
+            }
+            native.match_accelerator(physical, logical, mods)
+        }
     }
 
     pub(crate) fn fire(&self, selector: &str) -> Result<(), MenuError> {
+        hooks::register_native_menu();
         let Some(core) = self.core.upgrade() else { return Err(MenuError::NotRunning) };
-        enqueue_core(&core, &*self.dispatch, selector, None)
+        enqueue_core(&core, selector, None)
     }
 
     /// This App's window took focus: its items take the menu bar, so they act in it. An App
     /// without items of its own leaves the bar to the one that has it.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(crate) fn claim(&mut self) {
+        hooks::claim(self);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn claim_impl(&mut self) {
         #[cfg(target_os = "macos")]
         {
             let Some(core) = self.core.upgrade() else { return };
             let state = crate::sync::lock_unpoisoned(&core.state);
             if state.presence.headless() || state.descriptions.is_empty() { return; }
             drop(state);
+            let id = self.ensure_id();
             let taken = BAR.with(|bar| match &bar.borrow().0 {
-                Bar::Owned { guard, .. } => *guard != self.id,
+                Bar::Owned { guard, .. } => *guard != id,
                 Bar::Free => true,
             });
             if taken {
                 // The previous holder's items leave with its `Native`, before this one's go in.
                 BAR.with(|bar| bar.borrow_mut().0 = Bar::Free);
                 self.placed = Placed::Fresh;
-                self.drain();
+                self.drain_impl();
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let Some(core) = self.core.upgrade() else { return };
+            let state = crate::sync::lock_unpoisoned(&core.state);
+            if state.presence.headless() || state.descriptions.is_empty() { return; }
+            drop(state);
+            let id = self.ensure_id();
+            if ios::release_for_claim(id) {
+                self.placed = Placed::Fresh;
+                self.drain_impl();
             }
         }
     }
 
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+        test,
+    ))]
+    #[inline]
     pub(crate) fn drain(&mut self) {
+        hooks::drain(self);
+    }
+
+    pub(super) fn drain_impl(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.win32.is_none() && let Some(guard) = self.win32_modal_turns.take() {
+            let hwnd = guard.hwnd();
+            drop(guard);
+            self.attach_hwnd_impl(hwnd);
+            return;
+        }
+        // Reconcile async D-Bus registration or disconnect before checking whether descriptions
+        // changed so Wayland/X11 address announcements and disconnect fallbacks take effect
+        // immediately on wake.
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        if let Some(native) = self
+            .linux
+            .as_mut()
+            .and_then(|native| native.downcast_mut::<linux::Native>())
+        {
+            native.poll_bus();
+        }
         // A launch's menu bar waits for the first frame; this guard's items go in after it.
         #[cfg(target_os = "macos")]
         if bar_state(|wait| wait.waits()) { return; }
@@ -233,15 +506,31 @@ impl MenuGuard {
         if matches!(self.placed, Placed::Synced(at) if at == state.revision.current()) { return; }
         let (descriptions, revision, headless) = (state.descriptions.clone(), state.revision.current(), state.presence.headless());
         drop(state);
+        // When `NATIVE_MENU_HOOK` registers lazily after window startup (for example via a
+        // runtime `AppHandle::set_menu` under `default-features = false`), replay the skipped
+        // macOS standard-menu install, `WinitView` adoption, and post-launch settle before
+        // merging custom items. All three calls are idempotent no-ops once already applied.
+        #[cfg(target_os = "macos")]
+        if !headless {
+            standard_macos::install(false);
+            standard_macos::adopt();
+            standard_macos::settle();
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let id = self.ensure_id();
         let result = validate(&descriptions).and_then(|()| {
             if headless { return Ok(()); }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "ios",
+                all(target_os = "linux", feature = "dbus"),
+            ))]
             let make_sink = || -> Arc<dyn Fn(&str) + Send + Sync> {
                 let weak = self.core.clone();
-                let dispatch = self.dispatch.clone();
                 Arc::new(move |id: &str| {
                     if let Some(core) = weak.upgrade()
-                        && let Err(error) = enqueue_core(&core, &*dispatch, id, Some(revision))
+                        && let Err(error) = enqueue_core(&core, id, Some(revision))
                     {
                         eprintln!("rune: {error}");
                     }
@@ -253,17 +542,17 @@ impl MenuGuard {
                     let mut bar = bar.borrow_mut();
                     let (next, result) = match std::mem::replace(&mut bar.0, Bar::Free) {
                         // Another window's App has the bar until this one's window takes focus.
-                        Bar::Owned { guard, native } if guard != self.id => (Bar::Owned { guard, native }, Ok(())),
+                        Bar::Owned { guard, native } if guard != id => (Bar::Owned { guard, native }, Ok(())),
                         // Dropping the `Native` takes its items out.
                         Bar::Owned { .. } | Bar::Free if descriptions.is_empty() => (Bar::Free, Ok(())),
                         Bar::Owned { mut native, .. } => {
                             let result = native.set(&descriptions, make_sink());
-                            (Bar::Owned { guard: self.id, native }, result)
+                            (Bar::Owned { guard: id, native }, result)
                         }
                         Bar::Free => match macos::Native::new() {
                             Ok(mut native) => {
                                 let result = native.set(&descriptions, make_sink());
-                                (Bar::Owned { guard: self.id, native }, result)
+                                (Bar::Owned { guard: id, native }, result)
                             }
                             Err(error) => (Bar::Free, Err(error)),
                         },
@@ -272,12 +561,38 @@ impl MenuGuard {
                     result
                 })
             }
+            #[cfg(target_os = "ios")]
+            {
+                ios::sync_guard(id, &descriptions, make_sink())
+            }
             #[cfg(target_os = "windows")]
             {
-                let Some(native) = &mut self.win32 else { return Ok(()); };
+                let Some(native) = self
+                    .win32
+                    .as_mut()
+                    .and_then(|native| native.downcast_mut::<win32::Native>())
+                else {
+                    return Ok(());
+                };
                 native.set(&descriptions, make_sink())
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            {
+                let Some(native) = self
+                    .linux
+                    .as_mut()
+                    .and_then(|native| native.downcast_mut::<linux::Native>())
+                else {
+                    return Ok(());
+                };
+                native.set(&descriptions, make_sink())
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "ios",
+                all(target_os = "linux", feature = "dbus"),
+            )))]
             { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
         });
         // The app's labels may have changed with its language since the menus were made.
@@ -291,6 +606,30 @@ impl MenuGuard {
             crate::sync::lock_unpoisoned(&core.state).errors.push(error);
         }
     }
+
+    pub(super) fn drop_guard_impl(&mut self) {
+        // The bar waits for the next window to take focus (`claim`).
+        #[cfg(target_os = "macos")]
+        if self.id != 0 {
+            let id = self.id;
+            BAR.try_with(|bar| {
+                let mut bar = bar.borrow_mut();
+                if matches!(&bar.0, Bar::Owned { guard, .. } if *guard == id) { bar.0 = Bar::Free; }
+            }).ok();
+        }
+        #[cfg(target_os = "ios")]
+        if self.id != 0 {
+            ios::clear_guard(self.id);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win32 = None;
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.linux = None;
+        }
+    }
 }
 
 impl Drop for MenuGuard {
@@ -300,11 +639,6 @@ impl Drop for MenuGuard {
             state.presence = Presence::Absent;
             state.clear();
         }
-        // The bar waits for the next window to take focus (`claim`).
-        #[cfg(target_os = "macos")]
-        BAR.try_with(|bar| {
-            let mut bar = bar.borrow_mut();
-            if matches!(&bar.0, Bar::Owned { guard, .. } if *guard == self.id) { bar.0 = Bar::Free; }
-        }).ok();
+        hooks::drop_guard(self);
     }
 }

@@ -650,7 +650,7 @@ fn same_visual_memo_reuse_and_keep_epoch_respect_caret_style() {
     });
     mrt.frame(0.0);
     let m_node = mrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
-    assert_eq!(m_node.text.as_ref().unwrap().cold.caret_style, None);
+    assert_eq!(m_node.text().unwrap().cold.caret_style, None);
 
     let custom = CaretStyle::new().width(3.5).radius(1.75);
     mrt.update(|s, _| {
@@ -659,13 +659,13 @@ fn same_visual_memo_reuse_and_keep_epoch_respect_caret_style() {
     });
     mrt.frame(0.0);
     let m_node = mrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
-    assert_eq!(m_node.text.as_ref().unwrap().cold.caret_style, Some(custom));
+    assert_eq!(m_node.text().unwrap().cold.caret_style, Some(custom));
 }
 
 #[test]
 fn type_size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 224);
+    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
 }

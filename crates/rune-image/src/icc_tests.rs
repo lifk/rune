@@ -230,7 +230,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let p3_png = encode_png_rgba(8, 1, &p3_raw, Some(display_p3_icc()));
     let decoded = decode(&p3_png).unwrap();
     assert_eq!(decoded.gamut, ColorGamut::DisplayP3, "Display P3 PNG must preserve ColorGamut::DisplayP3");
-    assert_eq!(decoded.mips[0].pixels, p3_raw, "Display P3 opaque mip 0 must keep native P3 bytes unclipped");
+    assert_eq!(decoded.mips[0].pixels.as_ref(), p3_raw, "Display P3 opaque mip 0 must keep native P3 bytes unclipped");
     assert_eq!(decoded_to_rgba(&decoded), Some((8, 1, expected_raw.clone())), "to_rgba() must return clamped sRGB");
     with_decoded_copy_pixels(&decoded, |cp| match cp {
         CopyPixels::Straight { width, height, bytes } => {
@@ -252,7 +252,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let cicp_p3_png = inject_png_cicp(&untagged_png, [12, 13, 0, 1]);
     let cicp_dec = decode(&cicp_p3_png).unwrap();
     assert_eq!(cicp_dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(cicp_dec.mips[0].pixels, p3_raw);
+    assert_eq!(cicp_dec.mips[0].pixels.as_ref(), p3_raw);
     assert_eq!(decoded_to_rgba(&cicp_dec), Some((8, 1, expected_raw.clone())));
     assert_eq!(png_rgba8(&cicp_p3_png).unwrap().into_raw(), expected_raw);
 
@@ -264,7 +264,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     icns.extend_from_slice(&p3_png);
     let icns_dec = decode(&icns).unwrap();
     assert_eq!(icns_dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(icns_dec.mips[0].pixels, p3_raw);
+    assert_eq!(icns_dec.mips[0].pixels.as_ref(), p3_raw);
     assert_eq!(decoded_to_rgba(&icns_dec), Some((8, 1, expected_raw)));
 
     // Adobe RGB PNG still converts to sRGB on decode and reports ColorGamut::Srgb.
@@ -272,7 +272,7 @@ fn display_p3_png_preserves_gamut_and_converts_on_readback_while_adobe_rgb_conve
     let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
     let adobe_decoded = decode(&adobe_png).unwrap();
     assert_eq!(adobe_decoded.gamut, ColorGamut::Srgb);
-    assert_eq!(adobe_decoded.mips[0].pixels, vec![224, 121, 53, 255, 2, 2, 2, 255]);
+    assert_eq!(adobe_decoded.mips[0].pixels.as_ref(), vec![224, 121, 53, 255, 2, 2, 2, 255]);
     assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), vec![224, 121, 53, 255, 2, 2, 2, 255]);
 }
 
@@ -316,14 +316,14 @@ fn display_p3_preserves_alpha_through_premultiplication_scaling_and_readback() {
     let scaled = decode_scaled(&big_p3_png, 2).unwrap();
     assert_eq!(scaled.gamut, ColorGamut::DisplayP3);
     assert_eq!((scaled.mips[0].width, scaled.mips[0].height), (2, 2));
-    assert_eq!(scaled.mips[0].pixels, [200u8, 120, 60, 255].repeat(2 * 2));
+    assert_eq!(scaled.mips[0].pixels.as_ref(), [200u8, 120, 60, 255].repeat(2 * 2));
     assert_eq!(decoded_to_rgba(&scaled).unwrap().2, [213u8, 115, 42, 255].repeat(2 * 2));
 
     // Scaled Adobe RGB PNG still converts to sRGB before linear-light downsampling.
     let big_adobe_png = encode_png_rgba(8, 8, &solid_8x8, Some(adobe_rgb_icc()));
     let scaled_adobe = decode_scaled(&big_adobe_png, 2).unwrap();
     assert_eq!(scaled_adobe.gamut, ColorGamut::Srgb);
-    assert_eq!(scaled_adobe.mips[0].pixels, [224u8, 121, 53, 255].repeat(2 * 2));
+    assert_eq!(scaled_adobe.mips[0].pixels.as_ref(), [224u8, 121, 53, 255].repeat(2 * 2));
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn non_rgb_oversized_empty_and_corrupt_profiles_fall_back_safely() {
     let gray_png = encode_png_rgba(2, 1, &src, Some(gray_icc));
     let dec_gray = decode(&gray_png).unwrap();
     assert_eq!(dec_gray.gamut, ColorGamut::Srgb);
-    assert_eq!(dec_gray.mips[0].pixels, src);
+    assert_eq!(dec_gray.mips[0].pixels.as_ref(), src);
 
     // CMYK colour space header ('CMYK' at offset 16..20) -> safe no-op.
     let mut cmyk_icc = display_p3_icc();
@@ -391,7 +391,7 @@ fn non_rgb_oversized_empty_and_corrupt_profiles_fall_back_safely() {
     let broken_png = encode_png_rgba(2, 1, &src, Some(b"not a valid icc profile at all".to_vec()));
     let dec_broken = decode(&broken_png).unwrap();
     assert_eq!(dec_broken.gamut, ColorGamut::Srgb);
-    assert_eq!(dec_broken.mips[0].pixels, src);
+    assert_eq!(dec_broken.mips[0].pixels.as_ref(), src);
 
     // Empty and short slices passed directly to apply_rgba do not panic.
     let transform = Transform::to_srgb(&base).unwrap();
@@ -435,7 +435,7 @@ fn apng_preserves_display_p3_and_converts_adobe_rgb_across_frames() {
     assert_eq!(&rb[0..4], &[213, 115, 42, 255]);
 
     // Streamed Display P3 APNG also preserves ColorGamut::DisplayP3.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let limits = ImageLimits::new().with_stream_animations_over(1);
         let streamed = crate::decode::decode_with_limits_alive(Arc::from(p3_apng), limits, &|| true)
@@ -453,7 +453,7 @@ fn apng_preserves_display_p3_and_converts_adobe_rgb_across_frames() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn jpeg_preserves_display_p3_with_exif_orientation() {
     use image::ImageEncoder;
@@ -487,7 +487,7 @@ fn jpeg_preserves_display_p3_with_exif_orientation() {
     assert!(rb[0] <= 2 && rb[1].abs_diff(204) <= 2 && rb[2] <= 2 && rb[3] == 255, "readback must convert to sRGB: {:?}", &rb[0..4]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8]>) -> Vec<u8> {
     let w = frames[0].len() as u16;
     let h = 1u16;
@@ -542,7 +542,7 @@ fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let palette: [[u8; 3]; 8] = [
@@ -569,14 +569,14 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let dec = decode(&p3_gif).unwrap();
     assert_eq!(dec.gamut, ColorGamut::DisplayP3);
     assert_eq!(
-        dec.mips[0].pixels,
+        dec.mips[0].pixels.as_ref(),
         vec![200, 120, 60, 255, 0, 200, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
     );
     let motion = dec.motion.as_ref().expect("2-frame GIF decoded as animation");
     let frames = motion.eager_frames().expect("eager GIF motion");
     assert_eq!(frames.len(), 1);
     assert_eq!(
-        frames[0][0].pixels,
+        frames[0][0].pixels.as_ref(),
         vec![30, 200, 220, 255, 200, 60, 120, 255, 60, 120, 200, 255, 128, 128, 128, 255],
     );
     assert_eq!(
@@ -590,7 +590,7 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     assert!(still_dec.motion.is_none());
     assert_eq!(still_dec.gamut, ColorGamut::DisplayP3);
     assert_eq!(
-        still_dec.mips[0].pixels,
+        still_dec.mips[0].pixels.as_ref(),
         vec![200, 120, 60, 255, 0, 200, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
     );
 
@@ -601,7 +601,7 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(fourcc);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -611,7 +611,7 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     use image::ImageEncoder;
     let mut still = Vec::new();
@@ -622,7 +622,7 @@ fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     still[12..].to_vec()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     let mut vp8x = [0u8; 10];
@@ -652,7 +652,7 @@ fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option
     riff
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     use image::ImageEncoder;
@@ -673,7 +673,7 @@ fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let still_dec = decode(&still).unwrap();
     assert!(still_dec.motion.is_none());
     assert_eq!(still_dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(still_dec.mips[0].pixels, f0);
+    assert_eq!(still_dec.mips[0].pixels.as_ref(), f0);
     assert_eq!(
         decoded_to_rgba(&still_dec).unwrap().2,
         vec![213, 115, 42, 255, 0, 204, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
@@ -686,11 +686,11 @@ fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let p3_anim = build_animated_webp(4, 1, &f0, &f1, Some(&display_p3_icc()));
     let dec = decode(&p3_anim).unwrap();
     assert_eq!(dec.gamut, ColorGamut::DisplayP3);
-    assert_eq!(dec.mips[0].pixels, f0);
+    assert_eq!(dec.mips[0].pixels.as_ref(), f0);
     let motion = dec.motion.as_ref().expect("2-frame WebP decoded as animation");
     let frames = motion.eager_frames().expect("eager WebP motion");
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0][0].pixels, f1);
+    assert_eq!(frames[0][0].pixels.as_ref(), f1);
 
     // Animated Adobe RGB WebP converts to sRGB.
     let adobe_anim = build_animated_webp(4, 1, &f0, &f1, Some(&adobe_rgb_icc()));
@@ -783,7 +783,7 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
     assert_eq!(cicp_scaled.gamut, ColorGamut::DisplayP3);
     assert_eq!(cicp_scaled.mips[0].pixels, scaled_rgb.mips[0].pixels);
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let solid_rgb = [0u8, 200, 0].repeat(64 * 32);
         let mut encoded = Vec::new();
@@ -818,7 +818,7 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_pixels_and_atlas_placed_propagate_color_gamut() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -851,4 +851,31 @@ fn image_pixels_and_atlas_placed_propagate_color_gamut() {
     let expected = Some((2, 1, vec![255, 0, 0, 255, 213, 115, 42, 255]));
     assert_eq!(p3_img.to_rgba(), expected);
     assert_eq!(p3_img.pixels().to_rgba(), expected);
+}
+
+#[test]
+fn png_rgba_bytes_srgb_skips_moxcms_preserves_cicp_and_png_rgba_keeps_full_icc() {
+    let adobe_raw = vec![200, 120, 60, 255, 10, 10, 10, 255];
+    let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
+    let expected_srgb = vec![224, 121, 53, 255, 2, 2, 2, 255];
+
+    // Text bitmap strike helper skips moxcms ICC conversion so text-only apps never root moxcms.
+    assert_eq!(
+        png_rgba_bytes_srgb(&adobe_png),
+        Some((2, 1, adobe_raw)),
+        "png_rgba_bytes_srgb must leave non-cICP ICC pixels unconverted"
+    );
+
+    // Pure-Rust PNG3 cICP Display P3 -> sRGB conversion stays active without moxcms (`[200, 120, 60]` -> 42.36 -> 42).
+    let p3_pixel = vec![200, 120, 60, 255];
+    let untagged_png = encode_png_rgba(1, 1, &p3_pixel, None);
+    let cicp_p3_png = inject_png_cicp(&untagged_png, [12, 13, 0, 1]);
+    assert_eq!(
+        png_rgba_bytes_srgb(&cicp_p3_png),
+        Some((1, 1, vec![213, 115, 42, 255])),
+    );
+
+    // Public png_rgba_bytes and png_rgba8 keep unconditional full moxcms ICC conversion.
+    assert_eq!(png_rgba_bytes(&adobe_png), Some((2, 1, expected_srgb.clone())));
+    assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), expected_srgb);
 }

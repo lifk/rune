@@ -436,9 +436,12 @@ fn nowrap_multiline_text_input_keeps_lines_unwrapped_at_natural_width_and_edits(
 
     let field_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
     assert!(!field_node.input.as_ref().unwrap().single_line, "nowrap keeps multiline mode");
-    assert!(!field_node.text.as_ref().unwrap().wrap, "nowrap turns off wrapping");
-    let layout = field_node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
-    assert_eq!(layout.len(), 3, "three logical lines stay unwrapped");
+    assert!(!field_node.text().unwrap().wrap, "nowrap turns off wrapping");
+    let Some(crate::text::TextLayout::Paragraphs(pl)) = field_node.text_layout() else {
+        panic!("multi-line nowrap input must use ParagraphLayout");
+    };
+    assert_eq!(pl.paragraphs.len(), 3, "three logical lines stay unwrapped");
+    assert!(pl.paragraphs.iter().all(|p| p.layout.len() <= 1), "no nowrap paragraph may soft-wrap");
     let field_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap();
     assert!(field_el.rect[2] > 400.0, "natural width exceeds 200 pt viewport: {}", field_el.rect[2]);
     assert!((field_el.rect[3] - 60.0).abs() < 1.0, "three 20 pt lines tall: {}", field_el.rect[3]);
@@ -446,7 +449,7 @@ fn nowrap_multiline_text_input_keeps_lines_unwrapped_at_natural_width_and_edits(
     // Accessibility exposes MultilineTextInput (not single-line TextInput).
     let tree = rt.accessibility_tree();
     let ak = &tree.nodes.iter().find(|(_, n)| n.author_id() == Some("field")).expect("a11y field").1;
-    assert_eq!(ak.role(), accesskit::Role::MultilineTextInput);
+    assert_eq!(ak.role(), rune_a11y::Role::MultilineTextInput);
 
     // Down moves to line 2, Enter inserts a newline via on_submit, Up returns to line 2.
     rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
@@ -590,7 +593,11 @@ fn nowrap_multiline_text_input_edges_empty_disabled_inert_and_rtl() {
     let empty_el = els.iter().find(|e| e.key.as_deref() == Some("empty")).unwrap();
     assert!((empty_el.rect[2] - 180.0).abs() < 1.0, "empty field fills viewport min-width: {:?}", empty_el.rect);
     let rtl_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rtl")).unwrap();
-    assert_eq!(rtl_node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len(), 2, "RTL nowrap keeps 2 logical lines");
+    let Some(crate::text::TextLayout::Paragraphs(rtl_pl)) = rtl_node.text_layout() else {
+        panic!("RTL multi-line nowrap input must use ParagraphLayout");
+    };
+    assert_eq!(rtl_pl.paragraphs.len(), 2, "RTL nowrap keeps 2 logical lines");
+    assert!(rtl_pl.paragraphs.iter().all(|p| p.layout.len() <= 1), "no RTL nowrap paragraph may soft-wrap");
 
     // Clicking disabled or inert nowrap fields does not focus or edit them.
     for key in ["disabled", "inert"] {

@@ -3,7 +3,7 @@
 //! transcript of keyed rows, each with keyed children, that streams a row in and grows the last
 //! one every frame, scrolls, and opens and closes a fold.
 //!
-//! cargo build --profile perf -p rune --example rewind_cost
+//! cargo build --profile perf -p rune --example rewind_cost --features devtools
 //! target/perf/examples/rewind_cost [--samples 9]
 //!
 //! Each sample runs every scenario with the recorder off and on, alternated. Prints
@@ -102,7 +102,7 @@ fn run(scenario: usize, record: bool) -> Run {
 
 fn pct(v: &[f64], p: f64) -> f64 {
     let mut v = v.to_vec();
-    v.sort_by(f64::total_cmp);
+    v.sort_unstable_by(f64::total_cmp);
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 

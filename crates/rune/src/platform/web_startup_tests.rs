@@ -308,14 +308,14 @@ fn no_navigator_gpu_or_sync_webgpu_waits_for_quiet() {
 
 #[test]
 fn webgl2_yields_a_macrotask_before_ready_while_webgpu_does_not() {
-    assert!(needs_ready_yield(wgpu::Backend::Gl));
-    assert!(!needs_ready_yield(wgpu::Backend::BrowserWebGpu));
+    assert!(needs_ready_yield(rune_gpu::Backend::Gl));
+    assert!(!needs_ready_yield(rune_gpu::Backend::BrowserWebGpu));
 }
 
 #[test]
 fn web_adapter_options_leave_power_preference_unset() {
     let opts = adapter_options(None);
-    assert_eq!(opts.power_preference, wgpu::PowerPreference::None);
+    assert_eq!(opts.power_preference, rune_gpu::PowerPreference::None);
     assert!(!opts.force_fallback_adapter);
     assert!(!opts.apply_limit_buckets);
     assert!(opts.compatible_surface.is_none());
@@ -324,9 +324,9 @@ fn web_adapter_options_leave_power_preference_unset() {
 #[test]
 fn web_adapter_options_forward_explicit_power_preference() {
     for pref in [
-        wgpu::PowerPreference::None,
-        wgpu::PowerPreference::LowPower,
-        wgpu::PowerPreference::HighPerformance,
+        rune_gpu::PowerPreference::None,
+        rune_gpu::PowerPreference::LowPower,
+        rune_gpu::PowerPreference::HighPerformance,
     ] {
         let opts = adapter_options_with(None, pref);
         assert_eq!(opts.power_preference, pref);
@@ -410,7 +410,7 @@ fn web_frame_host_invokes_on_frame_drawn_only_on_drawn_frames() {
         drawn: bool,
         step_at: Instant,
         last_presented: Option<crate::window::Presented>,
-        config: wgpu::SurfaceConfiguration,
+        config: rune_gpu::SurfaceConfiguration,
     }
 
     impl FrameHost for HookWebHost {
@@ -523,14 +523,14 @@ fn web_frame_host_invokes_on_frame_drawn_only_on_drawn_frames() {
         drawn: false,
         step_at: start,
         last_presented: None,
-        config: wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        config: rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 160,
             height: 40,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
             color_space: Default::default(),
         },
@@ -720,4 +720,68 @@ fn gpu_startup_needs_gpu_starts_immediately_from_idle_and_bypasses_quiet_wait() 
         Some(GpuStartupEffect::AskWebGl2),
     );
     assert_eq!(state, GpuStartup::Done);
+}
+
+#[test]
+fn web_app_with_on_frame_drawn_uses_shared_islands_and_preserves_main_window_key() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use crate::{App, AppSpec, Cx, El, Env, WebIsland, el};
+    use crate::platform::web_math::islands::{
+        SharedIslandDefaults, SharedIslandRuntime, app_uses_shared_islands, check_pending_web_app,
+    };
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+    let mut app = App::new(AppSpec::new(
+        "web-shared-hook",
+        (160.0, 80.0),
+        || 3u32,
+        |s: &u32, _: &mut Cx<u32>| -> El { el().key(format!("primary-{s}")).size(60.0, 30.0) },
+    ))
+    .on_frame_drawn(move |rt| {
+        sink.borrow_mut().push((rt.window_key().map(str::to_owned), rt.state));
+    });
+    let pre_island = app.handle().mount_web_island(WebIsland::new("side", |s: &u32, _| {
+        el().key(format!("side-{s}")).size(60.0, 30.0)
+    }));
+
+    assert!(app_uses_shared_islands(&app));
+    assert!(check_pending_web_app(&mut app).is_ok());
+    assert_eq!(pre_island.mount_error(), None);
+
+    let wake: crate::Waker = Arc::new(|| {});
+    let (mut rt, shared, _, mut on_frame_drawn, spec_fonts) = start_web_runtime(
+        app,
+        (160.0, 80.0),
+        Env::default(),
+        wake.clone(),
+        wake,
+    );
+    rt.core_mut().set_window_key(Some("main"));
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
+    };
+    let mut primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    assert_eq!(primary.take_queued_islands().len(), 1);
+    primary.with_driver(&mut |core, driver| {
+        core.frame(driver, 0.0);
+    });
+    primary.with_runtime_temporarily(|rt| {
+        on_frame_drawn.as_mut().expect("on_frame_drawn preserved")(rt);
+    });
+    assert_eq!(*seen.borrow(), vec![(Some("main".into()), 3)]);
 }

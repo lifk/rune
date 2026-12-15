@@ -93,7 +93,7 @@ impl FillSet {
             let start = rune_core::time::now();
             let mut groups = outline::share_rows(&self.fills);
             let size = |g: &Vec<u32>| g.iter().map(|&i| self.fills[i as usize].rect[2] * self.fills[i as usize].rect[3]).sum::<u32>();
-            groups.sort_by_key(|g| std::cmp::Reverse(size(g)));
+            groups.sort_unstable_by_key(|g| std::cmp::Reverse(size(g)));
             let order = order.get_or_init(|| groups);
             go.store(true, Ordering::Release);
             work(order);
@@ -121,7 +121,8 @@ fn fill(store: &OutlineStore, fills: &[QueuedFill], group: &[u32], lanes: FillLa
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 fn encode(store: &OutlineStore, fills: &[QueuedFill]) -> Vec<u8> {
     let texels = store.used_texels();
-    let mut out = MAGIC.to_vec();
+    let mut out = Vec::with_capacity(MAGIC.len() + 8 + texels.len() * 16 + fills.len() * 44);
+    out.extend_from_slice(&MAGIC);
     let mut put = |v: u32| out.extend_from_slice(&v.to_le_bytes());
     put(texels.len() as u32);
     texels.iter().flatten().for_each(|&v| put(v));
@@ -134,12 +135,26 @@ fn encode(store: &OutlineStore, fills: &[QueuedFill]) -> Vec<u8> {
     out
 }
 
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+fn record_dir() -> Option<&'static std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("RUNE_FILL_RECORD").map(Into::into)).as_ref()
+}
+
+/// Whether debug fill recording (`RUNE_FILL_RECORD`) is active and needs retained CPU outline texels.
+#[doc(hidden)]
+pub fn is_recording() -> bool {
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    { record_dir().is_some() }
+    #[cfg(not(all(debug_assertions, not(target_arch = "wasm32"))))]
+    { false }
+}
+
 /// Writes a frame's fills to `RUNE_FILL_RECORD`'s folder, numbered in turn, when it's set.
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 pub(super) fn record(store: &OutlineStore, fills: &[(usize, Vec<QueuedFill>)]) {
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("RUNE_FILL_RECORD").map(Into::into)) else { return };
+    let Some(dir) = record_dir() else { return };
     let fills: Vec<QueuedFill> = fills.iter().flat_map(|(_, f)| f.iter().copied()).collect();
     if fills.is_empty() { return; }
     let n = COUNT.fetch_add(1, Ordering::Relaxed);

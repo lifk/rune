@@ -126,6 +126,7 @@ impl OverlayCore {
             *self.gpu_pool.borrow_mut() = Weak::default();
         }
         self.renderer = None;
+        crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
         self.retire.clear();
         let entered = self.terminal_loss.entered();
         if had_gpu || !entered {
@@ -143,8 +144,10 @@ impl OverlayCore {
         app.rt_mut().paint.set_native_materials(false);
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
         app.rt_mut().paint.set_windows_acrylic_materials(false);
+        self.on_explicit_hide(app);
         self.close_after_hidden(app);
         self.close_after_presented(app);
+        self.close_after_committed(app);
         if needs_refuse {
             self.surface_refused(app, reason);
         }

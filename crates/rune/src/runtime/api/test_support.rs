@@ -51,7 +51,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(in crate::runtime) fn capture_text_flight(&mut self, source: String, target: String) {
         let c = self.core_mut();
-        c.motion.capture_text_flight(&c.tree.nodes, &mut c.paint, &mut c.text, c.env.scale, c.viewport, c.t, source, target);
+        c.motion.capture_text_flight(&c.tree, &mut c.paint, &mut c.text, c.env.scale, c.viewport, c.t, source, target);
     }
 
     #[cfg(test)]
@@ -116,6 +116,12 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
+    pub(crate) fn retreating_shadows_empty(&self) -> bool {
+        self.core().motion.retreating_shadows.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(in crate::runtime) fn route_key_up(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let (core, mut app) = self.split_mut();
         core.route_key_up(&mut app, ev, tx)
@@ -147,7 +153,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(in crate::runtime) fn selection_menu(&mut self, path: &str, x: f32, y: f32) -> bool {
         let (core, app) = self.split_mut();
-        core.selection_menu(&app, path, x, y)
+        core.selection_menu(&app, path, x, y, false)
     }
 
     #[cfg(test)]
@@ -156,7 +162,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> { self.core_mut().touch_scroll_start(x, y) }
+    pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> { self.core_mut().touch_scroll_start(x, y).vertical }
 
     #[cfg(test)]
     #[inline(always)]

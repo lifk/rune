@@ -69,7 +69,7 @@ pub fn style_mask_full_screen(window: &Window) -> bool {
 
 /// Initial full-screen transition state for a freshly attached macOS window. Adopted panels stay
 /// `Windowed`.
-pub fn initial_full_screen_state(window: &Window) -> super::full_screen::State {
+pub(in crate::window) fn initial_full_screen_state(window: &Window) -> super::full_screen::State {
     if is_panel(window) {
         return super::full_screen::State::Windowed;
     }
@@ -346,7 +346,7 @@ fn sync_titlebar_observers_for_window(
 /// `NSWindow.contentLayoutRect`. Marks the watch changed and requests a redraw on each change
 /// so `Cx::is_full_screen()`, `Cx::titlebar_inset()`, `Cx::chrome_insets()`, and
 /// `Cx::full_screen_top_inset()` stay in lockstep with AppKit.
-pub struct FullScreenWatch {
+pub(in crate::window) struct FullScreenWatch {
     observers: Vec<Retained<NSObject>>,
     window: Option<Weak<NSWindow>>,
     titlebar: Rc<RefCell<TitlebarObservers>>,
@@ -357,7 +357,7 @@ pub struct FullScreenWatch {
 }
 
 impl FullScreenWatch {
-    pub fn new(window: &Window) -> Self {
+    pub(in crate::window) fn new(window: &Window) -> Self {
         let initial = initial_full_screen_state(window);
         if is_panel(window) {
             return Self::detached(initial);
@@ -477,19 +477,19 @@ impl FullScreenWatch {
     }
 
     /// Current full-screen transition phase.
-    pub fn state(&self) -> super::full_screen::State {
+    pub(in crate::window) fn state(&self) -> super::full_screen::State {
         self.state.get()
     }
 
     /// Whether the window is entering or in full screen.
     #[cfg(test)]
-    pub fn is_full_screen(&self) -> bool {
+    pub(in crate::window) fn is_full_screen(&self) -> bool {
         self.state.get().is_full_screen()
     }
 
     /// Reconciles the state machine against live winit and AppKit full-screen flags, and keeps
     /// detached full-screen titlebar observers attached while in `State::FullScreen`.
-    pub fn sync(&self, winit_full_screen: bool, style_mask_full_screen: bool) {
+    pub(in crate::window) fn sync(&self, winit_full_screen: bool, style_mask_full_screen: bool) {
         let mut current = self.state.get();
         let _ = super::full_screen::step(
             &mut current,
@@ -505,7 +505,7 @@ impl FullScreenWatch {
 
     /// Whether a full-screen transition or menu bar reveal notification requested a redraw since
     /// the last call.
-    pub fn take(&self) -> bool {
+    pub(in crate::window) fn take(&self) -> bool {
         self.changed.replace(false)
     }
 }
@@ -520,7 +520,7 @@ impl Drop for FullScreenWatch {
 /// Height in window points that AppKit's revealed full-screen menu bar and titlebar currently
 /// cover at the top of `window`'s content. Returns `0.0` outside settled `State::FullScreen`,
 /// for adopted panels, or while the menu bar and titlebar are hidden.
-pub fn full_screen_top_inset(window: &Window, state: super::full_screen::State) -> f32 {
+pub(in crate::window) fn full_screen_top_inset(window: &Window, state: super::full_screen::State) -> f32 {
     if state != super::full_screen::State::FullScreen || is_panel(window) {
         return 0.0;
     }
@@ -601,7 +601,7 @@ pub fn traffic_lights_right(window: &Window) -> bool {
 /// (`traffic_lights_right`); 0 when the buttons don't sit over the content: entering or in full
 /// screen, exiting while buttons are still detached from `window`, a standard titlebar, or
 /// hidden buttons.
-pub fn titlebar_inset(window: &Window, state: super::full_screen::State) -> f32 {
+pub(in crate::window) fn titlebar_inset(window: &Window, state: super::full_screen::State) -> f32 {
     let Some(win) = ns_window(window) else { return 0.0 };
     let mask = win.styleMask();
     let Some(zoom) = win.standardWindowButton(NSWindowButton::ZoomButton) else { return 0.0 };
@@ -675,20 +675,60 @@ pub fn is_maximized(window: &Window) -> bool {
     win.isZoomed()
 }
 
+/// Whether a deferred `-[NSWindow zoom:]` / `performZoom:` callback may still run on the next
+/// main-runloop turn (guards windows that hid, minimized, or entered full screen in between).
+pub(crate) const fn should_run_deferred_zoom(visible: bool, miniaturized: bool, full_screen: bool) -> bool {
+    visible && !miniaturized && !full_screen
+}
+
+/// Defers `-[NSWindow zoom:]` / `performZoom:` to the next main-runloop turn via `run_later` so
+/// winit's active event handler returns before AppKit's `setFrame:display:animate:YES` loop runs
+/// and every intermediate `WindowEvent::Resized` dispatches immediately into `Host::on_resized`.
+fn defer_ns_window_zoom(win: &Retained<NSWindow>, perform: bool) {
+    let weak = Weak::from_retained(win);
+    crate::platform::macos::run_later("window zoom", move || {
+        let Some(win) = weak.load() else { return };
+        let full_screen = win.styleMask().contains(NSWindowStyleMask::FullScreen);
+        if !should_run_deferred_zoom(win.isVisible(), win.isMiniaturized(), full_screen) { return; }
+        if perform { win.performZoom(None); } else { win.zoom(None); }
+    });
+}
+
+fn defer_zoom_if_resizable(window: &Window) -> bool {
+    let Some(win) = ns_window(window) else { return false };
+    let mask = win.styleMask();
+    if !mask.contains(NSWindowStyleMask::Resizable) { return false; }
+    if !mask.contains(NSWindowStyleMask::FullScreen) && window.fullscreen().is_none() {
+        defer_ns_window_zoom(&win, false);
+    }
+    true
+}
+
 /// System Settings › Desktop & Dock › "Double-click a window's title bar to".
 pub fn titlebar_double_click(window: &Window) {
     let action = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str("AppleActionOnDoubleClick"));
     match double_click_action(action.map(|s| s.to_string()).as_deref(), is_panel(window)) {
         DoubleClickAction::Minimize => window.set_minimized(true),
-        DoubleClickAction::Zoom => window.set_maximized(!window.is_maximized()),
-        DoubleClickAction::None => {}
+        DoubleClickAction::Zoom if !defer_zoom_if_resizable(window) => window.set_maximized(!window.is_maximized()),
+        DoubleClickAction::Zoom | DoubleClickAction::None => {}
     }
+}
+
+/// Toggles maximized / zoomed state on macOS, deferring `-[NSWindow zoom:]` out of winit's active
+/// event handler for resizable windows so intermediate animation frames render synchronously.
+pub fn toggle_maximized(window: &Window) {
+    if is_panel(window) { return; }
+    let maximized = is_maximized(window);
+    if !(maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE)) { return; }
+    if !defer_zoom_if_resizable(window) { window.set_maximized(!maximized); }
 }
 
 /// Triggers standard macOS window zoom (`-[NSWindow performZoom:]`), falling back to
 /// `-[NSWindow zoom:]` when standard traffic lights are hidden so custom chrome zooms without
-/// AppKit beeping. Returns `false` for adopted panels, borderless or non-resizable windows,
-/// full-screen windows, windows with a disabled zoom button, or off the main thread.
+/// AppKit beeping. Defers the AppKit zoom call to the next main-runloop turn so intermediate
+/// animation steps dispatch immediately outside winit's active event handler. Returns `false` for
+/// adopted panels, borderless or non-resizable windows, full-screen windows, windows with a
+/// disabled zoom button, or off the main thread.
 pub fn zoom(window: &Window) -> bool {
     let Some(_mtm) = MainThreadMarker::new() else { return false };
     if is_panel(window) {
@@ -712,11 +752,11 @@ pub fn zoom(window: &Window) -> bool {
         zoom_button_enabled,
     ) {
         crate::window::handle::MacZoomAction::PerformZoom => {
-            win.performZoom(None);
+            defer_ns_window_zoom(&win, true);
             true
         }
         crate::window::handle::MacZoomAction::Zoom => {
-            win.zoom(None);
+            defer_ns_window_zoom(&win, false);
             true
         }
         crate::window::handle::MacZoomAction::Ignore => false,

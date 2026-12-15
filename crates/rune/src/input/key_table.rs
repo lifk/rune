@@ -4,7 +4,21 @@
 
 use std::borrow::Cow;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::NamedKey;
+
+/// Private mobile-only mirror of the `winit::keyboard::NamedKey` variants listed in
+/// [`NAMED_KEYS`] so the table stays unified without depending on `winit` on iOS or Android.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedKey {
+    Enter, Tab, Escape, Backspace, Delete, Insert, Home, End, PageUp, PageDown,
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ContextMenu, PrintScreen,
+    CapsLock, NumLock, ScrollLock, ModeChange, GroupNext, Pause,
+    MediaPlayPause, MediaPlay, MediaPause, MediaTrackNext, MediaTrackPrevious,
+    MediaStop, MediaFastForward, MediaRewind, BrowserBack, BrowserForward,
+}
 
 use super::chord::{ChordKey, ChordMod, KeyPlatform};
 use crate::PhysicalKeyCode;
@@ -38,6 +52,7 @@ pub(crate) const MODS: &[ModSpec] = &[
 pub(crate) struct NamedKeySpec {
     pub chord: ChordKey,
     pub key: Key,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub winit: NamedKey,
     /// DOM `KeyboardEvent.key` name (e.g. `"ArrowLeft"`, `"Enter"`).
     pub dom_name: &'static str,
@@ -120,6 +135,7 @@ pub(crate) const NAMED_KEYS: &[NamedKeySpec] = &[
     NamedKeySpec::new(ChordKey::BrowserForward, Key::BrowserForward, NamedKey::BrowserForward, "BrowserForward", &["browserforward"], "Forward", "Forward"),
 ];
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const WINIT_FUNCTION_KEYS: &[NamedKey] = &[
     NamedKey::F1, NamedKey::F2, NamedKey::F3, NamedKey::F4, NamedKey::F5, NamedKey::F6,
     NamedKey::F7, NamedKey::F8, NamedKey::F9, NamedKey::F10, NamedKey::F11, NamedKey::F12,
@@ -164,8 +180,16 @@ pub(crate) const fn web_mods(shift: bool, ctrl: bool, alt: bool, logo: bool) -> 
     Mods { shift, cmd: logo || ctrl, alt, ctrl, logo }
 }
 
-/// Builds `Mods` for a headless script step: `"cmd"` sets the platform's primary key alongside
-/// `cmd`, so `"cmd": true` matches Super on macOS and Ctrl elsewhere.
+/// Builds `Mods` for a headless script step (`"key"`, `"key-up"`, `"wheel"`).
+///
+/// - `cmd: true` sets the cross-platform primary shortcut modifier (`Mods::cmd`) alongside `logo`
+///   (Command) on macOS/iOS and alongside `ctrl` (Control) on Linux and Windows. Use `"cmd": true`
+///   in scripts for portable application shortcuts such as Command+S / Ctrl+S.
+/// - `ctrl: true` sets physical Control (`Mods::ctrl`) without setting `Mods::cmd`: on Linux
+///   and Windows it still matches `mod+...` via `Chord::matches`, but handlers checking `Mods::cmd`
+///   (or `Key::Command`) will not see `cmd` set and `ctrl: true` will not match `mod+...` on
+///   macOS/iOS. Use `ctrl: true` only for bindings that explicitly require physical Control.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) const fn mods_from_script(shift: bool, ctrl: bool, alt: bool, logo: bool, cmd: bool) -> Mods {
     let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     Mods { shift, cmd, alt, ctrl: ctrl || (cmd && !mac), logo: logo || (cmd && mac) }
@@ -219,7 +243,12 @@ pub(crate) fn modifier_glyphs(m: Mods) -> String {
 /// `"Space"`, `"F5"`) through [`crate::Label::Key`]. Single characters and macOS glyphs stay
 /// untouched so native key equivalents never pick up a translated word.
 fn key_word(word: &str) -> String {
-    if word.chars().nth(1).is_some() {
+    let multi = if word.is_ascii() {
+        word.len() > 1
+    } else {
+        word.len() > 4 || word.chars().nth(1).is_some()
+    };
+    if multi {
         crate::labels::label(crate::Label::Key(word))
     } else {
         word.to_owned()
@@ -237,13 +266,17 @@ pub(crate) fn modifier_keycaps(m: Mods) -> Vec<String> {
 /// Parses `"F1"`..`"F24"` (with `prefix = 'F'`) or `"f1"`..`"f24"` (with `prefix = 'f'`),
 /// rejecting `"F0"`, `"F01"`, `"F+1"`, and `"F25"`.
 pub(crate) fn parse_function_key(s: &str, prefix: char) -> Option<u8> {
-    let digits = s.strip_prefix(prefix)?;
-    if digits.is_empty() || digits.starts_with(['0', '+']) { return None; }
-    let n: u8 = digits.parse().ok()?;
+    let digits = s.strip_prefix(prefix)?.as_bytes();
+    let n = match digits {
+        [d @ b'1'..=b'9'] => d - b'0',
+        [d1 @ b'1'..=b'2', d2 @ b'0'..=b'9'] => (d1 - b'0') * 10 + (d2 - b'0'),
+        _ => return None,
+    };
     (1..=24).contains(&n).then_some(n)
 }
 
 /// Maps a winit `NamedKey` to a Rune `Key`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn key_from_winit(n: NamedKey) -> Option<Key> {
     if n == NamedKey::Space { return Some(Key::Text(" ".into())); }
     if let Some(i) = WINIT_FUNCTION_KEYS.iter().position(|&f| f == n) {
@@ -278,7 +311,12 @@ pub fn dom_key(key: &Key) -> Option<Cow<'static, str>> {
 pub fn key_from_dom(name: &str) -> Option<Key> {
     if let Some(n) = parse_function_key(name, 'F') { return Some(Key::Function(n)); }
     if let Some(k) = NAMED_KEYS.iter().find(|k| k.dom_name == name) { return Some(k.key.clone()); }
-    (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
+    let single_char = match name.len() {
+        1 => true,
+        2..=4 if !name.as_bytes()[0].is_ascii() => name.chars().nth(1).is_none(),
+        _ => false,
+    };
+    single_char.then(|| Key::Text(name.to_owned()))
 }
 
 // ── Physical Key Codes (W3C UI Events `KeyboardEvent.code`) ──────────────────
@@ -467,7 +505,10 @@ pub(crate) fn punctuation_name(sym: &str) -> Option<&'static str> {
 
 /// Capitalizes a single character for a keycap ("k" → "K"), leaving characters whose uppercase
 /// isn't one reversible character ("ß", Turkish "ı") untouched.
-fn cap_char(c: char) -> char {
+pub(crate) fn cap_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_uppercase();
+    }
     let mut upper = c.to_uppercase();
     let (Some(u), None) = (upper.next(), upper.next()) else { return c };
     let mut lower = u.to_lowercase();
@@ -476,9 +517,15 @@ fn cap_char(c: char) -> char {
 
 /// Capitalizes a single-character keycap label ("k" → "K"); multi-character labels stay as given.
 pub(crate) fn capital_keycap(label: &str) -> String {
+    if label.len() == 1 {
+        return String::from(char::from(label.as_bytes()[0].to_ascii_uppercase()));
+    }
+    if label.is_empty() || label.len() > 4 || label.as_bytes()[0].is_ascii() {
+        return label.to_owned();
+    }
     let mut chars = label.chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None) => cap_char(c).to_string(),
+        (Some(c), None) => String::from(cap_char(c)),
         _ => label.to_owned(),
     }
 }
@@ -486,155 +533,33 @@ pub(crate) fn capital_keycap(label: &str) -> String {
 /// Title-cases a keycap label ("k" → "K", "capslock" → "Capslock", "SPACE" → "Space"),
 /// leaving characters whose capital doesn't roundtrip ("ß", Turkish "ı") as typed.
 pub(crate) fn title_case(name: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    if name.is_ascii() {
+        let mut out = String::with_capacity(name.len());
+        let bytes = name.as_bytes();
+        out.push(char::from(bytes[0].to_ascii_uppercase()));
+        for &b in &bytes[1..] {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+        return out;
+    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else { return String::new() };
-    format!("{}{}", cap_char(first), chars.as_str().to_lowercase())
+    let rest = chars.as_str();
+    let mut out = String::with_capacity(name.len());
+    out.push(cap_char(first));
+    if rest.is_ascii() {
+        for &b in rest.as_bytes() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+    } else {
+        out.push_str(&rest.to_lowercase());
+    }
+    out
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::*;
-
-    #[test]
-    fn tables_have_unique_entries_and_consistent_mappings() {
-        let mut mod_aliases = HashSet::new();
-        for (i, m) in MODS.iter().enumerate() {
-            assert_eq!(mod_spec(m.chord).chord, m.chord);
-            assert_eq!(MODS[i].chord, m.chord);
-            assert!(!m.aliases.is_empty());
-            for &a in m.aliases {
-                assert!(mod_aliases.insert(a), "duplicate modifier alias: {a}");
-                assert_eq!(modifier_named(a), Some(m.chord));
-            }
-        }
-
-        let mut key_aliases = HashSet::new();
-        let mut chords = HashSet::new();
-        let mut winit_keys = HashSet::new();
-        for k in NAMED_KEYS {
-            assert!(chords.insert(k.chord), "duplicate ChordKey: {:?}", k.chord);
-            assert!(winit_keys.insert(k.winit), "duplicate NamedKey: {:?}", k.winit);
-            assert_eq!(key_from_winit(k.winit), Some(k.key.clone()));
-            assert_eq!(named_key_from_str(k.dom_name), Some(k.key.clone()));
-            assert_eq!(dom_key(&k.key).as_deref(), Some(k.dom_name));
-            assert_eq!(key_from_dom(k.dom_name), Some(k.key.clone()));
-            assert_eq!(named_key_from_str(k.script_name), Some(k.key.clone()));
-            assert_eq!(chord_key_from_key(&k.key), Some(k.chord));
-            assert_eq!(chord_key_canonical(k.chord), k.aliases[0]);
-            assert_eq!(overlay_key_label(&k.key), Some(k.overlay_label));
-            assert_eq!(overlay_named_label(k.aliases[0]), k.overlay_label);
-            for &a in k.aliases {
-                assert!(key_aliases.insert(a), "duplicate key alias: {a}");
-                assert_eq!(chord_key_named(a), Some(k.chord));
-                assert_eq!(canonical_named_alias(a), Some(k.aliases[0]));
-            }
-        }
-
-        assert_eq!(WINIT_FUNCTION_KEYS.len(), 24);
-        for n in 1..=24u8 {
-            let f_upper = format!("F{n}");
-            let f_lower = format!("f{n}");
-            assert_eq!(key_from_winit(WINIT_FUNCTION_KEYS[(n - 1) as usize]), Some(Key::Function(n)));
-            assert_eq!(named_key_from_str(&f_upper), Some(Key::Function(n)));
-            assert_eq!(key_from_dom(&f_upper), Some(Key::Function(n)));
-            assert_eq!(dom_key(&Key::Function(n)).as_deref(), Some(f_upper.as_str()));
-            assert_eq!(parse_function_key(&f_upper, 'F'), Some(n));
-            assert_eq!(parse_function_key(&f_lower, 'f'), Some(n));
-            assert_eq!(shortcut_named_label(&f_lower), Some(f_upper));
-        }
-        for bad in ["F", "F0", "F01", "F+1", "F25", "f1"] {
-            assert_eq!(named_key_from_str(bad), None, "should reject {bad:?}");
-        }
-        for text in ["a", "A", " ", "é"] {
-            assert_eq!(key_from_dom(text), Some(Key::Text(text.into())));
-            assert_eq!(dom_key(&Key::Text(text.into())).as_deref(), Some(text));
-        }
-        assert_eq!(key_from_dom("Left"), None, "script names aren't DOM names");
-        assert_eq!(key_from_dom("Shift"), None);
-    }
-
-    #[test]
-    fn punctuation_and_keycap_formatting_match_every_platform() {
-        for &(ch, name, sym) in PUNCTUATION {
-            assert_eq!(char_named(name), Some(ch));
-            assert_eq!(char_name(ch), Some(name));
-            assert_eq!(punctuation_symbol(name), Some(sym));
-            assert_eq!(punctuation_name(sym), Some(name));
-            assert_eq!(overlay_named_label(name), sym);
-        }
-        assert_eq!(char_named("space"), Some(' '));
-        assert_eq!(char_named("plus"), Some('+'));
-        assert_eq!(char_name(' '), Some("space"));
-        assert_eq!(char_name('+'), Some("plus"));
-
-        assert_eq!(modifier_label(ChordMod::Super, KeyPlatform::Mac), "⌘");
-        assert_eq!(modifier_label(ChordMod::Super, KeyPlatform::Windows), "Win");
-        assert_eq!(modifier_label(ChordMod::Super, KeyPlatform::Linux), "Super");
-        assert_eq!(chord_key_label(ChordKey::Enter, KeyPlatform::Mac), "↩");
-        assert_eq!(chord_key_label(ChordKey::Enter, KeyPlatform::Windows), "Enter");
-        assert_eq!(shortcut_named_label("enter").as_deref(), Some(if cfg!(target_os = "macos") { "↩" } else { "Return" }));
-        assert_eq!(overlay_named_label("space"), "␣");
-        assert_eq!(overlay_named_label("insert"), "Ins");
-        assert_eq!(overlay_named_label("contextmenu"), "≣");
-
-        assert_eq!(capital_keycap("k"), "K");
-        assert_eq!(capital_keycap("K"), "K");
-        assert_eq!(capital_keycap("ß"), "ß");
-        assert_eq!(capital_keycap("ı"), "ı");
-        assert_eq!(capital_keycap("/"), "/");
-        assert_eq!(capital_keycap("Space"), "Space");
-        assert_eq!(title_case("k"), "K");
-        assert_eq!(title_case("ß"), "ß");
-        assert_eq!(title_case("ı"), "ı");
-        assert_eq!(title_case("capslock"), "Capslock");
-        assert_eq!(title_case("SPACE"), "Space");
-        assert_eq!(title_case(""), "");
-    }
-
-    #[test]
-    fn dom_code_roundtrips_every_mapped_physical_key_and_matches_w3c_names() {
-        assert_eq!(DOM_CODES.len(), 193);
-        let mut keys = HashSet::new();
-        let mut names = HashSet::new();
-        for &(key, name) in DOM_CODES {
-            assert!(keys.insert(key), "duplicate PhysicalKeyCode: {key:?}");
-            assert!(names.insert(name), "duplicate DOM code name: {name}");
-            assert_eq!(dom_code(key), Some(name));
-            assert_eq!(physical_key_from_dom(name), Some(key));
-        }
-
-        // Spot-check keys absent from shortcuts/keys.rs and W3C naming divergences from winit.
-        for (key, expected) in [
-            (PhysicalKeyCode::KeyA, "KeyA"),
-            (PhysicalKeyCode::ShiftLeft, "ShiftLeft"),
-            (PhysicalKeyCode::ShiftRight, "ShiftRight"),
-            (PhysicalKeyCode::ControlLeft, "ControlLeft"),
-            (PhysicalKeyCode::AltRight, "AltRight"),
-            (PhysicalKeyCode::SuperLeft, "MetaLeft"),
-            (PhysicalKeyCode::SuperRight, "MetaRight"),
-            (PhysicalKeyCode::Numpad0, "Numpad0"),
-            (PhysicalKeyCode::NumpadEnter, "NumpadEnter"),
-            (PhysicalKeyCode::IntlBackslash, "IntlBackslash"),
-            (PhysicalKeyCode::IntlRo, "IntlRo"),
-            (PhysicalKeyCode::IntlYen, "IntlYen"),
-            (PhysicalKeyCode::CapsLock, "CapsLock"),
-            (PhysicalKeyCode::NumLock, "NumLock"),
-            (PhysicalKeyCode::Fn, "Fn"),
-            (PhysicalKeyCode::PrintScreen, "PrintScreen"),
-            (PhysicalKeyCode::F24, "F24"),
-            (PhysicalKeyCode::F35, "F35"),
-            (PhysicalKeyCode::MediaPlayPause, "MediaPlayPause"),
-            (PhysicalKeyCode::BrowserBack, "BrowserBack"),
-        ] {
-            assert_eq!(dom_code(key), Some(expected));
-            assert_eq!(physical_key_from_dom(expected), Some(key));
-        }
-
-        assert_eq!(dom_code(PhysicalKeyCode::Meta), None);
-        for bad in ["", "keya", "shiftleft", "SuperLeft", "SuperRight", "Meta", "Super", "Unidentified", "KeyA+KeyB", "0"] {
-            assert_eq!(physical_key_from_dom(bad), None, "should reject {bad:?}");
-        }
-    }
-}
+#[path = "key_table_tests.rs"]
+mod tests;

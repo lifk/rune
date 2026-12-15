@@ -48,24 +48,34 @@ impl Tx {
     /// ```
     pub fn pressing(&self) -> bool { self.pressing }
 
-    /// Whether this `on_press` or `on_double_press` came from a touch tap. A mouse click,
-    /// keyboard activation or accessibility action returns false, including on touch-capable hosts.
+    /// Whether this [`El::on_press`](crate::El::on_press),
+    /// [`El::on_background_press`](crate::El::on_background_press),
+    /// [`El::on_double_press`](crate::El::on_double_press),
+    /// [`El::on_press_with`](crate::El::on_press_with),
+    /// [`El::on_link`](crate::El::on_link), or
+    /// [`El::on_link_secondary`](crate::El::on_link_secondary) came from a touch tap (or touch
+    /// long-press for secondary link menus). A mouse click, keyboard activation, or
+    /// assistive-technology action returns `false`, including on touch-capable hosts.
     pub fn touch_tap(&self) -> bool { self.touch_tap }
 
-    /// In [`El::on_press_tx`](crate::El::on_press_tx),
-    /// [`El::on_background_press_tx`](crate::El::on_background_press_tx),
-    /// [`El::on_double_press_tx`](crate::El::on_double_press_tx), and
-    /// [`El::on_middle_press`](crate::El::on_middle_press): where the pointer (mouse or touch)
-    /// activated the element, in the element's own layout points (`x`, `y`, following scroll
-    /// and transforms) and in window points (`window_x`, `window_y`). `None` for keyboard
-    /// activation, assistive-technology Invoke, and outside press handlers.
+    /// In [`El::on_press`](crate::El::on_press),
+    /// [`El::on_background_press`](crate::El::on_background_press),
+    /// [`El::on_double_press`](crate::El::on_double_press),
+    /// [`El::on_middle_press`](crate::El::on_middle_press),
+    /// [`El::on_press_with`](crate::El::on_press_with),
+    /// [`El::on_link`](crate::El::on_link), and
+    /// [`El::on_link_secondary`](crate::El::on_link_secondary): where the pointer (mouse or touch)
+    /// activated the element or link, in the element's own layout points (`x`, `y`, following
+    /// scroll and transforms) and in window points (`window_x`, `window_y`). `None` for
+    /// keyboard activation, assistive-technology Invoke or `ShowContextMenu`, and outside press
+    /// handlers.
     ///
     /// ```
-    /// # use rune::{Cx, El, Env, PointerEvent, Runtime, col, el};
+    /// # use rune::{Cx, El, Env, PointerEvent, Runtime, Tx, col, el};
     /// # #[derive(Default)] struct S { last: Option<PointerEvent> }
     /// # fn view(_: &S, _: &mut Cx<S>) -> El {
     /// col().size(200.0, 100.0).child(
-    ///     el().key("btn").size(100.0, 40.0).on_press_tx(|s: &mut S, tx| {
+    ///     el().key("btn").size(100.0, 40.0).on_press(|s: &mut S, tx: &mut Tx| {
     ///         s.last = tx.press_point();
     ///     }),
     /// )
@@ -78,7 +88,32 @@ impl Tx {
     /// # let p = rt.state.last.unwrap();
     /// # assert_eq!((p.x, p.y, p.window_x, p.window_y), (30.0, 15.0, 30.0, 15.0));
     /// ```
-    pub fn press_point(&self) -> Option<crate::PointerEvent> { self.press_point }
+    pub fn press_point(&self) -> Option<crate::PointerEvent> { self.press_point.as_deref().copied() }
+
+    /// In [`El::on_press`](crate::El::on_press),
+    /// [`El::on_background_press`](crate::El::on_background_press),
+    /// [`El::on_double_press`](crate::El::on_double_press),
+    /// [`El::on_middle_press`](crate::El::on_middle_press),
+    /// [`El::on_press_with`](crate::El::on_press_with),
+    /// [`El::on_secondary_press`](crate::El::on_secondary_press),
+    /// [`El::on_link`](crate::El::on_link),
+    /// [`El::on_link_secondary`](crate::El::on_link_secondary), and
+    /// [`El::press_on_down`](crate::El::press_on_down): the 1-based consecutive pointer press count
+    /// in the current multi-click run (matching [`Drag::clicks`](crate::Drag::clicks) and counted
+    /// against [`Self::double_click_interval`]). Returns `0` for keyboard activation,
+    /// assistive-technology actions, and outside press handlers.
+    pub fn press_clicks(&self) -> u32 { self.press_clicks }
+
+    /// The double-click interval (seconds) Rune uses to count consecutive presses
+    /// ([`Self::press_clicks`], [`Drag::clicks`](crate::Drag::clicks)) and trigger
+    /// [`El::on_double_press`](crate::El::on_double_press), matching
+    /// [`Cx::double_click_interval`](crate::Cx::double_click_interval): the OS setting on macOS
+    /// (`NSEvent.doubleClickInterval`), Windows (`GetDoubleClickTime`), and Linux (XDG Settings
+    /// portal, GSettings, or `kdeglobals`), and `0.5` elsewhere, headless, or on a `Tx` no
+    /// runtime made.
+    pub fn double_click_interval(&self) -> f64 {
+        crate::platform::preferences::sanitize_double_click_interval(self.double_click_interval)
+    }
 
     /// Whether the mouse press that started this gesture brought an inactive window to the front.
     ///
@@ -86,9 +121,10 @@ impl Tx {
     /// ([`El::on_drag`](crate::El::on_drag) at [`Phase::Down`](crate::Phase::Down),
     /// [`El::on_any_press`](crate::El::on_any_press), [`El::on_button`](crate::El::on_button),
     /// [`El::press_on_down`](crate::El::press_on_down)), the drag's moves and repeats, and the
-    /// release's handlers ([`El::on_press_tx`](crate::El::on_press_tx),
-    /// [`El::on_double_press_tx`](crate::El::on_double_press_tx),
+    /// release's handlers ([`El::on_press`](crate::El::on_press),
+    /// [`El::on_double_press`](crate::El::on_double_press),
     /// [`El::on_middle_press`](crate::El::on_middle_press),
+    /// [`El::on_press_with`](crate::El::on_press_with),
     /// [`El::on_secondary_press`](crate::El::on_secondary_press),
     /// [`El::on_link`](crate::El::on_link), [`El::on_link_secondary`](crate::El::on_link_secondary),
     /// and [`Phase::Up`](crate::Phase::Up)).
@@ -296,4 +332,19 @@ impl Tx {
     /// # assert_eq!(rt.state.phases, [(Phase::Down, false), (Phase::Move, false), (Phase::Up, true)]);
     /// ```
     pub fn cancel_pointer(&mut self) { self.cold_mut().cancel_pointer = true; }
+
+    /// Explicitly hand off the active in-app payload drag owned by this window to an OS
+    /// [`El::drag_out`](crate::El::drag_out) session carrying `item`, once this handler finishes.
+    ///
+    /// Ends the in-app drag cleanly with
+    /// [`PayloadDragOutcome::HandedOff`](crate::PayloadDragOutcome::HandedOff) (clearing its ghost
+    /// preview and hovered targets) and queues [`El::on_drag_start`](crate::El::on_drag_start) /
+    /// [`El::on_drag_end`](crate::El::on_drag_end) for the OS session. Does nothing if `item` is
+    /// empty, no in-app drag is owned by this window, or the host does not support OS drags.
+    pub fn handoff_drag_out(&mut self, item: crate::DragItem) {
+        if !item.is_empty() {
+            crate::drag_out::register_drag_out();
+            self.cold_mut().handoff_drag_out = Some(item);
+        }
+    }
 }

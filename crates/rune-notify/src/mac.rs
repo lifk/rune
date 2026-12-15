@@ -10,11 +10,20 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
+use super::dispatch::PendingGenerations;
+mod delivered;
+
+pub(super) use self::delivered::{delivered, remove_group};
+#[cfg(test)]
+use self::delivered::{delivered_on, remove_group_on};
 use super::{Action, Click, Notification, Permission};
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
@@ -52,7 +61,12 @@ unsafe fn center() -> *mut AnyObject {
 }
 
 pub(super) unsafe fn ns(s: &str) -> *mut AnyObject {
-    let c = std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default();
+    let c = if s.as_bytes().contains(&0) {
+        std::ffi::CString::new(s.replace('\0', ""))
+    } else {
+        std::ffi::CString::new(s)
+    }
+    .unwrap_or_default();
     // SAFETY: `c` is a NUL-terminated UTF-8 C string that outlives the call; caller holds an
     // autorelease pool for the returned autoreleased `NSString`.
     unsafe { msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()] }
@@ -119,7 +133,8 @@ pub(super) unsafe fn permission_on(
                 let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
                 super::permission_from_un_authorization_status(raw)
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });
@@ -149,7 +164,8 @@ pub(super) unsafe fn request_permission_on(
             } else {
                 Permission::Denied
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });
@@ -161,6 +177,18 @@ pub(super) unsafe fn request_permission_on(
     }
 }
 
+/// Tracks the latest in-flight post generation per notification identifier and serializes
+/// `post_on` submissions with `remove_on`, so a `remove(id)` or newer `post(id)` racing with
+/// `requestAuthorizationWithOptions:completionHandler:` never lets a stale
+/// `addNotificationRequest:` land after `remove` has already cleared the center.
+///
+/// Lock order is strictly `pending_posts` -> `categories`; `UNUserNotificationCenter` calls are
+/// async XPC and never re-enter `pending_posts`.
+fn pending_posts() -> &'static Mutex<PendingGenerations> {
+    static PENDING: OnceLock<Mutex<PendingGenerations>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(PendingGenerations::default()))
+}
+
 pub(super) fn post(n: Notification) {
     // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
     unsafe { post_on(center(), n, add) };
@@ -168,12 +196,20 @@ pub(super) fn post(n: Notification) {
 
 unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&Notification)) {
     let options = auth_options(n.sound);
+    let seq = pending_posts().lock().unwrap_or_else(|e| e.into_inner()).post(&n.id);
     let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
         super::caught("a notification post callback", (), || {
-            if granted.as_bool() {
+            // Hold `pending_posts` across both `complete` and `add_fn` so a concurrent `remove`
+            // cannot clear the center between checking `complete` and submitting
+            // `addNotificationRequest:`. Panics inside `add_fn` drop this guard inside `caught`,
+            // and callers recover cleanly via `into_inner()`.
+            let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
+            let current = pending.complete(&n.id, seq);
+            if granted.as_bool() && current {
                 // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
                 unsafe { add_fn(&n) };
             }
+            drop(pending);
         });
     });
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
@@ -183,12 +219,9 @@ unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&No
     }
 }
 
-unsafe fn add(n: &Notification) {
-    // SAFETY: invoked inside an autorelease pool for a bundled app; every Foundation and
-    // `UNUserNotificationCenter` message matches its selector and signature.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let content: Retained<AnyObject> = msg_send![class!(UNMutableNotificationContent), new];
-        let content = Retained::as_ptr(&content).cast_mut();
+unsafe fn configure_content(content: *mut AnyObject, n: &Notification) {
+    // SAFETY: caller holds an autorelease pool and passes a live `UNMutableNotificationContent`.
+    unsafe {
         let _: () = msg_send![content, setTitle: ns(&n.title)];
         let _: () = msg_send![content, setBody: ns(&n.body)];
         let _: () = msg_send![content, setUserInfo: dictionary(&n.info)];
@@ -196,9 +229,29 @@ unsafe fn add(n: &Notification) {
             let sound: *mut AnyObject = msg_send![class!(UNNotificationSound), defaultSound];
             let _: () = msg_send![content, setSound: sound];
         }
+        if let Some(group) = &n.group {
+            let _: () = msg_send![content, setThreadIdentifier: ns(group)];
+        }
+        let supports_interruption: bool =
+            msg_send![content, respondsToSelector: sel!(setInterruptionLevel:)];
+        if supports_interruption {
+            let level = super::model::un_interruption_level(n.urgency);
+            let _: () = msg_send![content, setInterruptionLevel: level];
+        }
+    }
+}
+
+unsafe fn add(n: &Notification) {
+    // SAFETY: invoked inside an autorelease pool for a bundled app; every Foundation and
+    // `UNUserNotificationCenter` message matches its selector and signature.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let content: Retained<AnyObject> = msg_send![class!(UNMutableNotificationContent), new];
+        let content = Retained::as_ptr(&content).cast_mut();
+        configure_content(content, n);
         if let Some(category) = category(&n.actions) {
             let _: () = msg_send![content, setCategoryIdentifier: ns(&category)];
         }
+        crate::apple_media::attach_images(content, n);
         let request: *mut AnyObject = msg_send![
             class!(UNNotificationRequest),
             requestWithIdentifier: ns(&n.id),
@@ -207,6 +260,7 @@ unsafe fn add(n: &Notification) {
         ];
         let _: () = msg_send![center(), addNotificationRequest: request, withCompletionHandler: std::ptr::null::<Block<dyn Fn(*mut AnyObject)>>()];
     });
+    crate::apple_media::schedule_expiry(&n.id, n.expires_after, remove);
 }
 
 /// How many categories this process keeps. The center holds one set, replaced whole, so every
@@ -279,15 +333,36 @@ pub(super) unsafe fn dictionary(info: &[(String, String)]) -> *mut AnyObject {
 }
 
 pub(super) fn remove(ids: &[&str]) {
-    // SAFETY: gated on `bundled()` and wrapped in an autorelease pool; `items` holds `ids.len()`
-    // live `NSString` pointers for `arrayWithObjects:count:`.
+    if ids.is_empty() {
+        return;
+    }
+    // SAFETY: `remove` is gated on `bundled()`, so `center()` returns the app's singleton
+    // `UNUserNotificationCenter` without throwing.
+    unsafe { remove_on(center(), ids) };
+}
+
+unsafe fn remove_on(center: *mut AnyObject, ids: &[&str]) {
+    if ids.is_empty() {
+        return;
+    }
+    crate::apple_media::cancel_expiry(ids);
+    // Hold `pending_posts` across both cancelling in-flight generations and issuing the center's
+    // removal calls so a concurrent `post_on` completion cannot submit `addNotificationRequest:`
+    // after `remove` has already cleared the center.
+    let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
+    for id in ids {
+        pending.remove(id);
+    }
+    // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
+    // wrapped in an autorelease pool where `items` holds `ids.len()` live `NSString` pointers for
+    // `arrayWithObjects:count:`.
     objc2::rc::autoreleasepool(|_| unsafe {
         let items: Vec<*mut AnyObject> = ids.iter().map(|id| ns(id)).collect();
         let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];
-        let center = center();
-        let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
         let _: () = msg_send![center, removePendingNotificationRequestsWithIdentifiers: array];
+        let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
     });
+    drop(pending);
 }
 
 /// The click's notification id and string user info, from a `UNNotificationResponse`.
@@ -313,7 +388,7 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
                     pairs.push((string(key).unwrap_or_default(), string(value).unwrap_or_default()));
                 }
             }
-            pairs.sort();
+            pairs.sort_unstable();
         }
         // A button: its identifier (not the notification's own default or dismiss action), and a
         // text box's words.
@@ -430,102 +505,60 @@ pub(super) fn bring_to_front() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static UNWOUND: AtomicBool = AtomicBool::new(false);
-
-    extern "C" fn get_settings_catching(_this: *mut AnyObject, _cmd: Sel, done: &Block<dyn Fn(*mut AnyObject)>) {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            done.call((std::ptr::null_mut(),));
-        }));
-        if res.is_err() {
-            UNWOUND.store(true, Ordering::SeqCst);
+fn bundle_identifier() -> Option<String> {
+    // SAFETY: `NSBundle.mainBundle` and `bundleIdentifier` are thread-safe Foundation getters
+    // invoked inside an autorelease pool; pointers are checked for null before messaging.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let bundle_cls = AnyClass::get(c"NSBundle")?;
+        let bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
+        if bundle.is_null() {
+            return None;
         }
-    }
-
-    extern "C" fn request_auth_catching(
-        _this: *mut AnyObject,
-        _cmd: Sel,
-        _options: usize,
-        done: &Block<dyn Fn(Bool, *mut AnyObject)>,
-    ) {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            done.call((Bool::YES, std::ptr::null_mut()));
-        }));
-        if res.is_err() {
-            UNWOUND.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn panic_center_class() -> &'static AnyClass {
-        const NAME: &std::ffi::CStr = c"RuneMacPanicCompletionCenter";
-        if let Some(cls) = AnyClass::get(NAME) {
-            return cls;
-        }
-        let mut b = ClassBuilder::new(NAME, class!(NSObject)).expect("panic test center class");
-        // SAFETY: both methods match the Objective-C ABI of UNUserNotificationCenter's selectors.
-        unsafe {
-            b.add_method(
-                sel!(getNotificationSettingsWithCompletionHandler:),
-                get_settings_catching as extern "C" fn(_, _, _),
-            );
-            b.add_method(
-                sel!(requestAuthorizationWithOptions:completionHandler:),
-                request_auth_catching as extern "C" fn(_, _, _, _),
-            );
-        }
-        b.register()
-    }
-
-    #[test]
-    fn panicking_completion_callbacks_do_not_unwind_across_objc_blocks() {
-        let cls = panic_center_class();
-        UNWOUND.store(false, Ordering::SeqCst);
-        // SAFETY: `cls` implements `getNotificationSettingsWithCompletionHandler:` and invokes the
-        // block synchronously inside this autorelease pool.
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let center: Retained<AnyObject> = msg_send![cls, new];
-            permission_on(Retained::as_ptr(&center).cast_mut(), |_| {
-                panic!("permission callback panic");
-            });
-        });
-        assert!(
-            !UNWOUND.load(Ordering::SeqCst),
-            "permission_on completion block unwound across ObjC FFI boundary"
-        );
-
-        UNWOUND.store(false, Ordering::SeqCst);
-        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let center: Retained<AnyObject> = msg_send![cls, new];
-            request_permission_on(Retained::as_ptr(&center).cast_mut(), |_| {
-                panic!("request_permission callback panic");
-            });
-        });
-        assert!(
-            !UNWOUND.load(Ordering::SeqCst),
-            "request_permission_on completion block unwound across ObjC FFI boundary"
-        );
-
-        unsafe fn panic_add(_: &Notification) {
-            panic!("post add callback panic");
-        }
-        UNWOUND.store(false, Ordering::SeqCst);
-        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let center: Retained<AnyObject> = msg_send![cls, new];
-            post_on(
-                Retained::as_ptr(&center).cast_mut(),
-                Notification::new("n-panic", "Title"),
-                panic_add,
-            );
-        });
-        assert!(
-            !UNWOUND.load(Ordering::SeqCst),
-            "post completion block unwound across ObjC FFI boundary"
-        );
-    }
+        let id: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+        string(id)
+    })
 }
+
+fn open_workspace_url(url: &str) -> Result<(), super::OpenSettingsError> {
+    // SAFETY: `NSURL`, `NSString`, and `NSWorkspace.sharedWorkspace` are standard Foundation /
+    // AppKit classes invoked inside an autorelease pool; every returned pointer is checked for
+    // null before messaging.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let ns_url_cls = AnyClass::get(c"NSURL")
+            .ok_or_else(|| super::OpenSettingsError::Failed("NSURL unavailable".into()))?;
+        let ns_str = ns(url);
+        if ns_str.is_null() {
+            return Err(super::OpenSettingsError::Failed(
+                "NSString allocation failed".into(),
+            ));
+        }
+        let ns_url: *mut AnyObject = msg_send![ns_url_cls, URLWithString: ns_str];
+        if ns_url.is_null() {
+            return Err(super::OpenSettingsError::Failed(
+                "NSURL.URLWithString: returned nil".into(),
+            ));
+        }
+        let ws_cls = AnyClass::get(c"NSWorkspace")
+            .ok_or_else(|| super::OpenSettingsError::Failed("NSWorkspace unavailable".into()))?;
+        let workspace: *mut AnyObject = msg_send![ws_cls, sharedWorkspace];
+        if workspace.is_null() {
+            return Err(super::OpenSettingsError::Failed("NSWorkspace unavailable".into()));
+        }
+        let opened: Bool = msg_send![workspace, openURL: ns_url];
+        if opened.as_bool() {
+            Ok(())
+        } else {
+            Err(super::OpenSettingsError::Failed(
+                "NSWorkspace could not open notification settings".into(),
+            ))
+        }
+    })
+}
+
+pub(super) fn open_settings() -> Result<(), super::OpenSettingsError> {
+    let bundle_id = bundle_identifier();
+    super::settings::dispatch_macos_open_settings(bundle_id.as_deref(), open_workspace_url)
+}
+
+#[cfg(test)]
+mod tests;

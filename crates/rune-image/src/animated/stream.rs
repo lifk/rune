@@ -18,7 +18,7 @@ use crate::{ImageLimits, Mip, icc};
 #[derive(Clone)]
 pub(crate) struct DecodedFrame {
     pub index: usize,
-    pub mips: Arc<Vec<Mip>>,
+    pub mips: Arc<[Mip]>,
 }
 
 /// Request waiting behind an in-flight decode turn.
@@ -47,7 +47,7 @@ pub(crate) enum Phase {
 pub(crate) enum FinishOutcome {
     Frame {
         index: usize,
-        mips: Arc<Vec<Mip>>,
+        mips: Arc<[Mip]>,
         reached_target: bool,
     },
     Failed {
@@ -82,16 +82,16 @@ pub(crate) enum SelectedFrame {
     /// Show frame 0 from `Decoded::mips`.
     First,
     /// Show a decoded streamed frame (`index > 0`).
-    Streamed { index: usize, mips: Arc<Vec<Mip>> },
+    Streamed { index: usize, mips: Arc<[Mip]> },
 }
 
 /// Result of looking up a previously uploaded frame during `Backing::Gpu` slot reconstruction.
 pub(crate) enum Snapshot {
     /// The exact requested frame is still held.
-    Exact(Arc<Vec<Mip>>),
+    Exact(Arc<[Mip]>),
     /// The requested frame was trimmed or superseded; falls back to the currently held frame
     /// (`Some`) or frame 0 (`None`).
-    Fallback { actual_frame: usize, mips: Option<Arc<Vec<Mip>>> },
+    Fallback { actual_frame: usize, mips: Option<Arc<[Mip]>> },
 }
 
 /// Returns whether `cand` lies strictly between `shown` and `target` in forward cyclic
@@ -112,6 +112,7 @@ pub(crate) struct SlotState {
     shown: Option<DecodedFrame>,
     next: Option<DecodedFrame>,
     phase: Phase,
+    gauge: procwatch::Lease,
 }
 
 impl SlotState {
@@ -122,14 +123,24 @@ impl SlotState {
             shown: None,
             next: None,
             phase: Phase::Idle,
+            gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
+        }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.decoded_bytes());
         }
     }
 
     pub(crate) fn generation(&self) -> u64 { self.generation }
     pub(crate) fn valid_frames(&self) -> usize { self.valid_frames }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn phase(&self) -> Phase { self.phase }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn held_indices(&self) -> (Option<usize>, Option<usize>) {
         (self.shown.as_ref().map(|f| f.index), self.next.as_ref().map(|f| f.index))
     }
@@ -142,7 +153,7 @@ impl SlotState {
 
     /// Transitions the slot on `Request`, `Finish`, or `Trim`, returning effects for the caller.
     pub(crate) fn step(&mut self, event: SlotEvent) -> Effects<SlotEffect> {
-        match event {
+        let fx = match event {
             SlotEvent::Request { target, wake } => {
                 if target == 0 || target >= self.valid_frames || self.has_frame(target) {
                     return Effects::none();
@@ -259,7 +270,9 @@ impl SlotState {
                 self.phase = Phase::Idle;
                 Effects::one(SlotEffect::Release { before_generation: self.generation })
             }
-        }
+        };
+        self.sync_gauge();
+        fx
     }
 
     /// Worker transition when picking up a queued `Decode` command for `generation`.
@@ -297,6 +310,7 @@ impl SlotState {
                 Some(nf) if nf > 0 => self.step(SlotEvent::Request { target: nf, wake: false }),
                 _ => Effects::none(),
             };
+            self.sync_gauge();
             return (SelectedFrame::First, fx);
         }
         if let Some(shown) = &self.shown && shown.index == target {
@@ -314,6 +328,7 @@ impl SlotState {
                 Some(nf) if nf > 0 => self.step(SlotEvent::Request { target: nf, wake: false }),
                 _ => Effects::none(),
             };
+            self.sync_gauge();
             return (SelectedFrame::Streamed { index: target, mips }, fx);
         }
         let shown_idx = self.shown.as_ref().map_or(0, |f| f.index);
@@ -325,6 +340,7 @@ impl SlotState {
             Some(f) => SelectedFrame::Streamed { index: f.index, mips: Arc::clone(&f.mips) },
             None => SelectedFrame::First,
         };
+        self.sync_gauge();
         (selected, fx)
     }
 
@@ -335,7 +351,7 @@ impl SlotState {
         frame_bytes(&self.shown).saturating_add(frame_bytes(&self.next))
     }
 
-    pub(crate) fn cached_frame(&self, frame: usize) -> Option<Arc<Vec<Mip>>> {
+    pub(crate) fn cached_frame(&self, frame: usize) -> Option<Arc<[Mip]>> {
         if let Some(f) = &self.shown && f.index == frame {
             return Some(Arc::clone(&f.mips));
         }
@@ -375,19 +391,25 @@ fn push_unique_source(
 /// Shared handle for a memory-bounded streamed animation.
 pub(crate) struct StreamMotion {
     pub(super) id: u64,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) kind: Kind,
     pub(super) bytes: Arc<[u8]>,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) max_px: Option<u32>,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) limits: ImageLimits,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) transform: Option<icc::Transform>,
     ends: Vec<f64>,
     valid_frames: AtomicUsize,
     plays: Option<u32>,
     source: OnceLock<Weak<rune_core::live::Source>>,
     slot: Mutex<LockedSlot>,
+    _bytes_lease: procwatch::Lease,
 }
 
 impl StreamMotion {
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) fn new(
         kind: Kind,
         bytes: Arc<[u8]>,
@@ -399,6 +421,7 @@ impl StreamMotion {
     ) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let total_frames = ends.len();
+        let bytes_lease = crate::IMAGE_CACHES_GAUGE.track(bytes.len());
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
@@ -416,6 +439,7 @@ impl StreamMotion {
                 waiters: Vec::new(),
                 extra_sources: Vec::new(),
             }),
+            _bytes_lease: bytes_lease,
         })
     }
 
@@ -498,7 +522,7 @@ impl StreamMotion {
     }
 
     /// Selects the frame to show at animation time `t` and dispatches any prefetch/decode request.
-    pub(crate) fn select(self: &Arc<Self>, t: f64) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
+    pub(crate) fn select(self: &Arc<Self>, t: f64) -> (usize, Option<f64>, Option<Arc<[Mip]>>) {
         let (selected, change, effects) = {
             let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             let valid = locked.state.valid_frames().min(self.ends.len());
@@ -533,7 +557,7 @@ impl StreamMotion {
         target: usize,
         next_frame: Option<usize>,
         wake_source: &Arc<rune_core::live::Source>,
-    ) -> (usize, Option<Arc<Vec<Mip>>>, bool) {
+    ) -> (usize, Option<Arc<[Mip]>>, bool) {
         let (selected, exact, effects) = {
             let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             let valid = locked.state.valid_frames().min(self.ends.len());
@@ -559,6 +583,18 @@ impl StreamMotion {
         match selected {
             SelectedFrame::First => (0, None, exact),
             SelectedFrame::Streamed { index, mips } => (index, Some(mips), exact),
+        }
+    }
+
+    /// Returns the frame index scheduled for animation time `t` without mutating slot state
+    /// or enqueuing background decode work.
+    pub(crate) fn target_frame(&self, t: f64) -> usize {
+        let locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let valid = locked.state.valid_frames().min(self.ends.len());
+        if valid <= 1 {
+            0
+        } else {
+            at_ends(&self.ends[..valid], self.plays, t).0
         }
     }
 
@@ -589,44 +625,51 @@ impl StreamMotion {
             let mip = mips.first()?;
             return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (mut frames, _) = super::open_frames(
-                self.kind,
-                Arc::clone(&self.bytes),
-                self.limits,
-                self.max_px.is_some(),
-            )
-            .ok()?;
-            for _ in 0..index {
-                frames.next()?.ok()?;
-            }
-            let mut buf = frames.next()?.ok()?.into_buffer();
-            if let Some(transform) = &self.transform {
-                transform.apply_rgba(&mut buf);
-            }
-            let (w, h) = (buf.width(), buf.height());
-            let max_source_side = if self.max_px.is_some() {
-                self.limits.max_source_side()
-            } else {
-                self.limits.max_side()
-            };
-            let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
-                w,
-                h,
-                buf.into_raw(),
-                self.max_px,
-                max_source_side,
-            )
-            .ok()?;
-            for p in raw.as_chunks_mut::<4>().0 {
-                if p[3] == 0 {
-                    *p = [0; 4];
+        #[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (mut frames, _) = super::open_frames(
+                    self.kind,
+                    Arc::clone(&self.bytes),
+                    self.limits,
+                    self.max_px.is_some(),
+                )
+                .ok()?;
+                for _ in 0..index {
+                    frames.next()?.ok()?;
                 }
-            }
-            Some((w, h, raw))
-        }))
-        .ok()
-        .flatten()
+                let mut frame = frames.next()?.ok()?;
+                if let Some(transform) = &self.transform {
+                    transform.apply_rgba(&mut frame.rgba);
+                }
+                let (w, h) = (frame.width, frame.height);
+                let max_source_side = if self.max_px.is_some() {
+                    self.limits.max_source_side()
+                } else {
+                    self.limits.max_side()
+                };
+                let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
+                    w,
+                    h,
+                    frame.rgba,
+                    self.max_px,
+                    max_source_side,
+                )
+                .ok()?;
+                for p in raw.as_chunks_mut::<4>().0 {
+                    if p[3] == 0 {
+                        *p = [0; 4];
+                    }
+                }
+                Some((w, h, raw))
+            }))
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png")))]
+        {
+            None
+        }
     }
 
     /// Drops held decoded frames, bumps the generation, and asks the worker to close any older
@@ -657,6 +700,7 @@ impl StreamMotion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_slot(&self) -> (u64, usize, Phase, Option<usize>, Option<usize>) {
         let s = &self.slot.lock().unwrap_or_else(|e| e.into_inner()).state;
         let (shown, next) = s.held_indices();
@@ -664,6 +708,7 @@ impl StreamMotion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_step(&self, event: SlotEvent) -> Effects<SlotEffect> {
         let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let fx = locked.state.step(event);

@@ -1,21 +1,22 @@
-//! [`PageEntry`], [`PendingPage`], [`StackEnv`], and runtime/lifecycle initialization for
-//! [`TypedPage`].
+//! Page entries and the state they retain before and after runtime initialization.
+
+mod lifecycle;
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ColorScheme;
-use crate::app::{CloseResponse, RuntimeConfig, Shared, WindowRequests};
+use crate::app::{CloseResponse, RuntimeConfig, Shared};
 use crate::compose::Compositor;
-use crate::el::{Shell, Tx};
+use crate::el::Tx;
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
 #[cfg(target_os = "android")]
+use crate::platform::embed_frame::EmbedDamage;
+#[cfg(target_os = "android")]
 use crate::render::Renderer;
-use crate::runtime::{
-    Env, HostRuntime, SharedState, SharedWindowDefaults, Waker, shared_runtime_for_spec,
-};
-use crate::tooling::{AppSpec, runtime_for_configured};
+use crate::runtime::{HostRuntime, SharedState, SharedWindowDefaults, Waker};
+use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
 use crate::windows::WindowSpec;
 
@@ -33,7 +34,16 @@ pub(crate) struct StackEnv {
     pub(crate) safe_area: [f32; 4],
     pub(crate) keyboard_inset: f32,
     pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
+    pub(crate) touch_controls: bool,
     pub(crate) touch_long_press: Option<f64>,
+    pub(crate) accent: crate::SystemAccent,
+    pub(crate) reduced_transparency: bool,
+    pub(crate) reduced_motion: bool,
+    pub(crate) increased_contrast: bool,
+    pub(crate) text_scale: f32,
+    pub(crate) languages: Option<Rc<[String]>>,
+    pub(crate) network_status: Option<crate::NetworkStatus>,
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
 }
 
 impl Default for StackEnv {
@@ -45,7 +55,16 @@ impl Default for StackEnv {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: None,
+            touch_controls: true,
             touch_long_press: None,
+            accent: crate::SystemAccent::DEFAULT,
+            reduced_transparency: false,
+            reduced_motion: false,
+            increased_contrast: false,
+            text_scale: crate::platform::text_scale::DEFAULT,
+            languages: None,
+            network_status: None,
+            hour_cycle: None,
         }
     }
 }
@@ -55,15 +74,6 @@ pub(in crate::platform::android) enum PageShellAction {
     None,
     Close,
     UserCloseRequest,
-}
-
-#[inline]
-fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
-    match scheme {
-        ColorScheme::System => system_dark,
-        ColorScheme::Dark => true,
-        ColorScheme::Light => false,
-    }
 }
 
 /// Type-erased page entry created from a `WindowSpec<S>` / `AnyWindowSpec`.
@@ -85,15 +95,39 @@ impl PageEntry {
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
+        let present_mode = app.present_mode;
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+        let inspect_deny_input = options.is_inspect_input_denied();
+        let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
+        let prewarm_effects = app.prewarm_effects;
+        let prewarm_effects_explicit = app.prewarm_effects_explicit;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
         let on_ready = app.on_ready.take();
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
+        let on_quit = app.on_quit;
+        let on_rest = app.on_rest;
+        let on_memory_warning = app.on_memory_warning;
+        let on_share = app.on_share.take();
+        let on_frame_encoded = app.on_frame_encoded.take();
+        let on_frame_drawn = app.on_frame_drawn.take();
+        let observability = crate::frame::stage::new_host_observability(
+            app.observability.take(),
+            Some(&key),
+        );
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
+            on_frame_encoded,
+            observability.wants_stages(),
+            observability.observation_slot(),
+            Some(&key),
+        );
+        let saved_state = std::mem::take(&mut app.saved_state);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
+        let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
         let pending = match shared_state {
@@ -118,7 +152,14 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            present_mode,
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+            inspect_deny_input,
+            exclude_from_capture,
             color_scheme,
+            prewarm_effects,
+            prewarm_effects_explicit,
+            prewarm_shaders,
             handle,
             shared,
             shared_waker: Arc::new(|| {}),
@@ -130,10 +171,25 @@ impl PageEntry {
             on_ready,
             on_close_request,
             on_close,
+            on_quit,
+            on_rest,
+            on_memory_warning,
+            on_share,
+            on_frame_drawn,
+            frame_reports,
+            observability,
+            #[cfg(target_os = "android")]
+            gpu_telemetry: None,
+            saved_state,
+            saved_state_delivered: false,
             pending: Some(pending),
             rt: None,
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
+            #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
             #[cfg(target_os = "android")]
@@ -141,7 +197,12 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
+            damage: EmbedDamage::default(),
+            #[cfg(target_os = "android")]
             renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
+            env_touch_controls: true,
             focused: false,
             _incoming: incoming,
             ready_notified: false,
@@ -150,7 +211,7 @@ impl PageEntry {
     }
 
     pub(crate) fn from_shared_spec<S: 'static>(
-        spec: crate::SharedWindowSpec<S>,
+        mut spec: crate::SharedWindowSpec<S>,
         shared_state: Rc<SharedState<S>>,
         handle: WindowHandle,
     ) -> Self {
@@ -158,9 +219,12 @@ impl PageEntry {
         let keep_running = spec.keep_running;
         let start_visible = spec.options.visible;
         let transparent = spec.options.transparent;
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+        let inspect_deny_input = spec.options.is_inspect_input_denied();
         let color_scheme = spec.color_scheme;
         let on_close_request = spec.on_close_request;
         let on_close = spec.on_close;
+        let compositor = spec.take_compositor();
         let on_created = spec
             .on_created
             .map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
@@ -168,23 +232,86 @@ impl PageEntry {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let defaults = shared_state.defaults();
+        let present_mode = match (spec.present_mode, spec.vsync) {
+            (Some(mode), _) => Some(mode),
+            (None, Some(_)) => None,
+            (None, None) => defaults.present_mode,
+        };
+        let prewarm_effects = defaults.prewarm_effects;
+        let prewarm_effects_explicit = defaults.prewarm_effects_explicit;
+        let prewarm_shaders = spec
+            .prewarm_shaders
+            .take()
+            .unwrap_or_else(|| defaults.prewarm_shaders.clone());
+        let on_frame_drawn = spec
+            .on_frame_drawn
+            .take()
+            .map(|mut f| Box::new(move |rt: &crate::Runtime<S>| f(rt)) as crate::frame::encoded::OnFrameDrawn<S>);
+        let on_frame_encoded = spec
+            .on_frame_encoded
+            .take()
+            .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
+        let on_frame_stage = spec.on_frame_stage.take().map(|(gate, mut f)| {
+            crate::frame::stage::StageRegistration {
+                gate,
+                hook: Box::new(move |e: &crate::FrameStageEvent| f(e)),
+            }
+        });
+        let on_frame_observation = spec.on_frame_observation.take().map(|(gate, mut f)| {
+            crate::frame::stage::ObservationRegistration {
+                gate,
+                hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
+            }
+        });
+        let observability = crate::frame::stage::new_host_observability(
+            crate::frame::stage::WindowObservability {
+                on_frame_stage,
+                on_frame_observation,
+                ..Default::default()
+            },
+            Some(&key),
+        );
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
+            on_frame_encoded,
+            observability.wants_stages(),
+            observability.observation_slot(),
+            Some(&key),
+        );
         Self(Box::new(TypedPage {
             key,
             keep_running,
             start_visible,
             transparent,
+            present_mode,
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+            inspect_deny_input,
+            exclude_from_capture: false,
             color_scheme,
+            prewarm_effects,
+            prewarm_effects_explicit,
+            prewarm_shaders,
             handle,
             shared: Arc::default(),
             shared_waker: Arc::new(|| {}),
             shared_defaults: Some(defaults),
-            compositor: None,
+            compositor,
             on_created,
             on_window: None,
             on_window_released: None,
             on_ready,
             on_close_request,
             on_close,
+            on_quit: None,
+            on_rest: None,
+            on_memory_warning: None,
+            on_share: None,
+            on_frame_drawn,
+            frame_reports,
+            observability,
+            #[cfg(target_os = "android")]
+            gpu_telemetry: None,
+            saved_state: crate::app::SavedStateHooks::default(),
+            saved_state_delivered: false,
             pending: Some(PendingPage::SharedSecondary {
                 spec: Box::new(crate::SharedWindowSpec {
                     on_created: None,
@@ -197,13 +324,22 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
             #[cfg(target_os = "android")]
             clock: None,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
+            damage: EmbedDamage::default(),
+            #[cfg(target_os = "android")]
             renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
+            env_touch_controls: true,
             focused: false,
             _incoming: crate::open_url::incoming::Listeners::default(),
             ready_notified: false,
@@ -234,7 +370,18 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) keep_running: bool,
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+    pub(super) inspect_deny_input: bool,
+    pub(super) exclude_from_capture: bool,
     color_scheme: ColorScheme,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_effects_explicit: bool,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
     pub(super) handle: WindowHandle,
     shared: Arc<Shared<S>>,
     shared_waker: Waker,
@@ -246,10 +393,25 @@ pub(super) struct TypedPage<S: 'static> {
     on_ready: Option<crate::app::OnWindow>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,
+    pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    pub(super) frame_reports: crate::frame::encoded::FrameReports,
+    pub(super) observability: crate::frame::stage::HostObservability,
+    #[cfg(target_os = "android")]
+    pub(super) gpu_telemetry: Option<Box<crate::platform::android::surface::AndroidGpuTelemetry>>,
+    pub(super) saved_state: crate::app::SavedStateHooks<S>,
+    pub(super) saved_state_delivered: bool,
     pending: Option<PendingPage<S>>,
     pub(super) rt: Option<HostRuntime<S>>,
     #[cfg(target_os = "android")]
     pub(super) clipboard: crate::clipboard::Client,
+    #[cfg(target_os = "android")]
+    pub(super) frame_capture: crate::frame::capture::CaptureClient,
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+    pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "android")]
     pub(super) ime_window: ImeWindow,
     #[cfg(target_os = "android")]
@@ -257,318 +419,68 @@ pub(super) struct TypedPage<S: 'static> {
     #[cfg(target_os = "android")]
     pub(super) renderer: Option<Renderer>,
     #[cfg(target_os = "android")]
+    pub(super) damage: EmbedDamage,
+    #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
+    #[cfg(target_os = "android")]
+    pub(super) renderer_gpu_generation: u64,
+    env_touch_controls: bool,
     focused: bool,
     _incoming: crate::open_url::incoming::Listeners,
     ready_notified: bool,
     announced: bool,
 }
 
-impl<S: 'static> Drop for TypedPage<S> {
-    fn drop(&mut self) {
-        self.notify_released();
+impl<S: 'static> TypedPage<S> {
+    #[inline]
+    pub(super) fn note_input_dispatch_now(&mut self) {
+        if self.frame_reports.wants_input_clock() {
+            self.frame_reports.note_input_dispatch(crate::time::now());
+        }
     }
 }
 
+#[cfg(target_os = "android")]
 impl<S: 'static> TypedPage<S> {
-    fn notify_released(&mut self) {
-        if self.announced {
-            self.announced = false;
-            if let Some(on_released) = self.on_window_released.as_mut() {
-                on_released(&self.handle);
-            }
-        }
-    }
-
-    pub(super) fn notify_ready_after_draw(&mut self) {
-        if !self.ready_notified {
-            self.ready_notified = true;
-            self.handle.set_ready(true);
-            if let Some(on_ready) = self.on_ready.as_mut() {
-                on_ready(&self.handle);
-            }
-        }
-    }
-
-    pub(super) fn connect_shared_inner(&mut self, wake: Waker) {
-        #[cfg(target_os = "android")]
-        self.clipboard.connect(wake.clone());
-        self.shared_waker = wake.clone();
-        if let Some(rt) = &mut self.rt {
-            rt.update_peer_waker(wake.clone());
-        }
-        self.shared.connect(wake);
-    }
-
-    pub(super) fn ensure_runtime_inner(&mut self, env: StackEnv, wake: &Waker) {
-        if self.rt.is_some() {
-            return;
-        }
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        let dark = effective_dark(self.color_scheme, env.dark);
-        let mut rt = match pending {
-            PendingPage::Owned {
-                spec,
-                state,
-                runtime_config,
-            } => HostRuntime::Owned(runtime_for_configured(
-                &spec,
-                state,
-                env.viewport,
-                Env::new(dark, env.scale),
-                wake.clone(),
-                Some(runtime_config),
-            )),
-            PendingPage::PrimaryShared {
-                spec,
-                shared_state,
-                runtime_config,
-            } => {
-                let state = Box::new(shared_state.take_state_for_init());
-                let owned = runtime_for_configured(
-                    &spec,
-                    state,
-                    env.viewport,
-                    Env::new(dark, env.scale),
-                    wake.clone(),
-                    Some(runtime_config),
-                );
-                let defaults = self.shared_defaults.clone().unwrap_or_default();
-                HostRuntime::from_owned_with_shared(owned, shared_state, wake.clone(), defaults)
-            }
-            PendingPage::SharedSecondary { spec, shared_state } => {
-                HostRuntime::Shared(shared_runtime_for_spec(
-                    &spec,
-                    shared_state,
-                    env.viewport,
-                    Env::new(dark, env.scale),
-                    wake.clone(),
-                    None,
-                    true,
-                ))
-            }
-        };
-        let core = rt.core_mut();
-        core.set_window_key(Some(&self.key));
-        core.transparent = self.transparent;
-        core.host.set_color_scheme(self.color_scheme);
-        core.set_touch_controls(true);
-        core.set_os_drag(false);
-        core.set_pointer_lock_supported(false);
-        #[cfg(target_os = "android")]
-        {
-            core.host.open_urls_natively = true;
-            core.host.file_dialogs = true;
-            core.host.user_presence_host = true;
-            core.host.text_menus = true;
-        }
-        let now = crate::time::now();
-        core.wall_start = Some(now);
-        core.frame.set_record_events(false);
-        core.set_safe_area(env.safe_area);
-        core.set_keyboard_inset(env.keyboard_inset);
-        core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
-        if let Some(secs) = env.touch_long_press {
-            core.set_touch_long_press(secs);
-        }
-        if self.compositor.is_some() {
-            core.track_marks = true;
-        }
-        #[cfg(target_os = "android")]
-        {
-            self.clock = Some(FrameClock::new(now));
-        }
-        self.rt = Some(rt);
-    }
-
-    pub(super) fn sync_env_inner(&mut self, env: StackEnv) {
-        let dark = effective_dark(self.color_scheme, env.dark);
-        if let Some(rt) = &mut self.rt {
-            let core = rt.core_mut();
-            core.set_viewport(env.viewport, env.scale);
-            core.set_system_dark(dark);
-            core.set_safe_area(env.safe_area);
-            core.set_keyboard_inset(env.keyboard_inset);
-            core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
-            core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
-        }
-        self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
-    }
-
-    pub(super) fn set_color_scheme_inner(&mut self, scheme: ColorScheme, system_dark: bool) {
-        self.color_scheme = scheme;
-        let dark = effective_dark(scheme, system_dark);
-        if let Some(rt) = &mut self.rt {
-            rt.core_mut().host.set_color_scheme(scheme);
-            rt.core_mut().set_system_dark(dark);
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    pub(super) fn srgb_blend_inner(&self) -> bool {
-        self.rt.as_ref().map_or_else(
-            || match self.pending.as_ref() {
-                Some(
-                    PendingPage::Owned { runtime_config, .. }
-                    | PendingPage::PrimaryShared { runtime_config, .. },
-                ) => runtime_config.srgb_blend,
-                Some(PendingPage::SharedSecondary { spec, shared_state }) => spec
-                    .srgb_blend
-                    .unwrap_or_else(|| shared_state.defaults().srgb_blend),
-                None => true,
-            },
-            |rt| rt.core().srgb_blend(),
-        )
-    }
-
-    pub(super) fn announce_created_inner(&mut self) {
-        if self.announced {
-            return;
-        }
-        self.announced = true;
-        if let Some(created) = self.on_created.take() {
-            created(self.handle.clone());
-        }
-        if let Some(on_window) = self.on_window.as_mut() {
-            on_window(&self.handle);
-        }
-    }
-
-    pub(super) fn set_active_inner(
+    pub(super) fn commit_content_inner(
         &mut self,
-        active: bool,
-        host_visible: bool,
-        host_focused: bool,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
         env: StackEnv,
         wake: &Waker,
-    ) {
-        let visible = active && host_visible;
-        let focused = active && host_focused;
-        self.shared.set_visible(visible);
-        if active {
-            self.ensure_runtime_inner(env.clone(), wake);
-            self.sync_env_inner(env);
-            if let Some(rt) = &mut self.rt {
-                let page_focused = &mut self.focused;
-                rt.with_driver(&mut |core, app| {
-                    core.set_live_visible(app, visible);
-                    if focused != *page_focused {
-                        *page_focused = focused;
-                        core.window_focus(app, focused);
-                    }
-                });
-                #[cfg(target_os = "android")]
-                {
-                    rt.core_mut().edit.ime_reset = true;
-                }
-                rt.core_mut().invalidate();
-            }
-        } else {
-            self.handle.set_non_winit_scale(None);
-            if let Some(rt) = &mut self.rt {
-                #[cfg(target_os = "android")]
-                rt.core_mut().finish_composition();
-                let page_focused = &mut self.focused;
-                rt.with_driver(&mut |core, app| {
-                    if *page_focused {
-                        *page_focused = false;
-                        core.window_focus(app, false);
-                    }
-                    core.set_live_visible(app, false);
-                });
-            }
-            #[cfg(target_os = "android")]
-            self.ime_window.clear();
-        }
-    }
-
-    pub(super) fn set_host_visible_inner(&mut self, visible: bool) {
-        self.shared.set_visible(visible);
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(&mut |core, app| {
-                core.set_live_visible(app, visible);
-            });
-        }
-    }
-
-    pub(super) fn set_host_focused_inner(&mut self, focused: bool) {
-        if self.focused == focused {
-            return;
-        }
-        if let Some(rt) = &mut self.rt {
-            self.focused = focused;
-            rt.with_driver(&mut |core, app| {
-                core.window_focus(app, focused);
-            });
-        }
-    }
-
-    pub(super) fn mark_closed_inner(&mut self) {
-        self.notify_released();
-        self.ready_notified = false;
-        self.handle.set_ready(false);
-        self.handle.set_non_winit_scale(None);
-        self.shared.set_visible(false);
-        if let Some(rt) = &mut self.rt {
-            let page_focused = &mut self.focused;
-            rt.with_driver(&mut |core, app| {
-                if *page_focused {
-                    *page_focused = false;
-                    core.window_focus(app, false);
-                }
-                core.set_live_visible(app, false);
-            });
-        }
-    }
-
-    pub(super) fn drain_shared_inner(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests {
-        if self.rt.is_none() && !self.shared.has_updates() {
-            return self.shared.core.take_window();
-        }
+    ) -> bool {
+        self.note_input_dispatch_now();
         self.ensure_runtime_inner(env, wake);
         let Some(rt) = &mut self.rt else {
-            return self.shared.core.take_window();
+            return false;
         };
-        #[cfg(target_os = "android")]
-        let _ = self.clipboard.receive_core(rt.core_mut());
-        let mut updated = false;
-        let mut batch = self.shared.drain_window(rt, |changed| updated |= changed);
-        batch.woken |= updated;
-        rt.sync_shared_revision();
-        #[cfg(target_os = "android")]
-        self.clipboard.flush_core(rt.core_mut());
-        batch
-    }
-
-    pub(super) fn has_pending_shared_windows_inner(&self) -> bool {
-        self.rt
-            .as_ref()
-            .is_some_and(|rt| !rt.core().host.pending_shared_windows.is_empty())
-            || self.shared.has_shared_windows()
-    }
-
-    pub(super) fn take_pending_shared_windows_inner(&mut self) -> Vec<crate::AnyWindowSpec> {
-        let Some(rt) = &mut self.rt else {
-            return Vec::new();
-        };
-        let from_handle = self.shared.take_shared_windows();
-        let waker = self.shared_waker.clone();
-        rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
-    }
-
-    pub(super) fn take_shell_action_inner(&mut self) -> PageShellAction {
-        let Some(rt) = &mut self.rt else {
-            return PageShellAction::None;
-        };
-        let core = rt.core_mut();
-        let shell = core.shell_request.take();
-        let user_close = std::mem::take(&mut core.host.user_close_request);
-        match shell {
-            Some(Shell::Close) => PageShellAction::Close,
-            _ if user_close => PageShellAction::UserCloseRequest,
-            _ => PageShellAction::None,
+        let was_animating = rt.core().animating
+            || self.compositor.as_ref().is_some_and(|c| c.animating())
+            || rt.core().frame.compositor_redraw_requested();
+        let mut bytes = Some(bytes);
+        let mut accepted = false;
+        rt.with_driver(&mut |core, app| {
+            if core.commit_generation() == 0 {
+                core.frame(app, 0.0);
+            }
+            if let Some(bytes) = bytes.take() {
+                accepted = crate::platform::android::commit_content::dispatch_commit_content_core(
+                    core, app, mime, bytes, link_uri,
+                );
+            }
+            if accepted {
+                crate::platform::embed_frame::flush_requests_with(core, app, true);
+            }
+        });
+        if accepted {
+            self.clipboard.flush_core(rt.core_mut());
+            if !was_animating
+                && let Some(clock) = &mut self.clock
+            {
+                clock.hold(crate::time::now());
+            }
         }
+        accepted
     }
 }

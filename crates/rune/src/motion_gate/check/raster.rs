@@ -33,6 +33,14 @@ impl Grid {
         Grid { w, h, lab }
     }
 
+    pub(super) fn raw_lab(&self) -> &[[i16; 3]] {
+        &self.lab
+    }
+
+    pub(super) fn from_raw_lab(w: usize, h: usize, lab: Vec<[i16; 3]>) -> Self {
+        Self { w, h, lab }
+    }
+
     pub fn lab(&self, i: usize) -> [f32; 3] {
         self.lab[i].map(|v| v as f32 / Q)
     }
@@ -113,6 +121,9 @@ fn draws(q: &Instance, apron: bool) -> Vec<Draw> {
             let t = (q.params[3] % 2.0 - q.params[0] % 2.0).abs().clamp(0.0, 1.0);
             out.push(solid(lerp(q.fill, q.border, 0.5), t));
         }
+        Some(Kind::Dashed) if q.uv[3] > 0.5 => {
+            out.push(solid(q.fill, 0.5));
+        }
         Some(Kind::Dashed) => {
             out.push(Draw { bottom: Some(q.border), ..ring(q.fill, q.params[0], 0.5) });
         }
@@ -121,7 +132,8 @@ fn draws(q: &Instance, apron: bool) -> Vec<Draw> {
             let hw = q.params[0];
             let b = [x0.min(x1) - hw, y0.min(y1) - hw, x0.max(x1) + hw, y0.max(y1) + hw];
             let area = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-3);
-            let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = (dx * dx + dy * dy).sqrt();
             out.push(Draw { outer: b, ..solid(q.fill, ((len + 2.0 * hw) * 2.0 * hw / area).min(1.0)) });
         }
         Some(Kind::Triangle) => {

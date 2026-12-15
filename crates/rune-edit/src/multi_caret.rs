@@ -4,11 +4,13 @@
 //! private `Vec` (zero allocation when single-caret). Overlapping or colliding carets merge
 //! deterministically, keeping the primary caret primary and secondary carets sorted and disjoint.
 
-use parley::Layout;
+use rune_text::parley::Layout;
 use rune_text::{Ink, TextFlow};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::*;
+
+mod edit;
+mod normalize;
 
 /// One caret or selection in a [`TextEdit`]: byte offsets `(anchor, focus)` on char boundaries
 /// of [`TextEdit::text`]. When `anchor == focus` it is a collapsed caret.
@@ -57,17 +59,66 @@ impl Caret {
     }
 }
 
+/// Stack-inline snapshot of a [`TextEdit`]'s carets and bidi affinity for O(1),
+/// zero-allocation selection-change detection in single-caret mode.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaretStamp {
+    Single(usize, usize, Affinity),
+    Multi(Vec<Caret>, Affinity),
+}
+
+impl CaretStamp {
+    /// Whether the caret byte offsets (ignoring bidi affinity) are equal.
+    #[inline]
+    pub fn same_carets(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single(a1, f1, _), Self::Single(a2, f2, _)) => a1 == a2 && f1 == f2,
+            (Self::Multi(c1, _), Self::Multi(c2, _)) => c1 == c2,
+            _ => false,
+        }
+    }
+}
+
+/// Snapshot of one caret's full state (`anchor`, `focus`, preferred vertical column, and bidi
+/// affinity), produced by [`TextEdit::snapshot_carets`] and restored by
+/// [`TextEdit::restore_carets`] or [`TextEdit::set_primary_with_saved_carets`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedCaret {
+    anchor: usize,
+    focus: usize,
+    column: Column,
+    affinity: Affinity,
+}
+
+impl SavedCaret {
+    /// Byte offset of this caret's selection anchor.
+    pub const fn anchor(&self) -> usize {
+        self.anchor
+    }
+
+    /// Byte offset of this caret's active focus (cursor) end.
+    pub const fn focus(&self) -> usize {
+        self.focus
+    }
+
+    /// This snapshot's `(anchor, focus)` offsets as a [`Caret`].
+    pub const fn as_caret(&self) -> Caret {
+        Caret::selection(self.anchor, self.focus)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SecondaryCaret {
     pub(super) anchor: usize,
     pub(super) focus: usize,
     pub(super) column: Column,
-    pub(super) affinity: parley::Affinity,
+    pub(super) affinity: Affinity,
 }
 
 impl SecondaryCaret {
     pub(super) fn new(anchor: usize, focus: usize) -> Self {
-        Self { anchor, focus, column: Column::Free, affinity: parley::Affinity::Downstream }
+        Self { anchor, focus, column: Column::Free, affinity: Affinity::Downstream }
     }
 
     pub(super) fn range(&self) -> (usize, usize) {
@@ -76,20 +127,6 @@ impl SecondaryCaret {
 
     pub(super) fn as_caret(&self) -> Caret {
         Caret { anchor: self.anchor, focus: self.focus }
-    }
-}
-
-struct Entry {
-    primary: bool,
-    anchor: usize,
-    focus: usize,
-    column: Column,
-    affinity: parley::Affinity,
-}
-
-impl Entry {
-    fn range(&self) -> (usize, usize) {
-        (self.anchor.min(self.focus), self.anchor.max(self.focus))
     }
 }
 
@@ -130,10 +167,24 @@ impl TextEdit {
         out
     }
 
+    /// Stack-inline caret/selection stamp for O(1), zero-allocation change detection in
+    /// single-caret mode.
+    #[doc(hidden)]
+    #[inline]
+    pub fn caret_stamp(&self) -> CaretStamp {
+        if self.secondary.is_empty() {
+            let (a, b) = self.range();
+            let (anchor, focus) = if self.anchor <= self.focus { (a, b) } else { (b, a) };
+            CaretStamp::Single(anchor, focus, self.affinity)
+        } else {
+            CaretStamp::Multi(self.carets(), self.affinity)
+        }
+    }
+
     /// Secondary carets (excluding primary) as `(anchor, focus, affinity)`, for painting and
     /// layout queries. Empty in single-caret mode.
     #[doc(hidden)]
-    pub fn secondary_carets(&self) -> impl Iterator<Item = (usize, usize, parley::Affinity)> + '_ {
+    pub fn secondary_carets(&self) -> impl Iterator<Item = (usize, usize, Affinity)> + '_ {
         self.secondary.iter().map(|c| (
             Self::clamp_char_boundary(&self.text, c.anchor),
             Self::clamp_char_boundary(&self.text, c.focus),
@@ -184,7 +235,9 @@ impl TextEdit {
             }
         }
         ranges.sort_unstable();
-        let mut out = String::new();
+        let joined =
+            ranges.iter().map(|&(a, b)| b - a).sum::<usize>() + ranges.len().saturating_sub(1);
+        let mut out = String::with_capacity(joined);
         for (idx, (a, b)) in ranges.into_iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
@@ -233,8 +286,157 @@ impl TextEdit {
         }
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         self.normalize_carets();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
+    }
+
+    /// Snapshots all active carets (primary followed by secondary) including preferred vertical
+    /// column and bidi affinity, for restoring with [`Self::restore_carets`] or
+    /// [`Self::set_primary_with_saved_carets`].
+    pub fn snapshot_carets(&self) -> Vec<SavedCaret> {
+        let mut out = Vec::with_capacity(1 + self.secondary.len());
+        out.push(SavedCaret {
+            anchor: Self::clamp_char_boundary(&self.text, self.anchor),
+            focus: Self::clamp_char_boundary(&self.text, self.focus),
+            column: self.column,
+            affinity: self.affinity,
+        });
+        for c in &self.secondary {
+            out.push(SavedCaret {
+                anchor: Self::clamp_char_boundary(&self.text, c.anchor),
+                focus: Self::clamp_char_boundary(&self.text, c.focus),
+                column: c.column,
+                affinity: c.affinity,
+            });
+        }
+        out
+    }
+
+    /// Restores all carets (primary from `saved[0]`, secondary from `saved[1..]`) from a snapshot
+    /// returned by [`Self::snapshot_carets`], preserving preferred vertical column and bidi
+    /// affinity while clamping out-of-bounds or mid-codepoint offsets, snapping off rules and
+    /// pills, and merging overlaps.
+    ///
+    /// Does nothing when `saved` is empty. On [`secure`](Self::secure) fields, restores only
+    /// `saved[0]` via [`Self::set_selection`].
+    ///
+    /// ```
+    /// use rune_edit::{Caret, TextEdit};
+    ///
+    /// let mut edit = TextEdit::new("one\ntwo");
+    /// edit.set_caret(1);
+    /// assert!(edit.add_caret(5));
+    /// let saved = edit.snapshot_carets();
+    /// edit.set_caret(0);
+    /// edit.restore_carets(&saved);
+    /// assert_eq!(edit.carets(), vec![Caret::caret(1), Caret::caret(5)]);
+    /// ```
+    pub fn restore_carets(&mut self, saved: &[SavedCaret]) {
+        let Some((first, rest)) = saved.split_first() else {
+            return;
+        };
+        self.install_saved_carets(*first, true, rest);
+    }
+
+    /// Removes an existing collapsed caret at `byte` when more than one caret is active.
+    ///
+    /// If the primary caret is removed, the last remaining secondary caret is promoted to primary
+    /// so at least one caret always remains. Returns `true` if a collapsed caret was removed.
+    pub fn remove_collapsed_caret_at(&mut self, byte: usize) -> bool {
+        if self.secure || self.secondary.is_empty() {
+            return false;
+        }
+        self.sync_invariants();
+        self.normalize_carets();
+        if self.secondary.is_empty() {
+            return false;
+        }
+        let byte = Self::clamp_char_boundary(&self.text, byte);
+        if self.anchor == self.focus && self.focus == byte {
+            if let Some(promoted) = self.secondary.pop() {
+                self.anchor = promoted.anchor;
+                self.focus = promoted.focus;
+                self.column = promoted.column;
+                self.affinity = promoted.affinity;
+                self.snap_off_rules(true);
+                self.typing = Typing::Inherited;
+                self.normalize_carets();
+                self.composition.forget_display_map_if_stale(self.text.len(), self.range());
+                return true;
+            }
+            return false;
+        }
+        if let Some(idx) = self.secondary.iter().position(|c| c.anchor == c.focus && c.focus == byte) {
+            self.secondary.remove(idx);
+            self.typing = Typing::Inherited;
+            self.normalize_carets();
+            return true;
+        }
+        false
+    }
+
+    /// Sets `(anchor, focus)` as the primary caret (with `affinity` when collapsed) and installs
+    /// `base` as secondary carets, then clamps, snaps, and merges overlaps.
+    ///
+    /// Preserves each [`SavedCaret`]'s `(anchor, focus, column, affinity)` so dragging an additive
+    /// caret across and back off an earlier caret restores it losslessly.
+    pub fn set_primary_with_saved_carets(
+        &mut self,
+        anchor: usize,
+        focus: usize,
+        affinity: Affinity,
+        base: &[SavedCaret],
+    ) {
+        let primary = SavedCaret { anchor, focus, column: Column::Free, affinity };
+        self.install_saved_carets(primary, false, base);
+    }
+
+    fn install_saved_carets(
+        &mut self,
+        primary: SavedCaret,
+        preserve_selection_affinity: bool,
+        secondary: &[SavedCaret],
+    ) {
+        if self.secure {
+            self.set_selection(primary.anchor, primary.focus);
+            return;
+        }
+        let prev_focus = self.focus;
+        self.sync_invariants();
+        self.anchor = Self::clamp_char_boundary(&self.text, primary.anchor);
+        self.focus = Self::clamp_char_boundary(&self.text, primary.focus);
+        let forward = self.focus >= prev_focus;
+        self.column = primary.column;
+        self.affinity = if preserve_selection_affinity || self.anchor == self.focus {
+            primary.affinity
+        } else {
+            Affinity::Downstream
+        };
+        self.secondary.clear();
+        self.secondary.reserve(secondary.len());
+        for c in secondary {
+            let mut a = Self::clamp_char_boundary(&self.text, c.anchor);
+            let mut f = Self::clamp_char_boundary(&self.text, c.focus);
+            if a == f && self.on_rule(f) {
+                let to = self.out_of_rule(f, true);
+                (a, f) = (to, to);
+            }
+            self.secondary.push(SecondaryCaret {
+                anchor: a,
+                focus: f,
+                column: c.column,
+                affinity: c.affinity,
+            });
+        }
+        self.snap_off_rules(forward);
+        self.typing = Typing::Inherited;
+        self.normalize_carets();
+        if self.anchor == self.focus && self.on_rule(self.focus) {
+            self.snap_off_rules(forward);
+            self.normalize_carets();
+        }
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
     /// Drop all secondary carets, keeping only the primary `anchor` / `focus`. Returns `true` if
@@ -326,9 +528,7 @@ impl TextEdit {
         self.sync_invariants();
         let (pa, pb) = self.range();
         if pa == pb {
-            let word = self
-                .text
-                .split_word_bound_indices()
+            let word = rune_text::segmenter::split_word_bound_indices(&self.text)
                 .map(|(i, w)| (i, i + w.len(), w))
                 .find(|&(s, e, w)| !w.trim().is_empty() && s <= pa && pa <= e);
             let Some((ws, we, _)) = word else {
@@ -364,329 +564,6 @@ impl TextEdit {
         };
         let (a, f) = if forward { (s, e) } else { (e, s) };
         self.add_selection(a, f)
-    }
-
-    fn snap_pair_to_pills(&self, mut anchor: usize, mut focus: usize) -> (usize, usize) {
-        if !self.marks.iter().any(|m| m.mark.is_pill()) {
-            return (anchor, focus);
-        }
-        if anchor == focus {
-            if let Some((s, e)) = self.pill_around(focus) {
-                let to = if focus - s < e - focus { s } else { e };
-                (anchor, focus) = (to, to);
-            }
-        } else {
-            let forward = focus > anchor;
-            anchor = self.out_of_pill(anchor, !forward);
-            focus = self.out_of_pill(focus, forward);
-        }
-        (anchor, focus)
-    }
-
-    /// Clamps primary and secondary carets to char boundaries, snaps them out of pills, and
-    /// merges overlapping or duplicate carets while keeping primary primary and secondary sorted.
-    pub(super) fn normalize_carets(&mut self) {
-        self.anchor = Self::clamp_char_boundary(&self.text, self.anchor);
-        self.focus = Self::clamp_char_boundary(&self.text, self.focus);
-        let (pa, pf) = self.snap_pair_to_pills(self.anchor, self.focus);
-        let (pa, pf) = self.snap_pair_to_display_transforms(pa, pf);
-        self.anchor = pa;
-        self.focus = pf;
-        if self.secure {
-            self.secondary.clear();
-            return;
-        }
-        if self.secondary.is_empty() {
-            return;
-        }
-        let mut entries = Vec::with_capacity(1 + self.secondary.len());
-        entries.push(Entry {
-            primary: true,
-            anchor: self.anchor,
-            focus: self.focus,
-            column: self.column,
-            affinity: self.affinity,
-        });
-        let prev_secondary = std::mem::take(&mut self.secondary);
-        for mut c in prev_secondary {
-            c.anchor = Self::clamp_char_boundary(&self.text, c.anchor);
-            c.focus = Self::clamp_char_boundary(&self.text, c.focus);
-            let (a, f) = self.snap_pair_to_pills(c.anchor, c.focus);
-            let (a, f) = self.snap_pair_to_display_transforms(a, f);
-            entries.push(Entry {
-                primary: false,
-                anchor: a,
-                focus: f,
-                column: c.column,
-                affinity: c.affinity,
-            });
-        }
-        entries.sort_by_key(|e| {
-            let (s, end) = e.range();
-            (s, end, !e.primary)
-        });
-        let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
-        for cur in entries {
-            if let Some(prev) = merged.last_mut() {
-                let (a1, b1) = prev.range();
-                let (a2, b2) = cur.range();
-                if ranges_overlap((a1, b1), (a2, b2)) {
-                    let start = a1.min(a2);
-                    let end = b1.max(b2);
-                    let forward = if cur.primary {
-                        cur.focus >= cur.anchor
-                    } else {
-                        prev.focus >= prev.anchor
-                    };
-                    if cur.primary {
-                        prev.primary = true;
-                        prev.column = cur.column;
-                        prev.affinity = cur.affinity;
-                    }
-                    (prev.anchor, prev.focus) = if forward { (start, end) } else { (end, start) };
-                    continue;
-                }
-            }
-            merged.push(cur);
-        }
-        for e in merged {
-            if e.primary {
-                self.anchor = e.anchor;
-                self.focus = e.focus;
-                self.column = e.column;
-                self.affinity = e.affinity;
-            } else {
-                self.secondary.push(SecondaryCaret {
-                    anchor: e.anchor,
-                    focus: e.focus,
-                    column: e.column,
-                    affinity: e.affinity,
-                });
-            }
-        }
-    }
-
-    /// All carets in ascending document order as `(is_primary, range)`, clamped to the text's
-    /// character boundaries first: `text` is public, so an app may have replaced it under them.
-    fn sorted_caret_ranges(&mut self) -> Vec<(bool, (usize, usize))> {
-        for c in &mut self.secondary {
-            c.anchor = Self::clamp_char_boundary(&self.text, c.anchor);
-            c.focus = Self::clamp_char_boundary(&self.text, c.focus);
-        }
-        let mut out = Vec::with_capacity(1 + self.secondary.len());
-        out.push((true, self.range()));
-        for c in &self.secondary {
-            out.push((false, c.range()));
-        }
-        out.sort_unstable_by_key(|&(_, (a, b))| (a, b));
-        out
-    }
-
-    /// Applies one replacement per active caret as a single atomic undo step.
-    /// `edits` must be sorted by ascending range start; overlapping deletion ranges are merged.
-    pub(super) fn apply_multi_replace(
-        &mut self,
-        mut edits: Vec<(bool, (usize, usize), String)>,
-        kind: EditKind,
-        new_line_block: Option<Block>,
-        soft: bool,
-        origin: EditOrigin,
-    ) {
-        self.sync_invariants();
-        // Cover pills and merge any ranges that now overlap (e.g., adjacent carets deleting).
-        // The carets these ranges came from may predate the app replacing `text`, so clamp them
-        // to its boundaries again after syncing.
-        for (_, r, _) in &mut edits {
-            let (a, b) = *r;
-            *r = (
-                Self::clamp_char_boundary(&self.text, a.min(b)),
-                Self::clamp_char_boundary(&self.text, b.max(a)),
-            );
-            *r = self.cover_pills(r.0, r.1);
-        }
-        edits.sort_by_key(|&(p, (a, b), _)| (a, b, !p));
-        let mut merged: Vec<(bool, (usize, usize), String)> = Vec::with_capacity(edits.len());
-        for (p, (a, b), s) in edits {
-            if let Some(prev) = merged.last_mut() {
-                let (pa, pb) = prev.1;
-                if ranges_overlap((pa, pb), (a, b)) {
-                    prev.0 |= p;
-                    prev.1 = (pa.min(a), pb.max(b));
-                    if prev.2.is_empty() && !s.is_empty() {
-                        prev.2 = s;
-                    }
-                    continue;
-                }
-            }
-            merged.push((p, (a, b), s));
-        }
-
-        let apply_flags = match self.active_budget(origin) {
-            Some(budget) => match self.fit_multi(budget, &mut merged) {
-                Some(flags) => Some(flags),
-                None => return,
-            },
-            None => None,
-        };
-
-        if kind == EditKind::Other {
-            self.break_history_group();
-        }
-        let before = self.snapshot();
-        self.typing = Typing::Inherited;
-
-        // Precompute new caret positions/selections from ascending order.
-        let mut new_positions: Vec<(bool, usize, usize)> = Vec::with_capacity(merged.len());
-        let mut delta: isize = 0;
-        for (i, &(is_primary, (a, b), ref s)) in merged.iter().enumerate() {
-            if apply_flags.as_ref().is_none_or(|f| f[i]) {
-                let pos = (a as isize + delta + s.len() as isize).max(0) as usize;
-                new_positions.push((is_primary, pos, pos));
-                delta += s.len() as isize - (b - a) as isize;
-            } else {
-                let na = (a as isize + delta).max(0) as usize;
-                let nb = (b as isize + delta).max(0) as usize;
-                new_positions.push((is_primary, na, nb));
-            }
-        }
-
-        // Apply replacements in descending order so earlier byte offsets remain valid.
-        let mut shifts = Vec::with_capacity(merged.len());
-        for (i, &(_, (a, b), ref s)) in merged.iter().enumerate().rev() {
-            if apply_flags.as_ref().is_some_and(|f| !f[i]) {
-                continue;
-            }
-            let inserted_marks = if s.is_empty() { Vec::new() } else { self.replacement_marks(a, b) };
-            self.apply_text_and_attr_replace((a, b), s, &inserted_marks, new_line_block, soft);
-            shifts.push(crate::display_map::TransformShift { at: a, del: b - a, ins: s.len() });
-        }
-
-        self.secondary.clear();
-        let mut primary_set = false;
-        for (is_primary, anchor, focus) in new_positions {
-            if is_primary && !primary_set {
-                self.anchor = anchor;
-                self.focus = focus;
-                primary_set = true;
-            } else {
-                self.secondary.push(SecondaryCaret::new(anchor, focus));
-            }
-        }
-        self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
-        self.sync_invariants();
-        self.mark_edited();
-        self.record_change_with_shifts(before, kind, &shifts);
-    }
-
-    /// Inserts `s` at every active caret as one undo step.
-    pub(super) fn multi_insert(&mut self, s: &str, kind: EditKind, origin: EditOrigin) {
-        let carets = self.sorted_caret_ranges();
-        let edits = carets.into_iter().map(|(p, r)| (p, r, s.to_owned())).collect();
-        self.apply_multi_replace(edits, kind, None, false, origin);
-    }
-
-    /// Pastes `s` across active carets: when `s` has the exact same number of `\n`-delimited
-    /// lines as active carets, each caret receives its matching line; otherwise every caret
-    /// receives the full `s`.
-    pub(super) fn multi_paste(&mut self, s: &str) {
-        let carets = self.sorted_caret_ranges();
-        let lines: Vec<&str> = s.split('\n').collect();
-        let edits = if lines.len() == carets.len() {
-            carets
-                .into_iter()
-                .zip(lines)
-                .map(|((p, r), line)| (p, r, line.to_owned()))
-                .collect()
-        } else {
-            carets.into_iter().map(|(p, r)| (p, r, s.to_owned())).collect()
-        };
-        self.apply_multi_replace(edits, EditKind::Other, None, false, EditOrigin::User);
-    }
-
-    /// Multi-caret backspace (char, word, or line-start) as one undo step.
-    pub(super) fn multi_backspace(&mut self, word: bool, line: bool) {
-        let kind = if line || word { EditKind::DeleteRun } else { EditKind::Delete };
-        self.multi_erase(kind, |this, a| {
-            if a == 0 {
-                return (0, 0);
-            }
-            let from = if line {
-                this.text[..a].rfind('\n').map_or(0, |i| i + 1)
-            } else if word {
-                this.prev_word(a)
-            } else if this.has_display_transforms() {
-                this.display_backspace_from(a)
-            } else {
-                prev_backspace(&this.text, a)
-            };
-            (from, a)
-        });
-    }
-
-    /// Multi-caret forward delete (char or word) as one undo step.
-    pub(super) fn multi_delete(&mut self, word: bool) {
-        let kind = if word { EditKind::DeleteRun } else { EditKind::Delete };
-        self.multi_erase(kind, |this, a| {
-            if a >= this.text.len() {
-                return (a, a);
-            }
-            let to = if word { this.next_word(a) } else if this.has_display_transforms() { this.display_delete_to(a) } else { next_char(&this.text, a) };
-            (a, to)
-        });
-    }
-
-    /// Deletes each active caret's selection (or the range returned by `collapsed` for a
-    /// collapsed caret) as one atomic undo step.
-    fn multi_erase(&mut self, kind: EditKind, collapsed: impl Fn(&Self, usize) -> (usize, usize)) {
-        self.sync_invariants();
-        let carets = self.sorted_caret_ranges();
-        let mut edits = Vec::with_capacity(carets.len());
-        let mut any_delete = false;
-        for (p, (a, b)) in carets {
-            let range = if a != b { (a, b) } else { collapsed(self, a) };
-            if range.0 < range.1 {
-                any_delete = true;
-            }
-            edits.push((p, range, String::new()));
-        }
-        if !any_delete {
-            return;
-        }
-        self.apply_multi_replace(edits, kind, None, false, EditOrigin::User);
-    }
-
-    /// Runs a navigation key (`Left`, `Right`, `Up`, `Down`, `Home`, `End`) independently on
-    /// primary and every secondary caret, preserving each caret's vertical `column` goal, then
-    /// merges any colliding carets.
-    pub(super) fn multi_navigate(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, primary_col: Column) {
-        let mut secondary = std::mem::take(&mut self.secondary);
-        // Move primary using the single-caret read-only navigation path (never mutates text).
-        self.column = primary_col;
-        let _ = self.key_inner(ev, layout, true);
-        let p_anchor = self.anchor;
-        let p_focus = self.focus;
-        let p_col = self.column;
-        let p_aff = self.affinity;
-
-        for c in &mut secondary {
-            self.anchor = c.anchor;
-            self.focus = c.focus;
-            self.column = c.column;
-            self.affinity = c.affinity;
-            let _ = self.key_inner(ev, layout, true);
-            c.anchor = self.anchor;
-            c.focus = self.focus;
-            c.column = self.column;
-            c.affinity = self.affinity;
-        }
-
-        self.anchor = p_anchor;
-        self.focus = p_focus;
-        self.column = p_col;
-        self.affinity = p_aff;
-        self.secondary = secondary;
-        self.normalize_carets();
     }
 }
 

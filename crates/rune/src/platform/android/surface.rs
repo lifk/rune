@@ -8,41 +8,55 @@
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(target_os = "android")]
-use crate::compose::{Compositor, Frame};
-#[cfg(target_os = "android")]
-use crate::frame::clock::FrameClock;
-#[cfg(target_os = "android")]
-use crate::frame::host_step;
 use crate::frame::host_step::Acquire;
-#[cfg(target_os = "android")]
-use crate::platform::embed::{EmbedFrame, android_gpu_and_surface, create_android_surface};
-#[cfg(target_os = "android")]
-use crate::platform::embed_frame::{self, EmbedSurface};
 use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
 #[cfg(target_os = "android")]
 use crate::render::{Gpu, Renderer};
 #[cfg(target_os = "android")]
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
-#[cfg(target_os = "android")]
+use crate::runtime::RuntimeCore;
+#[cfg(any(target_os = "android", test))]
+use std::time::Duration;
+
+#[cfg(any(target_os = "android", test))]
 use crate::time::Instant;
 use crate::window::Missed;
 
-/// Probes Android `ANativeWindow` surface creation and GPU acquisition one single-backend
-/// `wgpu::Instance` at a time in `backends` order (Vulkan, then GL).
-///
-/// Rejects non-single-backend masks (`Backends::all()`, `VULKAN | GL`, `empty()`) without creating
-/// a surface, and rejects adapter/surface backend mismatches or unsupported surfaces. Any failed
-/// GPU is dropped before its surface, and that surface (plus its instance handle) is dropped
-/// before probing the next backend so `ANativeWindow` is disconnected before EGL runs.
-pub(crate) fn select_android_gpu_and_surface<I, S, G>(
-    backends: &[wgpu::Backends],
-    mut get_instance: impl FnMut(wgpu::Backends) -> I,
-    mut make_surface: impl FnMut(&I, wgpu::Backends) -> Result<S, String>,
-    mut make_gpu: impl FnMut(&I, &S, wgpu::Backends) -> Result<(G, wgpu::Backend, bool), String>,
-) -> Result<(G, S), String> {
-    let mut errors = Vec::new();
+#[cfg(target_os = "android")]
+mod draw;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod telemetry;
+#[cfg(target_os = "android")]
+pub(crate) use telemetry::AndroidGpuTelemetry;
+
+/// Emits a log line and degraded GPU diagnostic when Android falls back to another backend.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn report_android_backend_fallback(backend: rune_gpu::Backends, prior_errors: &str) {
+    let message = format!("android GPU surface using {backend:?} after prior backend failure ({prior_errors})");
+    eprintln!("rune: {message}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback,
+        None,
+        &message,
+    );
+}
+
+/// Probes Android `ANativeWindow` surface creation, GPU acquisition, and swapchain configuration
+/// one single-backend `wgpu::Instance` at a time (`VULKAN`, then `GL`), carrying any `errors` from
+/// a previously failed cached/attached GPU. Failed surfaces, GPUs, and instances are dropped before
+/// probing the next backend so `ANativeWindow` is disconnected before EGL runs.
+pub(crate) fn select_android_gpu_and_surface_with_prior<I, S, G, C>(
+    mut errors: Vec<String>,
+    backends: &[rune_gpu::Backends],
+    mut get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    mut make_surface: impl FnMut(&I, rune_gpu::Backends) -> Result<S, String>,
+    mut make_gpu: impl FnMut(&I, &S, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend, bool), String>,
+    mut configure_surface: impl FnMut(&G, &S, rune_gpu::Backends) -> Result<C, String>,
+) -> Result<(G, S, C), String> {
     for &backend in backends {
         if backend.bits().count_ones() != 1 {
             errors.push(format!("{backend:?}: expected a single backend mask"));
@@ -51,44 +65,32 @@ pub(crate) fn select_android_gpu_and_surface<I, S, G>(
         let instance = get_instance(backend);
         let surface = match make_surface(&instance, backend) {
             Ok(surface) => surface,
-            Err(error) => {
-                drop(instance);
-                errors.push(format!("{backend:?}: {error}"));
-                continue;
-            }
+            Err(error) => { drop(instance); errors.push(format!("{backend:?}: {error}")); continue; }
         };
-        match make_gpu(&instance, &surface, backend) {
-            Ok((gpu, actual_backend, supported)) => {
-                if !crate::gpu::backend::single_backend_matches(actual_backend, backend) {
-                    drop(gpu);
-                    drop(surface);
-                    drop(instance);
-                    errors.push(format!(
-                        "{backend:?}: adapter backend {actual_backend:?} does not match surface backend {backend:?}"
-                    ));
-                    continue;
-                }
-                if !supported {
-                    drop(gpu);
-                    drop(surface);
-                    drop(instance);
-                    errors.push(format!(
-                        "{backend:?}: adapter backend {actual_backend:?} does not support ANativeWindow surface"
-                    ));
-                    continue;
-                }
+        let (gpu, actual_backend, supported) = match make_gpu(&instance, &surface, backend) {
+            Ok(found) => found,
+            Err(error) => { drop(surface); drop(instance); errors.push(format!("{backend:?}: {error}")); continue; }
+        };
+        if !crate::gpu::backend::single_backend_matches(actual_backend, backend) {
+            drop(gpu); drop(surface); drop(instance);
+            errors.push(format!("{backend:?}: adapter backend {actual_backend:?} does not match surface backend {backend:?}"));
+            continue;
+        }
+        if !supported {
+            drop(gpu); drop(surface); drop(instance);
+            errors.push(format!("{backend:?}: adapter backend {actual_backend:?} does not support ANativeWindow surface"));
+            continue;
+        }
+        match configure_surface(&gpu, &surface, backend) {
+            Ok(configured) => {
                 #[cfg(target_os = "android")]
-                if !errors.is_empty() {
-                    eprintln!(
-                        "rune: android GPU surface using {backend:?} after prior backend failure ({})",
-                        errors.join("; "),
-                    );
-                }
-                return Ok((gpu, surface));
+                if !errors.is_empty() { report_android_backend_fallback(backend, &errors.join("; ")); }
+                return Ok((gpu, surface, configured));
             }
             Err(error) => {
-                drop(surface);
-                drop(instance);
+                // Drop `surface` first so Vulkan tears down `VkSurfaceKHR` and disconnects
+                // `ANativeWindow` while `gpu` and `instance` are live, then drop `gpu`/`instance`.
+                drop(surface); drop(gpu); drop(instance);
                 errors.push(format!("{backend:?}: {error}"));
             }
         }
@@ -98,6 +100,41 @@ pub(crate) fn select_android_gpu_and_surface<I, S, G>(
     } else {
         Err(format!("no usable Android GPU surface backend ({})", errors.join("; ")))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn select_android_gpu_and_surface_configured<I, S, G, C>(
+    backends: &[rune_gpu::Backends],
+    get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    make_surface: impl FnMut(&I, rune_gpu::Backends) -> Result<S, String>,
+    make_gpu: impl FnMut(&I, &S, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend, bool), String>,
+    configure_surface: impl FnMut(&G, &S, rune_gpu::Backends) -> Result<C, String>,
+) -> Result<(G, S, C), String> {
+    select_android_gpu_and_surface_with_prior(
+        Vec::new(),
+        backends,
+        get_instance,
+        make_surface,
+        make_gpu,
+        configure_surface,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn select_android_gpu_and_surface<I, S, G>(
+    backends: &[rune_gpu::Backends],
+    get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    make_surface: impl FnMut(&I, rune_gpu::Backends) -> Result<S, String>,
+    make_gpu: impl FnMut(&I, &S, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend, bool), String>,
+) -> Result<(G, S), String> {
+    select_android_gpu_and_surface_configured(
+        backends,
+        get_instance,
+        make_surface,
+        make_gpu,
+        |_, _, _| Ok(()),
+    )
+    .map(|(gpu, surface, ())| (gpu, surface))
 }
 
 /// Single swapchain acquisition outcome translated from `wgpu::CurrentSurfaceTexture`.
@@ -127,7 +164,15 @@ pub(super) fn acquire_guarded<T>(
                     return Acquire::Missed(Missed::Unconfigured);
                 }
                 if let Err(error) = reconfigure() {
-                    eprintln!("rune: android surface refused reconfiguration: {error}");
+                    let msg = format!("android surface refused reconfiguration: {error}");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                        None,
+                        &msg,
+                    );
                     return Acquire::Missed(Missed::Unconfigured);
                 }
                 if retries == 0 {
@@ -144,10 +189,10 @@ pub(super) fn acquire_guarded<T>(
 /// preserves the last valid dimensions and does not reset `surface_health` from `GaveUp` back
 /// to `Ready`.
 pub(super) fn apply_resize_config(
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     surface_health: &mut EmbedSurfaceHealth,
     size: (u32, u32),
-    configure: impl FnOnce(&wgpu::SurfaceConfiguration) -> Result<(), String>,
+    configure: impl FnOnce(&rune_gpu::SurfaceConfiguration) -> Result<(), String>,
 ) -> Result<(), String> {
     if config.width == size.0 && config.height == size.1 {
         surface_health.step(EmbedSurfaceEvent::Resized);
@@ -162,10 +207,126 @@ pub(super) fn apply_resize_config(
     Ok(())
 }
 
+/// Android `RuneView` paces every commit on `Choreographer.FrameCallback`, so prefer
+/// `PresentMode::Mailbox` when advertised by the Vulkan swapchain (falling back to
+/// `AutoVsync` otherwise) instead of stacking a redundant FIFO barrier on top of Choreographer.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
+
+/// Upper bound on Choreographer callback lag (`System.nanoTime() - frameTimeNanos`) accepted
+/// when anchoring the frame clock to the vsync edge; older values fall back to `now`.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const MAX_CHOREOGRAPHER_LAG_NANOS: i64 = 100_000_000;
+/// Upper bound on negative lag (future target timestamp) accepted from Choreographer.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const MAX_CHOREOGRAPHER_LEAD_NANOS: i64 = 50_000_000;
+
+/// Whether an Android frame may hand `encoder.finish()`, `queue.submit()`, and `queue.present()`
+/// off to the dedicated `PresentWorker` thread so the UI/Choreographer thread never stalls behind
+/// a blocking `vkQueuePresentKHR` call.
+///
+/// Restricted to Vulkan (where `wgpu::Queue` submit/present is thread-safe by spec), plain
+/// submissions without pending native-video waits, and healthy devices; GLES stays inline to
+/// avoid thread-bound EGL context contention.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn can_offload_present(
+    backend: rune_gpu::Backend,
+    submits_plainly: bool,
+    gpu_lost: bool,
+) -> bool {
+    backend == rune_gpu::Backend::Vulkan && submits_plainly && !gpu_lost
+}
+
+/// Whether the current surface frame may offload submit/present to `PresentWorker`.
+///
+/// The first frame on every newly attached `ANativeWindow` (`surface_presented == false`) submits
+/// and presents synchronously on the UI thread so slow software Vulkan devices hand frame 1 to
+/// SurfaceFlinger before `on_ready` fires and before background `warm_effects()` shader compiles
+/// contend for the device. Steady-state frames (`surface_presented == true`) keep offloading.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn can_offload_surface_present(
+    backend: rune_gpu::Backend,
+    submits_plainly: bool,
+    gpu_lost: bool,
+    surface_presented: bool,
+) -> bool {
+    surface_presented && can_offload_present(backend, submits_plainly, gpu_lost)
+}
+
+/// Whether an Android page frame should step `Runtime` before calling `get_current_texture()`
+/// and skip swapchain acquisition + presentation when the stepped frame produced zero visual
+/// change. Enabled once the attached `ANativeWindow` has presented at least one frame and no
+/// custom compositor draws outside the UI instance stream.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const fn can_skip_unchanged_before_acquire(
+    surface_presented: bool,
+    has_compositor: bool,
+    gpu_lost: bool,
+) -> bool {
+    surface_presented && !has_compositor && !gpu_lost
+}
+
+/// Hardened post-step unchanged-frame predicate for Android's pre-acquire path.
+///
+/// Requires a presented, healthy, non-compositor surface, zero active animation
+/// (`!step_animating`), zero pending/just-completed async element shaders, zero stale runtime /
+/// pull-video / uncomposited-retained / busy-retained / dirty-shape / compositor-marker state,
+/// and a full `Presented::unchanged_surface` match (128-bit packed instance digest plus atlas,
+/// image, native-surface, shader, mask, blur, shadow, backdrop, and capture checks).
+///
+/// Note: `ACTION_DOWN` and sub-slop `ACTION_MOVE` hold `any_button_down() == true`, which
+/// bypasses `try_skip_idle_build` and advances `paint_count` even when `rt.instances` is
+/// bit-identical; `Presented::unchanged_surface` re-hashes `rt.instances` whenever
+/// `(build_gen, paint_count, loop_steps, len)` changes so real repaints never skip while
+/// visually identical touch-down / sub-slop frames do.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn android_frame_is_unchanged(
+    surface_presented: bool,
+    has_compositor: bool,
+    gpu_lost: bool,
+    step_animating: bool,
+    async_pipelines_pending: bool,
+    shader_statuses_changed: bool,
+    presented: Option<&crate::window::Presented>,
+    rt: &crate::runtime::RuntimeCore,
+    config: &rune_gpu::SurfaceConfiguration,
+    surface: crate::window::PresentedSurface,
+) -> bool {
+    can_skip_unchanged_before_acquire(surface_presented, has_compositor, gpu_lost)
+        && !step_animating
+        && !async_pipelines_pending
+        && !shader_statuses_changed
+        && !rt.stale()
+        && !rt.has_pull_video_surface()
+        && !rt.has_uncomposited_retained_frame()
+        && !rt.has_busy_retained_layers()
+        && !rt.has_dirty_versioned_shape()
+        && !rt.paint.has_compositor_markers()
+        && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, step_animating, None))
+}
+
+/// Converts a Choreographer `System.nanoTime() - frameTimeNanos` offset into an `Instant`
+/// anchored to `now`, returning `None` when `lag_nanos` is zero or outside sane vsync bounds.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn frame_target_from_lag_nanos(now: Instant, lag_nanos: i64) -> Option<Instant> {
+    if lag_nanos == 0 {
+        return None;
+    }
+    if lag_nanos > 0 && lag_nanos <= MAX_CHOREOGRAPHER_LAG_NANOS {
+        return now.checked_sub(Duration::from_nanos(lag_nanos as u64));
+    }
+    if lag_nanos < 0 && lag_nanos >= -MAX_CHOREOGRAPHER_LEAD_NANOS {
+        return now.checked_add(Duration::from_nanos((-lag_nanos) as u64));
+    }
+    None
+}
+
 /// The swapchain composite alpha mode and resulting runtime transparency for an Android surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SurfaceAlpha {
-    pub mode: wgpu::CompositeAlphaMode,
+    pub mode: rune_gpu::CompositeAlphaMode,
     pub transparent: bool,
 }
 
@@ -181,9 +342,9 @@ pub(super) struct SurfaceAlpha {
 ///   configures an 8-bit alpha buffer (`ALPHA_SIZE = 8`) and SurfaceFlinger composites
 ///   premultiplied alpha when `SurfaceHolder` uses `PixelFormat.TRANSLUCENT`.
 pub(super) fn select_surface_alpha(
-    default_mode: wgpu::CompositeAlphaMode,
-    translucent: Option<wgpu::CompositeAlphaMode>,
-    backend: wgpu::Backend,
+    default_mode: rune_gpu::CompositeAlphaMode,
+    translucent: Option<rune_gpu::CompositeAlphaMode>,
+    backend: rune_gpu::Backend,
     transparent: bool,
 ) -> SurfaceAlpha {
     if !transparent {
@@ -192,7 +353,7 @@ pub(super) fn select_surface_alpha(
     if let Some(mode) = translucent {
         return SurfaceAlpha { mode, transparent: true };
     }
-    if backend == wgpu::Backend::Gl {
+    if backend == rune_gpu::Backend::Gl {
         return SurfaceAlpha { mode: default_mode, transparent: true };
     }
     SurfaceAlpha { mode: default_mode, transparent: false }
@@ -201,9 +362,9 @@ pub(super) fn select_surface_alpha(
 /// Configures a candidate `alpha_mode` before committing it into `config`, preserving the prior
 /// alpha mode if the swapchain refuses reconfiguration.
 pub(super) fn apply_alpha_config(
-    config: &mut wgpu::SurfaceConfiguration,
+    config: &mut rune_gpu::SurfaceConfiguration,
     alpha: SurfaceAlpha,
-    configure: impl FnOnce(&wgpu::SurfaceConfiguration) -> Result<(), String>,
+    configure: impl FnOnce(&rune_gpu::SurfaceConfiguration) -> Result<(), String>,
 ) -> Result<(), String> {
     if config.alpha_mode == alpha.mode {
         return Ok(());
@@ -215,34 +376,60 @@ pub(super) fn apply_alpha_config(
     Ok(())
 }
 
+/// Per-frame timing snapshot drained from [`AndroidSurface`] for ADPF reporting.
 #[cfg(target_os = "android")]
-struct AttachedSurface {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+pub(crate) struct AndroidFrameTiming {
+    pub(crate) wait_present_ns: u64,
+    pub(crate) submit_ns: u64,
+    pub(crate) armed_gpu_seq: Option<u64>,
+    completed_gpu: [(u64, u64); 4],
+    completed_gpu_len: usize,
 }
 
 #[cfg(target_os = "android")]
-struct PreparedPageFrame {
-    frame: wgpu::SurfaceTexture,
-    target: wgpu::TextureView,
-    encoder: wgpu::CommandEncoder,
-    size: (u32, u32),
-    format: wgpu::TextureFormat,
+impl AndroidFrameTiming {
+    #[inline]
+    pub(crate) fn completed_gpu(&self) -> &[(u64, u64)] {
+        &self.completed_gpu[..self.completed_gpu_len]
+    }
+}
+
+#[cfg(target_os = "android")]
+struct AttachedSurface {
+    surface: rune_gpu::Surface<'static>,
+    config: rune_gpu::SurfaceConfiguration,
 }
 
 /// One shared Android `ANativeWindow` swapchain and `Gpu` device reused across every page in the
 /// activity's page stack.
 #[cfg(target_os = "android")]
 pub(crate) struct AndroidSurface {
+    /// Dedicated finish/submit/present thread for Vulkan frames; declared first so `Drop` drains
+    /// any in-flight `queue.present(frame)` before `surface` or `gpu` drops.
+    present: Option<crate::frame::present_worker::PresentWorker>,
     gpu: Arc<Gpu>,
+    is_vulkan: bool,
     surface: Option<AttachedSurface>,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     surface_srgb_blend: bool,
     requested_transparent: bool,
     effective_transparent: bool,
     generation: u64,
+    gpu_generation: u64,
+    has_presented: bool,
+    surface_presented: bool,
+    presented: Option<crate::window::Presented>,
+    active_page_slot: Option<usize>,
+    last_frame_skipped_unchanged: bool,
+    wants_gpu_timing: bool,
+    gpu_timer_seq: u64,
+    last_armed_gpu_seq: Option<u64>,
+    completed_gpu_samples: [(u64, u64); 4],
+    completed_gpu_len: usize,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
+    last_submit_nanos: Arc<AtomicU64>,
+    last_wait_present_nanos: u64,
 }
 
 #[cfg(target_os = "android")]
@@ -258,49 +445,74 @@ impl AndroidSurface {
         scale: f32,
         srgb_blend: bool,
         transparent: bool,
+        present_mode: Option<rune_gpu::PresentMode>,
     ) -> Result<(Self, (f32, f32), f32), String> {
         // SAFETY: caller upholds `from_native_window`'s safety contract.
-        let (gpu, surface) = unsafe { android_gpu_and_surface(native_window, transparent) }?;
-        let (attached, alpha, effective_transparent, size, scale) =
-            Self::configure_surface(&gpu, surface, viewport, scale, srgb_blend, transparent)?;
+        let acquired = unsafe {
+            super::prewarm::gpu_and_surface_configured(native_window, transparent, |gpu, surface| {
+                Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
+            })
+        }?;
+        let (config, alpha, effective_transparent, size, scale) = acquired.configured;
+        if transparent && !effective_transparent {
+            let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                None,
+                msg,
+            );
+        }
+        let is_vulkan = acquired.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
         let surface = Self {
-            gpu,
-            surface: Some(attached),
+            present: None,
+            gpu: acquired.gpu,
+            is_vulkan,
+            surface: Some(AttachedSurface { surface: acquired.surface, config }),
             alpha,
             surface_srgb_blend: srgb_blend,
             requested_transparent: transparent,
             effective_transparent,
             generation: 1,
+            gpu_generation: 1,
+            has_presented: false,
+            surface_presented: false,
+            presented: None,
+            active_page_slot: None,
+            last_frame_skipped_unchanged: false,
+            wants_gpu_timing: false,
+            gpu_timer_seq: 0,
+            last_armed_gpu_seq: None,
+            completed_gpu_samples: [(0, 0); 4],
+            completed_gpu_len: 0,
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
+            last_submit_nanos: Arc::new(AtomicU64::new(0)),
+            last_wait_present_nanos: 0,
         };
         Ok((surface, size, scale))
     }
 
-    fn configure_surface(
+    fn configure_surface_on(
         gpu: &Gpu,
-        surface: wgpu::Surface<'static>,
+        surface: &rune_gpu::Surface<'static>,
         viewport: (f32, f32),
         scale: f32,
         srgb_blend: bool,
         transparent: bool,
-    ) -> Result<
-        (
-            AttachedSurface,
-            Option<crate::render::surface_alpha::AlphaSurface>,
-            bool,
-            (f32, f32),
-            f32,
-        ),
-        String,
-    > {
+        present_mode: Option<rune_gpu::PresentMode>,
+    ) -> Result<(rune_gpu::SurfaceConfiguration, Option<crate::render::surface_alpha::AlphaSurface>, bool, (f32, f32), f32), String> {
         let scale = scale.max(1.0);
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let (mut config, translucent) =
-            crate::window::surface_config(&surface, &gpu.adapter, (px_w, px_h), srgb_blend, false)
-                .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
+        let (mut config, translucent) = crate::window::surface_config_with_present_mode(
+            surface, &gpu.adapter, (px_w, px_h), srgb_blend, ANDROID_FRAME_CALLBACK_PACED,
+            false, crate::WideColorBlend::Linear, true, present_mode, crate::window::FRAME_LATENCY,
+        )
+        .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
         let alpha = select_surface_alpha(
             config.alpha_mode,
             translucent,
@@ -308,14 +520,65 @@ impl AndroidSurface {
             transparent,
         );
         config.alpha_mode = alpha.mode;
-        if transparent && !alpha.transparent {
-            eprintln!("rune: android surface transparency is unavailable on this GPU adapter; using an opaque surface");
-        }
-        crate::window::configure(&surface, gpu, &config)?;
+        crate::window::configure(surface, gpu, &config)?;
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         let alpha_surface = crate::window::alpha_pass(gpu, alpha.transparent, &config, target_format);
         let size = (px_w as f32 / scale, px_h as f32 / scale);
-        Ok((AttachedSurface { surface, config }, alpha_surface, alpha.transparent, size, scale))
+        Ok((config, alpha_surface, alpha.transparent, size, scale))
+    }
+
+    fn wait_present(&mut self) {
+        if let Some(worker) = &mut self.present {
+            let t0 = crate::time::now();
+            worker.wait();
+            let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
+        }
+    }
+
+    /// Returns the Vulkan `PresentWorker` thread's Linux TID once spawned, for ADPF session registration.
+    pub(crate) fn present_worker_tid(&self) -> Option<i32> {
+        self.present.as_ref().and_then(|w| w.android_tid())
+    }
+
+    /// Drains the last frame's `wait_present` duration, reads the latest `PresentWorker`
+    /// `encoder.finish() + queue.submit()` duration, and returns this frame's armed GPU timestamp
+    /// `frame_seq` plus any completed `(frame_seq, gpu_ns)` samples harvested before drawing.
+    pub(crate) fn take_frame_timing_nanos(&mut self) -> AndroidFrameTiming {
+        let len = std::mem::take(&mut self.completed_gpu_len);
+        AndroidFrameTiming {
+            wait_present_ns: std::mem::take(&mut self.last_wait_present_nanos),
+            submit_ns: self.last_submit_nanos.load(Ordering::Acquire),
+            armed_gpu_seq: self.last_armed_gpu_seq.take(),
+            completed_gpu: self.completed_gpu_samples,
+            completed_gpu_len: len,
+        }
+    }
+
+    /// Enables or disables lightweight asynchronous GPU timestamp sampling (used when ADPF API 35+
+    /// `reportActualWorkDuration2` is available and the adapter supports `TIMESTAMP_QUERY`).
+    pub(crate) fn set_wants_gpu_timing(&mut self, enabled: bool) {
+        self.wants_gpu_timing = enabled;
+    }
+
+    /// Invalidates the cached presented-frame snapshot so the next frame always acquires and draws.
+    pub(super) fn invalidate_presented(&mut self) {
+        crate::window::Presented::invalidate(&mut self.presented);
+    }
+
+    /// Tracks which stacked page slot is drawing onto this shared swapchain, invalidating the
+    /// presented-frame snapshot whenever the active page changes.
+    pub(crate) fn note_active_page(&mut self, slot: usize) {
+        if self.active_page_slot != Some(slot) {
+            self.active_page_slot = Some(slot);
+            self.invalidate_presented();
+        }
+    }
+
+    /// Whether the most recent `draw_page` call cleanly skipped swapchain acquisition/present after
+    /// verifying zero visual change.
+    pub(crate) fn last_frame_skipped_unchanged(&self) -> bool {
+        self.last_frame_skipped_unchanged
     }
 
     /// Reattaches a fresh `ANativeWindow *` after [`Self::detach_surface`].
@@ -330,19 +593,55 @@ impl AndroidSurface {
         scale: f32,
         srgb_blend: bool,
         transparent: bool,
+        present_mode: Option<rune_gpu::PresentMode>,
     ) -> Result<((f32, f32), f32), String> {
+        self.wait_present();
         self.surface = None;
         self.alpha = None;
+        if self.gpu.is_lost() {
+            self.present = None;
+        }
         // SAFETY: caller upholds `attach_native_window`'s safety contract.
-        let surface = unsafe { create_android_surface(&self.gpu.instance, native_window) }?;
-        let (attached, alpha, effective_transparent, size, scale) =
-            Self::configure_surface(&self.gpu, surface, viewport, scale, srgb_blend, transparent)?;
-        self.surface = Some(attached);
+        let acquired = unsafe {
+            super::prewarm::reattach_gpu_and_surface_configured(
+                &self.gpu,
+                self.has_presented,
+                native_window,
+                transparent,
+                |gpu, surface| {
+                    Self::configure_surface_on(gpu, surface, viewport, scale, srgb_blend, transparent, present_mode)
+                },
+            )
+        }?;
+        let (config, alpha, effective_transparent, size, scale) = acquired.configured;
+        if transparent && !effective_transparent {
+            let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                None,
+                msg,
+            );
+        }
+        if acquired.replaced_gpu {
+            self.present = None;
+            self.gpu = acquired.gpu;
+            self.is_vulkan = self.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
+            self.has_presented = false;
+            self.gpu_generation = self.gpu_generation.wrapping_add(1).max(1);
+        }
+        self.surface = Some(AttachedSurface { surface: acquired.surface, config });
         self.alpha = alpha;
         self.surface_srgb_blend = srgb_blend;
         self.requested_transparent = transparent;
         self.effective_transparent = effective_transparent;
         self.generation = self.generation.wrapping_add(1).max(1);
+        self.surface_presented = false;
+        self.invalidate_presented();
+        self.last_armed_gpu_seq = None;
+        self.completed_gpu_len = 0;
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
         Ok((size, scale))
@@ -354,6 +653,7 @@ impl AndroidSurface {
         if self.requested_transparent == want_transparent {
             return self.effective_transparent;
         }
+        self.wait_present();
         let Some(attached) = &mut self.surface else {
             self.requested_transparent = want_transparent;
             self.effective_transparent = want_transparent;
@@ -364,7 +664,7 @@ impl AndroidSurface {
             &self.gpu.adapter,
             (attached.config.width, attached.config.height),
             srgb_blend,
-            false,
+            ANDROID_FRAME_CALLBACK_PACED,
         ) else {
             return self.effective_transparent;
         };
@@ -375,27 +675,46 @@ impl AndroidSurface {
             want_transparent,
         );
         if want_transparent && !alpha.transparent {
-            eprintln!("rune: android surface transparency is unavailable on this GPU adapter; using an opaque surface");
+            let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                None,
+                msg,
+            );
         }
         if let Err(error) = apply_alpha_config(&mut attached.config, alpha, |candidate| {
             crate::window::configure(&attached.surface, &self.gpu, candidate)
         }) {
-            eprintln!("rune: android surface refused alpha-mode reconfiguration: {error}");
+            let msg = format!("android surface refused alpha-mode reconfiguration: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                None,
+                &msg,
+            );
             return self.effective_transparent;
         }
         self.requested_transparent = want_transparent;
         self.effective_transparent = alpha.transparent;
         let target_format = crate::window::blend_target(attached.config.format, srgb_blend);
         self.alpha = crate::window::alpha_pass(&self.gpu, alpha.transparent, &attached.config, target_format);
+        crate::window::Presented::invalidate(&mut self.presented);
         self.effective_transparent
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
+    pub(crate) fn generation(&self) -> u64 { self.generation }
+    pub(crate) fn gpu_generation(&self) -> u64 { self.gpu_generation }
+    pub(crate) fn gpu(&self) -> &Gpu { &self.gpu }
+    pub(crate) fn is_gpu_lost(&self) -> bool { self.gpu.is_lost() }
 
     /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment.
     pub(crate) fn sync_renderer(&self, renderer: &mut Renderer, rt: &mut RuntimeCore) {
+        rt.set_outline_gliding(self.gpu.outline_gliding());
         if let Some(attached) = &self.surface {
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
             crate::window::rebuild_renderer_core(&self.gpu.device, renderer, target_format, rt);
@@ -403,8 +722,13 @@ impl AndroidSurface {
     }
 
     pub(crate) fn detach_surface(&mut self) {
+        self.wait_present();
         self.surface = None;
         self.alpha = None;
+        self.surface_presented = false;
+        self.invalidate_presented();
+        self.last_armed_gpu_seq = None;
+        self.completed_gpu_len = 0;
         self.suspended = true;
     }
 
@@ -417,6 +741,7 @@ impl AndroidSurface {
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1 * scale).round() as u32).clamp(1, max_dim);
+        self.wait_present();
         let (applied_w, applied_h) = if let Some(attached) = &mut self.surface {
             self.suspended = false;
             if let Err(error) = apply_resize_config(
@@ -425,11 +750,20 @@ impl AndroidSurface {
                 (px_w, px_h),
                 |candidate| crate::window::configure(&attached.surface, &self.gpu, candidate),
             ) {
-                eprintln!("rune: android surface refused its new size: {error}");
+                let msg = format!("android surface refused its new size: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    None,
+                    &msg,
+                );
             }
             if let Some(alpha) = &mut self.alpha {
                 alpha.resize(&self.gpu.device, (attached.config.width, attached.config.height));
             }
+            crate::window::Presented::invalidate(&mut self.presented);
             (attached.config.width, attached.config.height)
         } else {
             (px_w, px_h)
@@ -438,172 +772,40 @@ impl AndroidSurface {
     }
 
     /// Creates a per-page [`Renderer`] sharing this surface's [`Gpu`] device.
-    pub(crate) fn new_renderer(&self, rt: &mut RuntimeCore) -> Result<Renderer, String> {
+    pub(crate) fn new_renderer(
+        &self,
+        rt: &mut RuntimeCore,
+        prewarm_effects: crate::PrewarmEffects,
+        prewarm_effects_explicit: bool,
+        prewarm_shaders: &[crate::ShaderSpec],
+    ) -> Result<Renderer, String> {
         let target_format = self.surface.as_ref()
-            .map_or(wgpu::TextureFormat::Rgba8Unorm, |a| crate::window::blend_target(a.config.format, rt.srgb_blend()));
-        let mut renderer = Renderer::try_new(&self.gpu.device, target_format)?;
+            .map_or(rune_gpu::TextureFormat::Rgba8Unorm, |a| crate::window::blend_target(a.config.format, rt.srgb_blend()));
+        let mut renderer = match super::prewarm::take_renderer(&self.gpu, target_format) {
+            Some(prewarmed) => prewarmed,
+            None => Renderer::try_new(&self.gpu.device, target_format)?,
+        };
         renderer.attach_gpu(&self.gpu);
+        let info = self.gpu.adapter.get_info();
+        renderer.set_frame_wake(rt.live_wake());
+        renderer.set_prewarm_effects(super::prewarm::resolve_android_prewarm_effects(
+            prewarm_effects,
+            prewarm_effects_explicit,
+            info.backend,
+            info.device_type,
+        ));
+        renderer.set_prewarm_shaders(prewarm_shaders.iter().cloned());
+        rt.set_outline_gliding(self.gpu.outline_gliding());
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         Ok(renderer)
     }
-
-    /// Draws one stacked Android page onto this shared swapchain.
-    pub(crate) fn draw_page<S: 'static>(
-        &mut self,
-        renderer: &mut Renderer,
-        clock: &mut FrameClock,
-        compositor: &mut Option<Box<dyn Compositor<S>>>,
-        rt: &mut Runtime<S>,
-    ) -> EmbedFrame {
-        let mut draw = PageDraw { surface: self, renderer, clock, compositor, rt };
-        embed_frame::run_embed_frame_at(&mut draw, None).into()
-    }
-
-    fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
-        if self.gpu.is_lost() {
-            return Acquire::Missed(Missed::Unconfigured);
-        }
-        let Some(attached) = &self.surface else {
-            return Acquire::Missed(Missed::Unconfigured);
-        };
-        if attached.config.width == 0 || attached.config.height == 0 {
-            return Acquire::Missed(Missed::Occluded);
-        }
-        let gpu = &self.gpu;
-        acquire_guarded(
-            || gpu.is_lost(),
-            true,
-            || match attached.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                    AcquireOutcome::Ready(f)
-                }
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    AcquireOutcome::OutdatedOrLost
-                }
-                _ => AcquireOutcome::Other,
-            },
-            || crate::window::configure(&attached.surface, gpu, &attached.config),
-        )
-    }
-
-    fn reblend(&mut self, renderer: &mut Renderer, rt: &mut RuntimeCore) -> bool {
-        let Some(attached) = &mut self.surface else {
-            return false;
-        };
-        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt, None);
-        if ok {
-            self.surface_srgb_blend = rt.srgb_blend();
-        }
-        ok
-    }
-
-    fn prepare_draw(&self, renderer: &mut Renderer, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture) -> PreparedPageFrame {
-        let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
-        let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
-        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: (target_format != attached.config.format).then_some(target_format),
-            ..Default::default()
-        });
-        let size = (attached.config.width, attached.config.height);
-        host_step::prepare_gpu_resources(renderer, &self.gpu, rt, size, true);
-        let encoder = self.gpu.device.create_command_encoder(&Default::default());
-        PreparedPageFrame { frame, target, encoder, size, format: target_format }
-    }
-
-    fn submit_and_present(&self, renderer: &mut Renderer, prepared: PreparedPageFrame) -> Instant {
-        renderer.submit(&self.gpu.queue, prepared.encoder);
-        self.gpu.queue.present(prepared.frame);
-        crate::render::gpu_events::presented();
-        if !self.gpu.is_lost() {
-            renderer.warm_effects(&self.gpu.device);
-        }
-        crate::time::now()
-    }
 }
 
 #[cfg(target_os = "android")]
-struct PageDraw<'a, S: 'static> {
-    surface: &'a mut AndroidSurface,
-    renderer: &'a mut Renderer,
-    clock: &'a mut FrameClock,
-    compositor: &'a mut Option<Box<dyn Compositor<S>>>,
-    rt: &'a mut Runtime<S>,
-}
-
-#[cfg(target_os = "android")]
-impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
-    type Drawable = wgpu::SurfaceTexture;
-    type Prepared = PreparedPageFrame;
-
-    fn suspended(&self) -> bool { self.surface.suspended || self.surface.surface.is_none() }
-    fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.surface.surface_health }
-    fn renderer_srgb_blend(&self) -> bool {
-        let want = self.rt.core().srgb_blend();
-        if self.renderer.srgb_blend() == want && self.surface.surface_srgb_blend == want {
-            want
-        } else {
-            !want
-        }
+impl Drop for AndroidSurface {
+    fn drop(&mut self) {
+        self.present.take();
     }
-    fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
-    fn reblend(&mut self) -> bool { self.surface.reblend(self.renderer, self.rt.core_mut()) }
-    fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { self.surface.acquire() }
-    fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedPageFrame {
-        self.surface.prepare_draw(self.renderer, self.rt.core_mut(), drawable)
-    }
-    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
-
-    fn render(&mut self, prepared: &mut PreparedPageFrame, dt: f64, update_ms: f64) -> bool {
-        let render_target = self.surface.alpha.as_ref().map_or(&prepared.target, |a| &a.view);
-        let comp_animating = if let Some(comp) = self.compositor {
-            self.rt.core_mut().frame.take_compositor_redraw();
-            let mut f = Frame {
-                device: &self.surface.gpu.device,
-                queue: &self.surface.gpu.queue,
-                encoder: &mut prepared.encoder,
-                target: render_target,
-                format: prepared.format,
-                size: prepared.size,
-                dt,
-                update_ms,
-                rt: self.rt,
-                ui: self.renderer,
-            };
-            comp.render(&mut f);
-            comp.animating() || f.rt.core().frame.compositor_redraw_requested()
-        } else {
-            let clear = self.rt.core().clear_color();
-            host_step::draw_ui(
-                self.renderer,
-                &self.surface.gpu,
-                &mut prepared.encoder,
-                render_target,
-                self.rt.core_mut(),
-                prepared.size,
-                clear,
-            );
-            false
-        };
-        if let Some(alpha) = &self.surface.alpha {
-            alpha.draw(&mut prepared.encoder, &prepared.target);
-        }
-        comp_animating
-    }
-
-    fn submit_and_present(&mut self, prepared: PreparedPageFrame) -> Instant {
-        self.surface.submit_and_present(self.renderer, prepared)
-    }
-
-    fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {
-        (self.clock, self.rt.core_mut())
-    }
-
-    fn with_driver<R>(&mut self, f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
-        let (rt, mut app) = self.rt.split_mut();
-        f(self.clock, rt, &mut app)
-    }
-
-    fn preserve_shell_requests(&self) -> bool { true }
 }
 
 #[cfg(test)]

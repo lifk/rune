@@ -67,16 +67,20 @@ impl RuntimeCore {
             .filter(|n| !self.is_exiting(n.id))
             .map(|n| {
                 let live = super::paint_tracks::live_colors(n);
-                let mut text = n.text.clone();
+                let mut text = n.text().cloned();
                 if live.text && let Some(t) = &mut text { t.color = Color::TRANSPARENT; }
+                let input_text = n.text_spec()
+                    .filter(|t| t.is_input_plain_content() && !t.redacted)
+                    .and_then(|_| n.input.as_deref().map(|i| i.edit.text.clone()));
                 NodePrint {
-                    path: n.path.clone(),
+                    path: n.path.to_string(),
                     target: n.target,
                     fill: (!live.fill).then_some(n.vis.fill),
                     border: (if live.border { Color::TRANSPARENT } else { n.vis.border() }, n.vis.border_width()),
                     opacity: n.vis.opacity,
                     radius: n.vis.radii(),
                     text,
+                    input_text,
                 }
             })
             .collect())
@@ -89,13 +93,19 @@ impl RuntimeCore {
     pub(in crate::runtime) fn compare_live_check(&mut self, check: Option<(String, ViewPrint)>) {
         let Some((handler, before)) = check else { return };
         let Some(d) = before.first_difference(&self.view_print()) else { return };
-        let head = format!("rune: {handler} called Tx::live_only, but the view built something else after it: {} of {:?}", d.what, d.path);
-        if self.frame.live_only_warnings.iter().any(|w| w.starts_with(&head)) { return; }
-        let values = d.values.map(|(was, now)| format!(" went from {was} to {now}")).unwrap_or_default();
-        let warning = format!(
-            "{head}{values}. The handler may have changed state the view reads, which stays stale until another event \
+        use std::fmt::Write as _;
+        let mut warning = format!(
+            "rune: {handler} called Tx::live_only, but the view built something else after it: {} of {:?}",
+            d.what, d.path
+        );
+        if self.frame.live_only_warnings.iter().any(|w| w.starts_with(&warning)) { return; }
+        if let Some((was, now)) = d.values {
+            write!(&mut warning, " went from {was} to {now}").ok();
+        }
+        warning.push_str(
+            ". The handler may have changed state the view reads, which stays stale until another event \
              commits. Set only Live values in a live-only handler; for a time-dependent view, disable this heuristic \
-             with check_live_only(false)."
+             with check_live_only(false).",
         );
         eprintln!("{warning}");
         self.frame.live_only_warnings.push(warning);
@@ -116,6 +126,7 @@ struct NodePrint {
     opacity: f32,
     radius: [f32; 4],
     text: Option<crate::cold::SharedBox<TextSpec>>,
+    input_text: Option<String>,
 }
 
 /// The first element whose build differs: what differs, and the two values where they're short.
@@ -162,36 +173,73 @@ fn key(f: impl FnOnce(&mut std::hash::DefaultHasher)) -> u64 {
 }
 
 #[cfg(debug_assertions)]
-fn bits(xs: &[f32]) -> Vec<u32> {
-    xs.iter().map(|x| x.to_bits()).collect()
+fn bits<const N: usize>(xs: &[f32; N]) -> [u32; N] {
+    xs.map(f32::to_bits)
 }
 
 #[cfg(debug_assertions)]
-fn rgba(c: Color) -> Vec<u32> {
+fn rgba(c: Color) -> [u32; 4] {
     bits(&[c.r, c.g, c.b, c.a])
+}
+
+#[cfg(debug_assertions)]
+struct ColorHex(Color);
+
+#[cfg(debug_assertions)]
+impl std::fmt::Display for ColorHex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        write!(
+            f,
+            "#{:02x}{:02x}{:02x}{:02x}",
+            byte(srgb_encode(self.0.r)),
+            byte(srgb_encode(self.0.g)),
+            byte(srgb_encode(self.0.b)),
+            byte(self.0.a),
+        )
+    }
 }
 
 /// `#rrggbbaa` in sRGB.
 #[cfg(debug_assertions)]
 fn colour(c: Color) -> String {
-    let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}{:02x}", byte(srgb_encode(c.r)), byte(srgb_encode(c.g)), byte(srgb_encode(c.b)), byte(c.a))
+    ColorHex(c).to_string()
 }
 
 #[cfg(debug_assertions)]
 fn points(xs: &[f32]) -> String {
-    let xs: Vec<String> = xs.iter().map(|x| format!("{x:.1}")).collect();
-    format!("[{}]", xs.join(", "))
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(xs.len() * 6 + 2);
+    out.push('[');
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write!(&mut out, "{x:.1}").ok();
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(debug_assertions)]
-fn snippet(t: &TextSpec) -> String {
+fn snippet_str(t: &TextSpec, content: &str) -> String {
     if t.redacted { return "[redacted]".into(); }
     if t.cold.live.is_some() { return "(live)".into(); }
     const MAX: usize = 40;
-    match t.content.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{:?}", format!("{}…", &t.content[..at])),
-        None => format!("{:?}", t.content),
+    let cut = if content.is_ascii() {
+        (content.len() > MAX).then_some(MAX)
+    } else {
+        content.char_indices().nth(MAX).map(|(at, _)| at)
+    };
+    match cut {
+        Some(at) => {
+            let mut out = format!("{:?}", &content[..at]);
+            out.pop();
+            out.push('…');
+            out.push('"');
+            out
+        }
+        None => format!("{content:?}"),
     }
 }
 
@@ -202,8 +250,8 @@ impl NodePrint {
         type Part = (&'static str, fn(&NodePrint) -> u64, fn(&NodePrint) -> String);
         let parts: [Part; 5] = [
             ("layout rect", |n| key(|h| bits(&n.target).hash(h)), |n| points(&n.target)),
-            ("fill", |n| key(|h| n.fill.map(rgba).hash(h)), |n| n.fill.map_or("(live)".into(), colour)),
-            ("border", |n| key(|h| (rgba(n.border.0), n.border.1.to_bits()).hash(h)), |n| format!("{} {:.1}pt", colour(n.border.0), n.border.1)),
+            ("fill", |n| key(|h| n.fill.map(rgba).hash(h)), |n| n.fill.map_or_else(|| "(live)".into(), colour)),
+            ("border", |n| key(|h| (rgba(n.border.0), n.border.1.to_bits()).hash(h)), |n| format!("{} {:.1}pt", ColorHex(n.border.0), n.border.1)),
             ("opacity", |n| key(|h| n.opacity.to_bits().hash(h)), |n| format!("{:.3}", n.opacity)),
             ("radius", |n| key(|h| bits(&n.radius).hash(h)), |n| points(&n.radius)),
         ];
@@ -215,13 +263,18 @@ impl NodePrint {
             (None, None) => return None,
             (Some(a), Some(b)) => (a, b),
             (a, b) => {
-                let show = |t: &Option<crate::cold::SharedBox<TextSpec>>| t.as_ref().map_or("no text".into(), |t| snippet(t));
-                return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a), show(b))) });
+                let show = |t: &Option<crate::cold::SharedBox<TextSpec>>, inp: Option<&str>| {
+                    t.as_ref().map_or_else(|| "no text".into(), |t| snippet_str(t, inp.unwrap_or(t.content.as_str())))
+                };
+                return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a, self.input_text.as_deref()), show(b, now.input_text.as_deref()))) });
             }
         };
+        let (ca, cb) = (self.input_text.as_deref().unwrap_or(a.content.as_str()), now.input_text.as_deref().unwrap_or(b.content.as_str()));
+        if key(|h| a.cold.live.is_none().then_some(ca).hash(h)) != key(|h| b.cold.live.is_none().then_some(cb).hash(h)) {
+            return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
+        }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 33] = [
-            ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
+        let parts: [TextPart; 35] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
@@ -250,6 +303,7 @@ impl NodePrint {
             ("double strikes", |t| key(|h| t.cold.double_strikes.hash(h)), None),
             ("double underlines", |t| key(|h| t.cold.double_underlines.hash(h)), None),
             ("overlines", |t| key(|h| t.cold.overlines.hash(h)), None),
+            ("text decorations", |t| key(|h| t.cold.text_decorations.hash(h)), None),
             ("span boxes", |t| key(|h| for b in &t.cold.span_boxes {
                 (
                     b.start,
@@ -257,8 +311,12 @@ impl NodePrint {
                     b.style.bg_color(),
                     b.style.pad_left().to_bits(),
                     b.style.pad_right().to_bits(),
+                    b.style.pad_top().to_bits(),
+                    b.style.pad_bottom().to_bits(),
                     b.style.corner_radii().map(f32::to_bits),
                     b.style.border_ring().map(|(c, w)| (c, w.to_bits())),
+                    b.style.is_open_start(),
+                    b.style.is_open_end(),
                 ).hash(h);
             }), None),
             ("inline boxes", |t| key(|h| for b in &t.cold.inline_boxes {
@@ -273,24 +331,29 @@ impl NodePrint {
             }), None),
             ("trailing on last line", |t| key(|h| t.cold.trailing_last_line.map(|tr| (tr.gap.to_bits(), tr.child)).hash(h)), None),
             ("line widgets", |t| key(|h| for w in &t.cold.line_widgets {
-                (w.at, w.height.to_bits(), w.child).hash(h);
+                (w.at, w.height.to_bits(), w.child, w.auto).hash(h);
             }), None),
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
-                (hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key, hl.ring.map(|(c, w)| (c, w.to_bits()))).hash(h)
+                (hl.start, hl.end, hl.authored_start, hl.authored_end).hash(h);
+                (
+                    hl.bg, hl.fg, hl.pad.to_bits(), &hl.key,
+                    hl.ring.map(|(c, w)| (c, w.to_bits())),
+                    hl.caret_width.to_bits(), hl.caret_inset.to_bits(), hl.caret_upstream,
+                ).hash(h);
             }), None),
-            ("line fills", |t| key(|h| for f in &t.cold.line_fills {
-                (f.start, f.end, f.bg, f.left_bar.map(|(w, c)| (w.to_bits(), c)), f.radius.to_bits()).hash(h)
-            }), None),
+            ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
-            ("text source", |t| key(|h| (t.case, t.cold.live.is_none().then_some(&t.source)).hash(h)), None),
+            ("text source", |t| key(|h| (t.case(), t.cold.live.is_none().then_some(&t.cold.source)).hash(h)), None),
             ("text case ranges", |t| key(|h| t.cold.case_ranges.hash(h)), None),
             ("concealed ranges", |t| key(|h| t.cold.concealed.hash(h)), None),
             ("replacement ranges", |t| key(|h| t.cold.replacements.hash(h)), None),
+            ("a11y replacement ranges", |t| key(|h| t.cold.a11y_replacements.hash(h)), None),
             ("text stroke", |t| key(|h| t.cold.text_stroke.map(|s| (s.width.to_bits(), rgba(s.color))).hash(h)), None),
             ("text shadows", |t| key(|h| for sh in &t.cold.text_shadows {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
             }), None),
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
+            ("text path", |t| key(|h| t.cold.text_path.as_deref().map(crate::TextPath::hash_bits).hash(h)), None),
             ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
             ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
             ("mono tab columns", |t| u64::from(t.cold.mono_tab_columns.get()), None),

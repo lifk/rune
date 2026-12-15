@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use rune::time::Instant;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::bridge::{FnHandle, HostCtx, Session, Val};
 use crate::workers::Shared;
@@ -39,6 +39,9 @@ struct Parked {
     is_wait: bool,
 }
 
+/// Maximum number of active deferred callbacks run in a single [`drain_defers`] batch.
+const DEFER_BATCH_LIMIT: usize = 100_000;
+
 /// Per-VM scheduler stored inside `Session` user data.
 pub(crate) struct Sched {
     clock: f64,
@@ -51,6 +54,9 @@ pub(crate) struct Sched {
     prelude_async: Option<FnHandle>,
     next: u64,
     changed: bool,
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    defer_batch_limit: usize,
     pub(crate) errors: Vec<ScriptError>,
     pub(crate) shared: Arc<Shared>,
 }
@@ -68,9 +74,18 @@ impl Sched {
             prelude_async: None,
             next: 0,
             changed: false,
+            #[cfg(test)]
+            #[cfg(feature = "compiler")]
+            defer_batch_limit: DEFER_BATCH_LIMIT,
             errors: Vec::new(),
             shared,
         }
+    }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    fn defer_batch_limit(&self) -> usize {
+        self.defer_batch_limit
     }
 
     pub(crate) fn set_prelude_async(&mut self, func: FnHandle) {
@@ -82,8 +97,16 @@ impl Sched {
     }
 
     pub(crate) fn set_clock(&mut self, clock: f64) {
+        self.set_clock_at(clock, rune::time::now());
+    }
+
+    pub(crate) fn set_clock_at(&mut self, clock: f64, read_at: Instant) {
         self.clock = clock;
-        self.read_at = rune::time::now();
+        self.read_at = read_at;
+    }
+
+    pub(crate) fn now_at(&self, at: Instant) -> f64 {
+        self.clock + at.saturating_duration_since(self.read_at).as_secs_f64()
     }
 
     fn now(&self) -> f64 {
@@ -154,31 +177,110 @@ impl Sched {
 
     pub(crate) fn trim(&mut self) {
         let parked = &self.parked;
-        self.timers.retain(|Reverse(Due(_, id))| parked.contains_key(id));
-        let tcap = self.timers.len().saturating_mul(2).max(8);
-        if self.timers.capacity() > tcap {
-            self.timers.shrink_to(tcap);
+        self.timers
+            .retain(|Reverse(Due(_, id))| parked.contains_key(id));
+        if self.timers.is_empty() {
+            if self.timers.capacity() > 0 {
+                self.timers.shrink_to_fit();
+            }
+        } else {
+            let tcap = self.timers.len().saturating_mul(2).max(8);
+            if self.timers.capacity() > tcap {
+                self.timers.shrink_to(tcap);
+            }
         }
-        let pcap = self.parked.len().saturating_mul(2).max(8);
-        if self.parked.capacity() > pcap {
-            self.parked.shrink_to(pcap);
+        if self.parked.is_empty() {
+            if self.parked.capacity() > 0 {
+                self.parked.shrink_to_fit();
+            }
+        } else {
+            let pcap = self.parked.len().saturating_mul(2).max(8);
+            if self.parked.capacity() > pcap {
+                self.parked.shrink_to(pcap);
+            }
         }
-        let dcap = self.defers.len().saturating_mul(2).max(8);
-        if self.defers.capacity() > dcap {
-            self.defers.shrink_to(dcap);
+        if self.defers.is_empty() {
+            if self.defers.capacity() > 0 {
+                self.defers.shrink_to_fit();
+            }
+        } else {
+            let dcap = self.defers.len().saturating_mul(2).max(8);
+            if self.defers.capacity() > dcap {
+                self.defers.shrink_to(dcap);
+            }
         }
-        let pdcap = self.pending_defers.len().saturating_mul(2).max(8);
-        if self.pending_defers.capacity() > pdcap {
-            self.pending_defers.shrink_to(pdcap);
+        if self.pending_defers.is_empty() {
+            if self.pending_defers.capacity() > 0 {
+                self.pending_defers.shrink_to_fit();
+            }
+        } else {
+            let pdcap = self.pending_defers.len().saturating_mul(2).max(8);
+            if self.pending_defers.capacity() > pdcap {
+                self.pending_defers.shrink_to(pdcap);
+            }
         }
-        let jcap = self.jobs.len().saturating_mul(2).max(8);
-        if self.jobs.capacity() > jcap {
-            self.jobs.shrink_to(jcap);
+        if self.jobs.is_empty() {
+            if self.jobs.capacity() > 0 {
+                self.jobs.shrink_to_fit();
+            }
+        } else {
+            let jcap = self.jobs.len().saturating_mul(2).max(8);
+            if self.jobs.capacity() > jcap {
+                self.jobs.shrink_to(jcap);
+            }
         }
-        let ecap = self.errors.len().saturating_mul(2).max(4);
-        if self.errors.capacity() > ecap {
-            self.errors.shrink_to(ecap);
+        if self.errors.is_empty() {
+            if self.errors.capacity() > 0 {
+                self.errors.shrink_to_fit();
+            }
+        } else {
+            let ecap = self.errors.len().saturating_mul(2).max(4);
+            if self.errors.capacity() > ecap {
+                self.errors.shrink_to(ecap);
+            }
         }
+    }
+
+    /// Lower-bound Rust-heap bytes owned by this scheduler's internal tables (`timers`, `parked`,
+    /// `defers`, `pending_defers`, `jobs`, `errors`) plus the boxed `Sched` struct itself.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.timers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Reverse<Due>>()),
+            )
+            .saturating_add(
+                self.parked
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, Parked)>() + 1),
+            )
+            .saturating_add(
+                self.defers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, FnHandle)>()),
+            )
+            .saturating_add(
+                self.pending_defers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>() + 1),
+            )
+            .saturating_add(
+                self.jobs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, FnHandle)>() + 1),
+            )
+            .saturating_add(
+                self.errors
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ScriptError>()),
+            )
+            .saturating_add(
+                self.errors
+                    .iter()
+                    .map(|e| e.message.capacity())
+                    .sum::<usize>(),
+            )
     }
 
     pub(crate) fn next_deadline(&mut self) -> Option<f64> {
@@ -195,8 +297,42 @@ impl Sched {
         !self.defers.is_empty()
     }
 
+    pub(crate) fn has_live_defers(&self) -> bool {
+        !self.pending_defers.is_empty()
+    }
+
     pub(crate) fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    /// Removes cancelled entries from `defers` while keeping active entries in FIFO order,
+    /// returning the cancelled roots for unpinning outside the scheduler borrow.
+    fn take_cancelled_defers(&mut self) -> Vec<psychoscript::Root> {
+        if self.defers.len() <= self.pending_defers.len() {
+            return Vec::new();
+        }
+        if self.pending_defers.is_empty() {
+            return self.take_all_defers();
+        }
+        let mut unpin =
+            Vec::with_capacity(self.defers.len().saturating_sub(self.pending_defers.len()));
+        let pending = &self.pending_defers;
+        self.defers.retain(|&(id, func)| {
+            if pending.contains(&id) {
+                true
+            } else {
+                unpin.push(func.root());
+                false
+            }
+        });
+        unpin
+    }
+
+    /// Removes every queued deferred entry (active and cancelled) and returns their roots for
+    /// unpinning outside the scheduler borrow.
+    fn take_all_defers(&mut self) -> Vec<psychoscript::Root> {
+        self.pending_defers.clear();
+        self.defers.drain(..).map(|(_, func)| func.root()).collect()
     }
 
     pub(crate) fn wait_for(&self, deadline: Option<f64>) -> Option<f64> {
@@ -204,109 +340,138 @@ impl Sched {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn timer_heap_len(&self) -> usize {
         self.timers.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn parked_len(&self) -> usize {
         self.parked.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn jobs_len(&self) -> usize {
         self.jobs.len()
     }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn defers_len(&self) -> usize {
+        self.defers.len()
+    }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn pending_defers_len(&self) -> usize {
+        self.pending_defers.len()
+    }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn set_defer_batch_limit(&mut self, limit: usize) {
+        self.defer_batch_limit = limit;
+    }
 }
 
-/// Builds the host bridge object passed to `prelude.js`.
+/// Builds the single host-bridge dispatcher function passed to `prelude.js`.
+///
+/// Opcode mapping (matched by `prelude.js`):
+/// - `0`: `defer(fn) -> id`
+/// - `1`: `delay(seconds, fn) -> id`
+/// - `2`: `wait(seconds, resolve) -> id`
+/// - `3`: `cancel(id)`
+/// - `4`: `reportError(msg)`
+/// - `5`: `log(level, argsArray)`
 pub(crate) fn build_host_bridge(
     ctx: &mut HostCtx<'_>,
     log_fn: std::rc::Rc<dyn Fn(crate::LogLevel, String)>,
 ) -> Val {
-    let bridge = ctx.new_object(6);
-
-    let defer_fn = ctx.new_local_fn("defer", |ctx, args| {
-        let Some(f) = ctx.pin_fn(args.get(0)) else {
-            return Err(ctx.type_error("task.defer needs a function"));
-        };
-        let id = ctx
-            .with_user_data_mut::<Sched, _>(|s| s.defer(f))
-            .unwrap_or(0);
-        Ok(Val::num(id as f64))
-    });
-    let delay_fn = ctx.new_local_fn("delay", |ctx, args| {
-        let seconds = args.get(0).as_f64().unwrap_or(0.0);
-        let Some(f) = ctx.pin_fn(args.get(1)) else {
-            return Err(ctx.type_error("task.delay needs a function"));
-        };
-        let id = ctx
-            .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, f, false))
-            .unwrap_or(0);
-        Ok(Val::num(id as f64))
-    });
-    let wait_fn = ctx.new_local_fn("wait", |ctx, args| {
-        let seconds = args.get(0).as_f64().unwrap_or(0.0);
-        let Some(resolve) = ctx.pin_fn(args.get(1)) else {
-            return Err(ctx.type_error("task.wait needs a resolver"));
-        };
-        let id = ctx
-            .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, resolve, true))
-            .unwrap_or(0);
-        Ok(Val::num(id as f64))
-    });
-    let cancel_fn = ctx.new_local_fn("cancel", |ctx, args| {
-        let id = args.get(0).as_f64().unwrap_or(0.0) as u64;
-        if let Some(Some(handle)) = ctx.with_user_data_mut::<Sched, _>(|s| s.cancel(id)) {
-            ctx.unpin_fn(handle);
+    ctx.new_local_fn("__rune_host", move |ctx, args| {
+        match args.get(0).as_i32().unwrap_or(-1) {
+            0 => {
+                let Some(f) = ctx.pin_fn(args.get(1)) else {
+                    return Err(ctx.type_error("task.defer needs a function"));
+                };
+                let Some(id) = ctx.with_user_data_mut::<Sched, _>(|s| s.defer(f)) else {
+                    ctx.unpin_fn(f);
+                    return Ok(Val::num(0.0));
+                };
+                Ok(Val::num(id as f64))
+            }
+            1 => {
+                let seconds = args.get(1).as_f64().unwrap_or(0.0);
+                let Some(f) = ctx.pin_fn(args.get(2)) else {
+                    return Err(ctx.type_error("task.delay needs a function"));
+                };
+                let id = ctx
+                    .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, f, false))
+                    .unwrap_or(0);
+                Ok(Val::num(id as f64))
+            }
+            2 => {
+                let seconds = args.get(1).as_f64().unwrap_or(0.0);
+                let Some(resolve) = ctx.pin_fn(args.get(2)) else {
+                    return Err(ctx.type_error("task.wait needs a resolver"));
+                };
+                let id = ctx
+                    .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, resolve, true))
+                    .unwrap_or(0);
+                Ok(Val::num(id as f64))
+            }
+            3 => {
+                let id = args.get(1).as_f64().unwrap_or(0.0) as u64;
+                if let Some(Some(handle)) = ctx.with_user_data_mut::<Sched, _>(|s| s.cancel(id)) {
+                    ctx.unpin_fn(handle);
+                }
+                Ok(Val::UNDEFINED)
+            }
+            4 => {
+                let msg = ctx.format_val(args.get(1));
+                ctx.with_user_data_mut::<Sched, _>(|s| {
+                    s.errors.push(ScriptError::new(ErrorKind::Runtime, msg));
+                });
+                Ok(Val::UNDEFINED)
+            }
+            5 => {
+                let level = match args.get(1).as_i32().unwrap_or(0) {
+                    1 => crate::LogLevel::Warn,
+                    2 => crate::LogLevel::Error,
+                    _ => crate::LogLevel::Info,
+                };
+                let arr = args.get(2);
+                let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
+                let mut parts = Vec::with_capacity(len.min(1024));
+                for i in 0..len {
+                    let v = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
+                    parts.push(ctx.format_val(v));
+                }
+                log_fn(level, parts.join(" "));
+                Ok(Val::UNDEFINED)
+            }
+            _ => {
+                debug_assert!(false, "unknown __rune_host op");
+                Ok(Val::UNDEFINED)
+            }
         }
-        Ok(Val::UNDEFINED)
-    });
-    let report_err = ctx.new_local_fn("reportError", |ctx, args| {
-        let msg = ctx.format_val(args.get(0));
-        ctx.with_user_data_mut::<Sched, _>(|s| {
-            s.errors.push(ScriptError::new(ErrorKind::Runtime, msg));
-        });
-        Ok(Val::UNDEFINED)
-    });
-    let log = ctx.new_local_fn("log", move |ctx, args| {
-        let level = match args.get(0).as_i32().unwrap_or(0) {
-            1 => crate::LogLevel::Warn,
-            2 => crate::LogLevel::Error,
-            _ => crate::LogLevel::Info,
-        };
-        let arr = args.get(1);
-        let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
-        let mut parts = Vec::with_capacity(len.min(1024));
-        for i in 0..len {
-            let v = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
-            parts.push(ctx.format_val(v));
-        }
-        log_fn(level, parts.join(" "));
-        Ok(Val::UNDEFINED)
-    });
-
-    ctx.obj_set_str(bridge, "defer", defer_fn);
-    ctx.obj_set_str(bridge, "delay", delay_fn);
-    ctx.obj_set_str(bridge, "wait", wait_fn);
-    ctx.obj_set_str(bridge, "cancel", cancel_fn);
-    ctx.obj_set_str(bridge, "reportError", report_err);
-    ctx.obj_set_str(bridge, "log", log);
-    bridge
+    })
 }
 
 /// Delivers completed host async Promises, due timers, deferred tasks, and JS microtask jobs,
 /// running each callback in its own session entry so slice limits reset per callback.
 pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
+    let vm_id = session.vm_id();
     let Some((done, due)) = session.with_user_data_mut::<Sched, _>(|s| {
-        s.clock = now;
-        s.read_at = rune::time::now();
-        let done: Vec<_> = s
-            .shared
-            .take_completions()
-            .into_iter()
-            .filter_map(|(id, outcome)| Some((s.jobs.remove(&id)?, outcome)))
-            .collect();
+        s.set_clock(now);
+        let completions = s.shared.take_completions_for(vm_id);
+        let mut done = Vec::with_capacity(completions.len());
+        for item in completions {
+            if let Some(settle) = s.jobs.remove(&item.id) {
+                done.push((settle, item));
+            }
+        }
         let mut due = Vec::new();
         while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
             if at > now {
@@ -324,16 +489,18 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
     };
 
     let mut resumed = done.len() + due.len();
-    for (settle, outcome) in done {
+    for (settle, item) in done {
         if session.is_fatal() {
+            drop(item);
             session.unpin_fn(settle);
             continue;
         }
         run_entry(session, |ctx| {
-            let (ok, val) = match outcome {
+            let (ok, val) = match &item.outcome {
                 Ok(data) => (true, data.to_val(ctx)),
-                Err(msg) => (false, ctx.error(&msg)),
+                Err(msg) => (false, ctx.error(msg)),
             };
+            drop(item);
             let f = ctx.get_fn(settle);
             let res = ctx.call_fn_val(f, Val::UNDEFINED, &[Val::bool(ok), val]);
             ctx.unpin_fn(settle);
@@ -363,11 +530,51 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
     resumed
 }
 
-/// Runs all queued deferred tasks (with a fresh slice per callback) and drains pending Promise microtasks.
+/// Removes all queued deferred tasks from [`Sched`] and releases their pinned roots.
+pub(crate) fn clear_defers(session: &mut Session) {
+    let roots = session
+        .with_user_data_mut::<Sched, _>(Sched::take_all_defers)
+        .unwrap_or_default();
+    session.unpin_roots(&roots);
+}
+
+/// Runs up to the batch limit of queued deferred tasks (with a fresh slice per callback) and
+/// drains pending Promise microtasks.
+///
+/// Active callbacks beyond the batch limit stay queued in FIFO order for subsequent polls so
+/// their pinned roots remain valid until executed or cleared on fatal error / teardown.
 pub(crate) fn drain_defers(session: &mut Session) -> usize {
+    #[cfg(all(test, feature = "compiler"))]
+    let limit = session
+        .with_user_data::<Sched, _>(Sched::defer_batch_limit)
+        .unwrap_or(DEFER_BATCH_LIMIT);
+    #[cfg(not(all(test, feature = "compiler")))]
+    let limit = DEFER_BATCH_LIMIT;
+    drain_defers_with_limit(session, limit)
+}
+
+fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
     collect_unhandled_rejections(session);
+    if session.is_fatal() {
+        clear_defers(session);
+        return 0;
+    }
     let mut n = 0;
     loop {
+        if n >= batch_limit {
+            let cancelled = session.with_user_data_mut::<Sched, _>(|s| {
+                let cancelled = s.take_cancelled_defers();
+                if !s.defers.is_empty() {
+                    s.changed = true;
+                    s.errors.push(defer_batch_overflow_error(batch_limit));
+                }
+                cancelled
+            });
+            if let Some(roots) = cancelled {
+                session.unpin_roots(&roots);
+            }
+            break;
+        }
         let next = session.with_user_data_mut::<Sched, _>(|s| {
             s.defers
                 .pop_front()
@@ -376,31 +583,40 @@ pub(crate) fn drain_defers(session: &mut Session) -> usize {
         let Some(Some((func, active))) = next else {
             break;
         };
-        if !active || session.is_fatal() {
+        if !active {
             session.unpin_fn(func);
             continue;
         }
+        let mut unpinned = false;
         run_entry(session, |ctx| {
             let f = ctx.get_fn(func);
             let res = ctx.call_fn_val(f, Val::UNDEFINED, &[]);
             ctx.unpin_fn(func);
+            unpinned = true;
             res
         });
+        if !unpinned {
+            session.unpin_fn(func);
+        }
         n += 1;
-        if n >= 100_000 {
-            let err = ScriptError::new(
-                ErrorKind::Runtime,
-                "task.defer: more than 100,000 deferred tasks in one batch",
-            );
-            session.with_user_data_mut::<Sched, _>(|s| {
-                s.defers.clear();
-                s.pending_defers.clear();
-                s.errors.push(err);
-            });
+        if session.is_fatal() {
+            clear_defers(session);
             break;
         }
     }
     n
+}
+
+fn defer_batch_overflow_error(batch_limit: usize) -> ScriptError {
+    let message = if batch_limit == DEFER_BATCH_LIMIT {
+        "task.defer: more than 100,000 deferred tasks in one batch; remaining tasks deferred to next poll"
+            .to_owned()
+    } else {
+        format!(
+            "task.defer: more than {batch_limit} deferred tasks in one batch; remaining tasks deferred to next poll"
+        )
+    };
+    ScriptError::new(ErrorKind::Runtime, message)
 }
 
 fn run_entry(session: &mut Session, f: impl FnOnce(&mut HostCtx<'_>) -> Result<Val, Val>) {
@@ -437,5 +653,6 @@ fn record_err(session: &mut Session, err: ScriptError) {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "task_tests.rs"]
 mod tests;

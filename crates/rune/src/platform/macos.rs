@@ -11,34 +11,43 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 #[doc(hidden)]
 pub mod appearance;
 pub(crate) mod aspect_ratio;
+pub(crate) mod attention;
+pub(crate) mod background;
 pub(crate) mod cursor;
+pub(crate) mod display_link_recovery;
 pub(crate) mod document;
+pub(crate) mod dot_cycle;
 pub(crate) mod drop;
+pub(crate) mod edr;
 mod geometry;
 pub(crate) mod haptics;
 mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
+pub(crate) mod lookup;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
+pub(crate) mod services;
 mod surface;
+pub(crate) mod tabbing;
+pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
-pub(crate) use geometry::{backing_scale, content_origin, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_outer_frame, set_window_frame, window_geometry};
+pub(crate) use geometry::{backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, primary_screen_height, screen_bounds, set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry};
 pub(crate) use aspect_ratio::AspectRatio;
-pub(crate) use pointer::PointerState;
+pub(crate) use pointer::{FollowTrack, MouseMonitors, PointerState};
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
+pub(crate) use surface::{PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
 use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
-use pointer::MouseMonitors;
 use presence::Presence;
 use surface::{apply_window_color_space, occlusion_hidden};
 
@@ -200,6 +209,105 @@ pub(crate) fn is_panel(window: &winit::window::Window) -> bool {
     ns_window(window).is_some_and(|w| is_panel_object(&w))
 }
 
+/// Whether the caller is currently executing on the AppKit main thread.
+pub(crate) fn is_main_thread() -> bool {
+    MainThreadMarker::new().is_some()
+}
+
+/// Queries `NSWindow.isMiniaturized` directly when called on the AppKit main thread.
+///
+/// Returns `Some(Some(minimized))` on the main thread when the window has a live `NSWindow`,
+/// `Some(None)` on the main thread when the content view is detached from any `NSWindow`, and
+/// `None` off the main thread so callers can read the atomic observer cache without blocking on
+/// `maybe_wait_on_main`.
+pub(crate) fn is_minimized_on_main(window: &winit::window::Window) -> Option<Option<bool>> {
+    let _mtm = MainThreadMarker::new()?;
+    Some(ns_window(window).map(|ns| ns.isMiniaturized()))
+}
+
+#[allow(unsafe_code)]
+fn add_miniaturize_observer(
+    center: &objc2_foundation::NSNotificationCenter,
+    name: &objc2_foundation::NSNotificationName,
+    object: &objc2::runtime::AnyObject,
+    minimized: bool,
+    on_change: &std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+) -> Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>> {
+    let cb = std::sync::Arc::clone(on_change);
+    let block = block2::RcBlock::new(
+        move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cb(minimized);
+            })));
+        },
+    );
+    // SAFETY: `object` is a live Objective-C object valid during registration; `block`
+    // captures only a `Send + Sync` `Arc` callback; the returned token is removed in `Drop`.
+    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), Some(object), None, &block) }
+}
+
+/// Per-window AppKit observer keeping an atomic minimized cache synchronized via
+/// `NSWindowDidMiniaturizeNotification` and `NSWindowDidDeminiaturizeNotification`.
+///
+/// Stored on `window::surface::Native` so its tokens unregister before the `NSWindow` drops.
+#[allow(unsafe_code)]
+pub(crate) struct MiniaturizeObserver {
+    center: Retained<objc2_foundation::NSNotificationCenter>,
+    tokens: [Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>; 2],
+}
+
+#[allow(unsafe_code)]
+impl MiniaturizeObserver {
+    /// Installs miniaturize/deminiaturize observers for `window` on the default
+    /// `NSNotificationCenter`, invoking `on_change(true)` on miniaturize and `on_change(false)` on
+    /// deminiaturize. Returns `None` off the main thread or when `window` has no `NSWindow`.
+    pub(crate) fn new(
+        window: &winit::window::Window,
+        on_change: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Option<Self> {
+        let _mtm = MainThreadMarker::new()?;
+        let ns_win = ns_window(window)?;
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        let object: &objc2::runtime::AnyObject = &ns_win;
+        Some(Self::from_center(center, object, on_change))
+    }
+
+    /// Registers both observers on an explicit `NSNotificationCenter` (also callable from unit
+    /// tests with a local center and dummy `NSObject`).
+    pub(crate) fn from_center(
+        center: Retained<objc2_foundation::NSNotificationCenter>,
+        object: &objc2::runtime::AnyObject,
+        on_change: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        use objc2_app_kit::{
+            NSWindowDidDeminiaturizeNotification, NSWindowDidMiniaturizeNotification,
+        };
+        // SAFETY: AppKit exports immutable, process-lifetime notification names.
+        let (did_miniaturize, did_deminiaturize) = unsafe {
+            (
+                NSWindowDidMiniaturizeNotification,
+                NSWindowDidDeminiaturizeNotification,
+            )
+        };
+        let tokens = [
+            add_miniaturize_observer(&center, did_miniaturize, object, true, &on_change),
+            add_miniaturize_observer(&center, did_deminiaturize, object, false, &on_change),
+        ];
+        Self { center, tokens }
+    }
+}
+
+#[allow(unsafe_code)]
+impl Drop for MiniaturizeObserver {
+    fn drop(&mut self) {
+        for token in &self.tokens {
+            // SAFETY: each `token` was returned by `self.center`'s
+            // `addObserverForName:object:queue:usingBlock:` and is removed once here.
+            unsafe { self.center.removeObserver((**token).as_ref()) };
+        }
+    }
+}
+
 /// Whether key-value observing (or another runtime subclass that hides itself from `-class`)
 /// sits on `object`. Placing a Rune per-instance subclass above KVO's crashes Foundation when
 /// an observer is removed.
@@ -274,6 +382,7 @@ fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions, wide_c
     if options.document_edited {
         document::apply_document_edited(window, true);
     }
+    tabbing::apply_options(window, options);
 }
 
 /// `sharingType` none keeps the window out of captures; read-only lets recorders see it.
@@ -293,6 +402,8 @@ pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: 
 
 /// Orders a window front without making it key or activating the app.
 pub(crate) fn show_without_focus(window: &winit::window::Window) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     w.orderFrontRegardless();
 }
@@ -300,6 +411,8 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
 /// Orders an initially hidden window front after deferred setup (such as
 /// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
 pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     if focus {
         w.makeKeyAndOrderFront(None);
@@ -316,6 +429,7 @@ pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
 /// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
 /// `window` has no native `NSWindow`.
 pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(_mtm) = MainThreadMarker::new() else { return false };
     let Some(w) = ns_window(window) else { return false };
     w.setAlphaValue(alpha);
     true
@@ -340,7 +454,7 @@ pub(crate) struct Panel {
     monitors: RefCell<Option<MouseMonitors>>,
     pointer: Rc<PointerState>,
     options: OverlayOptions,
-    follow_pointer: Cell<bool>,
+    follow_mode: Cell<crate::input::pointer_observer::FollowMode>,
     /// Prewarmed, shown or fading, under one fence, and the requested capture exclusion,
     /// applied only while shown. While a fade runs the panel reads as visible, so a fading-out
     /// overlay can still draw its exit.
@@ -360,14 +474,15 @@ pub(crate) fn overlay_panel_native_options(level: OverlayLevel, color_space: cra
 }
 
 impl Panel {
-    pub fn adopt(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>) -> Option<Panel> {
-        Self::adopt_kind(window, at, interactive, options, color_space, wide_color, wake, false, crate::window::spec::OVERLAY_PANEL_COLLECTION_BEHAVIOR)
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, pointer_edge: crate::PointerEdgePolicy, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>) -> Option<Panel> {
+        Self::adopt_kind(window, at, interactive, options, pointer_edge, color_space, wide_color, wake, false, crate::window::spec::OVERLAY_PANEL_COLLECTION_BEHAVIOR)
     }
 
     pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions, wide_color: bool) -> Option<Panel> {
         let options = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, prewarm: native.launcher, ..Default::default() };
         let behavior = native.panel_collection_behavior();
-        let panel = Self::adopt_kind(window, crate::windows::PlaceRequest::at(size), true, &options, native.color_space, wide_color, None, true, behavior)?;
+        let panel = Self::adopt_kind(window, crate::windows::PlaceRequest::at(size), true, &options, crate::PointerEdgePolicy::Clamp, native.color_space, wide_color, None, true, behavior)?;
         let mut native = native.clone();
         native.collection_behavior = None;
         if let Some(exclude) = native.exclude_from_capture.take() { panel.set_capture_exclusion(exclude); }
@@ -380,7 +495,7 @@ impl Panel {
 
     #[allow(unsafe_code)]
     #[allow(clippy::too_many_arguments)]
-    fn adopt_kind(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>, ordinary: bool, collection_behavior: usize) -> Option<Panel> {
+    fn adopt_kind(window: &winit::window::Window, at: crate::overlay::Placement, interactive: bool, options: &OverlayOptions, pointer_edge: crate::PointerEdgePolicy, color_space: crate::MacColorSpace, wide_color: bool, wake: Option<crate::Waker>, ordinary: bool, collection_behavior: usize) -> Option<Panel> {
         use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask};
         let mtm = MainThreadMarker::new()?;
         crate::platform::macos::appearance::install();
@@ -437,7 +552,9 @@ impl Panel {
         if panel.windowNumber() <= 0 { return None; }
         ns_window.setContentView(None);
         panel.setContentView(Some(&view));
-        let pointer = Rc::new(PointerState::new(options.input.resolved(interactive), options.follow_pointer));
+        let follow_mode = crate::input::pointer_observer::FollowMode::from_options(options);
+        let follow_track = FollowTrack::from_options(options, pointer_edge, true);
+        let pointer = Rc::new(PointerState::with_follow(options.input.resolved(interactive), follow_mode, follow_track));
         let bridge = if ordinary { crate::platform::macos::panel_bridge::Bridge::new_window(&ns_window, &panel, &view) }
             else { crate::platform::macos::panel_bridge::Bridge::new(&ns_window, &panel, &view, Some(pointer.clone())) };
         if bridge.is_none() {
@@ -446,16 +563,12 @@ impl Panel {
             return None;
         }
         panel.setDelegate(ns_window.delegate().as_deref());
-        Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_pointer: Cell::new(options.follow_pointer), presence, wake, ordinary, panel, window: ns_window, view })
+        Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window: ns_window, view })
     }
 
-    /// On the primary screen (the one with the menu bar), in AppKit's bottom-left coordinates.
-    pub fn place(&self, at: crate::overlay::Placement, options: &OverlayOptions) {
-        self.place_sized(at, options, crate::ContentSizing::Fixed);
-    }
-
-    pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing) {
-        let Some(rect) = overlay_rect_on_sized(at, options, self.panel.screen().map(|s| screen_id(&s)), sizing) else { return };
+    pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
+        let Some((rect, sid)) = overlay_rect_on_sized(at, options, self.pinned_or_panel_screen(), sizing, policy) else { return };
+        self.record_pinned_screen(sid);
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
             self.panel.setFrame_display(rect, true);
@@ -464,7 +577,7 @@ impl Panel {
     }
 
     pub fn screen_area(&self, _at: crate::overlay::Placement, options: &OverlayOptions) -> Option<(f32, f32)> {
-        geometry::overlay_screen_area_on(options, self.panel.screen().map(|s| screen_id(&s)))
+        geometry::overlay_screen_area_on(options, self.pinned_or_panel_screen())
     }
 
     /// Resizes the panel in place, keeping its top-left corner fixed (for a user-dragged overlay).
@@ -579,31 +692,6 @@ impl Drop for Panel {
         self.panel.orderOut(None);
         self.panel.setContentView(None);
         self.window.setContentView(Some(&self.view));
-    }
-}
-
-thread_local! {
-    /// Each window's count (`WindowHandle::set_taskbar`); the Dock shows their sum.
-    static BADGES: std::cell::RefCell<std::collections::HashMap<u64, u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// `window`'s count for the Dock icon's badge, which is the app's: the sum over its windows, none
-/// at 0. Main thread.
-#[allow(unsafe_code)]
-pub(crate) fn dock_badge(window: &winit::window::Window, count: u32) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let total: u32 = BADGES.with_borrow_mut(|b| {
-        b.insert(u64::from(window.id()), count);
-        b.values().sum()
-    });
-    let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: AppKit's Dock tile, on the main thread; nil clears the badge.
-    unsafe {
-        let tile: *mut objc2::runtime::AnyObject = msg_send![&app, dockTile];
-        if tile.is_null() { return; }
-        let label = (total > 0).then(|| objc2_foundation::NSString::from_str(&total.to_string()));
-        let label: *const objc2::runtime::AnyObject = label.as_deref().map_or(std::ptr::null(), |l| (l as *const objc2_foundation::NSString).cast());
-        let _: () = msg_send![tile, setBadgeLabel: label];
     }
 }
 

@@ -50,7 +50,7 @@ fn main_view(s: &FocusState, cx: &mut Cx<FocusState>) -> El {
         .child(
             el().key(format!("focus-btn-{key}"))
                 .size(80.0, 40.0)
-                .on_press_tx(|st: &mut FocusState, tx| {
+                .on_press(|st: &mut FocusState, tx: &mut Tx| {
                     st.press_count += 1;
                     if st.live_only_focus {
                         tx.live_only();
@@ -395,7 +395,7 @@ fn turn_scope_with_key_wraps_blur_and_focus_without_nesting() {
 
 #[test]
 fn standalone_runtime_and_size_invariants_hold() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert!(Tx::default().cold().is_none());
 

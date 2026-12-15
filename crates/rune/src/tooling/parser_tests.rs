@@ -55,6 +55,31 @@ fn script_events_answer_a_multi_file_dialog() {
     assert!(public_empty.is_empty());
 
     assert!(matches!(script[2].public().event, ScriptEvent::FileDialog(None)));
+    let with_checked = parse_script(json!([
+        {"t": 0.1, "type": "file-dialog", "path": "/exports/out.csv", "checked": ["headers"]},
+        {"t": 0.2, "type": "file-dialog", "paths": ["/a.csv", "/b.csv"], "checked": ["readonly", "hidden"]},
+        {"t": 0.3, "type": "file-dialog", "path": "/exports/none.csv", "checked": []},
+    ]));
+    let ScriptEvent::FileDialogChoice(ref c0) = with_checked[0].public().event else {
+        panic!("public event lost FileDialogChoice");
+    };
+    assert_eq!(c0.paths, vec![std::path::PathBuf::from("/exports/out.csv")]);
+    assert_eq!(c0.checked, vec!["headers".to_owned()]);
+    assert!(c0.is_checked("headers"));
+
+    let ScriptEvent::FileDialogChoice(ref c1) = with_checked[1].public().event else {
+        panic!("public event lost multi FileDialogChoice");
+    };
+    assert_eq!(c1.paths, vec![std::path::PathBuf::from("/a.csv"), std::path::PathBuf::from("/b.csv")]);
+    assert_eq!(c1.checked, vec!["readonly".to_owned(), "hidden".to_owned()]);
+
+    let ScriptEvent::FileDialogChoice(ref c2) = with_checked[2].public().event else {
+        panic!("public event lost empty checked FileDialogChoice");
+    };
+    assert!(c2.checked.is_empty());
+
+    assert!(try_parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/a", "checked": "bad"}])).is_err());
+    assert!(try_parse_script(json!([{"t": 0.1, "type": "file-dialog", "path": "/a", "checked": [123]}])).is_err());
 }
 
 #[test]
@@ -76,6 +101,54 @@ fn script_events_open_files_with_the_app() {
     let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
     let (core, mut app) = rt.split_mut();
     assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)), "open_files is handled at the headless host, not script_input");
+}
+
+#[test]
+fn script_events_service_parses_all_fields_and_rejects_malformed() {
+    let script = parse_script(json!([
+        {
+            "t": 0.1,
+            "service": {
+                "message": "catchFromService",
+                "text": "selected",
+                "urls": ["https://rune.dev"],
+                "files": ["/tmp/note.md"],
+                "image": [1, 2, 255],
+                "user_data": "tag"
+            }
+        },
+        {"t": 0.2, "service": {"message": "minimal"}},
+    ]));
+    assert_eq!(script.len(), 2);
+    let ScriptEvent::Service { ref message, ref input } = script[0].public().event else {
+        panic!("public event lost service");
+    };
+    assert_eq!(message, "catchFromService");
+    assert_eq!(input.text.as_deref(), Some("selected"));
+    assert_eq!(input.urls, vec!["https://rune.dev"]);
+    assert_eq!(input.files, vec![std::path::PathBuf::from("/tmp/note.md")]);
+    assert_eq!(input.image.as_deref(), Some(&[1u8, 2, 255][..]));
+    assert_eq!(input.user_data.as_deref(), Some("tag"));
+
+    let ScriptEvent::Service { message: ref m2, input: ref i2 } = script[1].public().event else {
+        panic!("public event lost minimal service");
+    };
+    assert_eq!(m2, "minimal");
+    assert_eq!(*i2, crate::ServiceInput::default());
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
+
+    for bad in [
+        json!([{"t": 0.0, "service": "not-an-object"}]),
+        json!([{"t": 0.0, "service": {"message": ""}}]),
+        json!([{"t": 0.0, "service": {"text": "missing-message"}}]),
+        json!([{"t": 0.0, "service": {"message": "ok", "urls": "not-array"}}]),
+        json!([{"t": 0.0, "service": {"message": "ok", "image": [256]}}]),
+    ] {
+        assert!(try_parse_script(bad).is_err());
+    }
 }
 
 #[test]
@@ -267,6 +340,8 @@ fn scripts_drive_wheels_pinches_other_buttons_and_key_releases() {
     assert!(matches!(script[0].kind, Kind::Move), "a wheel at a point moves the pointer there: {kinds:?}");
     let Kind::WheelEvent(w) = script[1].kind else { panic!("{kinds:?}") };
     assert_eq!((w.dx, w.dy, w.mods.cmd, w.phase, w.precise), (-4.0, 6.0, true, GesturePhase::Began, true));
+    assert!(!w.momentum, "wheel momentum defaults to false when omitted");
+    assert_eq!(w.time, None, "wheel time defaults to None when omitted");
     assert!(matches!(script[2].kind, Kind::Magnify(m) if m.delta == 0.2) && matches!(script[2].pos, Pos::Rel(..)));
     assert!(matches!(script[4].kind, Kind::ButtonDown(PointerButton::Middle)), "{kinds:?}");
     assert!(script.iter().any(|e| matches!(e.kind, Kind::ButtonUp(PointerButton::Middle))));
@@ -326,4 +401,274 @@ fn a_script_wait_is_held_to_a_deadline_the_clock_can_reach() {
     assert!(script::wait_until(now, 1e300).is_err(), "a wait too long for a Duration reports");
     assert!(script::wait_until(now, f64::INFINITY).is_err(), "an infinite wait reports");
     assert!(script::wait_until(now, -5.0).is_ok(), "a negative wait becomes no wait");
+}
+
+#[test]
+fn script_prefer_and_text_scale_events_parse_sanitize_and_reject_invalid() {
+    let script = parse_script(json!([
+        { "t": 1.2, "prefer": { "reduce_motion": true, "increase_contrast": false } },
+        { "t": 2.0, "text_scale": 1.3 },
+        { "t": 2.5, "prefer": { "reduce_transparency": true }, "text_scale": 10.0 },
+        { "t": 3.0, "text_scale": 0.1 },
+        { "t": 3.5, "prefer": {} }
+    ]));
+    assert_eq!(script.len(), 6);
+    assert_eq!(script[0].t, 1.2);
+    assert!(matches!(
+        script[0].public().event,
+        ScriptEvent::Prefer { reduce_motion: Some(true), reduce_transparency: None, increase_contrast: Some(false) }
+    ));
+    assert_eq!(script[1].t, 2.0);
+    assert!(matches!(script[1].public().event, ScriptEvent::TextScale(s) if (s - 1.3).abs() < 1e-6));
+    assert!(matches!(
+        script[2].public().event,
+        ScriptEvent::Prefer { reduce_motion: None, reduce_transparency: Some(true), increase_contrast: None }
+    ));
+    assert!(matches!(script[3].public().event, ScriptEvent::TextScale(s) if s == 5.0));
+    assert!(matches!(script[4].public().event, ScriptEvent::TextScale(s) if s == 0.25));
+    assert!(matches!(
+        script[5].public().event,
+        ScriptEvent::Prefer { reduce_motion: None, reduce_transparency: None, increase_contrast: None }
+    ));
+
+    for bad in [
+        json!([{ "t": 0.1, "prefer": null }]),
+        json!([{ "t": 0.1, "prefer": true }]),
+        json!([{ "t": 0.1, "prefer": "reduce-motion" }]),
+        json!([{ "t": 0.1, "prefer": [] }]),
+        json!([{ "t": 0.1, "prefer": { "foo": true } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce-motion": true } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": "yes" } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": 1 } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": null } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": true }, "extra": 1 }]),
+        json!([{ "t": 0.1, "text_scale": 0 }]),
+        json!([{ "t": 0.1, "text_scale": -1.5 }]),
+        json!([{ "t": 0.1, "text_scale": "1.3" }]),
+        json!([{ "t": 0.1, "text_scale": null }]),
+        json!([{ "t": 0.1, "text_scale": true }]),
+        json!([{ "t": 0.1, "text_scale": 1e40 }]),
+        json!([{ "t": 0.1, "text_scale": 1.2, "extra": true }]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected script {bad} to fail");
+    }
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
+        assert!(script_input(core, &mut app, &script[1].kind, (0.0, 0.0)));
+    }
+    assert!(rt.system_reduced_motion());
+    assert!(!rt.system_reduced_transparency());
+    assert!(!rt.system_increased_contrast());
+    assert_eq!(rt.system_text_scale(), 1.3);
+}
+
+#[test]
+fn wheel_step_parses_optional_momentum_and_time_and_rejects_invalid_values() {
+    use crate::GesturePhase;
+
+    let script = parse_script(json!([
+        {"t": 0.1, "type": "wheel", "x": 10, "y": 20, "dy": -12, "phase": "began"},
+        {"t": 0.12, "type": "wheel", "dy": -8, "phase": "moved", "momentum": null, "time": null},
+        {"t": 0.14, "type": "wheel", "dy": 0, "phase": "ended", "momentum": false, "time": 0},
+        {"t": 0.16, "type": "wheel", "dy": -6, "phase": "began", "momentum": true},
+        {"t": 0.18, "type": "wheel", "dy": -3, "phase": "moved", "momentum": true, "time": 123_456.789},
+        {"t": 0.20, "type": "wheel", "dy": 0, "phase": "ended", "momentum": true},
+    ]));
+    let wheels: Vec<_> = script.iter().filter_map(|e| match e.kind {
+        Kind::WheelEvent(w) => Some((e.t, w)),
+        _ => None,
+    }).collect();
+    assert_eq!(wheels.len(), 6);
+    assert_eq!((wheels[0].1.phase, wheels[0].1.momentum, wheels[0].1.time), (GesturePhase::Began, false, None));
+    assert_eq!((wheels[1].1.phase, wheels[1].1.momentum, wheels[1].1.time), (GesturePhase::Moved, false, None));
+    assert_eq!((wheels[2].1.phase, wheels[2].1.momentum, wheels[2].1.time), (GesturePhase::Ended, false, Some(0.0)));
+    assert_eq!((wheels[3].1.phase, wheels[3].1.momentum, wheels[3].1.time), (GesturePhase::Began, true, None));
+    assert_eq!((wheels[4].1.phase, wheels[4].1.momentum, wheels[4].1.time), (GesturePhase::Moved, true, Some(123_456.789)));
+    assert_eq!((wheels[5].1.phase, wheels[5].1.momentum, wheels[5].1.time), (GesturePhase::Ended, true, None));
+
+    for bad in [
+        json!([{"type": "wheel", "dy": -4, "momentum": "true"}]),
+        json!([{"type": "wheel", "dy": -4, "momentum": 1}]),
+        json!([{"type": "wheel", "dy": -4, "momentum": []}]),
+        json!([{"type": "wheel", "dy": -4, "momentum": {}}]),
+        json!([{"type": "wheel", "dy": -4, "time": -0.01}]),
+        json!([{"type": "wheel", "dy": -4, "time": "0.1"}]),
+        json!([{"type": "wheel", "dy": -4, "time": true}]),
+        json!([{"type": "wheel", "dy": -4, "time": []}]),
+        json!([{"type": "wheel", "dy": -4, "time": {}}]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected invalid wheel step {bad} to fail");
+    }
+}
+
+#[test]
+fn script_input_at_delivers_wheel_momentum_and_seeds_headless_timestamps() {
+    use crate::{Cx, El, GesturePhase, WheelEvent, el};
+
+    #[derive(Default)]
+    struct Seen {
+        wheels: Vec<(WheelEvent, Option<crate::time::Instant>)>,
+    }
+
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().key("reader").size(200.0, 200.0).on_wheel(|s: &mut Seen, ev: WheelEvent, tx| {
+            s.wheels.push((ev, tx.input_time()));
+            true
+        })
+    }
+
+    let mut rt = Runtime::new(Seen::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(1.0); // Virtual clock == 1.0 so seeded script times stand out clearly.
+
+    // Direct `script_input` (without `t`) keeps falling back to the runtime virtual clock (1.0),
+    // and eased `Kind::Wheel` receives its seeded script time when an `on_wheel` handler listens.
+    // Send these before the phased trackpad sequence so `wheel_lock` stays `Unphased`.
+    {
+        let fallback = Kind::WheelEvent(WheelEvent::new(0.0, -10.0));
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &fallback, (50.0, 50.0)));
+    }
+    {
+        let eased = Kind::Wheel(0.0, -15.0);
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input_at(core, &mut app, &eased, (50.0, 50.0), Some(0.512)));
+    }
+
+    // Coalesce a mouse-wheel burst, an explicit `"time"` override, and a trackpad coast into one
+    // headless frame: each keeps its own timestamp while `input_time` stays `None`.
+    let script = parse_script(json!([
+        {"t": 0.100, "type": "wheel", "x": 50, "y": 50, "dy": -40, "precise": false},
+        {"t": 0.150, "type": "wheel", "dy": -40, "precise": false},
+        {"t": 0.400, "type": "wheel", "dy": -40, "precise": false},
+        {"t": 0.420, "type": "wheel", "dy": -12, "phase": "began", "momentum": true},
+        {"t": 0.436, "type": "wheel", "dy": -6, "phase": "moved", "momentum": true, "time": 9.25},
+        {"t": 0.452, "type": "wheel", "dy": 0, "phase": "ended", "momentum": true},
+    ]));
+    let mut drag_target = None;
+    for ev in &script {
+        let pt = script_point(rt.core(), ev, (0.0, 0.0), &mut drag_target).expect("point");
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input_at(core, &mut app, &ev.kind, pt, Some(ev.t)));
+    }
+    rt.frame(1.0 / 60.0);
+
+    let seen = &rt.state.wheels;
+    assert_eq!(seen.len(), 8);
+    assert!(seen.iter().all(|(_, it)| it.is_none()), "headless scripts keep Tx::input_time() == None");
+    let expected = [
+        (GesturePhase::Moved, false, 1.0),
+        (GesturePhase::Moved, false, 0.512),
+        (GesturePhase::Moved, false, 0.100),
+        (GesturePhase::Moved, false, 0.150),
+        (GesturePhase::Moved, false, 0.400),
+        (GesturePhase::Began, true, 0.420),
+        (GesturePhase::Moved, true, 9.25),
+        (GesturePhase::Ended, true, 0.452),
+    ];
+    for (idx, (phase, momentum, time_s)) in expected.into_iter().enumerate() {
+        let ev = seen[idx].0;
+        assert_eq!(ev.phase, phase, "wheel {idx} phase");
+        assert_eq!(ev.momentum, momentum, "wheel {idx} momentum");
+        let got = ev.time.expect("dispatched wheel must carry time");
+        assert!((got - time_s).abs() <= 1e-9, "wheel {idx}: expected {time_s}, got {got}");
+    }
+    // Verify 160 ms burst debounce math against seeded timestamps inside a single slow frame.
+    let gap_within = seen[3].0.time.unwrap() - seen[2].0.time.unwrap();
+    let gap_across = seen[4].0.time.unwrap() - seen[3].0.time.unwrap();
+    assert!(gap_within < 0.160 && (gap_within - 0.050).abs() <= 1e-9, "gap_within={gap_within}");
+    assert!(gap_across > 0.160 && (gap_across - 0.250).abs() <= 1e-9, "gap_across={gap_across}");
+}
+
+#[test]
+fn pointer_leave_parses_stamps_time_and_oob_move_leaves_only_when_uncaptured() {
+    #[derive(Default)]
+    struct State {
+        hovered: bool,
+        hover_log: Vec<bool>,
+        drag_xs: Vec<f32>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        crate::el().key("canvas")
+            .size(160.0, 100.0)
+            .on_hover_change(|s: &mut State, over, _| {
+                s.hovered = over;
+                s.hover_log.push(over);
+            })
+            .on_drag(|s: &mut State, d, _| s.drag_xs.push(d.window[0]))
+    }
+
+    let script = parse_script(json!([
+        {"t": 0.1, "type": "pointer-leave"},
+        {"t": 0.2, "window": "secondary", "type": "pointer-leave"},
+    ]));
+    assert_eq!(script.len(), 3);
+    assert!(matches!(script[0].kind, Kind::PointerLeave));
+    assert!(script[0].kind.stamps_input_time());
+    assert!(matches!(script[0].public().event, ScriptEvent::PointerLeave));
+    assert!(matches!(&script[1].kind, Kind::SelectWindow(w) if w == "secondary"));
+    assert!(matches!(script[2].kind, Kind::PointerLeave));
+
+    let mut rt = Runtime::new(State::default(), view, (160.0, 100.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // Move inside -> hovered.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (40.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hovered && rt.pointer().is_some());
+
+    // Explicit `Kind::PointerLeave` clears hover and pointer.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::PointerLeave, (0.0, 0.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.hovered && rt.pointer().is_none());
+
+    // Uncaptured out-of-bounds `Kind::Move` implicitly leaves.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (40.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hovered);
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (-10.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.hovered && rt.pointer().is_none());
+    assert_eq!(rt.state.hover_log, vec![true, false, true, false]);
+
+    // Captured drag moving out of bounds keeps delivering drag updates.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (40.0, 40.0)));
+        assert!(script_input(core, &mut app, &Kind::Down, (40.0, 40.0)));
+        assert!(script_input(core, &mut app, &Kind::Move, (-15.0, 40.0)));
+        assert!(script_input(core, &mut app, &Kind::Up, (-15.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drag_xs.iter().any(|&x| x < 0.0), "captured drag xs: {:?}", rt.state.drag_xs);
+}
+
+#[test]
+fn test_script_helpers_panic_instead_of_exiting_on_invalid_script() {
+    for result in [
+        std::panic::catch_unwind(|| parse_script(json!([{"t": 0.0, "type": "key", "name": "down"}]))),
+        std::panic::catch_unwind(|| load_script(&json!([{"t": 0.0, "type": "key", "name": "down"}]))),
+    ] {
+        let payload = result.expect_err("invalid test script must panic rather than exit(2)");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("unknown key down"), "unexpected panic message: {msg:?}");
+    }
 }

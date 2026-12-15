@@ -42,12 +42,12 @@ impl RuntimeCore {
         let mut saved = paint_tracks::Finder::default();
         for (at, &r) in rows.iter().enumerate() {
             let Some(key) = nodes[r].vis.row_face else { continue };
-            if !nodes[r].whole || nodes[r].streaming || nodes[r].instant_changes {
+            if !nodes[r].whole() || nodes[r].streaming() || nodes[r].instant_changes() {
                 previous = None;
                 continue;
             }
             let Some(i) =
-                (r..nodes.len()).take_while(|&j| j == r || nodes[j].parent.is_some_and(|p| p >= r)).find(|&j| nodes[j].named(key))
+                (r..nodes.len()).take_while(|&j| j == r || nodes[j].parent().is_some_and(|p| p >= r)).find(|&j| nodes[j].named(key))
             else {
                 previous = None;
                 continue;
@@ -95,7 +95,9 @@ impl RuntimeCore {
                 let top = |row: usize, ink: usize, dy: &[f32]| {
                     self.scene.presented(self.tree.nodes[ink].id).map(|p| {
                         p.rect.y
-                            + std::iter::successors(Some(ink), |&k| self.tree.nodes[k].parent.filter(|&q| q >= row)).map(|k| dy[k]).sum::<f32>()
+                            + std::iter::successors(Some(ink), |&k| self.tree.nodes[k].parent().filter(|&q| q >= row))
+                                .map(|k| dy.get(k).copied().unwrap_or(0.0))
+                                .sum::<f32>()
                     })
                 };
                 let (Some(ay), Some(by)) = (top(a, i, &self.paint.row_dy), top(b, j, &self.paint.row_dy)) else { continue };
@@ -111,18 +113,27 @@ impl RuntimeCore {
                         let Some(k) = self.tree.index_of_id(between) else { continue };
                         let Some(y) = top(k, k, &self.paint.row_dy) else { continue };
                         let depth = self.tree.nodes[k].target[3] - self.tree.nodes[i].target[3];
-                        let t = ((y + self.paint.row_h[k] - end) / depth.max(1.0)).clamp(0.0, 1.0);
+                        let t = ((y + self.paint.row_h_at(k) - end) / depth.max(1.0)).clamp(0.0, 1.0);
                         seam.from + (raw - seam.from) * t * t * (3.0 - 2.0 * t)
                     }
                 };
                 seam.raw = raw;
-                self.paint.row_dy[a] += raw - want;
+                let delta = raw - want;
+                if delta != 0.0 || !self.paint.row_dy.is_empty() {
+                    self.paint.ensure_growth_rows(self.tree.nodes.len());
+                    self.paint.row_dy[a] += delta;
+                    if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact[a] += f64::from(delta);
+                    }
+                }
                 // These complete faces were both visible before the reorder and have not
                 // grown. Only their surrounding room changes. Don't composite their words
                 // through a reveal layer; new rows and streaming edges retain their masks.
-                for r in [a, b] {
-                    if self.motion.grows.get(&self.tree.nodes[r].id).is_some_and(|g| g.whole && g.linear_edge) {
-                        self.paint.row_mask[r] = -1.0;
+                if !self.paint.row_mask.is_empty() {
+                    for r in [a, b] {
+                        if self.motion.grows.get(&self.tree.nodes[r].id).is_some_and(|g| g.whole && g.linear_edge) {
+                            self.paint.row_mask[r] = -1.0;
+                        }
                     }
                 }
             }

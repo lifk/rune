@@ -5,6 +5,22 @@ use crate::PresentedOutcome;
 use crate::frame::after_presented::WaitKind;
 use crate::window::DriverBridge;
 
+/// Returns `true` when Wayland `wp_presentation_feedback` outcomes contain any
+/// [`PresentedOutcome::Presented`] completion — including `Presented(None)` when timestamp
+/// conversion cannot map the compositor clock to `Instant` — signalling authoritative compositor
+/// feedback so `Unpaced` mode exits immediately. `Discarded`-only batches return `false`.
+#[cfg(any(
+    test,
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+pub(in crate::window) fn has_wayland_presented_feedback(
+    outcomes: &[(u64, PresentedOutcome)],
+) -> bool {
+    outcomes
+        .iter()
+        .any(|&(_, o)| matches!(o, PresentedOutcome::Presented(_)))
+}
+
 impl Host {
     /// Records `ids` claimed by a just-presented visible window frame, waking the loop when
     /// using the next-turn-after-present fallback.
@@ -98,7 +114,11 @@ impl Host {
         outcomes: &[(u64, PresentedOutcome)],
         allow_retry: bool,
     ) {
-        if outcomes.is_empty() || self.after_presented.is_empty() {
+        if outcomes.is_empty() {
+            return;
+        }
+        self.apply_retained_present_outcomes(outcomes);
+        if self.after_presented.is_empty() {
             return;
         }
         let mut completed = Vec::new();
@@ -120,7 +140,11 @@ impl Host {
         &mut self,
         outcomes: &[(u64, PresentedOutcome)],
     ) {
-        if outcomes.is_empty() || self.after_presented.is_empty() {
+        if outcomes.is_empty() {
+            return;
+        }
+        self.apply_retained_present_outcomes(outcomes);
+        if self.after_presented.is_empty() {
             return;
         }
         let mut completed = Vec::new();
@@ -138,7 +162,7 @@ impl Host {
     /// [`PresentedOutcome::Discarded`].
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn drain_macos_after_presented_only(&mut self) {
-        if !self.after_presented.has_pending_drawable() {
+        if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
             return;
         }
         let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.clone()) else {
@@ -153,7 +177,7 @@ impl Host {
                 .collect();
             self.apply_drawable_after_presented(&outcomes);
         }
-        if !self.after_presented.has_pending_drawable() {
+        if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
             log.set_after_presented_active(false);
             self.maybe_detach_macos_launch_hook();
         }
@@ -163,6 +187,7 @@ impl Host {
     /// (for example `DXGI_ERROR_UNSUPPORTED`).
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn resolve_dxgi_after_presented_without_clock(&mut self) {
+        self.clear_retained_present_pending();
         if !self.after_presented.has_pending_drawable() {
             return;
         }
@@ -198,6 +223,15 @@ impl Host {
         }
         self.clipboard.flush_core(self.app.rt_mut());
         self.app.rt_mut().schedule_pending_wakes();
+        let _ = self.app.driver(|rt, app| rt.try_route_pending_pose_scroll(app));
+        let pose_clean = {
+            let rt = self.app.rt();
+            !rt.needs_commit()
+                && !rt.stale()
+                && !rt.live_pending()
+                && !rt.has_pending_input()
+                && rt.can_pose_only_frame_ignoring_poll()
+        };
         if let Some(w) = self.win.as_mut()
             && self.life.shown()
         {
@@ -206,22 +240,31 @@ impl Host {
             } else {
                 w.timer_frame.no_longer_quiet();
             }
-            w.loop_frame.touched();
+            if pose_clean {
+                w.loop_frame.touched_wheel();
+            } else {
+                w.loop_frame.touched();
+            }
             w.request_redraw();
         }
     }
 
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
+        let has_retained = self.app.rt().has_pending_present_confirmations();
+        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() && !has_retained {
             if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
             return;
+        }
+        let mut retained_drawables = Vec::new();
+        if has_retained {
+            self.collect_waiting_retained_drawables(&mut retained_drawables);
         }
         let Some(w) = self.win.as_mut() else { return };
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();
-        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
+        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, &retained_drawables, crate::time::now(), hz, &mut after_comps);
         let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, PresentedOutcome::Presented(at))).collect();
         self.apply_drawable_after_presented(&outcomes);
         if stopped { self.resolve_dxgi_after_presented_without_clock(); }
@@ -234,13 +277,63 @@ impl Host {
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present_with(&mut self, allow_retry: bool) {
-        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
+        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation() || self.app.rt().has_pending_present_confirmations();
         let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);
         if !outcomes.is_empty() {
+            let had_presented = has_wayland_presented_feedback(&outcomes);
             self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
             self.apply_wayland_after_presented(&outcomes, allow_retry);
+            if had_presented
+                && let Some(w) = self.win.as_ref()
+                && w.note_settle_pace_compositor_feedback()
+                && !self.idle
+                && self.life.uncovered()
+                && !w.minimized()
+                && !w.backing_off(crate::time::now())
+            {
+                w.request_redraw();
+            }
         }
+    }
+}
+
+impl Host {
+    /// Drains any landed presentation timestamps on the active platform without blocking.
+    pub(in crate::window) fn drain_frame_presented(&mut self) { self.drain_frame_presented_with(true); }
+
+    /// Drains landed presentation timestamps, optionally suppressing Wayland discard retries
+    /// during close, hide, surface replacement, or GPU device loss.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
+    pub(in crate::window) fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let mut comps = Vec::new();
+            self.frame_presented.drain_with(|seq, at| {
+                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+            });
+            self.apply_drawable_after_presented(&comps);
+            if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
+                self.drain_macos_after_presented_only();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        self.poll_dxgi_present();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.poll_wayland_present_with(allow_wayland_retry);
+        self.poll_window_after_presented_next_turn();
+    }
+
+    /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
+    /// surface replacement, hide, release, or device loss.
+    pub(in crate::window) fn reset_frame_presented(&mut self) {
+        self.frame_reports.clear_input();
+        self.drain_frame_presented_with(false);
+        self.frame_presented.reset(); self.clear_retained_present_pending();
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.win.as_mut() { w.native.dxgi_present.reset(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) { wp.reset(); }
     }
 }

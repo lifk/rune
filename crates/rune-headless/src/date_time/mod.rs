@@ -9,9 +9,12 @@ mod date_state;
 mod dt_field;
 mod dt_state;
 mod keys;
+mod labels;
 mod machine;
 mod picker;
 mod picker_state;
+mod popover;
+mod range;
 mod slots;
 mod time_field;
 mod time_state;
@@ -24,6 +27,7 @@ pub use date_state::DateFieldState;
 pub use dt_field::DateTimeField;
 pub use dt_state::DateTimeFieldState;
 pub use keys::picker_key_event;
+pub use labels::{DateLabels, DayLabelFormatter, GridLabelFormatter, MonthTitleFormatter};
 pub use machine::{
     DateSegment, DateTimeSegment, PickerButtonState, SegmentEditEffect, SegmentEditEvent,
     SegmentEditPhase, SegmentState, TimeSegment, TimeSeparator, date_segments, date_time_segments,
@@ -31,11 +35,12 @@ pub use machine::{
 };
 pub use picker::{
     CalendarDayState, CalendarNavAction, CalendarNavState, CalendarWeekdayState, DatePicker,
-    DatePickerPopover,
 };
 pub use picker_state::{
     DatePickerEffect, DatePickerEvent, DatePickerPhase, DatePickerState, DatePopoverPhase,
 };
+pub use popover::DatePickerPopover;
+pub use range::{CalendarRangeState, DateRange, DateSelectionMode, RangeRole};
 pub use time_field::TimeField;
 pub use time_state::TimeFieldState;
 pub use value::{
@@ -49,3 +54,7 @@ mod unit_tests;
 #[cfg(test)]
 #[path = "widget_tests.rs"]
 mod widget_tests;
+
+#[cfg(test)]
+#[path = "range_tests.rs"]
+mod range_tests;

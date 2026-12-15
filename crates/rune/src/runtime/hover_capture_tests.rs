@@ -1,5 +1,5 @@
 use super::*;
-use crate::{col, el, text};
+use crate::{Tx, col, el, text};
 
 fn id_of<S>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
@@ -168,7 +168,7 @@ fn ancestor_capture_keeps_group_motion_and_secondary_press_and_respects_cancel_c
         let mut root = col()
             .key("parent")
             .size(200.0, 140.0)
-            .on_press_tx(move |_: &mut State, tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 if cancel {
                     tx.cancel_pointer();
                 }
@@ -217,18 +217,18 @@ fn ancestor_capture_keeps_group_motion_and_secondary_press_and_respects_cancel_c
     assert_eq!(group_target(&rt, "badge"), 1.0);
     assert_eq!(hover_target(&rt, "peer"), 1.0);
 
-    // Primary press on ancestor: group + badge stay lit; shared peer (not under pointer) is gated off.
+    // Primary press on ancestor: group, badge, and shared peer stay lit while pointer stays on group.
     rt.pointer_down(30.0, 20.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(hover_target(&rt, "group"), 1.0, "group stays lit under ancestor capture");
     assert_eq!(group_target(&rt, "badge"), 1.0, "group_motion member stays lit under ancestor capture");
-    assert_eq!(hover_target(&rt, "peer"), 0.0, "capture still gates shared-group hover");
+    assert_eq!(hover_target(&rt, "peer"), 1.0, "shared-group peer stays lit while pointer stays on group");
 
-    // Covering hit element mounting over group turns it off even while held.
+    // Covering hit element mounting over group turns it and its shared peer off even while held.
     rt.update(|s, _| s.cover = true);
     rt.frame(1.0 / 60.0);
     assert_eq!(hover_target(&rt, "group"), 0.0, "cover clears hover while held");
-    assert_eq!(group_target(&rt, "badge"), 0.0);
+    assert_eq!((group_target(&rt, "badge"), hover_target(&rt, "peer")), (0.0, 0.0));
     rt.update(|s, _| s.cover = false);
     rt.pointer_up(30.0, 20.0);
     rt.frame(1.0 / 60.0);

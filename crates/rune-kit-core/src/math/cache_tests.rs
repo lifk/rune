@@ -1,0 +1,359 @@
+use super::cache::{Finished, Rows};
+use super::*;
+
+fn key(src: &str) -> MathKey {
+    MathKey::new(src, 14.0, Color::WHITE, 2.0)
+}
+
+#[test]
+fn touching_moves_an_entry_to_the_back_of_the_lru_and_removing_drops_it() {
+    let mut c = MathCache::default();
+    for s in ["a", "b", "c"] {
+        c.insert(key(s), CacheEntry::Failed);
+    }
+    c.touch(&key("a"));
+    assert_eq!(c.lru_keys(), [key("b"), key("c"), key("a")]);
+    c.remove_entry(&key("b"));
+    assert_eq!(c.lru_keys(), [key("c"), key("a")]);
+    c.insert(key("c"), CacheEntry::Pending);
+    assert_eq!(c.lru_keys(), [key("a"), key("c")]);
+    c.touch(&key("missing"));
+    assert_eq!(c.lru_keys().len(), c.entries.len());
+}
+
+#[test]
+fn a_full_cache_evicts_the_least_recently_used_entry_it_may() {
+    let mut c = MathCache::default();
+    for i in 0..256 {
+        c.insert(key(&format!("s{i}")), CacheEntry::Failed);
+    }
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.commit = 100;
+    c.touch(&key("s0"));
+    c.insert(key("new"), CacheEntry::Failed);
+    assert_eq!(c.entries.len(), 256);
+    assert!(c.entries.contains_key(&key("s0")), "a touched entry stays");
+    assert!(!c.entries.contains_key(&key("s1")), "the least recently used goes first");
+    assert!(c.entries.contains_key(&key("pending")) && c.entries.contains_key(&key("new")));
+    assert_eq!(c.lru_keys().len(), c.entries.len());
+}
+
+#[test]
+fn finished_sources_stay_within_their_entry_and_byte_bounds() {
+    let mut f = Finished::default();
+    for i in 0..5000 {
+        f.record(Arc::from(format!("x^{i}")));
+    }
+    assert_eq!(f.len(), 4096);
+    assert_eq!(f.get("x^4999"), 5000);
+    assert_eq!(f.get("x^904"), 905);
+    assert_eq!(f.get("x^903"), 904, "a dropped source reads as the newest dropped count");
+
+    let mut f = Finished::with_limits(1000, 3 * (100 + 64));
+    for i in 0..10 {
+        f.record(Arc::from(format!("{i:0>100}")));
+    }
+    assert_eq!(f.len(), 3);
+    assert!(f.bytes() <= 3 * (100 + 64));
+    let big: Arc<str> = Arc::from("y".repeat(10_000));
+    f.record(big.clone());
+    assert_eq!(f.len(), 1, "the newest stays even alone over the bound");
+    assert_eq!(f.get(&big), 11);
+}
+
+#[test]
+fn a_row_still_sees_a_finish_whose_record_was_dropped_and_moves_once() {
+    let mut f = Finished::with_limits(2, usize::MAX);
+    let s: Arc<str> = Arc::from("s");
+    let mut waiting = vec![(s.clone(), f.get(&s))];
+    f.record(s.clone());
+    f.record(Arc::from("t"));
+    f.record(Arc::from("u"));
+    assert_eq!(f.len(), 2);
+    assert!(f.advance(&mut waiting), "the finish of s moves the row though s was dropped");
+    assert!(!f.advance(&mut waiting), "and only once");
+    // Re-recording a source drops no other.
+    f.record(Arc::from("u"));
+    assert_eq!(f.len(), 2);
+    // Dropping sources when every window rests moves rows waiting on them too.
+    let t: Arc<str> = Arc::from("t");
+    let mut on_t = vec![(t.clone(), 0)];
+    f.retain(|src| &**src != "t");
+    assert_eq!(f.len(), 1);
+    assert!(f.advance(&mut on_t));
+}
+
+#[test]
+fn rows_drop_only_the_least_recently_built_past_their_bound() {
+    let mut r = Rows::with_limit(3);
+    for k in ["a", "b", "c", "d"] {
+        r.set_waiting(1, k, Vec::new());
+    }
+    assert_eq!(r.len(), 3);
+    assert!(!r.contains(1, "a") && r.contains(1, "b") && r.contains(1, "d"));
+    r.set_waiting(1, "b", Vec::new());
+    r.set_waiting(1, "e", Vec::new());
+    assert!(!r.contains(1, "c") && r.contains(1, "b"), "building again counts as use");
+}
+
+#[test]
+fn rows_evict_empty_runtime_buckets() {
+    let mut r = Rows::with_limit(2);
+    r.set_waiting(10, "same", Vec::new());
+    r.set_waiting(20, "same", Vec::new());
+    assert_eq!(r.len(), 2);
+    assert_eq!(r.runtime_buckets(), 2);
+    r.set_waiting(20, "other", Vec::new());
+    assert_eq!(r.len(), 2);
+    assert!(!r.contains(10, "same") && r.contains(20, "same") && r.contains(20, "other"));
+    assert_eq!(r.runtime_buckets(), 1);
+}
+
+#[test]
+fn a_row_waiting_on_math_counts_as_used_when_its_version_is_read() {
+    let mut r = Rows::with_limit(3);
+    r.set_waiting(1, "w", vec![(Arc::from("s"), 0)]);
+    r.set_waiting(1, "a", Vec::new());
+    r.set_waiting(1, "b", Vec::new());
+    assert_eq!(r.version(1, "w", |w| {
+        w[0].1 = 7;
+        true
+    }), 1);
+    assert_eq!(r.version(1, "a", |_| unreachable!("a row with nothing waiting reads no finishes")), 0);
+    r.set_waiting(1, "c", Vec::new());
+    assert!(r.contains(1, "w") && !r.contains(1, "a"));
+    assert_eq!(r.version(1, "w", |_| false), 1);
+    assert_eq!(r.version(1, "gone", |_| true), 0);
+}
+
+#[test]
+fn collect_keeps_the_newest_rows_instead_of_starting_over() {
+    for i in 0..5000 {
+        collect(&format!("row{i}"), || ());
+    }
+    let rows = rows_slot();
+    let rows = rows.borrow();
+    assert_eq!(rows.len(), 4096);
+    assert!(rows.contains(0, "row4999") && rows.contains(0, "row904") && !rows.contains(0, "row903"));
+}
+
+#[test]
+fn rows_isolate_same_key_across_runtimes_on_one_thread() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const SRC_A: &str = "__test_4029_rt_iso_a__";
+    const SRC_B: &str = "__test_4029_rt_iso_b__";
+
+    struct State {
+        pending: Option<&'static str>,
+        rt_id: Rc<Cell<u64>>,
+        ver: Rc<Cell<u64>>,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        s.rt_id.set(rune::current_runtime_id());
+        if let Some(src) = s.pending {
+            let seen = cache().lock().unwrap().finished.get(src);
+            collect("shared-row", || {
+                COLLECTING.with_borrow_mut(|stack| {
+                    stack.last_mut().unwrap().push((Arc::from(src), seen));
+                });
+            });
+        }
+        s.ver.set(version("shared-row"));
+        el()
+    }
+
+    let id_a = Rc::new(Cell::new(0));
+    let id_b = Rc::new(Cell::new(0));
+    let ver_a = Rc::new(Cell::new(u64::MAX));
+    let ver_b = Rc::new(Cell::new(u64::MAX));
+
+    let mut rt_a = rune::Runtime::new(
+        State { pending: Some(SRC_A), rt_id: id_a.clone(), ver: ver_a.clone() },
+        view,
+        (200.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut rt_b = rune::Runtime::new(
+        State { pending: Some(SRC_B), rt_id: id_b.clone(), ver: ver_b.clone() },
+        view,
+        (200.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    assert_ne!(id_a.get(), 0);
+    assert_ne!(id_b.get(), 0);
+    assert_ne!(id_a.get(), id_b.get());
+    assert_eq!((ver_a.get(), ver_b.get()), (0, 0));
+
+    // Only SRC_A finishes: rt_a's row advances while rt_b's same-keyed row stays at 0.
+    cache().lock().unwrap().finished.record(Arc::from(SRC_A));
+    rt_a.update(|s, _| s.pending = None);
+    rt_b.update(|s, _| s.pending = None);
+    rt_b.frame(0.0);
+    assert_eq!(ver_b.get(), 0, "rt_b must not advance when only rt_a's math finishes");
+    rt_a.frame(0.0);
+    assert_eq!(ver_a.get(), 1, "rt_a must advance when its math finishes");
+
+    // Now SRC_B finishes: rt_b advances while rt_a stays at 1.
+    cache().lock().unwrap().finished.record(Arc::from(SRC_B));
+    rt_a.update(|s, _| s.pending = None);
+    rt_b.update(|s, _| s.pending = None);
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    assert_eq!((ver_a.get(), ver_b.get()), (1, 1));
+}
+
+#[test]
+fn collect_pops_frame_when_closure_unwinds() {
+    const SRC_TOP_PANIC: &str = "__test_4029_panic_top__";
+    const SRC_AFTER: &str = "__test_4029_after_panic__";
+    const SRC_INNER_PANIC: &str = "__test_4029_panic_inner__";
+    const SRC_OUTER_OK: &str = "__test_4029_outer_ok__";
+
+    let seen_top = cache().lock().unwrap().finished.get(SRC_TOP_PANIC);
+    let top_res = std::panic::catch_unwind(|| {
+        collect("panic-top-4029", || {
+            COLLECTING.with_borrow_mut(|stack| {
+                stack.last_mut().unwrap().push((Arc::from(SRC_TOP_PANIC), seen_top));
+            });
+            panic!("intentional unwind in collect");
+        });
+    });
+    assert!(top_res.is_err());
+    assert!(COLLECTING.with_borrow(Vec::is_empty), "unwind must pop COLLECTING frame");
+    assert!(!rows_slot().borrow().contains(0, "panic-top-4029"));
+
+    let seen_after = cache().lock().unwrap().finished.get(SRC_AFTER);
+    collect("after-panic-4029", || {
+        COLLECTING.with_borrow_mut(|stack| {
+            stack.last_mut().unwrap().push((Arc::from(SRC_AFTER), seen_after));
+        });
+    });
+    assert!(COLLECTING.with_borrow(Vec::is_empty));
+    cache().lock().unwrap().finished.record(Arc::from(SRC_TOP_PANIC));
+    assert_eq!(version("after-panic-4029"), 0, "stale panicked pending math must not leak");
+    cache().lock().unwrap().finished.record(Arc::from(SRC_AFTER));
+    assert_eq!(version("after-panic-4029"), 1);
+
+    // Nested unwind inside an outer collect must leave outer's frame intact at the top.
+    let seen_inner = cache().lock().unwrap().finished.get(SRC_INNER_PANIC);
+    let seen_outer = cache().lock().unwrap().finished.get(SRC_OUTER_OK);
+    collect("outer-4029", || {
+        let inner_res = std::panic::catch_unwind(|| {
+            collect("inner-4029", || {
+                COLLECTING.with_borrow_mut(|stack| {
+                    stack.last_mut().unwrap().push((Arc::from(SRC_INNER_PANIC), seen_inner));
+                });
+                panic!("intentional inner unwind");
+            });
+        });
+        assert!(inner_res.is_err());
+        COLLECTING.with_borrow_mut(|stack| {
+            assert_eq!(stack.len(), 1);
+            stack.last_mut().unwrap().push((Arc::from(SRC_OUTER_OK), seen_outer));
+        });
+    });
+    assert!(COLLECTING.with_borrow(Vec::is_empty));
+    cache().lock().unwrap().finished.record(Arc::from(SRC_INNER_PANIC));
+    assert_eq!(version("outer-4029"), 0, "unwound inner frame must not contaminate outer");
+    cache().lock().unwrap().finished.record(Arc::from(SRC_OUTER_OK));
+    assert_eq!(version("outer-4029"), 1);
+}
+
+#[test]
+fn math_gauge_tracks_ready_bitmap_bytes_across_insert_remove_and_clear() {
+    let mk_ready = |id: u64, byte_len: usize| {
+        CacheEntry::Ready(RenderedMath {
+            id,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len,
+        })
+    };
+    let mut c = MathCache::default();
+    c.commit = 1;
+    c.insert(key("first"), mk_ready(1, 4_096));
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("second"), mk_ready(2, 2_048));
+    assert_eq!(c.gauge_bytes(), 6_144);
+    if procwatch::gauges_enabled() {
+        assert!(super::cache::MATH_GAUGE.get() >= 6_144);
+    }
+
+    c.remove_entry(&key("first"));
+    assert_eq!(c.gauge_bytes(), 2_048);
+
+    c.clear_bitmaps();
+    assert_eq!(c.gauge_bytes(), 0);
+    assert!(c.entries.contains_key(&key("pending")), "pending render preserved");
+}
+
+#[test]
+fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
+    let mut c = MathCache::default();
+    c.insert(
+        key("ready"),
+        CacheEntry::Ready(RenderedMath {
+            id: 1,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len: 512,
+        }),
+    );
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("failed-1"), CacheEntry::Failed);
+    c.insert(key("failed-2"), CacheEntry::Failed);
+
+    assert!(c.clear_failed());
+    assert!(!c.clear_failed());
+    assert!(c.entries.contains_key(&key("ready")));
+    assert!(c.entries.contains_key(&key("pending")));
+    assert!(!c.entries.contains_key(&key("failed-1")));
+    assert!(!c.entries.contains_key(&key("failed-2")));
+    assert_eq!(c.lru_keys().len(), c.entries.len());
+}
+
+#[test]
+fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
+    const SRC_RECOVER: &str = "__test_base_url_epoch_recover__";
+
+    // Row built while assets were failed: no pending math recorded (`waiting` is empty).
+    collect("fallback-row-epoch", || ());
+    let v0 = version_with_epoch("fallback-row-epoch", 0);
+    assert_eq!(v0, 0);
+
+    // Bumping the base-URL epoch moves the row's version even though `waiting` is empty.
+    let v1 = version_with_epoch("fallback-row-epoch", 1);
+    let v2 = version_with_epoch("fallback-row-epoch", 2);
+    assert_ne!(v1, v0);
+    assert_ne!(v2, v1);
+
+    // Rows never collected yet still observe epoch transitions.
+    assert_eq!(version_with_epoch("unseen-row-epoch", 0), 0);
+    assert_ne!(version_with_epoch("unseen-row-epoch", 1), 0);
+
+    // After recovery rebuilds and records a pending render, completion advances the version again.
+    let seen = cache().lock().unwrap().finished.get(SRC_RECOVER);
+    collect("fallback-row-epoch", || {
+        COLLECTING.with_borrow_mut(|stack| {
+            stack.last_mut().unwrap().push((Arc::from(SRC_RECOVER), seen));
+        });
+    });
+    assert_eq!(version_with_epoch("fallback-row-epoch", 1), v1);
+    cache().lock().unwrap().finished.record(Arc::from(SRC_RECOVER));
+    let v_done = version_with_epoch("fallback-row-epoch", 1);
+    assert_ne!(v_done, v1);
+    assert_ne!(v_done, v0);
+    assert_ne!(v_done, v2);
+}

@@ -1,9 +1,10 @@
 //! Bounded per-viewport `onScroll` deduplication/coalescing and `virtualList` `scrollToIndex` tracking.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune::ScrollPos;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::ui::Callback;
 
@@ -43,7 +44,7 @@ pub(crate) struct PendingScrollTo {
 pub(crate) struct ScrollState {
     last: FxHashMap<Box<str>, (ScrollSnapshot, u64)>,
     pending: FxHashMap<Box<str>, PendingScroll>,
-    order: Vec<Box<str>>,
+    order: VecDeque<Box<str>>,
     seq: u64,
     last_scroll_to: FxHashMap<String, usize>,
     pending_scroll_to: Vec<PendingScrollTo>,
@@ -60,26 +61,93 @@ impl ScrollState {
     }
 
     pub(crate) fn trim(&mut self) {
-        let last_cap = self.last.len().saturating_mul(2).max(16);
-        if self.last.capacity() > last_cap {
-            self.last.shrink_to(last_cap);
+        fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, min_cap: usize) {
+            if map.is_empty() {
+                if map.capacity() > 0 {
+                    map.shrink_to_fit();
+                }
+            } else {
+                let cap = map.len().saturating_mul(2).max(min_cap);
+                if map.capacity() > cap {
+                    map.shrink_to(cap);
+                }
+            }
         }
-        let pend_cap = self.pending.len().saturating_mul(2).max(8);
-        if self.pending.capacity() > pend_cap {
-            self.pending.shrink_to(pend_cap);
+        fn shrink_vec<T>(vec: &mut Vec<T>, min_cap: usize) {
+            if vec.is_empty() {
+                if vec.capacity() > 0 {
+                    vec.shrink_to_fit();
+                }
+            } else {
+                let cap = vec.len().saturating_mul(2).max(min_cap);
+                if vec.capacity() > cap {
+                    vec.shrink_to(cap);
+                }
+            }
         }
-        let ord_cap = self.order.len().saturating_mul(2).max(8);
-        if self.order.capacity() > ord_cap {
-            self.order.shrink_to(ord_cap);
+        fn shrink_deque<T>(deque: &mut VecDeque<T>, min_cap: usize) {
+            if deque.is_empty() {
+                if deque.capacity() > 0 {
+                    deque.shrink_to_fit();
+                }
+            } else {
+                let cap = deque.len().saturating_mul(2).max(min_cap);
+                if deque.capacity() > cap {
+                    deque.shrink_to(cap);
+                }
+            }
         }
-        let to_cap = self.last_scroll_to.len().saturating_mul(2).max(8);
-        if self.last_scroll_to.capacity() > to_cap {
-            self.last_scroll_to.shrink_to(to_cap);
+        shrink_map(&mut self.last, 16);
+        shrink_map(&mut self.pending, 8);
+        shrink_deque(&mut self.order, 8);
+        shrink_map(&mut self.last_scroll_to, 8);
+        shrink_vec(&mut self.pending_scroll_to, 4);
+    }
+
+    /// Approximate Rust-heap bytes owned by scroll deduplication and pending scroll-to tables.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = self
+            .last
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Box<str>, (ScrollSnapshot, u64))>() + 1)
+            .saturating_add(
+                self.pending
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Box<str>, PendingScroll)>() + 1),
+            )
+            .saturating_add(
+                self.order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Box<str>>()),
+            )
+            .saturating_add(
+                self.last_scroll_to
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, usize)>() + 1),
+            )
+            .saturating_add(
+                self.pending_scroll_to
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PendingScrollTo>()),
+            );
+        for k in self.last.keys() {
+            bytes = bytes.saturating_add(k.len());
         }
-        let pto_cap = self.pending_scroll_to.len().saturating_mul(2).max(4);
-        if self.pending_scroll_to.capacity() > pto_cap {
-            self.pending_scroll_to.shrink_to(pto_cap);
+        for k in self.pending.keys() {
+            bytes = bytes.saturating_add(k.len());
         }
+        for p in &self.order {
+            bytes = bytes.saturating_add(p.len());
+        }
+        for k in self.last_scroll_to.keys() {
+            bytes = bytes.saturating_add(k.capacity());
+        }
+        for p in &self.pending_scroll_to {
+            bytes = bytes
+                .saturating_add(p.list_key.capacity())
+                .saturating_add(p.row_key.capacity());
+        }
+        bytes
     }
 
     pub(crate) fn queue(
@@ -109,13 +177,12 @@ impl ScrollState {
             return !unchanged;
         }
         if self.pending.len() >= TRACK_CAP
-            && let Some(oldest) = self.order.first().cloned()
+            && let Some(oldest) = self.order.pop_front()
         {
-            self.order.remove(0);
             self.pending.remove(&oldest);
         }
         let owned: Box<str> = path.into();
-        self.order.push(owned.clone());
+        self.order.push_back(owned.clone());
         self.pending.insert(
             owned,
             PendingScroll {
@@ -134,10 +201,13 @@ impl ScrollState {
         }
         let order = std::mem::take(&mut self.order);
         let mut pending = std::mem::take(&mut self.pending);
-        order
-            .into_iter()
-            .filter_map(|path| pending.remove(&path).map(|item| (path, item)))
-            .collect()
+        let mut out = Vec::with_capacity(order.len().min(pending.len()));
+        for path in order {
+            if let Some(item) = pending.remove(&path) {
+                out.push((path, item));
+            }
+        }
+        out
     }
 
     pub(crate) fn record_last(&mut self, path: Box<str>, snap: ScrollSnapshot) {
@@ -169,13 +239,17 @@ impl ScrollState {
         idx: usize,
         inline: bool,
     ) {
-        if self.last_scroll_to.len() >= SCROLL_TO_CAP
-            && !self.last_scroll_to.contains_key(&list_key)
-            && let Some(first) = self.last_scroll_to.keys().next().cloned()
-        {
-            self.last_scroll_to.remove(&first);
+        // A list scrolled again updates its index in place; only a new list clones its key.
+        if let Some(last) = self.last_scroll_to.get_mut(list_key.as_str()) {
+            *last = idx;
+        } else {
+            if self.last_scroll_to.len() >= SCROLL_TO_CAP
+                && let Some(first) = self.last_scroll_to.keys().next().cloned()
+            {
+                self.last_scroll_to.remove(&first);
+            }
+            self.last_scroll_to.insert(list_key.clone(), idx);
         }
-        self.last_scroll_to.insert(list_key.clone(), idx);
         self.pending_scroll_to.retain(|p| p.list_key != list_key);
         self.pending_scroll_to.push(PendingScrollTo {
             list_key,
@@ -193,16 +267,19 @@ impl ScrollState {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn last_len(&self) -> usize {
         self.last.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "scroll_tests.rs"]
 mod tests;

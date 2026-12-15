@@ -14,6 +14,10 @@
 //! (the same baseline Rune's precompiled wgpu uber shader uses) so the caller can cache the lower
 //! version once per device.
 
+#![cfg_attr(not(any(test, feature = "metal-wgsl-compiler")), allow(dead_code, unused_imports))]
+
+use std::fmt::Write;
+
 /// Highest initial MSL version requested on devices that do not support `MTLGPUFamily::Metal3`.
 pub(crate) const METAL2_MAX_MSL: (u8, u8) = (3, 1);
 
@@ -30,16 +34,6 @@ pub(crate) const MSL_VERSIONS: [(u8, u8); 6] = [
     (2, 4),
     (2, 3),
 ];
-
-/// Parses the major version number from `kern.osproductversion` (for example `"15.8.3"` -> `15`).
-/// Returns `0` when the string is empty or unparseable.
-pub(crate) fn parse_os_major(version: &str) -> u32 {
-    version
-        .split('.')
-        .next()
-        .and_then(|major| major.trim().parse().ok())
-        .unwrap_or(0)
-}
 
 /// Maps an iOS/iPadOS/tvOS major OS version onto the matching macOS major version scale used by
 /// [`select_msl_version`]. Numbering meets at 26; earlier, iOS 18..=15 align with macOS 15..=12.
@@ -117,26 +111,62 @@ pub(crate) fn is_version_rejection(error: &str) -> bool {
                 || contains_ascii_ignore_case(error, "not supported")))
 }
 
+/// Naga WGSL-to-MSL translation failure kept behind a cold heap allocation inside [`AttemptError`].
+pub(crate) struct TranslateAttemptError(pub(crate) String);
+
+/// Metal compiler rejection details kept behind a cold heap allocation inside [`AttemptError`].
+pub(crate) struct CompileAttemptError {
+    pub(crate) raw: String,
+    pub(crate) formatted: String,
+}
+
 /// Outcome of a single MSL version attempt inside [`compile_with_fallback`].
 pub(crate) enum AttemptError {
     /// Naga failed to translate WGSL for this MSL version (for example, a shader feature requires
     /// a newer language standard). Stops downgrading immediately.
-    Translate(String),
+    Translate(Box<TranslateAttemptError>),
     /// Metal rejected the translated MSL source.
-    Compile { raw: String, formatted: String },
+    Compile(Box<CompileAttemptError>),
 }
 
+impl AttemptError {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn translate(msg: impl Into<String>) -> Self {
+        Self::Translate(Box::new(TranslateAttemptError(msg.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn compile(raw: impl Into<String>, formatted: impl Into<String>) -> Self {
+        Self::Compile(Box::new(CompileAttemptError {
+            raw: raw.into(),
+            formatted: formatted.into(),
+        }))
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<AttemptError>() == 16);
+    assert!(std::mem::size_of::<Result<(), AttemptError>>() == 16);
+};
+
 /// Annotates `first` with any lower MSL versions that were also rejected.
-pub(crate) fn format_fallback_error(first: String, tried_lower: &[(u8, u8)]) -> String {
+pub(crate) fn format_fallback_error(mut first: String, tried_lower: &[(u8, u8)]) -> String {
     if tried_lower.is_empty() {
         return first;
     }
-    let list = tried_lower
-        .iter()
-        .map(|(major, minor)| format!("{major}.{minor}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{first} (also rejected MSL {list})")
+    first.reserve(" (also rejected MSL )".len() + tried_lower.len() * 6);
+    first.push_str(" (also rejected MSL ");
+    for (i, &(major, minor)) in tried_lower.iter().enumerate() {
+        if i > 0 {
+            first.push_str(", ");
+        }
+        write!(first, "{major}.{minor}").ok();
+    }
+    first.push(')');
+    first
 }
 
 /// Runs `try_version` starting at `start`, stepping down through [`fallback_sequence`] only when
@@ -156,10 +186,11 @@ pub(crate) fn compile_with_fallback<T>(
             Err(AttemptError::Translate(err)) => {
                 return Err(match first_error {
                     Some(first) => format_fallback_error(first, &tried_lower),
-                    None => err,
+                    None => err.0,
                 });
             }
-            Err(AttemptError::Compile { raw, formatted }) => {
+            Err(AttemptError::Compile(err)) => {
+                let CompileAttemptError { raw, formatted } = *err;
                 let is_rejection = is_version_rejection(&raw);
                 match &first_error {
                     None => {

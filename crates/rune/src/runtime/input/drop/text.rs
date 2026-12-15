@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::{DragMeta, DragPayload, FileEvent, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
+use super::{DragMeta, DragPayload, DropContent, FileDrop, FileEvent, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
 use crate::Tx;
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::FileDragId;
@@ -39,7 +39,7 @@ impl RuntimeCore {
     /// A drag carrying both local filesystem `paths` and plain text entered the window at `at`.
     /// Files win for any target that accepts (or claims to reject) them; otherwise the innermost
     /// [`El::on_drop_text`](crate::El::on_drop_text) takes the drag as text.
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "ios", target_os = "windows")), allow(dead_code))]
     pub(crate) fn drag_files_and_text_with_selected(
         &mut self,
         paths: Vec<PathBuf>,
@@ -67,22 +67,14 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let (id, prev_override) = self.take_over_for_drop();
         let text: String = text.into();
-        self.frame.queue.push(Action::Files(FileEvent::DropText {
-            id,
-            text: Rc::from(text),
-            at,
-            meta: DragMeta { mods, allowed, selected: operation },
-            operation,
-            prev_override,
-        }));
+        self.queue_drop(DropContent::Text(Rc::from(text)), at, mods, allowed, operation);
     }
 
     /// Dual drop carrying both local `paths` and plain `text`. Files win whenever any element in
     /// the hit chain accepts or claims to reject them; otherwise `text` is delivered to the
     /// innermost [`El::on_drop_text`](crate::El::on_drop_text) target.
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "ios", target_os = "windows")), allow(dead_code))]
     pub(crate) fn drop_files_and_text_with(
         &mut self,
         paths: Vec<PathBuf>,
@@ -92,21 +84,33 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let (id, prev_override) = self.take_over_for_drop();
         let text: String = text.into();
-        self.frame.queue.push(Action::Files(FileEvent::DropFilesAndText {
+        let content = DropContent::FilesAndText { paths: paths.into(), text: Rc::from(text) };
+        self.queue_drop(content, at, mods, allowed, operation);
+    }
+
+    /// Non-generic body of [`Self::drop_text_with`] and [`Self::drop_files_and_text_with`].
+    fn queue_drop(
+        &mut self,
+        content: DropContent,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    ) {
+        let (id, prev_override) = self.take_over_for_drop();
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
-            paths: paths.into(),
-            text: Rc::from(text),
+            content,
             at,
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
-        }));
+        }))));
     }
 
     /// Whether the active hovering external drag is a pure plain-text drag.
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn dragging_text(&self) -> bool {
         self.pointer.file_drag.over.as_ref().is_some_and(|o| matches!(o.payload, DragPayload::Text))
     }
@@ -128,6 +132,26 @@ impl RuntimeCore {
         })
     }
 
+    /// Whether an explicit `El::on_drop_text` target sits under window point `(x, y)`.
+    pub(in crate::runtime) fn has_explicit_text_drop_at(&self, x: f32, y: f32) -> bool {
+        let chain = self.drop_hit_chain(Some((x, y)));
+        self.text_target_in_chain(&chain).is_some()
+    }
+
+    /// Innermost editable `text_input` in `chain` that takes built-in plain-text drops, yielding
+    /// to any explicit `El::on_drop_text` target at or inside it.
+    pub(super) fn input_text_drop_target_in_chain(&self, chain: &[usize]) -> Option<usize> {
+        for &i in chain {
+            if self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| d.takes_text_drop()) {
+                return None;
+            }
+            if let Some(ji) = self.textbox_input(i) && self.can_drop_text_into_input(ji) {
+                return Some(ji);
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_drop_text(
         &mut self,
@@ -141,7 +165,21 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         self.cancel_pending_ask();
+        self.edit.text_drag.set_external_caret(None);
         let chain = self.drop_hit_chain(at);
+        if let Some(ji) = self.input_text_drop_target_in_chain(&chain) {
+            let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
+            ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
+            let inserted = self.run_external_text_drop_into_input(app, ji, &text, at, tx);
+            if operation == Some(DragOperation::Ask) {
+                self.pointer.file_drag.pending_ask_id = None;
+                self.pointer.file_drag.pending_drop_finishes.push((id, None));
+            }
+            self.pointer.file_drag.last_drop_claimed = inserted;
+            ran |= inserted;
+            ran |= self.notify_file_drag_leave(app, tx);
+            return ran;
+        }
         let target = self.text_target_in_chain(&chain);
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &[], at, meta);
         let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);

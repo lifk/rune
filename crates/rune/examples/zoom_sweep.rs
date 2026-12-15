@@ -106,7 +106,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn percentile(v: &mut [f64], p: f64) -> f64 {
-    v.sort_by(f64::total_cmp);
+    v.sort_unstable_by(f64::total_cmp);
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
@@ -132,7 +132,7 @@ fn run_case(gpu: &Gpu, out: &Offscreen, case: &str) {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     }
 
     let rest_rasterized = rt.text.atlas.rasterized().max(1);
@@ -161,7 +161,7 @@ fn run_case(gpu: &Gpu, out: &Offscreen, case: &str) {
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
         let e_ms = e0.elapsed().as_secs_f64() * 1000.0;
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
 
         build_ms.push(b_ms);
         encode_ms.push(e_ms);

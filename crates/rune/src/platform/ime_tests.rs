@@ -775,7 +775,7 @@ fn vendored_winit_macos_view_uses_macos_ime_and_clears_marked_text_on_commit() {
     .expect("read vendor/winit macOS view.rs");
 
     assert!(
-        view_rs.contains("use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};"),
+        view_rs.contains("use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme, MouseDownAction};"),
         "WinitView must import MacosIme state machine",
     );
     let insert_body = view_rs
@@ -974,7 +974,7 @@ fn vendored_winit_macos_insert_text_commits_direct_and_honors_replacement_range(
     .expect("read vendor/winit.patch");
     assert!(
         patch.contains("CommitDirect")
-            && patch.contains("fn insert_text(&self, string: &NSObject, replacement_range: NSRange)"),
+            && patch.contains("fn insert_text(&self, string: &AnyObject, replacement_range: NSRange)"),
         "vendor/winit.patch must record macOS external insertText: and replacement_range handling",
     );
 }

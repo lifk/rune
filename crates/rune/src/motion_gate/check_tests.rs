@@ -6,7 +6,7 @@ fn rec(tracks: Vec<(&str, Vec<(usize, [f32; 4], f32)>)>, frames: usize) -> Recor
     r.frames = frames;
     for (path, fs) in tracks {
         let i = r.track(path, None);
-        r.tracks[i].frames = fs.into_iter().map(|(k, rect, op)| (k, Snap { rect, vis: rect, text_rect: None, op, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2] })).collect();
+        r.tracks[i].frames = fs.into_iter().map(|(k, rect, op)| (k, Snap { rect, vis: rect, text_rect: None, op, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2], stuck: 0.0, ..Snap::default() })).collect();
     }
     r
 }
@@ -191,7 +191,7 @@ fn where_counts_roll_a_ticking_count_is_a_text_swap_but_a_rolling_label_is_not()
     assert_eq!(kinds(&r), ["text-swap"], "a clock that snaps instead of rolling");
     // The label over its rolling glyphs reads "9s" then "10s" as its digits roll.
     let glyph = r.track("count/digit-1", Some(0));
-    r.tracks[glyph].frames = (0..60).map(|k| (k, Snap { rect: [0.0, 0.0, 8.0, 20.0], vis: [0.0, 0.0, 8.0, 20.0], text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2] })).collect();
+    r.tracks[glyph].frames = (0..60).map(|k| (k, Snap { rect: [0.0, 0.0, 8.0, 20.0], vis: [0.0, 0.0, 8.0, 20.0], text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2], stuck: 0.0, ..Snap::default() })).collect();
     assert!(kinds(&r).is_empty());
 }
 
@@ -232,7 +232,7 @@ fn scrolled_list(tracks: Vec<(&str, Vec<[f32; 4]>)>) -> Recording {
         r.tracks[i].frames = rects.into_iter().enumerate().map(|(k, rect)| {
             let (y0, y1) = (rect[1].max(0.0), (rect[1] + rect[3]).min(400.0));
             let vis = [rect[0], y0, rect[2], (y1 - y0).max(0.0)];
-            (k, Snap { rect, vis, text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0, 600.0] })
+            (k, Snap { rect, vis, text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0, 600.0], stuck: 0.0, ..Snap::default() })
         }).collect();
     }
     r
@@ -367,6 +367,66 @@ fn excursion_catches_expand_hold_collapse_and_passes_monotonic_expand() {
 }
 
 #[test]
+fn excursion_ignores_centered_rotation_aabb_and_catches_real_vertical_bounce() {
+    // A 12x12 chevron rotating 0 -> 90 deg about its center (106, 106): its rotated AABB
+    // expands to 12*sqrt(2) (~17 pt) at 45 deg, shifting rect[1] by ~(sqrt(2)-1)/2*12 (~2.5 pt)
+    // out and back (~5 pt TV) while its vertical center stays fixed.
+    let rotated = |cy_at: &dyn Fn(f32) -> f32| -> Vec<(usize, [f32; 4], f32)> {
+        (0usize..90).map(|k| {
+            let t = ((k.saturating_sub(15) as f32) / 40.0).clamp(0.0, 1.0);
+            let p = t * t * (3.0 - 2.0 * t);
+            let angle = p * std::f32::consts::FRAC_PI_2;
+            let side = 12.0 * (angle.cos().abs() + angle.sin().abs());
+            let cx = 106.0;
+            let cy = cy_at(p);
+            (k, [cx - side * 0.5, cy - side * 0.5, side, side], 1.0)
+        }).collect()
+    };
+
+    // Pure centered rotation: 0 excursion and no false reversal/overshoot/jiggle.
+    let r_pure = rec(vec![("chevron", rotated(&|_| 106.0))], 90);
+    assert!(
+        excursion::max_track_excursion(&r_pure, &r_pure.tracks[0]).map_or(0.0, |x| x.0) < 1e-3,
+        "centered rotation must score ~0 excursion"
+    );
+    assert!(kinds(&r_pure).is_empty(), "pure centered rotation must pass: {:?}", check(&r_pure));
+
+    // Centered rotation while gliding monotonically upward 30 pt: still 0 excursion and clean.
+    let r_glide = rec(vec![("chevron", rotated(&|p| 106.0 - 30.0 * p))], 90);
+    assert!(
+        excursion::max_track_excursion(&r_glide, &r_glide.tracks[0]).map_or(0.0, |x| x.0) < 1e-3,
+        "rotating during monotonic glide must score ~0 excursion"
+    );
+    assert!(kinds(&r_glide).is_empty(), "rotating monotonic glide must pass: {:?}", check(&r_glide));
+
+    // Centered rotation combined with a real 6 pt vertical center bounce (12 pt excursion): caught.
+    let r_bounce = rec(vec![("chevron", rotated(&|p| 106.0 - 6.0 * (p * std::f32::consts::PI).sin()))], 90);
+    let f = check(&r_bounce);
+    assert!(
+        f.iter().any(|x| x.kind == "excursion" && x.detail.contains("12.0 pt")),
+        "real vertical bounce during rotation must still report excursion: {f:?}"
+    );
+
+    // Non-rotating centered scale pulse (scale changes 1.0 -> 1.3 -> 1.0) is not mistaken for rotation.
+    let scale_pulse: Vec<_> = (0usize..90).map(|k| {
+        let t = ((k.saturating_sub(15) as f32) / 40.0).clamp(0.0, 1.0);
+        let s = 1.0 + 0.3 * (t * std::f32::consts::PI).sin();
+        let side = 20.0 * s;
+        (k, [100.0 - side * 0.5, 100.0 - side * 0.5, side, side], 1.0)
+    }).collect();
+    let mut r_scale = rec(vec![("badge", scale_pulse)], 90);
+    for (k, snap) in &mut r_scale.tracks[0].frames {
+        let t = ((k.saturating_sub(15) as f32) / 40.0).clamp(0.0, 1.0);
+        snap.scale = 1.0 + 0.3 * (t * std::f32::consts::PI).sin();
+    }
+    assert!(
+        kinds(&r_scale).contains(&"reversal"),
+        "non-rotating centered scale pulse must still report reversal: {:?}",
+        check(&r_scale)
+    );
+}
+
+#[test]
 fn step_snap_catches_one_frame_snap_followed_by_spring_settle_even_while_scrolling_or_live() {
     let mut fs = Vec::new();
     let mut y = 200.0f32;
@@ -485,6 +545,7 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             offset_y,
             max_y,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(kinds(&r).contains(&"scroll-fight"), "{:?}", check(&r));
@@ -507,9 +568,109 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             offset_y: off,
             max_y: off,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(kinds(&flip).contains(&"scroll-fight"), "{:?}", check(&flip));
+
+    // +250 pt followed by > 0.5 s idle (80 frames @ 120 Hz) then -25 pt must NOT trigger scroll-fight.
+    let mut delayed = Recording::new((400.0, 300.0), 120.0);
+    delayed.frames = 140;
+    for k in 0..140 {
+        let off = if k < 10 {
+            500.0
+        } else if k < 35 {
+            500.0 + (k - 9) as f32 * 10.0
+        } else if k < 115 {
+            750.0
+        } else if k < 120 {
+            750.0 - (k - 114) as f32 * 5.0
+        } else {
+            725.0
+        };
+        delayed.scroll_tracks.push(vec![ScrollSample {
+            path: "scroll".into(),
+            offset_y: off,
+            max_y: off,
+            pinned: true,
+            ..ScrollSample::default()
+        }]);
+    }
+    assert!(!kinds(&delayed).contains(&"scroll-fight"), "{:?}", check(&delayed));
+}
+
+#[test]
+fn scroll_fight_follows_the_pinned_extreme_through_fractional_steps() {
+    // The tail gives space back faster than the first line of a reply grows.
+    // Each retreat is < 0.32 pt, and a tiny counterstep splits the return.
+    let offsets = [
+        914.773, 914.797, 914.703, 914.438, 914.125, 913.852, 913.711, 913.742,
+        913.961, 913.941, 914.188, 914.375, 915.0,
+    ];
+    let mut r = Recording::new((400.0, 300.0), 120.0);
+    r.frames = offsets.len();
+    for y in offsets {
+        r.scroll_tracks.push(vec![ScrollSample::basic("scroll", y, y, true)]);
+    }
+    r.inputs.push((6, "event: new reply".into()));
+    let turns = |r: &Recording| {
+        check(r).into_iter().filter(|f| f.kind == "scroll-fight").map(|f| f.frame).collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&r), [11]);
+    r.inputs.push((6, "wheel".into()));
+    assert!(turns(&r).is_empty());
+    r.inputs.clear();
+    r.scroll_tracks[6][0].pinned = false;
+    assert!(turns(&r).is_empty());
+
+    r.scroll_tracks = [10., 11., 10.75, 10.5, 10.75, 10.5, 11., 12.]
+        .map(|y| vec![ScrollSample::basic("scroll", y, y, true)]).into();
+    r.frames = r.scroll_tracks.len();
+    assert!(turns(&r).is_empty(), "a half-point plateau is not a reversal");
+}
+
+#[test]
+fn scroll_fight_resets_at_rest_and_measures_what_moved_on_screen() {
+    let pinned = |offsets: &[f32]| {
+        let mut r = Recording::new((400.0, 300.0), 120.0);
+        r.frames = offsets.len();
+        for &y in offsets {
+            r.scroll_tracks.push(vec![ScrollSample::basic("scroll", y, y, true)]);
+        }
+        r
+    };
+    let turns = |r: &Recording| kinds(r).contains(&"scroll-fight");
+    for growth in [250.0, 0.49] {
+        let mut y = [500.0 + growth; 85];
+        y[0] = 500.0;
+        y[83] += 0.025;
+        y[84] -= 25.0;
+        assert!(!turns(&pinned(&y)), "a nudge after rest revived stale movement");
+    }
+    let mut r = pinned(&[10., 12., 11., 10.]);
+    assert!(turns(&r));
+    r.scroll_tracks[2][0].user_scrolling = true;
+    assert!(!turns(&r));
+    r.scroll_tracks[2][0].user_scrolling = false;
+    r.loads.push(2);
+    assert!(!turns(&r));
+
+    let mut rebased = pinned(&[10., 13., 8., 9.]);
+    rebased.scroll_tracks[2][0].committed_keep_y = -5.;
+    assert!(!turns(&rebased));
+    rebased.scroll_tracks[2][0].committed_keep_y = -4.;
+    assert!(turns(&rebased), "real backslide during a keep was lost");
+
+    for scale in [1.25, 1.5, 1.75, 2.25, 3.0] {
+        let grid = 64.0 * scale;
+        let peak = 1037.0 / grid;
+        let bottom = (1037.0 - 0.5 * grid) / grid;
+        let mut plateau = pinned(&[0., peak, bottom]);
+        plateau.frame_meta = vec![FrameMeta { scale, ..FrameMeta::default() }; 3];
+        assert!(!turns(&plateau), "half-point hold at {scale}x");
+        plateau.scroll_tracks[2][0].offset_y -= 1.0 / grid;
+        assert!(turns(&plateau), "one more quantum at {scale}x");
+    }
 }
 
 #[test]
@@ -533,4 +694,144 @@ fn transient_dwell_catches_brief_flap_and_allows_streaming_append() {
     let brief: Vec<_> = (20..27).map(|k| (k, [10.0, 10.0, 60.0, 18.0], 0.8)).collect();
     let r_brief = rec(vec![("hint", brief)], 60);
     assert!(kinds(&r_brief).contains(&"transient-dwell"), "{:?}", check(&r_brief));
+}
+
+#[test]
+fn assert_invariant_emits_coalesced_finding_on_failure_and_nothing_when_ok() {
+    let still: Vec<_> = (0..10).map(|k| (k, [0.0, 0.0, 80.0, 20.0], 1.0)).collect();
+    let mut r = rec(vec![("root/hdr", still)], 10);
+    r.assert_invariant("root/hdr", true, "header stays visible");
+    assert!(!kinds(&r).contains(&"invariant"));
+
+    r.frames = 4;
+    r.assert_invariant("root/hdr", false, "header clipped above row");
+    r.frames = 5;
+    r.assert_invariant("root/hdr", false, "header clipped above row");
+    let findings = check(&r);
+    let inv: Vec<_> = findings.iter().filter(|f| f.kind == "invariant").collect();
+    assert_eq!(inv.len(), 1, "{findings:?}");
+    assert_eq!(inv[0].frame, 3);
+    assert_eq!(inv[0].element, "root/hdr");
+    assert!(inv[0].detail.contains("header clipped above row") && inv[0].detail.contains("1 later frames"), "{:?}", inv[0]);
+
+    // A one-frame offscreen scroll-origin rebase (lift handed off to `scrolled` while screen `y`
+    // stays continuous) must not fabricate a `reversal` on the lifted child.
+    let mut rebase = rec(
+        vec![(
+            "turn/steps",
+            (0..30).map(|k| (k, [0.0, 500.0 - 8.0 * (k.min(20) as f32), 200.0, 400.0], 1.0)).collect(),
+        )],
+        30,
+    );
+    for (k, s) in &mut rebase.tracks[0].frames {
+        s.scrolled = [0.0, if *k < 20 { 4.0 * (*k as f32) } else { 80.0 + 160.0 }];
+    }
+    assert!(!kinds(&rebase).contains(&"reversal"), "{:?}", check(&rebase));
+}
+
+#[test]
+fn pinned_tail_jitter_catches_footer_jump_and_sibling_lurch_while_scrolling() {
+    let make_pinned = |ys: &[f32], input_frame: Option<usize>| {
+        let n = ys.len();
+        let vp_frames: Vec<_> = (0..n).map(|k| (k, [0.0, 0.0, 400.0, 600.0], 1.0)).collect();
+        let row_frames: Vec<_> = ys.iter().enumerate().map(|(k, &y)| (k, [0.0, y, 400.0, 32.0], 1.0)).collect();
+        let mut r = rec(vec![("vp", vp_frames), ("vp/row", row_frames)], n);
+        r.tracks[1].parent = Some(0);
+        r.start = 1;
+        if let Some(kf) = input_frame {
+            r.inputs.push((kf, "toggle".into()));
+        }
+        for k in 0..n {
+            r.scroll_tracks.push(vec![ScrollSample {
+                path: "vp".into(),
+                offset_y: 500.0 - (k as f32) * 4.0,
+                max_y: 500.0 - (k as f32) * 4.0,
+                pinned: true,
+                ..ScrollSample::default()
+            }]);
+            if k >= 5 {
+                r.tracks[1].frames[k].1.flags |= SCROLLING;
+            }
+        }
+        r
+    };
+
+    // 1. Pinned footer jumps +37 px on click frame 6 and returns to rest: caught even while SCROLLING.
+    let mut jump_ys = vec![540.0; 20];
+    jump_ys[6] = 577.0;
+    jump_ys[7] = 560.0;
+    jump_ys[8] = 548.0;
+    let r_jump = make_pinned(&jump_ys, Some(6));
+    assert!(kinds(&r_jump).contains(&"pinned-tail-jitter"), "{:?}", check(&r_jump));
+
+    // 2. Stationary sibling drifts -1.0 px then returns while SCROLLING: caught (>= 0.75 px).
+    let mut jitter_ys = vec![400.0; 20];
+    jitter_ys[8] = 399.0;
+    jitter_ys[9] = 400.0;
+    let r_jitter = make_pinned(&jitter_ys, None);
+    assert!(kinds(&r_jitter).contains(&"pinned-tail-jitter"), "{:?}", check(&r_jitter));
+
+    // 3. Monotonic scroll movement while pinned: clean (0 round-trip drift).
+    let mono_ys: Vec<f32> = (0..20).map(|k| if k < 6 { 300.0 } else { 300.0 - (k - 5) as f32 * 8.0 }).collect();
+    let r_mono = make_pinned(&mono_ys, Some(6));
+    assert!(!kinds(&r_mono).contains(&"pinned-tail-jitter"), "{:?}", check(&r_mono));
+}
+
+#[test]
+fn fold_header_overlap_catches_sliver_peek_and_transparent_collision() {
+    let make_fold = |body_y: f32, opaque_hdr: bool| {
+        let n = 12;
+        let fold: Vec<_> = (0..n).map(|k| (k, [0.0, 0.0, 400.0, 400.0 - (k as f32) * 20.0], 1.0)).collect();
+        let hdr: Vec<_> = (0..n).map(|k| (k, [0.0, 28.0, 400.0, 28.0], 1.0)).collect();
+        let body: Vec<_> = (0..n).map(|k| (k, [0.0, if k < 4 { 60.0 } else { body_y }, 400.0, 18.0], 1.0)).collect();
+        let mut r = rec(vec![("fold", fold), ("fold/hdr", hdr), ("fold/body", body)], n);
+        r.tracks[1].parent = Some(0);
+        r.tracks[2].parent = Some(0);
+        r.tracks[2].role = "text";
+        for k in 0..n {
+            r.tracks[0].frames[k].1.flags |= GROWING;
+            r.tracks[1].frames[k].1.stuck = 120.0;
+            r.tracks[2].frames[k].1.flags |= TEXT;
+            r.tracks[2].frames[k].1.text_rect = Some(r.tracks[2].frames[k].1.vis);
+        }
+        if opaque_hdr {
+            r.tracks[1].paint = (0..n)
+                .map(|_| {
+                    let mut p = Paint::default();
+                    p.colors[paint::C_FILL] = crate::Color::WHITE;
+                    Some(p)
+                })
+                .collect();
+        }
+        r
+    };
+
+    // 1. 1.5 px clipped sliver peeking above an opaque sticky header: caught.
+    let mut r_sliver = make_fold(26.5, true);
+    for k in 4..12 {
+        r_sliver.tracks[2].frames[k].1.vis = [0.0, 26.5, 400.0, 1.5];
+        r_sliver.tracks[2].frames[k].1.text_rect = Some([0.0, 26.5, 400.0, 1.5]);
+    }
+    assert!(kinds(&r_sliver).contains(&"fold-header-overlap"), "{:?}", check(&r_sliver));
+
+    // 2. 1.0 px (0.5 pt) sliver at 2x DPI above an opaque sticky header: caught (no 2x blind spot).
+    let mut r_sliver_2x = make_fold(27.5, true);
+    for k in 0..12 {
+        if let Some(Some(p)) = r_sliver_2x.tracks[1].paint.get_mut(k) {
+            p.exact_px = Some([0.0, 56.0, 800.0, 112.0]);
+        }
+        if k >= 4 {
+            r_sliver_2x.tracks[2].frames[k].1.vis = [0.0, 27.5, 400.0, 0.5];
+            r_sliver_2x.tracks[2].frames[k].1.text_rect = Some([0.0, 27.5, 400.0, 0.5]);
+        }
+    }
+    assert!(kinds(&r_sliver_2x).contains(&"fold-header-overlap"), "{:?}", check(&r_sliver_2x));
+
+    // 3. Body text sliding behind an opaque sticky header cleanly clipped at hdr top: clean.
+    let mut r_clean = make_fold(28.0, true);
+    for k in 4..12 {
+        r_clean.tracks[2].frames[k].1.vis = [0.0, 28.0, 400.0, 18.0];
+        r_clean.tracks[2].frames[k].1.text_rect = Some([0.0, 28.0, 400.0, 18.0]);
+    }
+    assert!(!kinds(&r_clean).contains(&"fold-header-overlap"), "{:?}", check(&r_clean));
 }

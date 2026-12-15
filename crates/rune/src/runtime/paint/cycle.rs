@@ -15,17 +15,65 @@ pub(in crate::runtime) struct CyclePaint {
     /// only the slots can differ.
     paint: u64,
     generation: u64,
+    /// Loops in `MotionState::loops` that paint reached in view (or painted into a layer/cache),
+    /// which `loop_step` must account for; loops culled out of view are omitted.
+    drawn_loops: Vec<usize>,
     slots: Vec<Slot>,
+    slots_dirty: u64,
+    slots_dirty_overflow: bool,
+    pub(in crate::runtime::paint) dot_cycles: Vec<dot_cycle::DotCycleSlot>,
+    pub(in crate::runtime::paint) dot_cycle_count: usize,
+    dot_cycles_dirty: u64,
+    dot_cycles_dirty_overflow: bool,
     rotations: Vec<RotationSlot>,
     pub(super) slides: Vec<super::slide::Slide>,
+    pub(super) slide_shown: Vec<([f32; 4], bool)>,
+    pub(super) slide_glyphs: Vec<([f32; 4], bool)>,
+    pub(super) slide_glyph_outer: Vec<bool>,
+    pub(super) slide_poses: Vec<super::slide::SlidePose>,
+    /// Composited instance ranges spliced in place by `apply_loop_shape_splices` since the last
+    /// full paint (`begin`) or `bump_paint`. Re-appended to `patched` on every subsequent
+    /// `loop_step` so a missed drawable never desyncs `held` vs `instances` while preserving
+    /// `held_paint` for `arm_loop_inline`.
+    pub(super) spliced_shape_ranges: Vec<std::ops::Range<u32>>,
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
+    track_slots: Vec<fast::OpacityTrackSlot>,
+    scrolls: Vec<scroll::ScrollSlot>,
+    /// Recycled `ScrollSlot` allocations kept across `begin()` frames so non-power-of-two DPI
+    /// builds reuse inner `Vec` capacities without per-frame heap churn; released on `rest()`.
+    scroll_pool: Vec<scroll::ScrollSlot>,
+    scroll_base_inh_clips_len: usize,
+    scroll_base_inh_cold_len: usize,
+    scroll_base_sticky_frames_len: usize,
+    pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
+    /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
+    /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+    pub(super) has_keyed_cycle: bool,
+    /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
+    /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+    pub(super) has_inexact_rewind_cycle: bool,
+    /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
+    /// the last paint's indices, but a retained texture still holds the old revision's pixels.
+    pub(super) shape_spliced: bool,
+    pub(super) quiet_patched: Vec<u32>,
+    pub(in crate::runtime) ambient_period: Option<f64>,
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    pub(super) rewind_changed: Vec<usize>,
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
+    pub(super) retained_conflict: bool,
+    pub(super) retained_capture_counts: [usize; 6],
     /// The node paint last reached, and how many instances it had drawn by then.
     pub(super) opened: (usize, usize),
     /// The sliding window whose subtree paints now.
     pub(in crate::runtime::paint) open: Option<usize>,
     /// The isolated opacity-cycle subtree whose `KIND_LAYER` is currently open.
     pub(super) open_cycle: Option<OpenCycle>,
+    /// The isolated `prop::OPACITY` track / direct-live subtree whose `KIND_LAYER` is open.
+    open_track: Option<fast::OpenTrackLayer>,
     /// Why this paint recorded no window, rotation, or cycle slot for a loop it drew, if it didn't.
     pub(super) missed: Option<&'static str>,
     /// What the last step would have drawn, while `RUNE_LOOP_CHECK=1` runs ordinary frames instead.
@@ -64,13 +112,14 @@ pub(in crate::runtime::paint) fn valid_stops(curve: crate::Cycle) -> Option<(f32
 
 /// Whether `n` carries an active hidden `OpacityCycle` whose stops dip below `1.0`, so paint
 /// keeps its isolation layer even at a peak stop `v == 1.0` for structural parity with `loop_step`.
+/// `held` is its track's `LoopTrack::held`: reduced motion holds the cycle at its still pose.
 #[inline]
 pub(in crate::runtime::paint) fn cycle_isolates(
     n: &Node,
-    reduced_motion: bool,
+    held: bool,
     loop_value: Option<f32>,
 ) -> bool {
-    !reduced_motion
+    !held
         && n.a11y.hidden
         && loop_value.is_some()
         && matches!(
@@ -94,7 +143,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -107,6 +156,7 @@ pub(in crate::runtime::paint) struct CycleLayerOpen {
     pub(in crate::runtime::paint) rect: [f32; 4],
     pub(in crate::runtime::paint) base_own: f32,
     pub(in crate::runtime::paint) base_opacity: f32,
+    pub(in crate::runtime::paint) pinh_opacity: f32,
     pub(in crate::runtime::paint) pinh_paint_opacity: f32,
     pub(in crate::runtime::paint) loop_value: Option<f32>,
     pub(in crate::runtime::paint) visible: bool,
@@ -127,7 +177,7 @@ pub(in crate::runtime::paint) struct LeafCycleInfo {
     pub(in crate::runtime::paint) hairline_alpha: f32,
     pub(in crate::runtime::paint) loop_value: Option<f32>,
     pub(in crate::runtime::paint) has_area: bool,
-    pub(in crate::runtime::paint) fill_base_a: f32,
+    pub(in crate::runtime::paint) fill_base: [f32; 4],
     pub(in crate::runtime::paint) border_base_a: f32,
     pub(in crate::runtime::paint) eligible: bool,
 }
@@ -150,12 +200,15 @@ struct Slot {
     /// Descendants `(node, opacity_scale, hit_scale)` whose inherited opacity scales with this
     /// cycle (`paint_opacity` stays untouched inside the cycle's isolated layer).
     descendants: Vec<(usize, f32, f32)>,
+    has_rewind_target: bool,
+    rewind_exact: bool,
 }
 
 enum SlotKind {
-    /// Classic single plain-fill `KIND_RECT`: stores exact premultiplied `ink` so `ink * (v * scale)`
-    /// stays bit-identical to an ordinary paint.
-    Rect { at: usize, ink: [f32; 4], rect: [f32; 4] },
+    /// Classic single plain-fill `KIND_RECT`: stores translucent (`ink`) and opaque (`ink_opaque`)
+    /// `blend::flat_base` colors so `base * (v * scale)` stays bit-identical to an ordinary paint
+    /// across the `c.a * o < 1.0` threshold.
+    Rect { at: usize, ink: [f32; 4], ink_opaque: [f32; 4], rect: [f32; 4] },
     /// Isolated `KIND_LAYER` scope (`at..=end`): only `instances[at].fill[3]` varies with `v`.
     Layer { at: usize, end: usize, rect: [f32; 4] },
     /// Non-layer instances scaled directly (un-isolated leaf with text/icon/border/pixels, a
@@ -186,15 +239,15 @@ fn scalable_kind(inst: &Instance) -> Option<crate::render::Kind> {
 fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
-        || m.vis.tracks_hover_paint() || m.vis.tracks_press()
-        || m.text.as_deref().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
 }
 
 #[inline]
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
-        || m.material.is_some() || m.vis.surface.is_some() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some())
+        || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface() || m.vis.web_image.is_some()
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal())
 }
 
 impl SavedInst {
@@ -220,34 +273,51 @@ impl SavedInst {
     }
 
     #[inline]
-    fn apply(&self, q: &mut Instance, a: f32) {
-        let Some(kind) = crate::render::Kind::from_f32(self.kind) else { return };
+    fn apply(&self, q: &mut Instance, a: f32) { let _ = self.apply_changed(q, a); }
+
+    #[inline]
+    fn apply_changed(&self, q: &mut Instance, a: f32) -> bool {
+        let Some(kind) = crate::render::Kind::from_f32(self.kind) else { return false };
         let f = kind.opacity_fields();
-        if f.fill { q.fill = self.fill.map(|c| c * a); }
-        if f.border { q.border = self.border.map(|c| c * a); }
-        if f.uv { q.uv = self.uv.map(|c| c * a); }
-        if f.params_w { q.params[3] = if self.scale_params_w { self.params_w * a } else { self.params_w }; }
+        let mut changed = false;
+        let mut set4 = |dst: &mut [f32; 4], src: [f32; 4]| {
+            let next = src.map(|c| c * a);
+            if dst.map(f32::to_bits) != next.map(f32::to_bits) { *dst = next; changed = true; }
+        };
+        if f.fill { set4(&mut q.fill, self.fill); }
+        if f.border { set4(&mut q.border, self.border); }
+        if f.uv { set4(&mut q.uv, self.uv); }
+        if f.params_w {
+            let next = if self.scale_params_w { self.params_w * a } else { self.params_w };
+            if q.params[3].to_bits() != next.to_bits() { q.params[3] = next; changed = true; }
+        }
+        changed
     }
 }
 
 impl Slot {
     #[inline]
-    fn apply(&self, v: f32, instances: &mut [Instance]) {
+    fn apply(&self, v: f32, instances: &mut [Instance]) { let _ = self.apply_changed(v, instances); }
+
+    #[inline]
+    fn apply_changed(&self, v: f32, instances: &mut [Instance]) -> bool {
         let a = v * self.scale;
         match &self.kind {
-            SlotKind::Rect { at, ink, .. } => {
+            SlotKind::Rect { at, ink, ink_opaque, .. } => {
                 let q = &mut instances[*at];
-                q.fill = ink.map(|c| c * a);
-                q.params[3] = a;
+                let fill = (if ink[3] * a < 1.0 { ink } else { ink_opaque }).map(|c| c * a);
+                let changed = q.fill.map(f32::to_bits) != fill.map(f32::to_bits) || q.params[3].to_bits() != a.to_bits();
+                if changed { q.fill = fill; q.params[3] = a; }
+                changed
             }
             SlotKind::Layer { at, .. } => {
-                instances[*at].fill[3] = a.clamp(0.0, 1.0);
+                let next = a.clamp(0.0, 1.0);
+                let dst = &mut instances[*at].fill[3];
+                let changed = dst.to_bits() != next.to_bits();
+                if changed { *dst = next; }
+                changed
             }
-            SlotKind::Instances(items) => {
-                for item in items {
-                    item.apply(&mut instances[item.at], a);
-                }
-            }
+            SlotKind::Instances(items) => items.iter().fold(false, |c, it| c | it.apply_changed(&mut instances[it.at], a)),
         }
     }
 
@@ -275,13 +345,45 @@ impl Slot {
         }
     }
 
-    #[inline]
-    fn has_index(&self, target: usize) -> bool {
-        match &self.kind {
-            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } => *at == target,
-            SlotKind::Instances(items) => items.iter().any(|it| it.at == target),
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+    fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target {
+            return;
+        }
+        let n = &nodes[self.node];
+        if n.key.is_some() || n.trace_name.is_some() {
+            out.push(self.node);
+        }
+        for &(child, _, _) in &self.descendants {
+            let m = &nodes[child];
+            if m.key.is_some() || m.trace_name.is_some() {
+                out.push(child);
+            }
         }
     }
+}
+
+/// Blink mode tracked by [`CaretPulseSlot`]: continuous cosine pulse (`CaretStyle::pulse`) or
+/// discrete on/off hard blink (`BlinkMode::Hard`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime::paint) enum CaretSlotMode {
+    Pulse { started: f64, period: f64 },
+    Hard { started: f64, timing: crate::platform::caret_blink::CaretBlinkTiming },
+}
+
+/// Recorded animated or hard-blinking caret slot so `loop_step` and `try_patch_quiet_loops`
+/// patch only the emitted caret `KIND_RECT` instance(s) in place with constant `instances.len()`.
+pub(in crate::runtime::paint) struct CaretPulseSlot {
+    pub(in crate::runtime::paint) node: usize,
+    pub(in crate::runtime::paint) node_id: NodeId,
+    pub(in crate::runtime::paint) target: crate::runtime::selection::blink::CaretFingerprint,
+    pub(in crate::runtime::paint) mode: CaretSlotMode,
+    pub(in crate::runtime::paint) ink: Color,
+    pub(in crate::runtime::paint) opacity: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) fold_scale: f32,
+    pub(in crate::runtime::paint) rects: Vec<(usize, [f32; 4])>,
+    pub(in crate::runtime::paint) invalidated_keep: bool,
 }
 
 struct RotationSlot {
@@ -292,14 +394,15 @@ struct RotationSlot {
     base_turn: f32,
     rect: [f32; 4],
     uv: [f32; 4],
+    dirty_since_build: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) at: usize,
     pub(in crate::runtime) node_id: NodeId,
     pub(in crate::runtime) scope_id: u64,
-    pub(in crate::runtime) ic: &'static crate::text::Icon,
+    pub(in crate::runtime) ic: crate::text::IconSource,
     pub(in crate::runtime) sized: (u32, f32),
     pub(in crate::runtime) origin: [f32; 2],
     pub(in crate::runtime) draw_side: f32,
@@ -312,12 +415,51 @@ pub(in crate::runtime) struct IconSlot {
 }
 
 impl CyclePaint {
+    #[inline]
+    pub(in crate::runtime) fn bump_paint(&mut self) {
+        self.paint = self.paint.wrapping_add(1);
+        self.spliced_shape_ranges.clear();
+    }
+
+    /// Records a composited instance range spliced in place by `apply_loop_shape_splices` so
+    /// subsequent `loop_step` frames keep including it in `patched` (missed-drawable safe without
+    /// invalidating `held_paint`).
+    #[inline]
+    pub(in crate::runtime::paint) fn record_spliced_shape_range(&mut self, range: std::ops::Range<u32>) {
+        if !range.is_empty() && !self.spliced_shape_ranges.contains(&range) {
+            self.spliced_shape_ranges.push(range);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
+        self.scrolls.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
+            + self.scrolls.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
+            + self.scroll_pool.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
+            + self.scroll_pool.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.drawn_loops, 32);
         shrink_vec(&mut self.slots, 16);
+        shrink_vec(&mut self.dot_cycles, 16);
         shrink_vec(&mut self.rotations, 16);
         shrink_vec(&mut self.slides, 16);
+        shrink_vec(&mut self.slide_shown, 64);
+        shrink_vec(&mut self.slide_glyphs, 256);
+        shrink_vec(&mut self.slide_glyph_outer, 256);
+        shrink_vec(&mut self.slide_poses, 16);
+        shrink_vec(&mut self.spliced_shape_ranges, 8);
         shrink_vec(&mut self.icons, 16);
+        shrink_vec(&mut self.track_slots, 16);
+        self.scroll_pool.clear();
+        self.scroll_pool.shrink_to_fit();
+        shrink_vec(&mut self.scrolls, 8);
+        if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
+        shrink_vec(&mut self.quiet_patched, 16);
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        { shrink_vec(&mut self.rewind_changed, 16); shrink_vec(&mut self.rewind_deltas, 16); }
         shrink_vec(&mut self.anchors, 16);
         shrink_vec(&mut self.next_anchors, 16);
         if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
@@ -326,16 +468,47 @@ impl CyclePaint {
     pub(in crate::runtime) fn begin(&mut self, generation: u64) {
         self.paint += 1;
         self.generation = generation;
+        self.drawn_loops.clear();
         self.slots.clear();
+        self.slots_dirty = 0;
+        self.slots_dirty_overflow = false;
+        self.dot_cycles.clear();
+        self.dot_cycle_count = 0;
+        self.dot_cycles_dirty = 0;
+        self.dot_cycles_dirty_overflow = false;
         self.rotations.clear();
         self.slides.clear();
+        self.slide_shown.clear();
+        self.slide_glyphs.clear();
+        self.slide_glyph_outer.clear();
+        self.slide_poses.clear();
+        self.spliced_shape_ranges.clear();
         self.icons.clear();
+        self.track_slots.clear();
+        for mut sl in self.scrolls.drain(..) {
+            sl.clear_for_reuse();
+            self.scroll_pool.push(sl);
+        }
+        self.scroll_base_inh_clips_len = 0;
+        self.scroll_base_inh_cold_len = 0;
+        self.scroll_base_sticky_frames_len = 0;
+        self.caret_pulse = None;
         self.open = None;
         self.open_cycle = None;
+        self.open_track = None;
         self.missed = None;
         self.opened = (usize::MAX, 0);
+        self.has_keyed_cycle = false;
+        self.has_inexact_rewind_cycle = false;
+        self.shape_spliced = false;
+        self.quiet_patched.clear();
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
         self.mixed = false;
-        self.anchors = std::mem::take(&mut self.next_anchors);
+        self.retained_conflict = false;
+        self.retained_capture_counts = [0; 6];
+        std::mem::swap(&mut self.anchors, &mut self.next_anchors);
+        self.next_anchors.clear();
         self.anchor = None;
     }
 
@@ -346,9 +519,13 @@ impl CyclePaint {
         node: usize,
         at: usize,
         curve: crate::Cycle,
-        (ink, scale, opacity_scale, paint_scale): ([f32; 4], f32, f32, f32),
+        (ink, ink_opaque, scale, opacity_scale, paint_scale): ([f32; 4], [f32; 4], f32, f32, f32),
         rect: [f32; 4],
+        has_rewind_target: bool,
     ) {
+        let rewind_exact = !has_rewind_target || opacity_scale == 1.0;
+        self.has_keyed_cycle |= has_rewind_target;
+        self.has_inexact_rewind_cycle |= !rewind_exact;
         self.slots.push(Slot {
             node,
             curve,
@@ -356,88 +533,150 @@ impl CyclePaint {
             opacity_scale,
             hit_scale: opacity_scale,
             paint_scale: Some(paint_scale),
-            kind: SlotKind::Rect { at, ink, rect },
+            kind: SlotKind::Rect { at, ink, ink_opaque, rect },
             descendants: Vec::new(),
+            has_rewind_target,
+            rewind_exact,
         });
     }
 
     #[inline]
     pub(in crate::runtime::paint) fn has_open_cycle(&self) -> bool {
-        self.open_cycle.is_some()
+        self.open_cycle.is_some() || self.open_track.is_some()
     }
 
     pub(in crate::runtime::paint) fn disqualify_open(&mut self, why: &'static str) {
-        if let Some(oc) = self.open_cycle.as_mut() {
-            oc.disqualified.get_or_insert(why);
-        }
+        if let Some(oc) = self.open_cycle.as_mut() { oc.disqualified.get_or_insert(why); }
+        if let Some(ot) = self.open_track.as_mut() { ot.disqualified = true; }
     }
 
-    /// Notes a node that finished painting while an isolated opacity-cycle layer is open.
+    /// Notes a node that finished painting while an isolated opacity-cycle or track layer is open.
     pub(in crate::runtime::paint) fn observe_node(&mut self, node: usize, animated_icon: bool) {
-        let Some(oc) = self.open_cycle.as_mut() else { return };
-        if node >= oc.end {
-            oc.disqualified.get_or_insert("a cycle with an exiting child");
-        } else if animated_icon {
-            oc.disqualified.get_or_insert("a cycle with a nested loop");
+        if let Some(oc) = self.open_cycle.as_mut() {
+            if node >= oc.end { oc.disqualified.get_or_insert("a cycle with an exiting child"); }
+            else if animated_icon { oc.disqualified.get_or_insert("a cycle with a nested loop"); }
+        }
+        if let Some(ot) = self.open_track.as_mut() && (node >= ot.end || animated_icon) {
+            ot.disqualified = true;
         }
     }
 
     /// Drops a leaf slot recorded for `node` when post-primitive effects (such as non-unit
     /// brightness) altered its emitted colours after recording.
     pub(in crate::runtime::paint) fn drop_slot_for(&mut self, node: usize) {
-        if self.slots.last().is_some_and(|s| s.node == node) {
-            self.slots.pop();
+        if self.slots.last().is_some_and(|s| s.node == node)
+            && self.slots.pop().is_some_and(|s| s.has_rewind_target)
+        {
+            self.has_keyed_cycle = self.slots.iter().any(|s| s.has_rewind_target);
+            self.has_inexact_rewind_cycle = self.slots.iter().any(|s| !s.rewind_exact);
         }
+        if self.dot_cycles.last().is_some_and(|s| s.node == node) { self.dot_cycles.pop(); }
+        if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
+        if self.caret_pulse.as_ref().is_some_and(|cp| cp.node == node) { self.caret_pulse = None; }
     }
 
     /// Updates the just-recorded leaf slot's `hit_scale` when `hit_opacity` differs from
     /// `effective_opacity` (for example under `El::group_opacity`).
     pub(in crate::runtime::paint) fn sync_leaf_hit_scale(&mut self, node: usize, effective_opacity: f32, hit_opacity: f32) {
-        if hit_opacity == effective_opacity {
-            return;
-        }
+        if hit_opacity == effective_opacity { return; }
         if let Some(s) = self.slots.last_mut().filter(|s| s.node == node) {
             let ratio = if effective_opacity > 0.0 { hit_opacity / effective_opacity } else { 1.0 };
             let next = s.opacity_scale * ratio;
-            if next.is_finite() {
-                s.hit_scale = next;
-            }
+            if next.is_finite() { s.hit_scale = next; }
+        }
+        if let Some(s) = self.track_slots.last_mut().filter(|s| s.node == node) {
+            s.sync_hit_scale(effective_opacity, hit_opacity);
         }
     }
 
     pub(in crate::runtime) fn record_rotation(&mut self, node: usize, node_id: NodeId, at: usize, base_turn: f32, rect: [f32; 4], uv: [f32; 4]) {
-        self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv });
+        self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv, dirty_since_build: false });
     }
 
-    /// A scope opened at instance `start` with layer opacity `opacity` folded into its one
-    /// primitive (`render::end_layer`), removing the marker and shifting the primitive at
-    /// `start + 1` down to `start` (and scaling its opacity by `opacity`).
-    pub(in crate::runtime) fn layer_folded(&mut self, start: usize, opacity: f32) {
+    /// Excludes geometry-changing loop/scroll slots (`rotations`, `icons`, `slides`, `scrolls`)
+    /// inside a folded multi-leaf (`2..=8`) scope so subsequent animated frames run a full build
+    /// and re-check `end_layer`'s disjointness and rotation guards instead of mutating geometry in
+    /// place.
+    pub(in crate::runtime) fn exclude_multi_fold_geometry_slots(&mut self, start: usize) {
+        let hit_rot = self.rotations.iter().any(|s| s.at > start);
+        let hit_icon = self.icons.iter().any(|s| s.at > start);
+        let hit_slide = self.slides.iter().enumerate().any(|(k, sl)| {
+            sl.instances.start > start || (self.open != Some(k) && sl.instances.end > start)
+        });
+        let hit_scroll = self.scrolls.iter().any(|sl| sl.inst.end > start);
+        if hit_rot { self.rotations.retain(|s| s.at <= start); }
+        if hit_icon { self.icons.retain(|s| s.at <= start); }
+        if hit_scroll { self.scrolls.retain(|sl| sl.inst.end <= start); }
+        if hit_rot || hit_icon || hit_slide || hit_scroll {
+            self.mixed = true;
+        }
+    }
+
+    /// A scope opened at instance `start` with layer opacity `opacity` folded into
+    /// `folded_primitives` leaf primitive(s) (`render::end_layer`), removing the marker, shifting
+    /// recorded slots after `start` down by one (scaling opacity by `opacity`), and declining
+    /// geometry-changing loop/scroll slots whenever `folded_primitives > 1`.
+    pub(in crate::runtime) fn layer_folded(&mut self, start: usize, folded_primitives: usize, opacity: f32) {
+        let multi = folded_primitives > 1;
         for slot in self.slots.iter_mut().rev() {
             match &mut slot.kind {
-                SlotKind::Rect { at, .. } if *at == start + 1 => {
-                    *at = start;
+                SlotKind::Rect { at, .. } if *at > start => {
+                    *at -= 1;
                     slot.scale *= opacity;
-                    break;
                 }
-                SlotKind::Instances(items) if items.len() == 1 && items[0].at == start + 1 => {
-                    items[0].at = start;
-                    slot.scale *= opacity;
-                    if !items[0].scale_params_w
-                        && crate::render::Kind::from_f32(items[0].kind).is_some_and(|k| k.opacity_fields().params_w)
-                    {
-                        items[0].params_w *= opacity;
+                SlotKind::Instances(items) if !items.is_empty() && items.iter().all(|it| it.at > start) => {
+                    for it in items.iter_mut() {
+                        it.at -= 1;
+                        if !it.scale_params_w
+                            && crate::render::Kind::from_f32(it.kind).is_some_and(|k| k.opacity_fields().params_w)
+                        {
+                            it.params_w *= opacity;
+                        }
                     }
-                    break;
+                    slot.scale *= opacity;
                 }
                 _ => {}
             }
         }
-        if let Some(slot) = self.rotations.last_mut() && slot.at == start + 1 {
-            slot.at = start;
+        for slot in self.dot_cycles.iter_mut().rev() {
+            if slot.first_inst <= start { break; }
+            slot.first_inst -= 1;
+            slot.scale *= opacity;
         }
-        if let Some(slot) = self.icons.last_mut() && slot.at == start + 1 {
-            slot.at = start;
+        for slot in self.track_slots.iter_mut().rev() {
+            slot.layer_folded(start, opacity);
+        }
+        if multi {
+            self.exclude_multi_fold_geometry_slots(start);
+        } else {
+            for slot in self.rotations.iter_mut().rev() {
+                if slot.at <= start { break; }
+                slot.at -= 1;
+            }
+            for slot in self.icons.iter_mut().rev() {
+                if slot.at <= start { break; }
+                slot.at -= 1;
+            }
+            for sl in &mut self.scrolls {
+                if sl.inst.start > start { sl.inst.start -= 1; }
+                if sl.inst.end > start { sl.inst.end -= 1; }
+            }
+        }
+        if let Some(cp) = self.caret_pulse.as_mut() {
+            if !cp.rects.is_empty() && cp.rects.iter().all(|&(at, _)| at > start) {
+                if cp.fold_scale == 1.0 || opacity == 1.0 {
+                    for r in &mut cp.rects {
+                        r.0 -= 1;
+                    }
+                    cp.fold_scale *= opacity;
+                } else {
+                    // Decline a second non-trivial opacity fold so `(fill * o1) * o2` never
+                    // drifts by 1 ULP from `render::end_layer`.
+                    self.caret_pulse = None;
+                }
+            } else if cp.rects.iter().any(|&(at, _)| at > start) {
+                self.caret_pulse = None;
+            }
         }
         for (k, sl) in self.slides.iter_mut().enumerate() {
             if sl.instances.start > start {
@@ -447,9 +686,25 @@ impl CyclePaint {
                 sl.instances.end -= 1;
             }
         }
-        debug_assert!(self.slots.iter().all(|s| !s.has_index(start + 1)));
-        debug_assert!(self.rotations.iter().all(|s| s.at != start + 1));
-        debug_assert!(self.icons.iter().all(|s| s.at != start + 1));
+    }
+
+    /// Whether node `i` or its composited instance span `abs_start..abs_end` overlaps any recorded
+    /// `loop_step` slot so an in-place versioned shape splice stays strictly disjoint.
+    #[inline]
+    pub(in crate::runtime::paint) fn shape_conflicts_with_step_slots(
+        &self,
+        i: usize,
+        abs_start: usize,
+        abs_end: usize,
+    ) -> bool {
+        self.slots.iter().any(|s| s.node == i)
+            || self.dot_cycles.iter().any(|s| s.node == i)
+            || self.rotations.iter().any(|r| r.node == i || (r.at >= abs_start && r.at < abs_end))
+            || self.icons.iter().any(|ic| ic.at >= abs_start && ic.at < abs_end)
+            || self.caret_pulse.as_ref().is_some_and(|cp| cp.node == i)
+            || self.slides.iter().any(|sl| (i >= sl.window && i < sl.end) || (sl.instances.start < abs_end && abs_start < sl.instances.end))
+            || self.track_slots.iter().any(|ts| i >= ts.node && i < ts.end)
+            || self.scrolls.iter().any(|sl| sl.inst.start < abs_end && abs_start < sl.inst.end)
     }
 
     pub(in crate::runtime) fn note_missed(&mut self, why: &'static str) {
@@ -460,9 +715,33 @@ impl CyclePaint {
         self.icons.push(slot);
     }
 
+    /// Stationary outer clip `[x0, y0, x1, y1]` when painting inside an open `SlideKind::Counter`
+    /// whose total recorded glyphs (including `piece_glyphs`) stays within
+    /// `COUNTER_SLIDE_MAX_GLYPHS`.
+    #[inline]
+    pub(in crate::runtime::paint) fn open_counter_outer_clip(&self, piece_glyphs: usize) -> Option<[f32; 4]> {
+        let k = self.open?;
+        let sl = &self.slides[k];
+        let recorded = sl.glyphs.end.saturating_sub(sl.glyphs.start);
+        if recorded.saturating_add(piece_glyphs) > super::slide::COUNTER_SLIDE_MAX_GLYPHS {
+            return None;
+        }
+        sl.counter_outer_clip()
+    }
+
     /// A glyph at `quad` (x0, y0, x1, y1), drawn or left out: a sliding window over it notes it.
     pub(in crate::runtime) fn glyph(&mut self, quad: [f32; 4], drawn: bool) {
-        if let Some(k) = self.open { self.slides[k].glyphs.push((quad, drawn)); }
+        self.glyph_with(quad, drawn, false);
+    }
+
+    /// Like [`Self::glyph`], noting whether `drawn` was culled against a `SlideKind::Counter`'s
+    /// stationary outer clip rather than its moving sheen window.
+    pub(in crate::runtime) fn glyph_with(&mut self, quad: [f32; 4], drawn: bool, outer_culled: bool) {
+        if let Some(k) = self.open {
+            self.slide_glyphs.push((quad, drawn));
+            self.slide_glyph_outer.push(outer_culled);
+            self.slides[k].glyphs.end = self.slide_glyphs.len();
+        }
     }
 }
 
@@ -480,655 +759,28 @@ pub(crate) fn checking() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUNE_LOOP_CHECK").is_some_and(|v| v == "1"))
 }
 
-/// Whether `base_a` stays strictly on one side of the `0.0005` primitive alpha cull across
-/// `[min_stop, max_stop]`, with a tiny `1e-6` margin for float rounding.
-#[inline]
-fn alpha_stable(base_a: f32, scale: f32, min_stop: f32, max_stop: f32) -> bool {
-    base_a <= 0.0 || base_a * scale * min_stop > 0.0005 + 1e-6 || base_a * scale * max_stop < 0.0005 - 1e-6
-}
-
-impl paint_state::PaintState {
-    /// Closes an ordinary layer at `start`: captures its lone primitive before `end_layer` when
-    /// it belongs to the open opacity-cycle subtree, runs `end_layer`, and either completes the
-    /// cycle slot or shifts recorded slots on a fold. Returns `true` when `end_layer` removed the
-    /// layer marker (`instances.len() < before`).
-    pub(in crate::runtime::paint) fn end_paint_layer(
-        &mut self,
-        nodes: &[Node],
-        instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
-        marks: &mut Vec<u32>,
-        start: usize,
-        surface_start: usize,
-    ) -> bool {
-        let before = instances.len();
-        let opacity = instances[start].fill[3];
-        let is_cycle = self.keep.cycles.open_cycle.as_ref().is_some_and(|oc| oc.layer_start == start);
-        let primitives = before - start - 1;
-        let lone_unscaled = (is_cycle && primitives == 1).then(|| instances[start + 1]);
-        crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-        let folded = instances.len() < before;
-        if is_cycle {
-            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
-        } else if folded {
-            self.keep.cycles.layer_folded(start, opacity);
-        }
-        folded
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_cycle_layer(
-        &mut self,
-        nodes: &[Node],
-        instances: &[Instance],
-        surfaces_len: usize,
-        start: usize,
-        before: usize,
-        primitives: usize,
-        folded: bool,
-        lone_unscaled: Option<Instance>,
-    ) {
-        let Some(oc) = self.keep.cycles.open_cycle.take() else { return };
-        if let Some(why) = oc.disqualified {
-            self.keep.cycles.note_missed(why);
-            return;
-        }
-        if self.keep.cycles.icons.len() != oc.icon_start {
-            self.keep.cycles.note_missed("a cycle with a nested loop");
-            return;
-        }
-        if surfaces_len != oc.surface_start
-            || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start
-        {
-            self.keep.cycles.note_missed("a cycle in a layer");
-            return;
-        }
-        let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
-        for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
-            if m.looping.is_some() {
-                self.keep.cycles.note_missed("a cycle with a nested loop");
-                return;
-            }
-            if m.vis_flags.raise() || m.above.is_some() || m.matched.is_some() || self.is_lifted_anchor(j) {
-                self.keep.cycles.note_missed("a cycle with a lifted child");
-                return;
-            }
-            if node_takes_input(m) {
-                self.keep.cycles.note_missed("a cycle that takes input");
-                return;
-            }
-            let inh = self.inh_scratch[j];
-            if node_blocks_cycle(m) || inh.in_cache() || inh.skip_paint() || inh.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
-                self.keep.cycles.note_missed("a cycle in a layer");
-                return;
-            }
-            let op_scale = inh.opacity / oc.painted_v;
-            let hit_scale = if inh.hit_opacity == inh.opacity { op_scale } else { inh.hit_opacity / oc.painted_v };
-            if !op_scale.is_finite() || !hit_scale.is_finite() {
-                return;
-            }
-            if !inh.anchor_hidden() {
-                let shown = inh.opacity > 0.001;
-                let stable = if shown { op_scale * oc.min_stop > 0.001 } else { op_scale * oc.max_stop <= 0.001 };
-                if !stable {
-                    self.keep.cycles.note_missed("a cycle that shows or hides a child");
-                    return;
-                }
-            }
-            descendants.push((j, op_scale, hit_scale));
-        }
-        let kind = if folded {
-            if primitives == 0 {
-                SlotKind::Instances(Vec::new())
-            } else if let Some(unscaled) = lone_unscaled.and_then(|u| SavedInst::from_unscaled(start, &u)) {
-                SlotKind::Instances(vec![unscaled])
-            } else {
-                self.keep.cycles.note_missed("a cycle in a layer");
-                return;
-            }
-        } else {
-            // Layer remained open: ensure every primitive inside is a plain GPU record (no cached,
-            // shaded, blurred, or turned nested layer, effect slot, or backdrop blur).
-            let ok = instances.get(start).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && instances.get(before).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END)
-                && instances[start + 1..before].iter().all(|q| match q.kind() {
-                    Some(crate::render::Kind::Effect | crate::render::Kind::BackdropBlur) | None => false,
-                    Some(crate::render::Kind::Layer) => {
-                        q.params[3] == 0.0 && q.params[2] == 0.0 && q.border[1] == 0.0
-                    }
-                    Some(_) => true,
-                });
-            if !ok {
-                self.keep.cycles.note_missed("a cycle in a layer");
-                return;
-            }
-            SlotKind::Layer { at: start, end: before, rect: oc.rect }
-        };
-        let root_inh = self.inh_scratch[oc.node];
-        let hit_scale = if root_inh.hit_opacity == root_inh.opacity {
-            oc.opacity_scale
-        } else {
-            root_inh.hit_opacity / oc.painted_v
-        };
-        if !hit_scale.is_finite() {
-            return;
-        }
-        self.keep.cycles.slots.push(Slot {
-            node: oc.node,
-            curve: oc.curve,
-            scale: oc.scale,
-            opacity_scale: oc.opacity_scale,
-            hit_scale,
-            paint_scale: None,
-            kind,
-            descendants,
-        });
-    }
-}
-
-impl RuntimeCore {
-    /// Records an open `KIND_LAYER` for an isolated `OpacityCycle` node so `end_paint_layer` can
-    /// turn it into a cycle slot (either open layer or folded single primitive) once its subtree
-    /// completes.
-    pub(in crate::runtime::paint) fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen) {
-        let n = &self.tree.nodes[info.node];
-        let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
-            return;
-        };
-        if let Some(oc) = &self.paint.keep.cycles.open_cycle {
-            if oc.node != info.node {
-                self.paint.keep.cycles.disqualify_open("a cycle with a nested loop");
-            }
-            return;
-        }
-        if self.reduced_motion || !n.a11y.hidden || !info.visible || !info.loop_vis || info.blocked_layer
-            || self.paint.keep.cycles.open.is_some() || !self.motion.flying.is_empty()
-            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0
-            || node_takes_input(n) || node_blocks_cycle(n)
-        {
-            return;
-        }
-        let Some(v) = info.loop_value.filter(|&v| v > 0.0 && v.is_finite()) else { return };
-        let Some((min_stop, max_stop)) = valid_stops(curve) else { return };
-        let scale = info.base_own * info.pinh_paint_opacity;
-        if !(info.base_opacity > 0.0
-            && info.base_opacity * min_stop > 0.001
-            && scale > 0.0
-            && scale * min_stop > 0.001)
-        {
-            return;
-        }
-        let end = super::slide::subtree_end(&self.tree.nodes, info.node);
-        self.paint.keep.cycles.open_cycle = Some(OpenCycle {
-            node: info.node,
-            end,
-            layer_start: info.layer_start,
-            curve,
-            scale,
-            opacity_scale: info.base_opacity,
-            painted_v: v,
-            min_stop,
-            max_stop,
-            icon_start: self.paint.keep.cycles.icons.len(),
-            surface_start: self.surfaces.len(),
-            material_start: self.paint.materials.len(),
-            shader_start: self.paint.element_shaders.len(),
-            rect: info.rect,
-            disqualified: None,
-        });
-    }
-
-    /// Records an un-isolated `OpacityCycle` leaf node's emitted instances (text, fill + text,
-    /// static icon, border, dashed border, pixels, or empty leaf) for `loop_step`.
-    pub(in crate::runtime::paint) fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
-        let n = &self.tree.nodes[info.node];
-        let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
-            return;
-        };
-        if let Some(oc) = &self.paint.keep.cycles.open_cycle {
-            if oc.node != info.node {
-                self.paint.keep.cycles.disqualify_open("a cycle with a nested loop");
-            }
-            return;
-        }
-        if !info.eligible || self.reduced_motion || !n.a11y.hidden
-            || self.paint.keep.cycles.open.is_some()
-            || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
-            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0
-            || !n.vis.shadows.is_empty() || n.vis.outline.is_some()
-            || n.vis.has_shape() || n.vis.grid.is_some()
-            || node_takes_input(n) || node_blocks_cycle(n)
-            || n.text.as_deref().is_some_and(|t| t.positioned().is_some())
-        {
-            return;
-        }
-        let Some(v) = info.loop_value.filter(|&v| v > 0.0 && v.is_finite()) else { return };
-        let Some((min_stop, max_stop)) = valid_stops(curve) else { return };
-        let paint_scale = info.base_own * info.pinh_paint_opacity;
-        let scale = paint_scale * info.hairline_alpha;
-        if !(info.o > 0.0
-            && info.base_opacity > 0.0
-            && info.base_opacity * min_stop > 0.001
-            && paint_scale * min_stop > 0.001
-            && scale * min_stop > 0.001
-            && (info.o - v * scale).abs() <= 1e-4)
-        {
-            return;
-        }
-        if info.has_area
-            && (!alpha_stable(info.fill_base_a, scale, min_stop, max_stop)
-                || !alpha_stable(info.border_base_a, scale, min_stop, max_stop))
-        {
-            return;
-        }
-        let end = self.instances.len();
-        let mut items = Vec::with_capacity(end.saturating_sub(info.primitive_start));
-        for idx in info.primitive_start..end {
-            let inst = &self.instances[idx];
-            let is_box_ring = idx < info.content_start;
-            let scale_params_w = is_box_ring || inst.params[0] > 0.0;
-            let Some(saved) = SavedInst::from_scaled(idx, inst, info.o, scale_params_w, is_box_ring) else {
-                return;
-            };
-            items.push(saved);
-        }
-        self.paint.keep.cycles.slots.push(Slot {
-            node: info.node,
-            curve,
-            scale,
-            opacity_scale: info.base_opacity,
-            hit_scale: info.base_opacity,
-            paint_scale: Some(paint_scale),
-            kind: SlotKind::Instances(items),
-            descendants: Vec::new(),
-        });
-    }
-
-    /// The paint the instances come from, and the instances a loop-only step changes (ascending).
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn cycle_paint(&self) -> (u64, Vec<u32>) {
-        let c = &self.paint.keep.cycles;
-        let mut out = Vec::with_capacity(c.slots.len());
-        for s in &c.slots {
-            s.push_indices(&mut out);
-        }
-        out.sort_unstable();
-        out.dedup();
-        (c.paint, out)
-    }
-
-    /// The paint the instances come from.
-    pub(crate) fn paint_count(&self) -> u64 {
-        self.paint.keep.cycles.paint
-    }
-
-    /// A loop's wake on a window that otherwise rests: samples the cycles into their slots of
-    /// the last paint, and nothing else runs. False, for an ordinary frame, when anything else
-    /// is due: another deadline, the app's timer, input, a commit, a changed scene.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn paint_cycle_tick(&mut self) -> bool {
-        let Some((due, _)) = self.motion.loop_wake() else { return false };
-        let wall = self.now_clock();
-        let keep = &self.paint.keep.cycles;
-        if wall < due || keep.mixed || !keep.icons.is_empty() || keep.generation != self.commit.commits || keep.slots.is_empty()
-            || keep.slots.len() != self.motion.loops_len() || self.reduced_motion || self.time_scale <= 0.0
-            || !self.live_visible() || !self.rests_except_loop() || self.tracing()
-            || self.scene.store().running()
-            || self.poll_wake_deadline().is_some_and(|d| d <= wall)
-        { return false; }
-        if self.ambient.is_none() || !self.slots_hold() { return false; }
-        if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
-        if self.has_dirty_shape_for_mode() { return false; }
-        // No poll: as on a window resting without a loop, the app's poll runs when its timers,
-        // wakes or input ask, each of which takes an ordinary frame.
-        self.clock = wall;
-        let _ = self.text.mask_cache_frame(false);
-        self.sample_cycle_slots(&mut Vec::new());
-        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
-            self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
-        }
-        true
-    }
-
-    /// A frame that only a window's loops asked for, `dt` seconds after the last: samples every
-    /// loop and animated SVG icon into the instances it drew, and nothing else runs (no poll,
-    /// view, layout or paint). Returns the instances it wrote (ascending), or why it takes an
-    /// ordinary frame: anything else is due (input, a wake, a timer, a commit, other motion), a
-    /// loop on screen is one a step can't draw, or a step would show or hide anything.
-    pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, checking())
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, true)
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn set_loop_check_clock(&mut self, clock: f64) {
-        self.paint.keep.cycles.check_clock = Some(clock);
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn set_paint_keep_force_copy(&mut self, on: bool) {
-        self.paint.keep.force_copy = on;
-    }
-
-    fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
-        // Checked on the virtual clock (headless), the step is due where the frame will be.
-        let virtual_check = check && self.wall_start.is_none();
-        let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
-        let keep = &self.paint.keep.cycles;
-        let loops = keep.slots.len() + keep.rotations.len() + 2 * keep.slides.len();
-        let has_icons = !keep.icons.is_empty();
-        let has_loops = !self.motion.loops_is_empty();
-        let max_dt = if !self.animating && keep.slides.is_empty() && let Some(step) = self.ambient {
-            f64::from(step) + crate::frame::clock::MAX_GAP
-        } else {
-            crate::frame::clock::MAX_GAP
-        };
-        let why = if !has_loops && !has_icons { "no loop" }
-            else if loops != self.motion.loops_len() { self.loop_refusal() }
-            else if keep.mixed || keep.generation != self.commit.commits { "other motion or a commit" }
-            else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
-            else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
-            else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
-            else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
-            else if self.has_dirty_shape_for_mode() { "versioned shape changed" }
-            else { self.waiting_work().unwrap_or_default() };
-        if !why.is_empty() { return Err(why); }
-        // Running, only loops move; resting, a stepped cycle's or animated icon's wake is due.
-        let due = self.motion.loop_wake().is_some_and(|(due, _)| wall >= due);
-        let allowed = if has_icons { AnimSource::LOOP | AnimSource::ICON_ANIM } else { AnimSource::LOOP };
-        if self.animating && (self.motion.anim_sources & !allowed) != 0 {
-            let other = [(AnimSource::TRACKS, "motion: a track"), (AnimSource::GROWTH, "motion: growth"), (AnimSource::SCROLL, "motion: a scroll"),
-                (AnimSource::REVEAL, "motion: a reveal"), (AnimSource::LIVE, "motion: a live value"), (AnimSource::TEXT_FILL, "motion: text filling"),
-                (AnimSource::VIRTUAL_FILL, "motion: a list filling"), (AnimSource::SCALE_SETTLE, "motion: a scale settling"),
-                (AnimSource::VIDEO, "motion: a video"), (AnimSource::TEXT_FLIGHT, "motion: a text flight"),
-                (AnimSource::ICON_ANIM, "motion: an animated icon"), (AnimSource::SHADER_CLOCK, "motion: a shader clock"), (AnimSource::CARET_PULSE, "motion: a pulsing caret")];
-            return Err(other.iter().find(|(bit, _)| self.motion.anim_sources & bit != 0).map_or("motion: unknown", |o| o.1));
-        }
-        if self.scene.store().running() { return Err("motion: a track"); }
-        if !self.animating && !due { return Err("no loop due"); }
-        if !self.slots_hold() || (due && !has_icons && self.ambient.is_none()) { return Err("a slot moved"); }
-        if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
-        let mut t = self.t + dt * f64::from(self.time_scale);
-        if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
-            let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
-            t = t.max(elapsed);
-        }
-        let poses = self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, t)?;
-        let turns = self.rotation_turns(wall, t)?;
-        if check {
-            // What the step would draw, for the ordinary frame that runs instead (`loop_checked`).
-            let mut predicted = self.instances.clone();
-            for s in &self.paint.keep.cycles.slots {
-                s.apply(s.curve.sample(wall), &mut predicted);
-            }
-            for (r, &turn) in self.paint.keep.cycles.rotations.iter().zip(&turns) {
-                predicted[r.at].params[0] = turn;
-            }
-            for (sl, &(clip, fade)) in self.paint.keep.cycles.slides.iter().zip(&poses) {
-                for q in &mut predicted[sl.instances.clone()] { q.clip = clip; q.fade = fade; }
-            }
-            if has_icons {
-                self.predict_icon_slots(t, &mut predicted);
-            }
-            self.paint.keep.cycles.check = Some(predicted);
-            self.paint.keep.cycles.check_clock = Some(wall);
-            self.paint.keep.cycles.check_t = Some(t);
-            return Err("checked against an ordinary frame");
-        }
-        self.clock = wall;
-        self.t = t;
-        self.scene.set_time(t);
-        let _ = self.text.mask_cache_frame(false);
-        let mut patched = Vec::new();
-        self.sample_cycle_slots(&mut patched);
-        self.apply_rotations(&turns, &mut patched);
-        self.paint.apply_slides(&poses, &mut self.instances, &mut patched);
-        let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
-        self.rearm_loop_wake(icon_wake);
-        patched.sort_unstable();
-        patched.dedup();
-        Ok(patched)
-    }
-
-    /// `RUNE_LOOP_CHECK=1` is set (`checking`).
-    pub(crate) fn loop_check_on(&self) -> bool { checking() }
-
-    /// Why a loop on screen has no slot or window (`loop_step`'s answer): the first such loop's
-    /// reason, from what paint read.
-    fn loop_refusal(&self) -> &'static str {
-        let c = &self.paint.keep.cycles;
-        if let Some(why) = c.missed { return why; }
-        for id in self.motion.loop_ids() {
-            let Some(&i) = self.tree.node_index.get(&id) else { continue };
-            if c.slots.iter().any(|s| s.node == i)
-                || c.rotations.iter().any(|s| s.node == i)
-                || c.slides.iter().any(|s| s.window == i || s.counter == i)
-            {
-                continue;
-            }
-            let n = &self.tree.nodes[i];
-            match n.looping.as_ref().map(|l| l.kind) {
-                Some(rune_motion::LoopKind::OpacityCycle(_)) => {
-                    let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
-                    let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
-                    return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a cycle out of sight" }
-                        else if !n.a11y.hidden { "a cycle screen readers see" }
-                        else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
-                        else if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || self.paint.inh_cold_of(&inh).blur != 0.0
-                            || parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a cycle in a layer" }
-                        else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a cycle that takes input" }
-                        else { "a cycle paint didn't record" };
-                }
-                Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
-                    let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
-                    let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
-                    return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
-                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a rotation with children" }
-                        else if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a rotation in a layer" }
-                        else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
-                        else if n.vis.icon.is_none() { "a rotation without an icon" }
-                        else { "a rotation paint didn't record" };
-                }
-                _ => return "a loop that isn't a cycle, a rotation or a window",
-            }
-        }
-        "a loop it can't draw"
-    }
-
-    /// `RUNE_LOOP_CHECK=1`: what the last loop-only step would have drawn against what the
-    /// ordinary frame that ran instead drew. The instances that differ, and by how much at most
-    /// (the largest difference in any field, in pixels or colour; infinite when their number or
-    /// soft edges differ). None when no step was checked.
-    pub(crate) fn loop_checked(&mut self) -> Option<(usize, f32)> {
-        self.paint.keep.cycles.check_clock = None;
-        self.paint.keep.cycles.check_t = None;
-        let predicted = self.paint.keep.cycles.check.take()?;
-        if predicted.len() != self.instances.len() { return Some((usize::MAX, f32::INFINITY)); }
-        let (mut differ, mut worst) = (0, 0.0f32);
-        for (i, (p, q)) in predicted.iter().zip(&self.instances).enumerate() {
-            if bytemuck::bytes_of(p) == bytemuck::bytes_of(q) { continue; }
-            let fields = |i: &Instance| [i.rect, i.radii, i.fill, i.border, i.params, i.uv, i.clip];
-            let d = if p.fade != q.fade { f32::INFINITY } else {
-                fields(p).iter().flatten().zip(fields(q).iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
-            };
-            if d > 1e-3 {
-                differ += 1;
-                // `RUNE_LOOP_CHECK_DETAIL=1`: which instance, and what the step and the frame had.
-                if detail() {
-                    eprintln!("rune: loop check: instance {i} (kind {}) step {:?} frame {:?}", q.params[1], (p.rect, p.fill, p.params, p.clip, p.uv), (q.rect, q.fill, q.params, q.clip, q.uv));
-                }
-            }
-            worst = worst.max(d);
-        }
-        Some((differ, worst))
-    }
-
-    /// A layer may have folded a primitive after its slot was observed. Never patch a different
-    /// instance, even if the instance count stayed the same.
-    fn slots_hold(&self) -> bool {
-        self.paint.keep.cycles.slots.iter().all(|s| s.holds(&self.instances))
-            && self.paint.keep.cycles.rotations.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH && q.uv == s.uv))
-            && self.paint.keep.cycles.icons.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH))
-    }
-
-    /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
-    /// can't draw it.
-    fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
-        let rotations = &self.paint.keep.cycles.rotations;
-        if rotations.is_empty() {
-            return Ok(Vec::new());
-        }
-        let store = self.scene.store();
-        let mut turns = Vec::with_capacity(rotations.len());
-        for s in rotations {
-            let track = self.motion.loop_track(s.node_id).ok_or("a rotation stopped")?;
-            let time = store.node_time(s.node_id) + (t - self.t) * f64::from(store.node_time_scale(s.node_id));
-            if !track.active(time) {
-                return Err("a rotation stopped");
-            }
-            turns.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
-        }
-        Ok(turns)
-    }
-
-    /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance.
-    fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
-        for (s, &turn) in self.paint.keep.cycles.rotations.iter().zip(turns) {
-            self.instances[s.at].params[0] = turn;
-            patched.push(s.at as u32);
-        }
-    }
-
-    /// True when every recorded animated icon already has both double-buffered atlas slots on
-    /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
-    fn icon_slots_ready(&self) -> bool {
-        self.paint.keep.cycles.icons.iter().all(|s| {
-            self.text.icon_anim_slots_ready_with_playback(s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
-        })
-    }
-
-    /// Evaluates animated SVG icon slots at `t` into `predicted` for `RUNE_LOOP_CHECK=1`.
-    /// Updates the in-place double-buffered atlas tiles without mutating stored playback clocks so
-    /// the ordinary frame running immediately after advances identically and reuses the tile slot.
-    fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
-        let count = self.paint.keep.cycles.icons.len();
-        for idx in 0..count {
-            let s = self.paint.keep.cycles.icons[idx];
-            let Some((dur, is_indef)) = self.text.icon_anim_clip_info(s.ic) else { continue };
-            let ic_ptr = s.ic as *const crate::text::Icon as usize;
-            let mut clock = self.paint.icon_playback_clock(s.node_id, s.scope_id, ic_ptr);
-            let sample = clock.advance(s.playback, dur, is_indef, t, self.reduced_motion);
-            let mount_t = if s.playback.is_auto() && !is_indef { t - sample.sample_t } else { 0.0 };
-            let input = crate::text::PlaybackInput { playback: s.playback, clock, reduced_motion: self.reduced_motion };
-            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, t, mount_t, input, s.scope_id) else {
-                continue;
-            };
-            let next = icon_inst(&anim.quad, s.origin, s.draw_side, s.turn, [0.0; 4], [0.0; 4], [0.0; 4]);
-            let q = &mut predicted[s.at];
-            q.uv = next.uv;
-            q.params[2] = next.params[2];
-        }
-    }
-
-    /// Evaluates animated SVG icon slots in place without rebuilding or walking the paint tree,
-    /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
-    /// and returning the earliest next animated-icon sample timestamp (in animation time).
-    fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
-        if self.paint.keep.cycles.icons.is_empty() {
-            return None;
-        }
-        let mut next_wake: Option<f64> = None;
-        let mut any_live = false;
-        let mut any_moving = false;
-        let count = self.paint.keep.cycles.icons.len();
-        for idx in 0..count {
-            let s = self.paint.keep.cycles.icons[idx];
-            let Some((dur, is_indef)) = self.text.icon_anim_clip_info(s.ic) else { continue };
-            let ic_ptr = s.ic as *const crate::text::Icon as usize;
-            let (mount_t, clock_snap) = if s.playback.is_auto() && is_indef && !self.paint.has_icon_playback_clock(s.node_id, s.scope_id, ic_ptr) {
-                (0.0, crate::PlaybackClock::new())
-            } else {
-                let clock = self.paint.icon_playback_clock_mut(s.node_id, s.scope_id, ic_ptr);
-                let sample = clock.advance(s.playback, dur, is_indef, self.t, self.reduced_motion);
-                let mt = if s.playback.is_auto() && !is_indef { self.t - sample.sample_t } else { 0.0 };
-                (mt, *clock)
-            };
-            let input = crate::text::PlaybackInput { playback: s.playback, clock: clock_snap, reduced_motion: self.reduced_motion };
-            let Some(anim) = self.text.animated_icon_quad_in_place_with_playback(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, self.t, mount_t, input, s.scope_id) else {
-                continue;
-            };
-            match anim.state {
-                crate::text::AnimState::Moving => {
-                    any_live = true;
-                    any_moving = true;
-                }
-                crate::text::AnimState::WaitingUntil(at) => {
-                    any_live = true;
-                    next_wake = Some(match next_wake { Some(w) => w.min(at), None => at });
-                }
-                crate::text::AnimState::Finished => {}
-            }
-            let next = icon_inst(&anim.quad, s.origin, s.draw_side, s.turn, [0.0; 4], [0.0; 4], [0.0; 4]);
-            let q = &mut self.instances[s.at];
-            if anim.changed || q.uv != next.uv || q.params[2] != next.params[2] {
-                q.uv = next.uv;
-                q.params[2] = next.params[2];
-                patched.push(s.at as u32);
-            }
-        }
-        self.paint.animated_icons_shown = any_live;
-        let icon_moving = any_moving && self.time_scale > 0.0;
-        self.paint.animated_icons = icon_moving;
-        let mut sources = self.motion.anim_sources() & !AnimSource::ICON_ANIM;
-        if icon_moving {
-            sources |= AnimSource::ICON_ANIM;
-        }
-        self.motion.set_anim_sources(sources);
-        self.animating = sources != 0;
-        next_wake
-    }
-
-    /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
-    fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
-        self.motion.clear_loop_wake();
-        if let Some(dt) = self.ambient.map(f64::from) {
-            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
-        }
-        if let Some(at) = icon_wake && self.time_scale > 0.0 {
-            let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);
-            self.motion.arm_loop_wake(wake, at);
-        }
-    }
-
-    /// Samples each cycle at the clock into its slot.
-    fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
-        for s in &self.paint.keep.cycles.slots {
-            let v = s.curve.sample(self.clock);
-            s.apply(v, &mut self.instances);
-            let inh = &mut self.paint.inh_scratch[s.node];
-            inh.opacity = v * s.opacity_scale;
-            if let Some(ps) = s.paint_scale {
-                inh.paint_opacity = v * ps;
-            }
-            inh.hit_opacity = v * s.hit_scale;
-            for &(child, op_scale, hit_scale) in &s.descendants {
-                let c_inh = &mut self.paint.inh_scratch[child];
-                c_inh.opacity = v * op_scale;
-                c_inh.hit_opacity = v * hit_scale;
-            }
-            // Every slot, moved or not: what the screen shows is the renderer's to know (a frame
-            // that missed its drawable drew nothing), and `arm_loop` redraws only those that
-            // differ from what it holds.
-            s.push_indices(patched);
-        }
-    }
-}
+#[path = "cycle/dot_cycle.rs"]
+pub(in crate::runtime::paint) mod dot_cycle;
+#[path = "cycle/fast.rs"]
+mod fast;
+#[path = "cycle/layers.rs"]
+mod layers;
+#[path = "cycle/quiet.rs"]
+mod quiet;
+#[path = "cycle/scroll.rs"]
+mod scroll;
+#[path = "cycle/step.rs"]
+mod step;
 
 #[cfg(test)]
 #[path = "cycle_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "cycle_fast_tests.rs"]
+mod fast_tests;
+#[cfg(test)]
+#[path = "cycle/dot_cycle_tests.rs"]
+mod dot_cycle_tests;
+#[cfg(test)]
+#[path = "cycle/caret_shape_tests.rs"]
+mod caret_shape_tests;

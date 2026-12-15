@@ -87,14 +87,14 @@ fn a_frame_that_draws_the_same_pixels_is_the_same() {
     }
     let mut rt = Runtime::new(0u32, view, (200.0, 100.0), crate::Env::new(false, 2.0));
     rt.frame(0.0);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 400,
         height: 200,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -107,7 +107,7 @@ fn a_frame_that_draws_the_same_pixels_is_the_same() {
     rt.frame(0.0);
     assert!(p.same(&rt, &config), "a rebuild that draws the same pixels presents nothing");
 
-    let resized = wgpu::SurfaceConfiguration { width: 402, ..config.clone() };
+    let resized = rune_gpu::SurfaceConfiguration { width: 402, ..config.clone() };
     assert!(!p.same(&rt, &resized), "a resized surface draws again");
     rt.text.atlas.dirty = Some((0, 1));
     assert!(!p.same(&rt, &config), "a glyph upload draws again");
@@ -178,14 +178,14 @@ fn a_timer_frame_that_draws_the_same_still_draws_while_a_poll_steps() {
     rt.poll = Some(poll);
     rt.wall_start = Some(crate::time::now());
     rt.frame(0.0);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 20,
         height: 20,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -201,69 +201,132 @@ fn a_timer_frame_that_draws_the_same_still_draws_while_a_poll_steps() {
     assert!(p.unchanged(&rt, &config, false, None), "without a running link the timer paces it");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn launch_frames_hold_two_drawables_until_the_window_rests() {
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn drawable_count_policy_holds_two_until_motion_and_demotes_on_idle_rest() {
+    use crate::window::surface::launch_drawables::DrawableCountPolicy;
+
+    let mut config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 1960,
         height: 1520,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
-    let t0 = crate::time::now();
-    let mut launch = LaunchDrawables::cap(&mut config);
+    let mut policy = LaunchDrawables::cap(&mut config);
+    assert_eq!(policy, DrawableCountPolicy::Two);
     assert_eq!(config.desired_maximum_frame_latency, 1, "Metal makes latency + 1 drawables");
-    assert_eq!(launch.settle(false, t0), None);
-    assert_eq!(launch.settle(false, t0 + Duration::from_millis(500)), None, "frames back to back stay capped");
-    assert_eq!(launch.settle(true, t0 + Duration::from_millis(600)), Some(2), "resting restores the configured latency");
-    assert_eq!(launch.settle(true, t0 + Duration::from_millis(700)), None, "once");
-    assert_eq!(launch.settle(false, t0 + Duration::from_secs(5)), None);
 
-    // A window that never rests gets its third drawable after its first second on screen.
-    config.desired_maximum_frame_latency = 2;
-    let mut launch = LaunchDrawables::cap(&mut config);
-    let shown = t0 + Duration::from_secs(3);
-    assert_eq!(launch.settle(false, shown), None, "the second counts from the first frame on screen");
-    assert_eq!(launch.settle(false, shown + Duration::from_millis(999)), None);
-    assert_eq!(launch.settle(false, shown + LaunchDrawables::LAUNCH), Some(2));
+    // Frame 1 settling idle and isolated 1-frame wakes stay at Two (no Frame-1 uncap).
+    assert_eq!(policy.settle_frame(false, false), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
 
-    // Nothing to restore when the configuration already asks for two.
+    // Continuous motion (>= 2 consecutive active frames) promotes Two -> TwoWarm -> Three.
+    assert_eq!(policy.settle_frame(true, false), None);
+    assert_eq!(policy, DrawableCountPolicy::TwoWarm);
+    assert_eq!(policy.settle_frame(true, false), Some(2));
+    assert_eq!(policy, DrawableCountPolicy::Three);
+    assert_eq!(policy.settle_frame(true, false), None, "promotion fires once");
+
+    // Idle rest (GiveBackUnused) demotes Three -> Two once GPU work has drained.
+    assert_eq!(policy.idle_rest(true, true), Some(1));
+    assert_eq!(policy, DrawableCountPolicy::Two);
+    assert_eq!(policy.idle_rest(true, true), None, "demotion is idempotent");
+
+    // Active trackpad/wheel gesture promotes Two -> Three immediately on the first gesture frame.
+    assert_eq!(policy.settle_frame(false, true), Some(2));
+    assert_eq!(policy, DrawableCountPolicy::Three);
+
+    // Explicit `.frame_latency(1)` stays FixedTwo permanently and never promotes.
     config.desired_maximum_frame_latency = 1;
-    let mut launch = LaunchDrawables::cap(&mut config);
+    let mut fixed = LaunchDrawables::cap(&mut config);
+    assert_eq!(fixed, DrawableCountPolicy::FixedTwo);
     assert_eq!(config.desired_maximum_frame_latency, 1);
-    assert_eq!(launch.settle(true, t0), None);
+    assert_eq!(fixed.settle_frame(true, true), None);
+
+    // Lowering display target to 1 clamps to FixedTwo; raising target to 2 unlocks dynamic
+    // promotion without eagerly allocating a 3rd drawable while idle.
+    assert_eq!(policy.sync_target(1, 2), Some(1));
+    assert_eq!(policy, DrawableCountPolicy::FixedTwo);
+    assert_eq!(policy.sync_target(2, 1), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
+    assert_eq!(policy.sync_target(0, 1), None);
+    assert_eq!(policy, DrawableCountPolicy::FixedTwo);
+    assert_eq!(policy.sync_target(9, 1), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_requested_frame_latency_only_lowers_the_default() {
-    use crate::window::surface::{FRAME_LATENCY, effective_frame_latency, frame_latency};
+    use crate::window::surface::{
+        ALLOW_FRAME_LATENCY, FRAME_LATENCY, effective_frame_latency, frame_latency,
+        frame_latency_for_refresh,
+    };
 
-    // macOS: default 2 (3 drawables); requested values clamp to 1..=2.
-    assert_eq!(effective_frame_latency(None, true, 2), 2);
-    assert_eq!(effective_frame_latency(Some(0), true, 2), 1, "clamps 0 up to 1");
-    assert_eq!(effective_frame_latency(Some(1), true, 2), 1);
-    assert_eq!(effective_frame_latency(Some(2), true, 2), 2);
-    assert_eq!(effective_frame_latency(Some(3), true, 2), 2, "clamps above 2 down to 2");
-    assert_eq!(effective_frame_latency(Some(u32::MAX), true, 2), 2);
+    let expected_allow = cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        all(unix, not(target_os = "android")),
+    ));
+    assert_eq!(
+        ALLOW_FRAME_LATENCY, expected_allow,
+        "ALLOW_FRAME_LATENCY must be true on macOS, iOS, Windows, and desktop Unix/Linux and false on Android",
+    );
 
-    // Linux (default 2) and Windows (default 1): every requested value is ignored.
-    for req in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
-        assert_eq!(effective_frame_latency(req, false, 2), 2, "Linux ignores frame_latency({req:?})");
-        assert_eq!(effective_frame_latency(req, false, 1), 1, "Windows ignores frame_latency({req:?})");
+    // Platforms that honour frame_latency (macOS, iOS, Windows, and desktop Unix/Linux) keep
+    // default_latency (2) when unset across every refresh rate, including 60 Hz, so ordinary
+    // windows, iOS views, and animating overlays never regress to 2-buffer serialization cliffs.
+    for hz in [24.0, 48.0, 59.94, 60.0, 65.0, 75.0, 90.0, 120.0, 144.0, 240.0] {
+        assert_eq!(effective_frame_latency(None, true, 2, Some(hz)), 2, "unset at {hz} Hz keeps default 2");
+    }
+    for unknown in [None, Some(0.0), Some(-60.0), Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+        assert_eq!(effective_frame_latency(None, true, 2, unknown), 2, "unset at {unknown:?} keeps default 2");
     }
 
-    // Host platform matches effective_frame_latency(req, cfg!(target_os = "macos"), FRAME_LATENCY).
+    // Explicit requests are honoured on macOS, iOS, Windows, and desktop Unix/Linux (clamped to 1..=2).
+    for refresh in [None, Some(60.0), Some(120.0)] {
+        assert_eq!(effective_frame_latency(Some(0), true, 2, refresh), 1, "clamps 0 up to 1 ({refresh:?})");
+        assert_eq!(effective_frame_latency(Some(1), true, 2, refresh), 1, "Some(1) honours 1 ({refresh:?})");
+        assert_eq!(effective_frame_latency(Some(2), true, 2, refresh), 2, "Some(2) honours 2 ({refresh:?})");
+        assert_eq!(effective_frame_latency(Some(3), true, 2, refresh), 2, "clamps above 2 down to 2 ({refresh:?})");
+        assert_eq!(effective_frame_latency(Some(u32::MAX), true, 2, refresh), 2);
+    }
+
+    // Platforms that ignore frame_latency (Android) keep default_latency for every request.
+    for refresh in [None, Some(60.0), Some(120.0)] {
+        for req in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
+            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "Android ignores ({req:?}, {refresh:?})");
+            assert_eq!(effective_frame_latency(req, false, 1, refresh), 1, "honours_request=false keeps default ({req:?}, {refresh:?})");
+        }
+    }
+
+    // Host platform helpers match effective_frame_latency.
+    assert_eq!(FRAME_LATENCY, 2);
     assert_eq!(frame_latency(None), FRAME_LATENCY);
-    let expected_one = if cfg!(target_os = "macos") { 1 } else { FRAME_LATENCY };
+    assert_eq!(frame_latency_for_refresh(None, Some(60.0)), FRAME_LATENCY);
+    assert_eq!(frame_latency_for_refresh(None, Some(120.0)), FRAME_LATENCY);
+    let expected_one = if ALLOW_FRAME_LATENCY { 1 } else { FRAME_LATENCY };
     assert_eq!(frame_latency(Some(0)), expected_one);
     assert_eq!(frame_latency(Some(1)), expected_one);
     assert_eq!(frame_latency(Some(2)), FRAME_LATENCY);
     assert_eq!(frame_latency(Some(9)), FRAME_LATENCY);
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "windows"))]
+    {
+        assert_eq!(FRAME_LATENCY, 2);
+        assert!(ALLOW_FRAME_LATENCY);
+        assert_eq!(frame_latency(None), 2);
+        assert_eq!(frame_latency(Some(0)), 1);
+        assert_eq!(frame_latency(Some(1)), 1);
+        assert_eq!(frame_latency(Some(2)), 2);
+        assert_eq!(frame_latency(Some(3)), 2);
+    }
 }
 
 /// The poll's timer on the runtime's logical clock.
@@ -285,7 +348,7 @@ impl crate::Compositor<u32> for FlagComp {
 struct CompHost {
     rt: Runtime<u32>,
     presented: Option<Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
     idle: bool,
     comp: Option<Box<dyn crate::Compositor<u32>>>,
     /// Whether `comp` animates.
@@ -301,14 +364,14 @@ impl CompHost {
         fn view(_: &u32, _: &mut crate::Cx<u32>) -> crate::El { crate::el().key("box").size(20.0, 20.0).fill(crate::Color::WHITE) }
         let mut rt = Runtime::new(0u32, view, (20.0, 20.0), crate::Env::default());
         rt.frame.set_test_clock(crate::ManualClock::new(1.0 / crate::frame::clock::RESUME_STEP));
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
             width: 20,
             height: 20,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: rune_gpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             color_space: Default::default(),
         };
@@ -492,7 +555,7 @@ fn hidden_pace_renders_a_change_at_once_then_at_most_every_refresh() {
 
 #[test]
 fn missed_frames_never_poll() {
-    use wgpu::CurrentSurfaceTexture as S;
+    use rune_gpu::CurrentSurfaceTexture as S;
     let now = crate::time::now();
     for status in [S::Occluded, S::Timeout, S::Outdated, S::Lost, S::Validation] {
         let missed = Missed::of(status).expect_err("a miss");

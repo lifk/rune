@@ -2,13 +2,13 @@
 //! their selectable texts, and the source every unbuilt row is built from. They change together
 //! in [`Pins::sync`], so a commit and a selection change can't leave them disagreeing.
 
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::el::{El, SelectionCopy, TextSpec};
 
 /// Where an offscreen row comes from: the view's row builder, or the row the view built itself
 /// and the list kept by index. One or the other, never both.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Source {
     /// `El::virtual_rows`: a row is built when selection needs it.
     Rebuild(std::rc::Rc<crate::el::virtual_rows::RowSource>),
@@ -53,17 +53,19 @@ pub(crate) struct Scope {
     pub group_path: Option<String>,
     pub inert: bool,
     pub selection_off: bool,
+    pub freeze_while_selected: bool,
+    pub in_secure: bool,
 }
 
 /// Offscreen selection state retained on a [`crate::el::virtual_list::VirtualList`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PinnedSelection {
     /// The pinned rows, their texts and the source every unbuilt row comes from.
     pub pins: Pins,
     /// The rows the view built, by index, while the pins' source is [`Source::Stored`]. Cleared
     /// in place at every commit, so its capacity carries over as dev's did, and kept beside the
     /// pins so a source change doesn't drop it.
-    pub stored: HashMap<usize, El>,
+    pub stored: FxHashMap<usize, El>,
     pub scope: Scope,
     /// Opt-in flag from `El::virtual_selection_skip_eager`: skip building unmounted rows when
     /// preparing `Tx::text_selection` and `El::on_selection_change` snapshots.
@@ -83,7 +85,7 @@ impl std::fmt::Debug for PinnedSelection {
 
 /// What a list keeps for text selection. One state, so the pinned rows, their texts and the row
 /// source are cleared and filled together.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Pins {
     /// The list has not committed yet: nothing pinned and no source to build a row from.
     #[default]
@@ -264,6 +266,52 @@ impl Pins {
         }
         let Pins::Pinned { rows, texts, providers, source } = self else { unreachable!() };
         (rows, texts, providers, source)
+    }
+
+    /// Estimates heap bytes retained by pinned offscreen rows, selectable texts, and providers.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let Pins::Pinned { rows, texts, providers, .. } = self else { return 0 };
+        let rows_bytes = rows
+            .iter()
+            .fold(rows.capacity().saturating_mul(size_of::<String>()), |acc, s| {
+                acc.saturating_add(s.capacity())
+            });
+        let texts_bytes = texts
+            .iter()
+            .fold(texts.capacity().saturating_mul(size_of::<OffscreenText>()), |acc, t| {
+                acc.saturating_add(t.estimated_bytes())
+            });
+        let providers_bytes = providers.iter().fold(
+            providers.capacity().saturating_mul(size_of::<(String, SelectionCopy)>()),
+            |acc, (k, _)| acc.saturating_add(k.capacity()),
+        );
+        rows_bytes.saturating_add(texts_bytes).saturating_add(providers_bytes)
+    }
+}
+
+impl OffscreenText {
+    fn estimated_bytes(&self) -> usize {
+        [
+            self.list_path.capacity(),
+            self.row_key.capacity(),
+            self.rel_path.capacity(),
+            self.path.capacity(),
+            self.key.as_ref().map_or(0, String::capacity),
+            self.group_path.as_ref().map_or(0, String::capacity),
+            self.spec.content.len(),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
+}
+
+impl PinnedSelection {
+    /// Estimates heap bytes owned by this virtual list's offscreen selection pins and stored rows.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.pins
+            .estimated_bytes()
+            .saturating_add(self.stored.capacity().saturating_mul(size_of::<(usize, El)>() + 1))
+            .saturating_add(self.scope.group_path.as_ref().map_or(0, String::capacity))
     }
 }
 

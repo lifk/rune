@@ -30,7 +30,7 @@ fn app(name: &'static str) -> App<State> {
 #[allow(unsafe_code)]
 fn inspect(s: &State) -> serde_json::Value {
     use objc2::{class, msg_send, runtime::AnyObject};
-    use winit::raw_window_handle::RawWindowHandle;
+    use raw_window_handle::RawWindowHandle;
     let native = s.native.as_ref().and_then(|h| h.with_raw_handle(|raw| {
         let RawWindowHandle::AppKit(raw) = raw.as_raw() else { return serde_json::Value::Null };
         // SAFETY: update closure runs on the event thread, the WindowHandle holds the view.
@@ -91,7 +91,10 @@ fn main() {
                             main.update(move |s, _| { other.send(inspect(s)).unwrap(); });
                             quick.update(move |s, _| { tx.send(inspect(s)).unwrap(); });
                             let rows: Vec<_> = (0..2).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
-                            writeln!(stream, "{}", serde_json::to_string(&rows).unwrap()).unwrap();
+                            let mut w = std::io::BufWriter::new(&mut stream);
+                            serde_json::to_writer(&mut w, &rows).unwrap();
+                            w.write_all(b"\n").unwrap();
+                            w.flush().unwrap();
                             continue;
                         }
                         "quit" => main.quit(),
@@ -103,9 +106,14 @@ fn main() {
         }
         vec![
             WindowSpec::from_app("main", main).on_created(move |h| main_handle.update(move |s, _| s.native = Some(h))),
-            WindowSpec::from_app("quick", quick).configured_options(if launcher { WindowOptions::launcher_panel() } else { WindowOptions {
-                borderless: true, min_size: Some((0.0, 0.0)), ..Default::default()
-            }.macos(MacWindowOptions::default().nonactivating_panel(true)) })
+            WindowSpec::from_app("quick", quick).options(if launcher {
+                WindowOptions::launcher_panel()
+            } else {
+                WindowOptions::default()
+                    .borderless(true)
+                    .min_size((0.0, 0.0))
+                    .macos(|m| m.nonactivating_panel(true))
+            })
                 .on_created(move |h| {
                     native_tx.send(h.clone()).ok();
                     quick_handle.update(move |s, _| s.native = Some(h));

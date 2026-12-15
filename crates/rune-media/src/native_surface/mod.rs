@@ -1,45 +1,137 @@
 //! Latest-wins video frames. macOS imports IOSurface-backed CoreVideo buffers without a copy;
 //! Windows reads D3D shared textures from another process or API (`windows`), Linux dmabufs
-//! (`linux`).
+//! (`linux`), and Android `AHardwareBuffer`s (`android`).
 //! CPU byte frames provide a portable source and a reference for headless verification.
 
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/abi.rs"]
+mod android_abi;
+#[cfg(test)]
+mod android_tests;
 #[cfg(test)]
 mod completion_tests;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 mod dmabuf_barrier;
 #[cfg(test)]
 mod dmabuf_barrier_tests;
+#[cfg(any(target_os = "linux", test))]
+mod dmabuf_format;
+#[cfg(test)]
+mod dmabuf_format_tests;
+mod draw;
+#[cfg(target_os = "windows")]
+mod dxbc;
+mod fence;
+#[cfg(test)]
+mod fence_tests;
+mod gpu_frame;
+#[cfg(test)]
+mod gpu_frame_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod gpu_tests;
+mod hdr;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hdr_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod importer_tests;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod macos;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+    test
+))]
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
-mod place_tests;
-#[cfg(target_os = "macos")]
-pub mod macos;
-#[cfg(target_os = "windows")]
-mod dxbc;
+mod orient_tests;
 mod pipeline;
 #[cfg(test)]
+mod place_tests;
+mod reference;
+mod release;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod read_worker_tests;
+#[cfg(test)]
+mod release_tests;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+    test
+))]
+mod spv;
+#[cfg(test)]
+mod spv_tests;
+#[cfg(test)]
+mod surface_tests;
+#[cfg(test)]
 mod transfer_tests;
+mod types;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod vk_sync_fd;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub mod web;
+#[cfg(all(
+    test,
+    not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))
+))]
+#[path = "web/state.rs"]
+mod web_state;
+#[cfg(test)]
+mod web_tests;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/format.rs"]
+mod win_format;
+#[cfg(test)]
+mod win_format_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
-pub use pipeline::ImportedSurface;
-pub use pipeline::SurfaceImporter;
-pub use pipeline::SurfaceRenderer;
+
+#[cfg(test)]
+pub(crate) use draw::NO_CLIP;
+#[doc(hidden)]
+pub use draw::SurfaceStamp;
+pub use draw::{SURFACE_FLAG_INVERT, SurfaceDraw};
+pub use fence::{FenceWaitMode, ProducerFence};
+pub use gpu_frame::{GpuFrame, GpuFrameContract, GpuFrameHandle};
+pub(crate) use hdr::sanitize_peak_nits;
+pub use hdr::{
+    DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, hlg_to_linear_edr_rgb, pq_eotf,
+    pq_inv_eotf, tone_map_bt2390,
+};
 #[doc(hidden)]
 pub use pipeline::Building;
+pub use pipeline::{
+    ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
+    ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
+};
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use reference::{gamut_to_linear_srgb, matrix_kr_kb};
+pub use reference::{linear, nv12_reference, p010_reference, synthetic};
+pub(crate) use release::replace as replace_release;
 pub use rune_image::ColorGamut;
 #[doc(hidden)]
 pub use rune_image::place;
 pub use rune_image::place::ImageFilter;
 pub use rune_image::place::SurfaceFit;
 pub use rune_image::place::SurfacePlace;
+#[doc(hidden)]
+pub use types::Frame;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(crate) use types::WebVideoFrame;
+pub use types::{
+    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
+};
+pub(crate) use types::{Source, validate_orient};
+
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,130 +144,12 @@ fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Matrix {
-    Bt601,
-    Bt709,
-    /// ITU-R BT.2020 non-constant luminance, what HDR10 and HLG grades use.
-    Bt2020,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Transfer {
-    Srgb,
-    Bt709,
-    /// SMPTE ST 2084: the 0..1 signal is an absolute 0..10,000 cd/m².
-    Pq,
-    /// BT.2100 HLG: a 1,000 cd/m² nominal peak through the OOTF.
-    Hlg,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Bgra,
-    Nv12Video,
-    Nv12Full,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColorInfo {
-    pub matrix: Matrix,
-    pub transfer: Transfer,
-    pub gamut: ColorGamut,
-}
-impl Default for ColorInfo {
-    fn default() -> Self {
-        Self { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb }
-    }
-}
-
-/// Immutable packed planes. NV12 plane 0 is Y, plane 1 is interleaved CbCr.
-pub struct ByteFrame {
-    pub width: u32,
-    pub height: u32,
-    pub format: Format,
-    pub color: ColorInfo,
-    pub planes: [Vec<u8>; 2],
-}
-
-/// A browser `<video>` element whose current decoded frame is copied into a pooled `Rgba8Unorm`
-/// texture by `SurfaceImporter` on `wasm32` when `web-video` is enabled.
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-pub(crate) struct WebVideoFrame(web_sys::HtmlVideoElement);
-
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-impl WebVideoFrame {
-    pub(crate) fn video(&self) -> &web_sys::HtmlVideoElement {
-        &self.0
-    }
-}
-
-pub(crate) enum Source {
-    Bytes(ByteFrame),
-    #[cfg(target_os = "macos")]
-    PixelBuffer(macos::PixelBuffer),
-    #[cfg(target_os = "windows")]
-    Shared(windows::SharedTexture),
-    /// A video decoder's NV12 picture and the fence value that marks it written.
-    #[cfg(target_os = "windows")]
-    Decoded(Arc<windows::DecodedPlanes>, u64),
-    #[cfg(target_os = "linux")]
-    Dmabuf(linux::Dmabuf),
-    /// A browser `<video>` frame copied via `Queue::copy_external_image_to_texture`.
-    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-    WebVideo(WebVideoFrame),
-}
-#[doc(hidden)]
-pub struct Frame {
-    pub id: u64,
-    pub(crate) source: Source,
-    /// Buffer size, before `orient`.
-    pub size: [u32; 2],
-    pub format: Format,
-    pub color: ColorInfo,
-    pub orient: Orient,
-}
-
-/// How a frame's buffer turns into its upright picture: a quarter-turn rotation and/or flip,
-/// applied while sampling. The matrix maps centred upright coordinates to centred buffer
-/// coordinates: `buffer = [m0 m1; m2 m3] * upright`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Orient(pub [i8; 4]);
-
-impl Default for Orient {
-    fn default() -> Self {
-        Self::UP
-    }
-}
-
-impl Orient {
-    pub const UP: Self = Self([1, 0, 0, 1]);
-
-    /// From an affine transform taking buffer to upright coordinates (`x' = a x + c y`,
-    /// `y' = b x + d y`), such as AVFoundation's `preferredTransform`. Anything but a quarter
-    /// turn or flip is drawn upright as is.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn from_transform(a: f64, b: f64, c: f64, d: f64) -> Self {
-        let m = [a, b, c, d].map(|v| v.round());
-        let unit = m.iter().all(|v| v.abs() <= 1.0) && m.iter().zip([a, b, c, d]).all(|(r, v)| (r - v).abs() < 1e-3);
-        let quarter = (m[0] != 0.0 && m[3] != 0.0 && m[1] == 0.0 && m[2] == 0.0) || (m[0] == 0.0 && m[3] == 0.0 && m[1] != 0.0 && m[2] != 0.0);
-        // Orthogonal, so the inverse is the transpose: [a b; c d].
-        if unit && quarter { Self(m.map(|v| v as i8)) } else { Self::UP }
-    }
-
-    /// Whether width and height trade places.
-    pub fn swaps(self) -> bool {
-        self.0[0] == 0
-    }
-
-    /// The upright size of a buffer of `size`.
-    pub fn upright(self, [w, h]: [u32; 2]) -> [u32; 2] {
-        if self.swaps() { [h, w] } else { [w, h] }
-    }
-}
-
 /// Submit is a CPU monotonic timestamp. Completion is callback-observed CPU time;
 /// GPU start/end are render-pass timestamp-query seconds on the GPU clock, not `Instant`
 /// or display time. Their difference is GPU duration; the epoch is backend-specific.
 /// GPU times are absent when unsupported, overridden by caller timing, all timing slots are
-/// in flight, or no drawn surface has an observer (`set_observer`). CPU submission/completion notifications are still delivered.
+/// in flight, or no drawn surface has an observer (`set_observer`). CPU submission/completion
+/// notifications are still delivered.
 #[derive(Clone, Debug)]
 pub struct FrameTiming {
     pub frame_id: u64,
@@ -184,9 +158,13 @@ pub struct FrameTiming {
     pub gpu_start_seconds: Option<f64>,
     pub gpu_end_seconds: Option<f64>,
 }
+
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
+
 struct State {
     latest: Option<Arc<Frame>>,
+    /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
+    latest_byte_delta: Option<ByteFrameDelta>,
     revision: u64,
     waker: Option<rune_core::Waker>,
     observer: Option<FrameObserver>,
@@ -203,6 +181,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             latest: None,
+            latest_byte_delta: None,
             revision: next_revision(),
             waker: None,
             observer: None,
@@ -215,91 +194,103 @@ impl Default for State {
         }
     }
 }
+
 /// Clones share a single bounded slot; pushing never queues frames behind the decoder.
+///
+/// Pure retained frame handle: per-draw placement ([`SurfacePlace`]) and sampling filter
+/// ([`ImageFilter`]) live on [`SurfaceDraw`], so multiple draws share one handle independently
+/// without duplicating GPU frames.
 #[derive(Clone, Default)]
-pub struct NativeSurface(Arc<Mutex<State>>, place::SurfacePlace, ImageFilter);
+pub struct NativeSurface(Arc<Mutex<State>>);
+
 impl std::fmt::Debug for NativeSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("NativeSurface").field(&self.key()).finish()
     }
 }
+
 impl NativeSurface {
     pub fn new() -> Self {
         Self::default()
     }
-    /// A handle to the same frames that draws with `place`; the element sets it per draw.
-    #[doc(hidden)]
-    pub fn placed(&self, place: place::SurfacePlace) -> Self {
-        NativeSurface(self.0.clone(), place, self.2)
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        crate::lock::lock(&self.0)
     }
-    #[doc(hidden)]
-    pub fn place(&self) -> place::SurfacePlace {
-        self.1
-    }
-    /// A handle to the same frames that samples with `filter`; the element sets it per draw.
-    #[doc(hidden)]
-    pub fn filtered(&self, filter: ImageFilter) -> Self {
-        NativeSurface(self.0.clone(), self.1, filter)
-    }
-    #[doc(hidden)]
-    pub fn filter(&self) -> ImageFilter {
-        self.2
-    }
+
     pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
         let surface = Self::default();
-        surface.0.lock().unwrap_or_else(|e| e.into_inner()).video = Some(video);
+        surface.state().video = Some(video);
         surface
     }
+
     #[doc(hidden)]
     pub fn video(&self) -> Option<Arc<crate::video::Shared>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).video.clone()
+        self.state().video.clone()
     }
+
     /// Pull this frame's picture from the surface's video, if it has one.
+    /// `drawn_px` is the surface's drawn pixel size `(width, height)` when known, allowing
+    /// virtual-clock decodes to scale down to the drawn size instead of full natural resolution.
     #[doc(hidden)]
-    pub fn pull_video(&self, clock: crate::video::Clock, wake: &Arc<rune_core::live::Wake>) -> Option<crate::video::Pulled> {
+    pub fn pull_video(
+        &self,
+        clock: crate::video::Clock,
+        wake: &Arc<rune_core::live::Wake>,
+        drawn_px: Option<(u32, u32)>,
+    ) -> Option<crate::video::Pulled> {
         let video = self.video()?;
-        Some(video.pull(self, clock, wake))
+        Some(video.pull(self, clock, wake, drawn_px))
     }
+
     pub fn set_waker(&self, waker: rune_core::Waker) {
         // The replaced waker's captures drop after the lock: one may read this surface's counts
         // and would deadlock here.
-        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).waker.replace(waker);
+        let old = self.state().waker.replace(waker);
         drop(old);
     }
+
     pub fn set_observer(&self, observer: FrameObserver) {
-        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).observer.replace(observer);
+        let old = self.state().observer.replace(observer);
         drop(old);
     }
+
     /// Whether an observer listens: only then does a draw read GPU times.
     #[doc(hidden)]
     pub fn observed(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).observer.is_some()
+        self.state().observer.is_some()
     }
+
     pub fn timing(&self) -> Option<FrameTiming> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).timing.clone()
+        self.state().timing.clone()
     }
+
     /// Counts draws submitted/completed (the same source frame may be drawn more than once).
     pub fn counts(&self) -> (u64, u64) {
-        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state();
         (s.submitted, s.completed)
     }
+
     pub fn last_error(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).error.clone()
+        self.state().error.clone()
     }
+
     pub fn clear(&self) {
-        let (old, wake) = {
-            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, old_delta, wake) = {
+            let mut s = self.state();
             let old = s.latest.take();
+            let old_delta = s.latest_byte_delta.take();
             if old.is_some() {
                 s.revision = next_revision();
             }
-            (old, s.waker.clone())
+            (old, old_delta, s.waker.clone())
         };
-        drop(old);
+        drop((old, old_delta));
         if let Some(wake) = wake {
             wake();
         }
     }
+
     /// Flip the image horizontally at draw time, about its centre, for a front-camera preview.
     /// Pixels are untouched, so stills taken from the same buffers stay unmirrored. Clones
     /// share the flag. A change wakes the app and redraws the current frame; no push is needed.
@@ -312,7 +303,7 @@ impl NativeSurface {
     /// ```
     pub fn set_mirrored(&self, mirrored: bool) {
         let wake = {
-            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state();
             if s.mirrored == mirrored {
                 return;
             }
@@ -324,165 +315,371 @@ impl NativeSurface {
             wake();
         }
     }
+
     pub fn is_mirrored(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).mirrored
+        self.state().mirrored
     }
+
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        self.push_bytes_oriented(frame, frame_id, Orient::UP)
+        self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
     }
-    pub(crate) fn push_bytes_oriented(&self, frame: ByteFrame, frame_id: u64, orient: Orient) -> Result<(), String> {
-        let [w, h] = [frame.width, frame.height];
-        if w == 0 || h == 0 || w > 16384 || h > 16384 {
-            return Err("video size must be 1..16384".into());
-        }
-        let n = w as usize * h as usize;
-        let sizes = match frame.format {
-            Format::Bgra => [n * 4, 0],
-            _ => {
-                if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
-                    return Err("NV12 requires even dimensions".into());
-                }
-                [n, n / 2]
-            }
-        };
+
+    /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
+    pub fn push_dirty_bytes(&self, frame: DirtyByteFrame, frame_id: u64) -> Result<(), String> {
+        let (frame, delta) = frame.into_parts();
+        self.push_bytes_with_delta(frame, delta, frame_id)
+    }
+
+    /// Like [`Self::push_bytes`], attaching owned [`ByteFrameDelta`] sub-rectangle upload metadata.
+    pub fn push_bytes_with_delta(
+        &self,
+        frame: ByteFrame,
+        delta: ByteFrameDelta,
+        frame_id: u64,
+    ) -> Result<(), String> {
+        self.push_bytes_oriented_with_delta(frame, delta, frame_id, Orient::UP)
+    }
+
+    /// Like [`Self::push_bytes_oriented`], attaching owned [`ByteFrameDelta`] metadata.
+    pub fn push_bytes_oriented_with_delta(
+        &self,
+        frame: ByteFrame,
+        delta: ByteFrameDelta,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        let opt = (!delta.is_none()).then_some(delta);
+        self.push_bytes_oriented_with_peak(frame, opt, frame_id, orient, None)
+    }
+
+    /// Like [`Self::push_bytes`], attaching an explicit HDR content peak luminance in `cd/m²`
+    /// (nits) for BT.2390 tone mapping of `Transfer::Pq` and `Transfer::Hlg` frames.
+    pub fn push_bytes_with_peak_nits(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        peak_nits: f32,
+    ) -> Result<(), String> {
+        self.push_bytes_oriented_with_peak(
+            frame,
+            None,
+            frame_id,
+            Orient::UP,
+            Some(hdr::sanitize_peak_nits(peak_nits)),
+        )
+    }
+
+    /// Like [`Self::push_bytes`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright([frame.width, frame.height])`; see [`Orient`].
+    pub fn push_bytes_oriented(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        self.push_bytes_oriented_with_peak(frame, None, frame_id, orient, None)
+    }
+
+    fn push_bytes_oriented_with_peak(
+        &self,
+        frame: ByteFrame,
+        delta: Option<ByteFrameDelta>,
+        frame_id: u64,
+        orient: Orient,
+        hdr_peak_nits: Option<f32>,
+    ) -> Result<(), String> {
+        validate_orient(orient)?;
+        let size = [frame.width, frame.height];
+        gpu_frame::validate_gpu_size(size)?;
+        gpu_frame::validate_biplanar_size(frame.format, size)?;
+        let sizes = frame
+            .format
+            .plane_byte_sizes(size[0] as usize, size[1] as usize);
         if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
             return Err("video plane length does not match dimensions".into());
         }
-        self.replace(Frame {
-            id: frame_id,
-            size: [w, h],
-            format: frame.format,
-            color: frame.color,
-            orient,
-            source: Source::Bytes(frame),
-        });
+        let (format, color) = (frame.format, frame.color);
+        self.replace_with_delta(
+            Frame::from_source(
+                frame_id,
+                Source::Bytes(frame),
+                size,
+                format,
+                color,
+                hdr_peak_nits,
+                orient,
+                crate::frame::FrameStorageKind::Cpu,
+            ),
+            delta,
+        );
         Ok(())
     }
-    #[cfg(target_os = "macos")]
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn push(&self, buffer: macos::PixelBuffer, frame_id: u64) -> Result<(), String> {
         self.push_oriented(buffer, frame_id, Orient::UP)
     }
-    #[cfg(target_os = "macos")]
-    pub(crate) fn push_oriented(&self, buffer: macos::PixelBuffer, frame_id: u64, orient: Orient) -> Result<(), String> {
+
+    /// Like [`Self::push`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright(size)`; see [`Orient`].
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn push_oriented(
+        &self,
+        buffer: macos::PixelBuffer,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        validate_orient(orient)?;
         let (size, format, color) = buffer.info()?;
-        self.replace(Frame { id: frame_id, source: Source::PixelBuffer(buffer), size, format, color, orient });
+        let hdr_peak_nits = matches!(color.transfer, Transfer::Pq | Transfer::Hlg)
+            .then(|| buffer.hdr_peak_nits())
+            .flatten();
+        self.replace(Frame::from_source(
+            frame_id,
+            Source::PixelBuffer(buffer),
+            size,
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            crate::frame::FrameStorageKind::Gpu,
+        ));
         Ok(())
     }
+
     /// Shows the frame in a D3D shared texture (`windows::SharedTexture`), read on Rune's D3D12
     /// device the first time it draws.
     #[cfg(target_os = "windows")]
-    pub fn push_shared(&self, texture: windows::SharedTexture, frame_id: u64) -> Result<(), String> {
-        let size = texture.size();
-        if size.contains(&0) || size.iter().any(|v| *v > 16384) {
-            return Err("video size must be 1..16384".into());
-        }
-        self.replace(Frame {
-            id: frame_id,
+    pub fn push_shared(
+        &self,
+        texture: windows::SharedTexture,
+        frame_id: u64,
+    ) -> Result<(), String> {
+        self.push_shared_oriented(texture, frame_id, Orient::UP)
+    }
+
+    /// Like [`Self::push_shared`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright(size)`; see [`Orient`].
+    #[cfg(target_os = "windows")]
+    pub fn push_shared_oriented(
+        &self,
+        texture: windows::SharedTexture,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        validate_orient(orient)?;
+        let (size, format, color) = (texture.size(), texture.format(), texture.color());
+        gpu_frame::validate_gpu_size(size)?;
+        gpu_frame::validate_biplanar_size(format, size)?;
+        let hdr_peak_nits =
+            gpu_frame::resolve_hdr_peak_nits(color.transfer, texture.hdr_peak_nits(), || None);
+        self.replace(Frame::from_source(
+            frame_id,
+            Source::Shared(texture),
             size,
-            format: Format::Bgra,
-            color: ColorInfo::default(),
-            orient: Orient::UP,
-            source: Source::Shared(texture),
-        });
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            crate::frame::FrameStorageKind::Gpu,
+        ));
         Ok(())
     }
+
     /// Shows the frame in a dmabuf (`linux::Dmabuf`), read on Rune's Vulkan device the first time
     /// it draws.
     #[cfg(target_os = "linux")]
     pub fn push_dmabuf(&self, frame: linux::Dmabuf, frame_id: u64) -> Result<(), String> {
-        let size = frame.size();
-        if size.contains(&0) || size.iter().any(|v| *v > 16384) {
-            return Err("video size must be 1..16384".into());
-        }
-        self.replace(Frame {
-            id: frame_id,
+        self.push_dmabuf_oriented(frame, frame_id, Orient::UP)
+    }
+
+    /// Like [`Self::push_dmabuf`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright(size)`; see [`Orient`].
+    #[cfg(target_os = "linux")]
+    pub fn push_dmabuf_oriented(
+        &self,
+        frame: linux::Dmabuf,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        validate_orient(orient)?;
+        let (size, format, color) = (frame.size(), frame.format(), frame.color());
+        gpu_frame::validate_gpu_size(size)?;
+        let hdr_peak_nits =
+            gpu_frame::resolve_hdr_peak_nits(color.transfer, frame.hdr_peak_nits(), || None);
+        self.replace(Frame::from_source(
+            frame_id,
+            Source::Dmabuf(frame),
             size,
-            format: Format::Bgra,
-            color: ColorInfo::default(),
-            orient: Orient::UP,
-            source: Source::Dmabuf(frame),
-        });
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            crate::frame::FrameStorageKind::Gpu,
+        ));
         Ok(())
     }
+
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
     /// `value`.
     #[cfg(target_os = "windows")]
-    pub(crate) fn push_decoded(&self, planes: Arc<windows::DecodedPlanes>, value: u64, frame_id: u64, format: Format, color: ColorInfo, orient: Orient) {
+    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
+    pub(crate) fn push_decoded(
+        &self,
+        planes: Arc<windows::DecodedPlanes>,
+        value: u64,
+        frame_id: u64,
+        format: Format,
+        color: ColorInfo,
+        orient: Orient,
+    ) {
         let size = planes.size;
-        self.replace(Frame { id: frame_id, size, format, color, orient, source: Source::Decoded(planes, value) });
+        self.replace(Frame::from_source(
+            frame_id,
+            Source::Decoded(planes, value),
+            size,
+            format,
+            color,
+            None,
+            orient,
+            crate::frame::FrameStorageKind::Gpu,
+        ));
     }
+
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
-    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-    pub(crate) fn push_web_video(&self, video: web_sys::HtmlVideoElement, size: [u32; 2], frame_id: u64) -> Result<Option<rune_core::Waker>, String> {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub(crate) fn push_web_video(
+        &self,
+        video: web_sys::HtmlVideoElement,
+        size: [u32; 2],
+        frame_id: u64,
+    ) -> Result<Option<rune_core::Waker>, String> {
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("video size must be 1..16384".into());
         }
         // The player calls the waker after releasing its locks.
-        Ok(self.publish(Frame {
-            id: frame_id,
+        Ok(self.publish_arc(Arc::new(Frame::from_source(
+            frame_id,
+            Source::WebVideo(WebVideoFrame(video)),
             size,
-            format: Format::Bgra,
-            color: ColorInfo::default(),
-            orient: Orient::UP,
-            source: Source::WebVideo(WebVideoFrame(video)),
-        }))
+            Format::Bgra,
+            ColorInfo::default(),
+            None,
+            Orient::UP,
+            crate::frame::FrameStorageKind::Gpu,
+        ))))
     }
+
     fn replace(&self, frame: Frame) {
-        if let Some(wake) = self.publish(frame) {
+        self.replace_with_delta(frame, None);
+    }
+
+    fn replace_with_delta(&self, frame: Frame, delta: Option<ByteFrameDelta>) {
+        if let Some(wake) = self.publish_arc_with_delta(Arc::new(frame), delta) {
             wake();
         }
     }
-    fn publish(&self, frame: Frame) -> Option<rune_core::Waker> {
-        let (old, wake) = {
-            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+
+    pub(crate) fn replace_arc(&self, frame: Arc<Frame>) {
+        if let Some(wake) = self.publish_arc_with_delta(frame, None) {
+            wake();
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    fn publish_arc(&self, frame: Arc<Frame>) -> Option<rune_core::Waker> {
+        self.publish_arc_with_delta(frame, None)
+    }
+
+    fn publish_arc_with_delta(
+        &self,
+        frame: Arc<Frame>,
+        delta: Option<ByteFrameDelta>,
+    ) -> Option<rune_core::Waker> {
+        let clean = delta.filter(|d| !d.is_none());
+        let (old, old_delta, wake) = {
+            let mut s = self.state();
             s.revision = next_revision();
-            (s.latest.replace(Arc::new(frame)), s.waker.clone())
+            let old_delta = std::mem::replace(&mut s.latest_byte_delta, clean);
+            (s.latest.replace(frame), old_delta, s.waker.clone())
         };
-        drop(old); // CoreVideo release never runs under the mailbox lock.
+        drop((old, old_delta)); // CoreVideo release never runs under the mailbox lock.
         wake
     }
+
     #[doc(hidden)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).latest.clone()
+        self.state().latest.clone()
     }
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
-    fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
-        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        s.latest.clone().map(|f| (f, s.mirrored))
-    }
+
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
-        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
     }
-    pub(crate) fn set_error(&self, error: Option<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).error = error;
+
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    pub(crate) fn latest_draw_snapshot(
+        &self,
+    ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {
+        let s = self.state();
+        s.latest
+            .clone()
+            .map(|f| (f, s.mirrored, s.revision, s.latest_byte_delta.clone()))
     }
+
+    pub(crate) fn set_error(&self, error: Option<String>) {
+        self.state().error = error;
+    }
+
     #[doc(hidden)]
     pub fn key(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        Arc::as_ptr(&self.0).addr()
     }
+
     /// Monotonic revision of the picture this surface shows (its latest frame and mirror flag),
     /// unique across surfaces and bumped whenever what draws changes.
     #[doc(hidden)]
     pub fn revision(&self) -> u64 {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).revision
+        self.state().revision
     }
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+
+    #[cfg(any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+    ))]
     fn report(&self, timing: FrameTiming) {
-        let observer = {
+        let (observer, submitted_video) = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.
-            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if timing.completed_at.is_some() {
+            let mut s = self.state();
+            let submitted_video = if timing.completed_at.is_some() {
                 s.completed += 1;
+                None
             } else {
                 s.submitted += 1;
-            }
-            if s.timing.as_ref().is_none_or(|old| old.submitted_at <= timing.submitted_at) {
+                #[cfg(target_os = "linux")]
+                {
+                    s.video.clone()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None::<Arc<crate::video::Shared>>
+                }
+            };
+            if s.timing
+                .as_ref()
+                .is_none_or(|old| old.submitted_at <= timing.submitted_at)
+            {
                 s.timing = Some(timing.clone());
             }
-            s.observer.clone()
+            (s.observer.clone(), submitted_video)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(video) = submitted_video {
+            crate::video::note_surface_submitted(&video, timing.frame_id);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = submitted_video;
         if let Some(f) = observer {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(timing))).ok();
         }
@@ -492,7 +689,7 @@ impl NativeSurface {
 /// A device Rune made, `presented` when it draws a window: its GPU is the one shared-texture
 /// producers render on (`windows::adapter_luid`, `linux::import_target`).
 #[doc(hidden)]
-pub fn note_device(device: &wgpu::Device, presented: bool) {
+pub fn note_device(device: &rune_gpu::Device, presented: bool) {
     #[cfg(target_os = "windows")]
     if presented {
         windows::note_adapter(device);
@@ -501,7 +698,11 @@ pub fn note_device(device: &wgpu::Device, presented: bool) {
     if presented {
         linux::note_device(device);
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    if presented {
+        android::note_device(device);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     let _ = (device, presented);
 }
 
@@ -515,303 +716,5 @@ pub fn release_removed_device() {
     {
         windows::release_removed_device();
         crate::video::release_removed_device();
-    }
-}
-
-/// A node's video draw in painter order. Geometry is already in device pixels.
-#[derive(Clone, Debug)]
-pub struct SurfaceDraw {
-    pub surface: NativeSurface,
-    pub fit: SurfaceFit,
-    pub before_instance: u32,
-    pub rect: [f32; 4],
-    pub radii: [f32; 4],
-    pub clip: [f32; 4],
-    /// Packed as `render::Instance::fade`.
-    pub fade: [u32; 4],
-    pub opacity: f32,
-}
-
-/// Snapshot of what one [`SurfaceDraw`] draws and where, used by windows to skip unchanged
-/// timer frames without keeping the drawn frame alive.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SurfaceStamp {
-    revision: u64,
-    place: place::SurfacePlace,
-    filter: ImageFilter,
-    fit: SurfaceFit,
-    before_instance: u32,
-    rect: [u32; 4],
-    radii: [u32; 4],
-    clip: [u32; 4],
-    fade: [u32; 4],
-    opacity: u32,
-}
-
-impl SurfaceDraw {
-    /// Sets how this draw samples the surface when scaled (`ImageFilter::Linear` by default).
-    pub fn with_image_filter(mut self, filter: ImageFilter) -> Self {
-        self.surface = self.surface.filtered(filter);
-        self
-    }
-
-    /// How this draw samples the surface when scaled (`ImageFilter::Linear` by default).
-    pub fn image_filter(&self) -> ImageFilter {
-        self.surface.filter()
-    }
-
-    #[doc(hidden)]
-    pub fn stamp(&self) -> SurfaceStamp {
-        SurfaceStamp {
-            revision: self.surface.revision(),
-            place: self.surface.place(),
-            filter: self.surface.filter(),
-            fit: self.fit,
-            before_instance: self.before_instance,
-            rect: self.rect.map(f32::to_bits),
-            radii: self.radii.map(f32::to_bits),
-            clip: self.clip.map(f32::to_bits),
-            fade: self.fade,
-            opacity: self.opacity.to_bits(),
-        }
-    }
-}
-
-/// Independent scalar colour oracle: encoded YCbCr -> extended-range linear sRGB.
-pub fn nv12_reference(y: u8, cb: u8, cr: u8, format: Format, color: ColorInfo) -> [f32; 3] {
-    let (y, u, v) = if format == Format::Nv12Video {
-        ((y as f32 - 16.0) / 219.0, (cb as f32 - 128.0) / 224.0, (cr as f32 - 128.0) / 224.0)
-    } else {
-        (y as f32 / 255.0, (cb as f32 - 128.0) / 255.0, (cr as f32 - 128.0) / 255.0)
-    };
-    let (kr, kb) = match color.matrix {
-        Matrix::Bt601 => (0.299, 0.114),
-        Matrix::Bt709 => (0.2126, 0.0722),
-        Matrix::Bt2020 => (0.2627, 0.0593),
-    };
-    let r = y + 2.0 * (1.0 - kr) * v;
-    let b = y + 2.0 * (1.0 - kb) * u;
-    let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    let lin = [r, g, b].map(|x| linear(x.clamp(0.0, 1.0), color.transfer));
-    if color.gamut == ColorGamut::DisplayP3 {
-        rune_core::color::linear_p3_to_srgb(lin)
-    } else {
-        lin
-    }
-}
-/// Linear light for an encoded sample. `Srgb`/`Bt709` return display light where 1.0 is an
-/// SDR white; `Pq` returns ST 2084's absolute signal (1.0 = 10,000 cd/m²) and `Hlg` the BT.2100
-/// scene light before the OOTF (1.0 = the signal's peak). The shader converts both for display.
-pub fn linear(x: f32, transfer: Transfer) -> f32 {
-    match transfer {
-        Transfer::Srgb => rune_core::color::srgb_decode(x),
-        Transfer::Bt709 => {
-            if x < 0.081 {
-                x / 4.5
-            } else {
-                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
-            }
-        }
-        Transfer::Pq => {
-            // SMPTE ST 2084 EOTF: the constants are the standard's.
-            const M1: f32 = 0.159_301_76;
-            const M2: f32 = 78.843_75;
-            const C1: f32 = 0.835_937_5;
-            const C2: f32 = 18.851_562;
-            const C3: f32 = 18.687_5;
-            let e = x.clamp(0.0, 1.0).powf(1.0 / M2);
-            ((e - C1).max(0.0) / (C2 - C3 * e).max(1e-6)).powf(1.0 / M1)
-        }
-        Transfer::Hlg => {
-            // BT.2100 inverse OETF: 0..1 signal to scene light, with the standard's constants.
-            const A: f32 = 0.178_832_77;
-            const B: f32 = 0.284_668_92;
-            const C: f32 = 0.559_910_73;
-            let x = x.clamp(0.0, 1.0);
-            if x <= 0.5 {
-                x * x / 3.0
-            } else {
-                ((x - C).exp() + B) / A
-            }
-        }
-    }
-}
-
-/// Synthetic bars, gradient and one-pixel text-like strokes. No decoded content is copied by import.
-pub fn synthetic(width: u32, height: u32, phase: u64) -> ByteFrame {
-    let (w, h) = ((width.clamp(2, 16384) & !1) as usize, (height.clamp(2, 16384) & !1) as usize);
-    let bars = [
-        [235, 128, 128],
-        [210, 16, 146],
-        [170, 166, 16],
-        [145, 54, 34],
-        [106, 202, 222],
-        [81, 90, 240],
-        [41, 240, 110],
-        [16, 128, 128],
-    ];
-    let mut y = vec![0; w * h];
-    let mut uv = vec![128; w * h / 2];
-    for row in 0..h {
-        for x in 0..w {
-            y[row * w + x] = if row < h / 3 {
-                bars[x * 8 / w][0]
-            } else if row < 2 * h / 3 {
-                (16 + x * 219 / w) as u8
-            } else if (x as u64).wrapping_add(phase).is_multiple_of(8) || row.is_multiple_of(9) {
-                235
-            } else {
-                16
-            };
-        }
-    }
-    for row in 0..h / 6 {
-        for x in 0..w / 2 {
-            let bar = bars[x * 16 / w];
-            let i = row * w + x * 2;
-            uv[i] = bar[1];
-            uv[i + 1] = bar[2];
-        }
-    }
-    ByteFrame {
-        width: w as u32,
-        height: h as u32,
-        format: Format::Nv12Video,
-        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb },
-        planes: [y, uv],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn latest_wins_and_releases_old_frames() {
-        let surface = NativeSurface::new();
-        surface.push_bytes(synthetic(16, 16, 0), 1).unwrap();
-        let held = surface.latest().unwrap();
-        let old = Arc::downgrade(&held);
-        let producer = surface.clone();
-        std::thread::spawn(move || {
-            for id in 2..100 {
-                producer.push_bytes(synthetic(16, 16, id), id).unwrap();
-            }
-        })
-        .join()
-        .unwrap();
-        assert_eq!(surface.latest().unwrap().id, 99);
-        assert!(old.upgrade().is_some());
-        drop(held);
-        assert!(old.upgrade().is_none());
-        let newest = Arc::downgrade(&surface.latest().unwrap());
-        surface.clear();
-        assert!(newest.upgrade().is_none());
-    }
-    #[test]
-    fn range_endpoints_and_neutral_chroma() {
-        for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3] {
-            for matrix in [Matrix::Bt601, Matrix::Bt709] {
-                for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                    let c = ColorInfo { matrix, transfer, gamut };
-                    assert_eq!(nv12_reference(16, 128, 128, Format::Nv12Video, c), [0.0; 3]);
-                    for v in nv12_reference(235, 128, 128, Format::Nv12Video, c) {
-                        assert!((v - 1.0).abs() < 1e-6, "{c:?}: white={v}");
-                    }
-                    assert_eq!(nv12_reference(0, 128, 128, Format::Nv12Full, c), [0.0; 3]);
-                }
-            }
-        }
-        // Display P3 primary red in NV12 full-range produces extended linear sRGB matching Color::p3.
-        let srgb_red = nv12_reference(
-            54,
-            99,
-            255,
-            Format::Nv12Full,
-            ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb },
-        );
-        let p3_red = nv12_reference(
-            54,
-            99,
-            255,
-            Format::Nv12Full,
-            ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::DisplayP3 },
-        );
-        assert_eq!(p3_red, rune_core::color::linear_p3_to_srgb(srgb_red));
-        assert!(p3_red[0] > 1.2, "Display P3 red must exceed 1.2 linear sRGB: {p3_red:?}");
-        assert!(p3_red[1] < -0.04, "Display P3 red green channel must be negative: {p3_red:?}");
-    }
-    #[test]
-    fn srgb_linear_matches_reference_formula_bit_for_bit() {
-        let reference = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
-        for v in 0..=255u8 {
-            let x = v as f32 / 255.0;
-            assert_eq!(linear(x, Transfer::Srgb).to_bits(), reference(x).to_bits(), "byte {v}");
-        }
-        for x in [-0.5, -0.0, 0.0, 0.04044, 0.04045, 0.04046, 0.5, 1.0, 1.5] {
-            assert_eq!(linear(x, Transfer::Srgb).to_bits(), reference(x).to_bits(), "float {x}");
-        }
-    }
-    #[test]
-    fn revision_and_stamp_track_surface_mutations_without_holding_frames() {
-        let a = NativeSurface::new();
-        let b = NativeSurface::new();
-        assert_ne!(a.revision(), b.revision(), "distinct surfaces start with distinct revisions");
-        assert_eq!(a.revision(), a.clone().revision(), "clones share revision");
-
-        let r0 = a.revision();
-        a.clear();
-        assert_eq!(a.revision(), r0, "clearing an empty surface does not bump revision");
-        a.set_mirrored(false);
-        assert_eq!(a.revision(), r0, "redundant set_mirrored(false) does not bump revision");
-
-        a.push_bytes(synthetic(16, 16, 0), 1).unwrap();
-        let r1 = a.revision();
-        assert!(r1 > r0, "push_bytes bumps revision");
-
-        a.set_mirrored(true);
-        let r2 = a.revision();
-        assert!(r2 > r1, "set_mirrored(true) bumps revision");
-        a.set_mirrored(true);
-        assert_eq!(a.revision(), r2, "redundant set_mirrored(true) keeps revision");
-
-        a.clear();
-        let r3 = a.revision();
-        assert!(r3 > r2, "clear on a populated surface bumps revision");
-        a.clear();
-        assert_eq!(a.revision(), r3, "second clear while empty keeps revision");
-
-        a.push_bytes(synthetic(16, 16, 0), 1).unwrap();
-        let r4 = a.revision();
-        assert!(r4 > r3, "re-pushing gets a fresh monotonic revision");
-
-        let base = SurfaceDraw {
-            surface: a.clone(),
-            fit: SurfaceFit::Fit,
-            before_instance: 3,
-            rect: [0.0, 0.0, 100.0, 50.0],
-            radii: [0.0; 4],
-            clip: [0.0, 0.0, 100.0, 50.0],
-            fade: [0; 4],
-            opacity: 1.0,
-        };
-        let s0 = base.stamp();
-        assert_eq!(s0, base.stamp());
-
-        let mut neg_zero = base.clone();
-        neg_zero.rect[0] = -0.0;
-        assert_ne!(s0, neg_zero.stamp(), "stamp compares f32 fields bit-for-bit");
-
-        let mut placed = base.clone();
-        placed.surface = a.placed(place::SurfacePlace { anchor: [place::Align::Start; 2], unscaled: true });
-        assert_ne!(s0, placed.stamp(), "place change changes stamp");
-
-        assert_eq!(base.image_filter(), ImageFilter::Linear);
-        let nearest = base.clone().with_image_filter(ImageFilter::Nearest);
-        assert_eq!(nearest.image_filter(), ImageFilter::Nearest);
-        assert_ne!(s0, nearest.stamp(), "filter change changes stamp");
-
-        a.push_bytes(synthetic(16, 16, 1), 2).unwrap();
-        assert_ne!(s0, base.stamp(), "push_bytes changes stamp");
     }
 }

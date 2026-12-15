@@ -2,11 +2,11 @@
 
 use std::cell::Cell;
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
 };
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::tests_support::{ak_node, press_key};
 use super::{Actions, Activation, Deactivation};
@@ -35,7 +35,7 @@ impl TreeMirror {
             self.nodes.insert(id, node);
         }
         self.parent.clear();
-        let mut live = rustc_hash::FxHashSet::default();
+        let mut live = rune_core::fx::FxHashSet::default();
         let mut stack: Vec<NodeId> = self.root.into_iter().collect();
         while let Some(id) = stack.pop() {
             if !live.insert(id) { continue; }
@@ -86,7 +86,7 @@ fn assert_no_scroll_actions(node: &Node) {
 
 #[test]
 fn el_and_tx_sizes_and_cold_allocation_stay_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     let plain = el();
     assert!(plain.cold.a11y.more.is_none());
@@ -339,8 +339,11 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert!(clipped_x.iter().zip(original_rtl_x).all(|(a, b)| (a - b).abs() < 1e-4));
     assert_eq!(mirror.nodes[&grid_id].bounds(), Some(Rect::new(40.0, 85.0, 140.0, 100.0)));
 
-    // Unchanged repaint must skip the tree walk completely.
+    // Unchanged idle frame and unchanged paint-only repaint both skip the tree walk completely.
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_none());
     let paints = rt.paint_count();
+    rt.window_focus(false);
     rt.frame(0.0);
     assert!(rt.paint_count() > paints);
     assert!(rt.a11y_update().is_none());
@@ -356,19 +359,20 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
 
     use crate::text::TextLayout::Paragraphs;
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long")).unwrap();
-    let spec = rt.tree.nodes[i].text.clone().unwrap();
+    let spec = rt.tree.nodes[i].text().cloned().unwrap();
+    let input = rt.tree.nodes[i].input.clone();
     let Paragraphs(waiting) = rt
         .text
-        .layout_text(&spec.as_text_input(1.0, true), true, 1.0, Some(120.0), parley::Alignment::Start, None)
+        .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), parley::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };
-    rt.core_mut().tree.nodes[i].text_layout = Some(Paragraphs(waiting.clone()));
+    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(waiting.clone())));
     mirror.apply(rt.a11y_update().unwrap());
     let (filled, _) =
         rt.text.fill_paragraphs(&waiting, std::time::Duration::ZERO, (0.0, 100.0), f32::INFINITY).unwrap();
     assert!(filled.waiting());
-    rt.core_mut().tree.nodes[i].text_layout = Some(Paragraphs(filled));
+    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(filled)));
     let delta = rt.a11y_update().expect("lazy fill delta");
     assert!(delta.nodes.iter().any(|(_, n)| {
         n.class_name() == Some(super::tree::LINE_CLASS) && n.bounds().is_some_and(|b| b.x0 == 50.0)
@@ -788,12 +792,12 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     let path = core.tree.nodes.iter().find(|n| n.id == nid).unwrap().path.clone();
     assert!(!core.run_a11y(
         &mut app,
-        path,
-        super::actions::A11yAct::Delegate {
+        path.to_string(),
+        super::actions::A11yAct::Delegate(Box::new(super::actions::DelegateAct {
             target_key: "tab".into(),
             action: Ak::Click,
             proxy: Some(nid),
-        },
+        })),
         &mut Tx::default(),
     ));
     assert!(rt.accessibility_action("tab", Ak::Focus, None));

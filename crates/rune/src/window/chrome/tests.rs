@@ -103,11 +103,13 @@ fn no_user_close_path_calls_programmatic_close_directly() {
     // Native WindowEvent::CloseRequested must route through Host::close_requested, not Host::close.
     let events_src = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs")).unwrap();
     let mut in_close_req = false;
+    let mut brace_depth = 0usize;
     let mut saw_close_requested = false;
     for (idx, line) in events_src.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.contains("WindowEvent::CloseRequested =>") {
+        if !in_close_req && trimmed.contains("WindowEvent::CloseRequested =>") {
             in_close_req = true;
+            brace_depth = trimmed.matches('{').count().saturating_sub(trimmed.matches('}').count());
             continue;
         }
         if in_close_req {
@@ -117,7 +119,10 @@ fn no_user_close_path_calls_programmatic_close_directly() {
             if trimmed.contains("self.close_requested(") {
                 saw_close_requested = true;
             }
-            if trimmed == "}" {
+            brace_depth = brace_depth
+                .saturating_add(trimmed.matches('{').count())
+                .saturating_sub(trimmed.matches('}').count());
+            if brace_depth == 0 {
                 break;
             }
         }
@@ -275,4 +280,42 @@ fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditio
         !paint_src.contains("titlebar::linux::chosen"),
         "paint.rs must not use process-wide titlebar::linux::chosen() (X11 follows PropertyNotify instead)",
     );
+}
+
+#[test]
+fn linux_system_caption_respects_wm_actions_tiled_edges_and_full_screen() {
+    use super::linux_system_caption;
+    use crate::titlebar::CaptionButton::{Close, Maximize, Minimize};
+    use crate::titlebar::linux::{ButtonLayout, SYSTEM_HEADERBAR_HEIGHT, Sides};
+    use crate::{TiledEdges, WindowActions, WindowManagerState};
+
+    let wm = WindowManagerState {
+        tiled_edges: Some(TiledEdges { top: true, left: true, bottom: true, right: false }),
+        actions: WindowActions { minimize: Some(false), maximize: Some(true), ..Default::default() },
+        ..Default::default()
+    };
+    let cap = linux_system_caption(ButtonLayout::default(), false, false, true, wm);
+    assert!(cap.system_bar);
+    assert_eq!(cap.height, SYSTEM_HEADERBAR_HEIGHT);
+    assert_eq!(cap.buttons().to_vec(), [Maximize, Close]);
+    assert_eq!(cap.edges, Sides { right: true, ..Sides::NONE });
+
+    let floating = linux_system_caption(ButtonLayout::default(), false, false, true, WindowManagerState::default());
+    assert_eq!(floating.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(floating.edges, Sides::ALL);
+
+    let full = linux_system_caption(ButtonLayout::default(), false, true, true, WindowManagerState::default());
+    assert!(full.system_bar && full.hidden && full.buttons().is_empty());
+    assert_eq!(full.edges, Sides::NONE);
+}
+
+#[test]
+fn can_maximize_window_requires_both_resizable_and_maximize_button() {
+    use super::can_maximize_window;
+    use winit::window::WindowButtons;
+
+    assert!(can_maximize_window(true, WindowButtons::all()));
+    assert!(!can_maximize_window(false, WindowButtons::all()), "Wayland fixed-size window must not maximize");
+    assert!(!can_maximize_window(true, WindowButtons::all() - WindowButtons::MAXIMIZE));
+    assert!(!can_maximize_window(false, WindowButtons::CLOSE));
 }

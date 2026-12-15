@@ -8,58 +8,58 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use wasm_bindgen::JsCast;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
-use winit::window::{Window, WindowId};
+use rune_window::event::WindowEvent;
+use rune_window::event_loop::{ActiveEventLoop, EventLoopProxy};
+use rune_window::platform::web::WindowExtWebSys;
+use rune_window::window::{Window, WindowId};
 
-use crate::app::{IslandControl, SharedCore};
+use crate::app::{IslandControl, SharedCore, WebWindowEventTarget, classify_web_window_event};
 use crate::time::Instant;
-use crate::Env;
 
-use super::app::StartedWebApp;
-use super::gpu::Draw;
 use super::web_math::islands::IslandRegistry;
-use super::{Running, Wake, error, error_with_options, frame, gpu, health, input, page, platform, web_math};
+use super::{Running, Wake, error, error_with_options, frame, gpu, health, page, web_math};
 
+mod control;
 mod pending;
+mod start;
 
 pub use pending::mount_island;
 pub(crate) use pending::{PendingIsland, pending_from_app};
 pub(super) use pending::pending_from_shared;
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
-/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue.
+/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
+/// with the target-sized `profile` negotiated by `health::probe_webgpu_canvas`.
 fn share_webgpu_canvas(
-    shared: &crate::render::Gpu,
+    instance: rune_gpu::Instance,
+    adapter: rune_gpu::Adapter,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
+    profile: web_math::WebGpuCanvasProfile,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<gpu::ReadyGpu, String> {
-    let surface = shared
-        .instance
-        .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+    let surface = instance
+        .create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| e.to_string())?;
-    let gpu = crate::render::Gpu::from_device(
-        shared.instance.clone(),
-        shared.adapter.clone(),
-        shared.device.clone(),
-        shared.queue.clone(),
-    );
+    let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
+    gpu.set_web_canvas_profile(profile);
     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
 }
 
 /// Clones the WebGPU handles from `gpu` when its backend is `BrowserWebGpu` so sibling islands
 /// can create surfaces on the same device without requesting a second adapter or device.
-pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<crate::render::Gpu> {
-    if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::SharedWebGpu> {
+    if gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu {
         return None;
     }
-    Some(crate::render::Gpu::from_device(
+    let cloned = crate::render::Gpu::from_device(
         gpu.instance.clone(),
         gpu.adapter.clone(),
         gpu.device.clone(),
         gpu.queue.clone(),
-    ))
+    );
+    cloned.set_web_canvas_profile(gpu.web_canvas_profile());
+    Some(super::SharedWebGpu::new(cloned))
 }
 
 struct IslandSlot {
@@ -73,15 +73,22 @@ struct IslandSlot {
     independent_quit_unmounts: bool,
     running: Rc<RefCell<Option<Running>>>,
     resize_redraw: frame::ResizeRedraw,
+    start: super::Start,
+    adopted_gpu: bool,
+    shared_gpu_device: bool,
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
+    on_gpu_fallback: Option<crate::app::OnGpuFallback>,
+    occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
+    panic_target: super::panic_hook::TargetGuard,
 }
 
 impl IslandSlot {
     fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
-        let canvas = self.window.canvas();
+        self.control.fail(message);
+        let canvas = self.window.html_canvas();
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         if self.independent_shared {
@@ -109,15 +116,18 @@ impl IslandSlot {
         );
     }
 
-    fn close(self) {
+    fn close(self, mark_invisible: bool) {
         self.control.mark_mounted(false);
-        if let Some(mut r) = self.running.borrow_mut().take() {
+        let running = self.running.borrow_mut().take();
+        if let Some(mut r) = running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
-        r.app.cancel_after_presented();
-            r.close();
+            r.app.cancel_after_presented();
+            r.close(mark_invisible);
         }
-        if let Some(Ok(ready)) = self.pending_gpu.borrow_mut().take() {
-            let own_device = ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
+        let pending = self.pending_gpu.borrow_mut().take();
+        if let Some(Ok(ready)) = pending {
+            let own_device = !self.adopted_gpu
+                && ready.gpu.adapter.get_info().backend != rune_gpu::Backend::BrowserWebGpu;
             drop(ready.renderer);
             if own_device {
                 ready.gpu.device.destroy();
@@ -145,11 +155,16 @@ impl IslandManager {
     }
 
     pub(super) fn enqueue(&self, island: PendingIsland) -> Result<(), String> {
-        IslandRegistry::validate_canvas_id(&island.canvas_id)?;
+        if let Err(err) = IslandRegistry::validate_canvas_id(&island.canvas_id) {
+            island.control.fail(err.clone());
+            return Err(err);
+        }
         let dup = self.registry.borrow().has_canvas(&island.canvas_id)
             || self.queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
         if dup {
-            return Err(format!("canvas #{} is already mounted by a Rune island", island.canvas_id));
+            let err = format!("canvas #{} is already mounted by a Rune island", island.canvas_id);
+            island.control.fail(err.clone());
+            return Err(err);
         }
         self.queued.borrow_mut().push(island);
         Ok(())
@@ -177,11 +192,16 @@ impl IslandManager {
         let check_queued = self.queued.clone();
         page::set_host(
             Box::new(move |island| {
-                IslandRegistry::validate_canvas_id(&island.canvas_id)?;
+                if let Err(err) = IslandRegistry::validate_canvas_id(&island.canvas_id) {
+                    island.control.fail(err.clone());
+                    return Err(err);
+                }
                 let dup = registry.borrow().has_canvas(&island.canvas_id)
                     || queued.borrow().iter().any(|p| p.canvas_id == island.canvas_id);
                 if dup {
-                    return Err(format!("canvas #{} is already mounted by a Rune island", island.canvas_id));
+                    let err = format!("canvas #{} is already mounted by a Rune island", island.canvas_id);
+                    island.control.fail(err.clone());
+                    return Err(err);
                 }
                 queued.borrow_mut().push(island);
                 wake_proxy.send_event(Wake::Islands).ok();
@@ -215,423 +235,49 @@ impl IslandManager {
         }
     }
 
-    /// Creates `winit::window::Window`s and kicks off async font/GPU setup for every queued island.
-    pub(super) fn drain_queued(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        proxy: &EventLoopProxy<Wake>,
-        shared_webgpu: &mut Option<crate::render::Gpu>,
-    ) {
-        let batch = std::mem::take(&mut *self.queued.borrow_mut());
-        for mut pending in batch {
-            if pending.control.unmount_requested() {
-                pending.control.mark_mounted(false);
-                continue;
-            }
-            let extra = std::mem::take(&mut pending.extra_windows);
-            if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.canvas_id) {
-                error(&err, None, true, false);
-                pending.control.mark_mounted(false);
-                continue;
-            }
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                self.registry.borrow_mut().unregister(pending.id);
-                continue;
-            };
-            let Some(el) = doc.get_element_by_id(&pending.canvas_id) else {
-                error(&format!("canvas #{} not found in document", pending.canvas_id), None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
-                continue;
-            };
-            let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-                error(&format!("element #{} is not a <canvas>", pending.canvas_id), None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
-                continue;
-            };
-            let mut borrowed = page::Borrowed::default();
-            borrowed.canvas(&canvas);
-            let attrs = Window::default_attributes()
-                .with_title(pending.title)
-                .with_prevent_default(false)
-                .with_active(false)
-                .with_canvas(Some(canvas.clone()))
-                .with_append(false);
-            let window = match event_loop.create_window(attrs) {
-                Ok(w) => Arc::new(w),
-                Err(e) => {
-                    error(&e.to_string(), Some(&canvas), true, false);
-                    borrowed.give_back();
-                    self.registry.borrow_mut().unregister(pending.id);
-                    pending.control.mark_mounted(false);
-                    continue;
-                }
-            };
-            canvas.set_attribute("data-rune-canvas", "").ok();
-            if !canvas.has_attribute("tabindex") {
-                canvas.set_attribute("tabindex", "0").ok();
-            }
-            platform::style_inline_canvas(&canvas, pending.size.1, pending.fit_height);
-            let wake_proxy = proxy.clone();
-            let wake: crate::Waker = Arc::new(move || { wake_proxy.send_event(Wake::Islands).ok(); });
-            pending.control.connect(wake.clone());
-            pending.control.mark_mounted(true);
-            if pending.independent_shared {
-                pending.shared.connect(wake);
-            }
-            let fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>> = Rc::default();
-            if pending.font_urls.is_empty() {
-                *fonts.borrow_mut() = Some(Vec::new());
-            } else {
-                let fetches: Vec<_> = pending
-                    .font_urls
-                    .iter()
-                    .map(|url| (url.clone(), platform::fetch_bytes(url)))
-                    .collect();
-                let (slot, font_proxy) = (fonts.clone(), proxy.clone());
-                wasm_bindgen_futures::spawn_local(async move {
-                    let mut loaded = Vec::new();
-                    for (url, fut) in fetches {
-                        match wasm_bindgen_futures::JsFuture::from(fut).await {
-                            Ok(bytes) => loaded.push(js_sys::Uint8Array::new(&bytes).to_vec()),
-                            Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
-                        }
-                    }
-                    *slot.borrow_mut() = Some(loaded);
-                    font_proxy.send_event(Wake::Islands).ok();
-                });
-            }
-            let pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>> = Rc::default();
-            if let Some(shared_gpu) = shared_webgpu.as_ref()
-                && pending.compositor_features.is_empty()
-            {
-                *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
-            } else {
-                let (gpu_slot, gpu_proxy, features, shared_core) = (
-                    pending_gpu.clone(),
-                    proxy.clone(),
-                    pending.compositor_features,
-                    pending.shared.clone(),
-                );
-                wasm_bindgen_futures::spawn_local(async move {
-                    let res = gpu::gpu(canvas, features, &shared_core.quitting, false)
-                        .await
-                        .map(|(gpu, surface)| gpu::ReadyGpu { gpu, surface, renderer: None });
-                    *gpu_slot.borrow_mut() = Some(res);
-                    gpu_proxy.send_event(Wake::Islands).ok();
-                });
-            }
-            let window_id = window.id();
-            let resize_redraw = frame::ResizeRedraw::new_event(proxy.clone(), Wake::IslandResizeRedraw(window_id));
-            self.slots.push(IslandSlot {
-                id: pending.id,
-                control: pending.control.clone(),
-                window_id,
-                window,
-                borrowed,
-                shared: pending.shared.clone(),
-                independent_shared: pending.independent_shared,
-                independent_quit_unmounts: pending.independent_quit_unmounts,
-                running: Rc::default(),
-                resize_redraw,
-                fonts,
-                pending_gpu,
-                pending: Some(pending),
-                lost: Rc::default(),
-            });
-            for sub in extra {
-                if let Err(err) = self.enqueue(sub) {
-                    error(&err, None, true, false);
-                }
-            }
-        }
-        self.try_start_ready(proxy, shared_webgpu);
-    }
-
-    /// Starts any island whose fonts and GPU surface are ready.
-    pub(super) fn try_start_ready(
-        &mut self,
-        proxy: &EventLoopProxy<Wake>,
-        shared_webgpu: &mut Option<crate::render::Gpu>,
-    ) {
-        let mut failed_ids = Vec::new();
-        let mut spawned_sub_islands = Vec::new();
-        for slot in &mut self.slots {
-            if slot.running.borrow().is_some() || slot.pending.is_none() {
-                continue;
-            }
-            if slot.fonts.borrow().is_none() || slot.pending_gpu.borrow().is_none() {
-                continue;
-            }
-            let fonts = slot.fonts.borrow_mut().take().unwrap_or_default();
-            let taken = slot.pending_gpu.borrow_mut().take();
-            let ready = match taken {
-                Some(Ok(ready)) => ready,
-                Some(Err(e)) => {
-                    let on_gpu_fallback = slot.pending.as_mut().and_then(|p| p.on_gpu_fallback.take());
-                    slot.fail_gpu_init(&e, on_gpu_fallback);
-                    failed_ids.push(slot.id);
-                    continue;
-                }
-                None => continue,
-            };
-            let is_webgpu = ready.gpu.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu;
-            if is_webgpu && shared_webgpu.is_none() {
-                *shared_webgpu = clone_shared_webgpu(&ready.gpu);
-            }
-            let owns_gpu_device = !is_webgpu;
-            let mut pending = slot.pending.take().expect("pending island");
-            #[cfg(debug_assertions)]
-            let dev_state_key = pending.dev_state_key.take();
-            let fit_height = pending.fit_height;
-            let keep_awake = pending.keep_awake;
-            let transparent = pending.transparent;
-            let gpu_loss_policy = pending.gpu_loss_policy;
-            let spec_size = pending.size;
-            let window_key = pending.window_key.clone();
-            let on_ready = pending.on_ready.take();
-            let on_frame_encoded = pending.on_frame_encoded.take();
-            let on_gpu_fallback = pending.on_gpu_fallback.take();
-            let late_fonts = std::mem::take(&mut pending.late_font_urls);
-            let scale = slot.window.scale_factor() as f32;
-            let max_dim = ready.gpu.device.limits().max_texture_dimension_2d.max(1);
-            let inner = slot.window.inner_size();
-            let css = slot.window.canvas().map_or((0.0, 0.0), |c| (c.client_width().max(0) as f32, c.client_height().max(0) as f32));
-            let fixed = web_math::fix_canvas_size(css, (inner.width, inner.height), spec_size, scale, fit_height);
-            let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
-            let dark = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|q| q.matches());
-            let wake_proxy = proxy.clone();
-            let wake: crate::Waker = Arc::new(move || { wake_proxy.send_event(Wake::Islands).ok(); });
-            let live_proxy = proxy.clone();
-            let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
-            let StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability } = pending.start(
-                fonts,
-                (size.width as f32 / scale, size.height as f32 / scale),
-                Env::new(dark, scale),
-                wake.clone(),
-                live_wake,
-            );
-            let frame_reports = crate::frame::encoded::FrameReports::with_observability(
-                on_frame_encoded,
-                observability.wants_stages(),
-                observability.observation_slot(),
-                Some(&window_key),
-            );
-            let sync_proxy = proxy.clone();
-            app.install_state_notify(Box::new(move |group_id| {
-                sync_proxy.send_event(Wake::SyncGroup(group_id)).ok();
-            }));
-            spawned_sub_islands.extend(app.take_queued_web_islands());
-            if fit_height {
-                let w = (size.width as f32 / scale).max(1.0);
-                {
-                    let rt = app.rt_mut();
-                    rt.host.set_fit_height(true);
-                    rt.set_viewport((w, spec_size.1), scale);
-                }
-                let h = app.content_height();
-                app.rt_mut().set_viewport((w, h), scale);
-                size.height = (h * scale).round().max(1.0) as u32;
-                if let Some(canvas) = slot.window.canvas() {
-                    canvas.style().set_property("height", &format!("{h}px")).ok();
-                }
-            }
-            let now = Instant::now();
-            {
-                let rt = app.rt_mut();
-                rt.set_os_drag(false);
-                rt.set_pointer_lock_policy(crate::runtime::LockPolicy::Async);
-                rt.wall_start = Some(now);
-                rt.host.open_urls_natively = true;
-                rt.frame.set_record_events(false);
-            }
-            let mut clipboard = crate::clipboard::Client::default();
-            clipboard.connect(wake.clone());
-            let mut frame_capture = crate::frame::capture::CaptureClient::default();
-            frame_capture.connect(wake);
-            slot.shared.set_visible(true);
-            let physical = (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim));
-            let side = match gpu::gpu_side(
-                ready,
-                physical,
-                app.rt_mut(),
-                transparent,
-                gpu_loss_policy,
-                slot.lost.clone(),
-                proxy.clone(),
-            ) {
-                Ok(side) => side,
-                Err(e) => {
-                    slot.fail_gpu_init(&e, on_gpu_fallback);
-                    failed_ids.push(slot.id);
-                    continue;
-                }
-            };
-            app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-            let cursor = crate::cursor::os::OsCursor::new();
-            app.rt_mut().set_touch_hold_policy(web_math::web_touch_hold_policy(input::live_touch_context_menu()));
-            let Some(canvas) = slot.window.canvas() else {
-                failed_ids.push(slot.id);
-                continue;
-            };
-            let input = input::Bridge::new(
-                &canvas,
-                Rc::downgrade(&slot.running),
-                slot.window.clone(),
-                input::Mode {
-                    embedded: true,
-                    fit_height,
-                    document: false,
-                    test_id_attr: app.rt().test_id_attribute(),
-                    automation: app.rt().host.web_automation,
-                },
-            );
-            if keep_awake {
-                input::sync_keep_awake(&input.handle, true);
-            }
-            #[cfg(debug_assertions)]
-            let _dev_state = dev_state_key.map(|key| super::dev_state::install(key, Rc::downgrade(&slot.running)));
-            *slot.running.borrow_mut() = Some(Running {
-                draw: Draw::Gpu(side),
-                app,
-                shared: slot.shared.clone(),
-                clock: crate::frame::clock::FrameClock::new(now),
-                suspended: false,
-                full_redraw: true,
-                embedded: true,
-                document: false,
-                presented: false,
-                cpu_blocked_on_gpu: false,
-                last_presented: None,
-                window_key,
-                owns_gpu_device,
-                on_ready,
-                frame_reports,
-                observability,
-                late_fonts,
-                fonts: spec_fonts,
-                band: None,
-                size: physical,
-                cursor,
-                #[cfg(debug_assertions)]
-                _dev_state,
-                _menus: menus,
-                shortcuts,
-                input,
-                web_images: Default::default(),
-                clipboard,
-                frame_capture,
-            });
-            slot.window.request_redraw();
-        }
-        for id in failed_ids {
-            self.unmount_island(id);
-        }
-        if !spawned_sub_islands.is_empty() {
-            for sub in spawned_sub_islands {
-                if let Err(err) = self.enqueue(sub) {
-                    error(&err, None, true, false);
-                }
-            }
-            proxy.send_event(Wake::Islands).ok();
-        }
-    }
-
-    /// Processes `IslandHandle::unmount()`, `IslandHandle::request_redraw()`, and independent
-    /// `AppHandle` updates/closes across all islands.
-    pub(super) fn process_controls(&mut self, proxy: &EventLoopProxy<Wake>) {
-        let mut to_unmount = Vec::new();
-        let mut newly_queued = Vec::new();
-        for slot in &mut self.slots {
-            if slot.control.unmount_requested() {
-                to_unmount.push(slot.id);
-                continue;
-            }
-            if slot.independent_quit_unmounts && slot.shared.quitting.load(Ordering::Acquire) {
-                to_unmount.push(slot.id);
-                continue;
-            }
-            if slot.control.take_redraw_requested() {
-                if let Some(r) = &mut *slot.running.borrow_mut() {
-                    r.full_redraw = true;
-                }
-                slot.window.request_redraw();
-            }
-            if let Some(r) = &mut *slot.running.borrow_mut() {
-                newly_queued.extend(r.app.take_queued_web_islands());
-                if slot.independent_shared {
-                    r.shortcuts.drain();
-                    r.clipboard.receive_core(r.app.rt_mut());
-                    r.frame_capture.receive_core(r.app.rt_mut());
-                    let requests = slot.shared.take_window();
-                    if let Some(scheme) = requests.color_scheme {
-                        crate::window::set_app_color_scheme_state(scheme);
-                    }
-                    if requests.quit.is_some() || matches!(requests.window, Some(crate::app::WindowRequest::Close)) {
-                        to_unmount.push(slot.id);
-                        continue;
-                    }
-                    let had_updates = {
-                        let _receiving = r.shortcuts.receiving();
-                        r.app.drain_updates()
-                    };
-                    if had_updates || requests.woken {
-                        r.full_redraw = true;
-                        if !had_updates {
-                            r.app.rt_mut().invalidate();
-                        }
-                        if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
-                            r.app.covered_wake();
-                            r.commit_requests(&slot.window);
-                            if r.app.rt_mut().shell_request.take().is_some() {
-                                to_unmount.push(slot.id);
-                            }
-                        } else {
-                            slot.window.request_redraw();
-                        }
-                    }
-                }
-            }
-        }
-        for id in to_unmount {
-            self.unmount_island(id);
-        }
-        if !newly_queued.is_empty() {
-            for sub in newly_queued {
-                if let Err(err) = self.enqueue(sub) {
-                    error(&err, None, true, false);
-                }
-            }
-            proxy.send_event(Wake::Islands).ok();
-        }
-    }
-
-    /// Marks every island belonging to shared-state `group_id` dirty and schedules its redraw.
-    pub(super) fn sync_shared_group(&mut self, group_id: u64) {
-        for slot in &mut self.slots {
-            if let Some(r) = &mut *slot.running.borrow_mut()
-                && r.app.state_group() == Some(group_id)
-                && r.app.sync_shared_state()
-            {
-                r.full_redraw = true;
-                if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
-                    r.app.covered_wake();
-                    r.commit_requests(&slot.window);
-                } else {
-                    slot.window.request_redraw();
-                }
-            }
-        }
-    }
-
     /// Unmounts one island cleanly, releasing its listeners, `ResizeObserver`, surface, and
     /// `[data-rune-a11y]` mirror without affecting sibling islands.
     pub(super) fn unmount_island(&mut self, id: u64) {
         if let Some(pos) = self.slots.iter().position(|s| s.id == id) {
-            let slot = self.slots.remove(pos);
+            let slot = self.slots.swap_remove(pos);
             self.registry.borrow_mut().unregister(slot.id);
-            slot.close();
+            let other_slots_sharing_core = self
+                .slots
+                .iter()
+                .any(|other| Arc::ptr_eq(&other.shared, &slot.shared));
+            let mark_invisible = web_math::islands::should_mark_shared_invisible_on_close(
+                other_slots_sharing_core,
+                !slot.independent_shared,
+                self.registry.borrow().primary_alive(),
+            );
+            slot.close(mark_invisible);
+        }
+    }
+
+    /// Routes `event` for `window_id`: dispatches live sibling-island events (exiting the loop if
+    /// the last island unmounts with no live primary), drops stale events from closed islands or
+    /// retired primary windows, and returns `Some(event)` only when `window_id` matches the active
+    /// primary window.
+    pub(super) fn filter_primary_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        primary_window_id: Option<WindowId>,
+        window_id: WindowId,
+        event: WindowEvent,
+        proxy: &EventLoopProxy<Wake>,
+        shared_webgpu: &mut Option<super::SharedWebGpu>,
+    ) -> Option<WindowEvent> {
+        match classify_web_window_event(self.has_window(window_id), primary_window_id, window_id) {
+            WebWindowEventTarget::Island => {
+                self.drain_lost_devices(shared_webgpu);
+                self.window_event(window_id, event, proxy);
+                if self.should_exit_loop() {
+                    event_loop.exit();
+                }
+                None
+            }
+            WebWindowEventTarget::Stale => None,
+            WebWindowEventTarget::Primary => Some(event),
         }
     }
 
@@ -642,7 +288,34 @@ impl IslandManager {
         if matches!(event, WindowEvent::Focused(_)) {
             return true;
         }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.slots[idx].occluded = occluded;
+            let should_unmount = if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                let (reveal_redraw, should_end) = r.handle_occluded(
+                    occluded,
+                    !self.slots[idx].shared.is_visible(),
+                    &self.slots[idx].window,
+                );
+                if reveal_redraw && !should_end {
+                    r.request_redraw_uncapped(&self.slots[idx].window);
+                }
+                should_end
+            } else {
+                false
+            };
+            if should_unmount {
+                let id = self.slots[idx].id;
+                self.unmount_island(id);
+            }
+            return true;
+        }
         if matches!(event, WindowEvent::RedrawRequested) {
+            if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
+                if !self.slots[idx].occluded && self.slots[idx].shared.is_visible() {
+                    let _ = r.note_occluded(false);
+                }
+                r.note_redraw_delivered();
+            }
             self.redraw_slot(idx, proxy);
             return true;
         }
@@ -650,28 +323,38 @@ impl IslandManager {
         let mut running = slot.running.borrow_mut();
         let Some(r) = &mut *running else { return true };
         let _input = crate::input::time::arrived(&event);
-        if _input.is_some() { r.frame_reports.note_input_now(); }
-        if r.window_input(&event, &slot.window) {
-            r.full_redraw = true;
-            slot.window.request_redraw();
+        if _input.is_some()
+            && let Some(at) = crate::input::time::current()
+        {
+            r.frame_reports.note_input_dispatch(at);
+            r.note_frame_cap_input(&slot.window, at);
+        }
+        if frame::run_with_island_recovery(r, &slot.window, crate::PanicPhase::Handler, |r| {
+            r.window_input(&event, &slot.window)
+        }) == Some(true)
+        {
+            r.request_redraw(&slot.window);
             return true;
         }
         match event {
             WindowEvent::Resized(size) => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
+                r.frame_cap.arm_urgent();
                 r.resize_surface(&slot.window, size, slot.window.scale_factor() as f32);
                 slot.resize_redraw.resized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                r.full_redraw = true;
+                r.frame_touch.mark_full();
+                r.frame_cap.arm_urgent();
                 if let Some(side) = r.draw.gpu_mut() { side.damage.reset(); }
                 r.resize_surface(&slot.window, slot.window.inner_size(), scale_factor as f32);
                 slot.resize_redraw.resized();
             }
             WindowEvent::ThemeChanged(theme) => {
-                r.full_redraw = true;
-                r.app.rt_mut().set_system_dark(theme == winit::window::Theme::Dark);
-                slot.window.request_redraw();
+                r.frame_touch.mark_full();
+                r.frame_cap.arm_urgent();
+                r.app.rt_mut().set_system_dark(theme == rune_window::window::Theme::Dark);
+                r.request_redraw_uncapped(&slot.window);
             }
             _ => {}
         }
@@ -691,10 +374,14 @@ impl IslandManager {
         let (fatal, should_unmount) = {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { return };
-            frame::redraw_island(r, &slot.window, proxy)
+            if let Some(why) = r.draw.gpu_mut().and_then(|side| side.renderer.poll_uber_check()) {
+                (Some(format!("The GPU rejected Rune's shader ({why}).")), false)
+            } else {
+                frame::redraw_island(r, &slot.window, proxy)
+            }
         };
         if let Some(msg) = fatal {
-            error(&msg, slot.window.canvas().as_ref(), true, false);
+            error(&msg, slot.window.html_canvas().as_ref(), true, false);
             let id = slot.id;
             self.unmount_island(id);
         } else if should_unmount {
@@ -704,54 +391,122 @@ impl IslandManager {
     }
 
     pub(super) fn wake_live(&mut self) {
+        let now = Instant::now();
         for slot in &self.slots {
             if let Some(r) = &mut *slot.running.borrow_mut() && r.app.rt().live_pending() {
-                r.full_redraw = true;
-                slot.window.request_redraw();
+                r.frame_touch.mark_full();
+                r.request_redraw_capped(&slot.window, now);
             }
         }
     }
 
     pub(super) fn poll_gpu_checks(&mut self) {
+        let mut failed = Vec::new();
         for slot in &self.slots {
-            if let Some(r) = &mut *slot.running.borrow_mut()
-                && let Some(side) = r.draw.gpu_mut()
-            {
-                if side.renderer.poll_breaker_checks(&side.gpu.device) {
-                    r.full_redraw = true;
-                    slot.window.request_redraw();
+            let mut running = slot.running.borrow_mut();
+            let Some(r) = &mut *running else { continue };
+            let mut needs_redraw = false;
+            if let Some(side) = r.draw.gpu_mut() {
+                if let Some(why) = side.renderer.poll_uber_check() {
+                    failed.push((slot.id, format!("The GPU rejected Rune's shader ({why}).")));
+                    continue;
                 }
-                if side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), r.app.rt_mut()) {
-                    r.full_redraw = true;
-                    slot.window.request_redraw();
+                let settled = side.renderer.poll_breaker_checks(&side.gpu.device)
+                    | r.in_canvas.poll_gpu_checks(&side.gpu);
+                let shaders_changed = crate::frame::host_step::flush_element_shader_statuses(
+                    &mut side.renderer,
+                    &side.gpu,
+                    r.app.rt_mut(),
+                );
+                let mut subtree_resolved = false;
+                if !side.subtree_readbacks.is_empty() {
+                    let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
+                    if r.app.rt_mut().resolve_subtree_captures(completed) {
+                        subtree_resolved = true;
+                    }
                 }
+                if settled || shaders_changed || subtree_resolved {
+                    r.frame_touch.mark_full();
+                }
+                needs_redraw = shaders_changed
+                    || subtree_resolved
+                    || web_math::handover_machine::should_redraw_after_gpu_check(
+                        side.renderer.checking_gpu(),
+                        settled,
+                        r.last_presented.is_some(),
+                    );
             }
+            if needs_redraw {
+                r.request_redraw(&slot.window);
+            }
+        }
+        for (id, msg) in failed {
+            if let Some(slot) = self.slots.iter().find(|s| s.id == id) {
+                error(&msg, slot.window.html_canvas().as_ref(), true, false);
+            }
+            self.unmount_island(id);
         }
     }
 
     /// Returns the earliest pending timer wake across all mounted islands, requesting immediate
-    /// redraws for any visible island whose deadline has already arrived.
-    pub(super) fn earliest_deadline(&self) -> Option<(Instant, f64)> {
-        let mut earliest: Option<(Instant, f64)> = None;
+    /// redraws for any visible idle island whose deadline has already arrived while avoiding
+    /// `ControlFlow::WaitUntil` churn for visible islands with an armed rAF redraw.
+    pub(super) fn earliest_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
         for slot in &self.slots {
-            let Ok(running) = slot.running.try_borrow() else { continue };
-            let Some(r) = &*running else { continue };
-            let rt = r.app.rt();
-            let Some(wall_start) = rt.wall_start else { continue };
-            let Some(deadline) = rt.wake_deadline() else { continue };
-            let covered = web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended);
-            if !covered && deadline <= wall_start.elapsed().as_secs_f64() {
-                slot.window.request_redraw();
-                continue;
+            let mut needs_redraw = false;
+            {
+                let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
+                let Some(r) = &mut *running else { continue };
+                let _island = r.panic_target.enter();
+                let now = Instant::now();
+                let hidden = !slot.shared.is_visible();
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
+                if !covered {
+                    r.reset_covered_trim();
+                    if r.step_rest(crate::window::RestEvent::Woke { now }) {
+                        r.note_redraw_requested();
+                        needs_redraw = true;
+                    }
+                } else {
+                    let _ = r.flush_pending_unseen_rest(&slot.window);
+                    if r.step_covered_trim_tick(now) {
+                        r.commit_requests(&slot.window);
+                    }
+                }
+                let rt = r.app.rt();
+                let Some(wall_start) = rt.wall_start else { continue };
+                let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
+                let wake_deadline = if covered { r.covered_wake_deadline() } else { r.merged_wake_deadline() };
+                let action = web_math::raf_wake::plan_canvas_wake_with_cap(
+                    r.raf_wake,
+                    hidden,
+                    r.suspended,
+                    wake_deadline,
+                    r.frame_cap_deadline_s(now),
+                    r.rest_wake_deadline_s(now),
+                    r.covered_trim_deadline_s(),
+                    r.frame_cap_next_allowed_s(now),
+                    elapsed,
+                    rt.polled_at(),
+                );
+                match action {
+                    web_math::raf_wake::CanvasWakeAction::WaitOnly => {}
+                    web_math::raf_wake::CanvasWakeAction::RequestRedraw => {
+                        let _ = r.frame_cap.take_due(now);
+                        r.note_redraw_requested();
+                        needs_redraw = true;
+                    }
+                    web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
+                        let at = wall_start + Duration::from_secs_f64(target.max(0.0));
+                        if earliest.is_none_or(|best| at < best) {
+                            earliest = Some(at);
+                        }
+                    }
+                }
             }
-            let target = if covered {
-                web_math::web_hidden_timer_target(deadline, rt.polled_at())
-            } else {
-                deadline
-            };
-            let at = wall_start + Duration::from_secs_f64(target.max(0.0));
-            if earliest.is_none_or(|(best, _)| at < best) {
-                earliest = Some((at, target));
+            if needs_redraw {
+                slot.window.request_redraw();
             }
         }
         earliest
@@ -759,30 +514,24 @@ impl IslandManager {
 
     /// Wakes every island whose timer deadline is due when `ResumeTimeReached` fires.
     pub(super) fn resume_timers(&mut self) {
+        let now = Instant::now();
         let mut to_unmount = Vec::new();
         for slot in &self.slots {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { continue };
-            let rt = r.app.rt();
-            let Some(wall_start) = rt.wall_start else { continue };
-            let Some(deadline) = rt.wake_deadline() else { continue };
-            let covered = web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended);
-            let target = if covered {
-                web_math::web_hidden_timer_target(deadline, rt.polled_at())
-            } else {
-                deadline
-            };
-            if target > wall_start.elapsed().as_secs_f64() + 1e-4 {
-                continue;
-            }
+            let covered = web_math::raf_wake::web_timer_wake_covered(
+                r.raf_wake,
+                !slot.shared.is_visible(),
+                r.suspended,
+            );
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
             if covered {
-                r.app.covered_wake();
-                r.commit_requests(&slot.window);
-                if r.app.rt_mut().shell_request.take().is_some() {
+                if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);
                 }
-            } else {
-                slot.window.request_redraw();
+            } else if r.handle_visible_timer_wake(&slot.window, now) {
+                to_unmount.push(slot.id);
             }
         }
         for id in to_unmount {
@@ -792,10 +541,19 @@ impl IslandManager {
 
     /// Tears down every remaining island when the shared browser event loop exits.
     pub(super) fn close_all(&mut self) {
-        self.queued.borrow_mut().clear();
+        fn close_pending(pending: PendingIsland) {
+            pending.control.mark_mounted(false);
+            for extra in pending.extra_windows {
+                close_pending(extra);
+            }
+        }
+        let queued = std::mem::take(&mut *self.queued.borrow_mut());
+        for pending in queued {
+            close_pending(pending);
+        }
         for slot in std::mem::take(&mut self.slots) {
             self.registry.borrow_mut().unregister(slot.id);
-            slot.close();
+            slot.close(true);
         }
     }
 }

@@ -1,18 +1,33 @@
-//! Cross-platform display idle inhibition (`keep_awake`) for native windows.
+//! Cross-platform display and system-only idle sleep inhibition (`keep_awake`).
 //!
-//! Backed by an explicit state machine ([`machine::State`]) that acquires the platform hold only
-//! while the window is shown and `keep_awake` is enabled, and releases it cleanly on disable,
-//! hide, close, native window recreation, or drop:
-//! - **macOS:** IOKit `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`
-//! - **Windows:** `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`
-//!   with per-thread refcounting across multiple windows
-//! - **Linux Wayland:** `zwp_idle_inhibit_manager_v1.create_inhibitor(wl_surface)` via `SharedGlobals`
-//! - **Linux X11:** D-Bus `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit` (when `dbus` is enabled)
-//! - **Web (`wasm32`):** handled in `platform::web` via the Screen Wake Lock API
+//! Provides two complementary surfaces sharing independent `System` and `Display` reference
+//! counts:
+//! 1. **Per-window display inhibition** (`IdleInhibit`, backing [`App::keep_awake`](crate::App::keep_awake),
+//!    [`Tx::set_keep_awake`](crate::Tx::set_keep_awake), and
+//!    [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake)): acquires while the
+//!    window is shown and releases cleanly on disable, hide, close, native window recreation, or
+//!    drop.
+//!    - **macOS:** IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep`
+//!    - **Windows:** `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`
+//!      on the shared process-wide worker thread
+//!    - **Linux Wayland:** `zwp_idle_inhibit_manager_v1.create_inhibitor(wl_surface)` via `SharedGlobals`
+//!    - **Linux X11:** D-Bus `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit` (when `dbus` is enabled)
+//!    - **Web (`wasm32`):** handled in `platform::web` via the Screen Wake Lock API
+//! 2. **Standalone process-wide RAII leases** ([`KeepAwakeGuard`] + [`KeepAwakeScope`]):
+//!    acquirable from any thread with or without a running [`App`](crate::App), surviving hidden,
+//!    minimized, or closed windows.
+//!    - **System-only** ([`KeepAwakeScope::System`]): macOS `PreventUserIdleSystemSleep`, Windows
+//!      `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` (no `ES_DISPLAY_REQUIRED`), Linux `systemd-logind`
+//!      `Inhibit("sleep", ...)` FD with `org.freedesktop.portal.Inhibit` (`suspend`) fallback.
+//!    - **Android, iOS, web (`wasm32`), and Linux without `dbus`:** returns
+//!      [`KeepAwakeError::Unsupported`].
 
+mod guard;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+pub(crate) mod linux;
 pub(crate) mod machine;
-#[cfg(target_os = "macos")]
-mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wayland;
 #[cfg(any(target_os = "windows", test))]
@@ -20,10 +35,12 @@ pub(crate) mod win32;
 #[cfg(all(target_os = "linux", feature = "dbus", x11))]
 mod x11;
 
-#[cfg(not(target_arch = "wasm32"))]
+pub use guard::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use machine::{Effect, Event, State, step};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform guards for their Drop impls.
 enum PlatformGuard {
@@ -43,7 +60,7 @@ enum PlatformGuard {
 ///
 /// Declared before `Host::win` so dropping `Host` always releases the platform hold (and
 /// destroys any Wayland `zwp_idle_inhibitor_v1`) strictly before the native window drops.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) struct IdleInhibit {
     state: State,
     guard: PlatformGuard,
@@ -51,7 +68,7 @@ pub(crate) struct IdleInhibit {
     reason: String,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl IdleInhibit {
     pub(crate) fn new(requested: bool, reason: impl Into<String>) -> Self {
         Self {
@@ -121,7 +138,7 @@ impl IdleInhibit {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Drop for IdleInhibit {
     fn drop(&mut self) {
         for effect in step(&mut self.state, Event::Drop) {
@@ -132,7 +149,7 @@ impl Drop for IdleInhibit {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::needless_return)]
 fn acquire_platform(
     window: Option<&winit::window::Window>,

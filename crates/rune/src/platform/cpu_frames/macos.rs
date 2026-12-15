@@ -70,6 +70,7 @@ pub(crate) struct FrameUpload<'a> {
 pub(crate) trait LayerSink {
     fn set_scale(&mut self, scale: f64);
     fn set_anchor(&mut self, anchor: crate::ResizeAnchor);
+    fn set_alpha(&mut self, alpha: bool);
     fn present(&mut self, upload: FrameUpload<'_>) -> bool;
     fn teardown(&mut self);
 }
@@ -122,6 +123,16 @@ impl<S: LayerSink> MacFrames<S> {
         }
     }
 
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_alpha(&mut self, alpha: bool) -> bool {
+        if self.alpha == alpha {
+            return false;
+        }
+        self.alpha = alpha;
+        self.sink.set_alpha(alpha);
+        true
+    }
+
     pub(crate) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
         let size = (size.0.clamp(1, MAX_FRAME_DIM), size.1.clamp(1, MAX_FRAME_DIM));
         if self.size != size {
@@ -140,12 +151,21 @@ impl<S: LayerSink> MacFrames<S> {
         })
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn painted_size(&self) -> Option<(u32, u32)> { self.painted.then_some(self.size) }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn scale(&self) -> f64 { self.scale }
+
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
         if self.size.0 == 0 || self.size.1 == 0 {
             return false;
         }
-        if let Put::Rects(rects) = put
+        if let Some(rects) = put.present_rects()
             && bounds(rects, self.size).is_none()
         {
             return false;
@@ -245,6 +265,7 @@ mod core_animation {
                     crate::platform::macos::disable_layer_actions(&layer);
                     let _: () = msg_send![&*layer, setOpaque: Bool::new(!alpha)];
                     let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: Bool::NO];
+                    let _: () = msg_send![&*layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
                     let bounds: CGRect = msg_send![&*root_layer, bounds];
                     let _: () = msg_send![&*layer, setFrame: bounds];
                     let _: () = msg_send![&*root_layer, addSublayer: &*layer];
@@ -269,6 +290,8 @@ mod core_animation {
             Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
         }
 
+        pub(super) fn retained_layer(&self) -> &Retained<AnyObject> { &self.layer }
+
         #[cfg(test)]
         pub(super) fn layer(&self) -> &AnyObject { &self.layer }
     }
@@ -288,6 +311,15 @@ mod core_animation {
             unsafe {
                 with_disabled_actions(|| {
                     crate::platform::macos::set_layer_contents_gravity(&self.layer, anchor);
+                });
+            }
+        }
+
+        fn set_alpha(&mut self, alpha: bool) {
+            // SAFETY: `self.layer` is a live `CALayer` on the main thread.
+            unsafe {
+                with_disabled_actions(|| {
+                    let _: () = msg_send![&*self.layer, setOpaque: Bool::new(!alpha)];
                 });
             }
         }
@@ -366,6 +398,10 @@ mod core_animation {
         ) -> Option<Self> {
             let sink = CoreAnimationSink::for_window(window, alpha, scale, color_space, anchor)?;
             Some(Self::with_sink(sink, alpha, scale, anchor))
+        }
+
+        pub(crate) fn layer(&self) -> &Retained<AnyObject> {
+            self.sink.retained_layer()
         }
 
         #[cfg(test)]

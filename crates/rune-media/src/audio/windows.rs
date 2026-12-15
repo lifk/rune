@@ -8,6 +8,10 @@
 
 #![allow(unsafe_code)]
 
+use super::wasapi::{
+    OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS, WAVE_FORMAT_IEEE_FLOAT,
+    checked_buffer_bytes, is_wasapi_rebind_hresult, wave_format_ex, write_wasapi_bytes,
+};
 use super::{
     AudioBackend, AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE,
     OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError,
@@ -15,20 +19,15 @@ use super::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE,
-    EDataFlow, ERole, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, WAVEFORMATEX, eConsole,
-    eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, EDataFlow, ERole, IAudioClient, IAudioRenderClient,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    WAVEFORMATEX, eConsole, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, PCWSTR};
+use windows::core::{GUID, PCWSTR};
 
 /// Default shared-mode WASAPI endpoint buffer duration in push mode (ms).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 40;
@@ -37,8 +36,6 @@ const WAIT_TIMEOUT_MS: u32 = 5;
 
 /// `WAVE_FORMAT_PCM` (`mmreg.h`).
 const WAVE_FORMAT_PCM: u16 = 1;
-/// `WAVE_FORMAT_IEEE_FLOAT` (`mmreg.h`).
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 /// `WAVE_FORMAT_EXTENSIBLE` (`mmreg.h`).
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
@@ -47,61 +44,19 @@ const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`00000003-0000-0010-8000-00aa00389b71`).
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 
-/// `AUDCLNT_E_DEVICE_INVALIDATED` (`audioclient.h`).
-const AUDCLNT_E_DEVICE_INVALIDATED: HRESULT = HRESULT(0x8889_0004_u32 as i32);
-/// `AUDCLNT_E_ENDPOINT_CREATE_FAILED` (`audioclient.h`).
-const AUDCLNT_E_ENDPOINT_CREATE_FAILED: HRESULT = HRESULT(0x8889_000F_u32 as i32);
-/// `AUDCLNT_E_SERVICE_NOT_RUNNING` (`audioclient.h`).
-const AUDCLNT_E_SERVICE_NOT_RUNNING: HRESULT = HRESULT(0x8889_0010_u32 as i32);
-/// `AUDCLNT_E_RESOURCES_INVALIDATED` (`audioclient.h`).
-const AUDCLNT_E_RESOURCES_INVALIDATED: HRESULT = HRESULT(0x8889_0026_u32 as i32);
-
 /// Whether this backend can open real OS audio devices.
 pub(super) const IS_SUPPORTED: bool = true;
 
 /// Per-thread COM MTA lifetime guard held by the audio output worker thread.
 pub(super) struct ComGuard {
-    should_uninit: bool,
+    _inner: super::wasapi::ComGuard,
 }
 
 impl ComGuard {
     pub(super) fn init() -> Result<Self, AudioOutputError> {
-        // SAFETY: Initializes COM for this dedicated audio worker thread; balanced in `Drop` only
-        // when this call succeeded (not when already initialized in another apartment mode).
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr.is_ok() {
-            Ok(Self { should_uninit: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self { should_uninit: false })
-        } else {
-            Err(AudioOutputError::OpenFailed(format!(
-                "COM initialization failed: {}",
-                hr.message()
-            )))
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: Matches the successful `CoInitializeEx` in `ComGuard::init`.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-struct OwnedEvent(HANDLE);
-
-// SAFETY: Win32 event `HANDLE`s are kernel handles safe to signal or close from another thread.
-unsafe impl Send for OwnedEvent {}
-// SAFETY: Signaling an event via `SetEvent` is thread-safe in Win32.
-unsafe impl Sync for OwnedEvent {}
-
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was created by `CreateEventW` and is closed exactly once here.
-        unsafe { CloseHandle(self.0).ok() };
+        super::wasapi::ComGuard::init()
+            .map(|_inner| Self { _inner })
+            .map_err(AudioOutputError::OpenFailed)
     }
 }
 
@@ -173,18 +128,10 @@ fn default_channel_mask(channels: u16) -> u32 {
     }
 }
 
-fn is_rebind_hresult(code: HRESULT) -> bool {
-    matches!(
-        code,
-        AUDCLNT_E_DEVICE_INVALIDATED
-            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
-            | AUDCLNT_E_SERVICE_NOT_RUNNING
-            | AUDCLNT_E_RESOURCES_INVALIDATED
-    )
-}
-
+#[cold]
+#[inline(never)]
 fn map_wasapi_error(err: windows::core::Error) -> SinkError {
-    if is_rebind_hresult(err.code()) {
+    if is_wasapi_rebind_hresult(err.code().0) {
         SinkError::Rebind(err.message())
     } else {
         SinkError::Lost(err.message())
@@ -243,7 +190,7 @@ impl WasapiSink {
             return Ok(free);
         }
         // SAFETY: Waits briefly on this stream's own event handle so stop/pause/flush stay prompt.
-        let _ = unsafe { WaitForSingleObject(self.event.0, WAIT_TIMEOUT_MS) == WAIT_OBJECT_0 };
+        let _waited = unsafe { WaitForSingleObject(self.event.0, WAIT_TIMEOUT_MS) };
         self.check_default_changed()?;
         let padding = self.current_padding()?;
         Ok(self.buffer_frames.saturating_sub(padding) as usize)
@@ -262,6 +209,9 @@ impl SinkDevice for WasapiSink {
     }
 
     fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
+        if self.frame_bytes == 0 {
+            return Err(SinkError::Lost("WASAPI sink has zero frame stride".to_owned()));
+        }
         let want_frames = pcm.len() / self.frame_bytes;
         if want_frames == 0 {
             self.check_default_changed()?;
@@ -274,17 +224,24 @@ impl SinkDevice for WasapiSink {
             return Ok(0);
         }
         self.last_full = to_write == free;
-        let byte_len = to_write * self.frame_bytes;
-        // SAFETY: `GetBuffer(to_write)` returns a writable pointer valid for `to_write` frames
-        // until `ReleaseBuffer(to_write, 0)` runs immediately below.
-        unsafe {
-            let dst = self.render.GetBuffer(to_write as u32).map_err(map_wasapi_error)?;
-            std::ptr::copy_nonoverlapping(pcm.as_ptr(), dst, byte_len);
-            self.render.ReleaseBuffer(to_write as u32, 0).map_err(map_wasapi_error)?;
-            if !self.started {
-                self.client.Start().map_err(map_wasapi_error)?;
-                self.started = true;
-            }
+        let to_write_u32 = u32::try_from(to_write)
+            .map_err(|_| SinkError::Lost("WASAPI render frame count exceeds u32".to_owned()))?;
+        let byte_len = checked_buffer_bytes(to_write, self.frame_bytes)
+            .map_err(|_| SinkError::Lost("WASAPI render buffer byte count overflow".to_owned()))?;
+        // SAFETY: `self.render` is owned by this MTA worker thread and `to_write_u32 <= free`.
+        let dst = unsafe { self.render.GetBuffer(to_write_u32) }.map_err(map_wasapi_error)?;
+        let buf_guard = RenderBufferGuard::new(&self.render);
+        // SAFETY: `GetBuffer(to_write_u32)` succeeded for this stream's frame stride, so when `dst`
+        // is non-null it points to `byte_len` writable bytes valid until `buf_guard` releases it,
+        // disjoint from `pcm`.
+        unsafe { write_wasapi_bytes(dst, to_write, self.frame_bytes, &pcm[..byte_len]) }.map_err(
+            |err| SinkError::Lost(format!("WASAPI render buffer rejected: {err:?}")),
+        )?;
+        buf_guard.release(to_write_u32, 0).map_err(map_wasapi_error)?;
+        if !self.started {
+            // SAFETY: Starts playback on this MTA worker thread's initialized WASAPI client.
+            unsafe { self.client.Start() }.map_err(map_wasapi_error)?;
+            self.started = true;
         }
         Ok(to_write)
     }
@@ -353,42 +310,39 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             SampleFormat::I16 => 16,
             SampleFormat::F32 => 32,
         };
-        let frame_bytes = spec.format.bytes_per_sample() * usize::from(channels);
-        let block_align = frame_bytes as u16;
+        let frame_bytes = spec
+            .format
+            .bytes_per_sample()
+            .checked_mul(usize::from(channels))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| AudioOutputError::OpenFailed("invalid WASAPI channel count".to_owned()))?;
+        let block_align = u16::try_from(frame_bytes)
+            .map_err(|_| AudioOutputError::OpenFailed("WASAPI block alignment overflow".to_owned()))?;
         let avg_bytes_per_sec = rate.saturating_mul(u32::from(block_align));
         let buffer_ms = spec.target_latency_ms(DEFAULT_PUSH_BUFFER_MS);
         let buffer_hns = (buffer_ms.saturating_mul(10_000)).min(i64::MAX as u64) as i64;
-        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let flags = SHARED_STREAM_FLAGS;
 
         if channels <= 2 {
-            let format = WAVEFORMATEX {
-                wFormatTag: match spec.format {
-                    SampleFormat::I16 => WAVE_FORMAT_PCM,
-                    SampleFormat::F32 => WAVE_FORMAT_IEEE_FLOAT,
-                },
-                nChannels: channels,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: avg_bytes_per_sec,
-                nBlockAlign: block_align,
-                wBitsPerSample: bits_per_sample,
-                cbSize: 0,
+            let tag = match spec.format {
+                SampleFormat::I16 => WAVE_FORMAT_PCM,
+                SampleFormat::F32 => WAVE_FORMAT_IEEE_FLOAT,
             };
+            let format = wave_format_ex(tag, channels, rate, avg_bytes_per_sec, block_align, bits_per_sample, 0);
             client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, &format, None)
                 .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
         } else {
             let ext = WaveFormatExtensible {
-                format: WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_EXTENSIBLE,
-                    nChannels: channels,
-                    nSamplesPerSec: rate,
-                    nAvgBytesPerSec: avg_bytes_per_sec,
-                    nBlockAlign: block_align,
-                    wBitsPerSample: bits_per_sample,
-                    cbSize: 22,
-                },
+                format: wave_format_ex(
+                    WAVE_FORMAT_EXTENSIBLE,
+                    channels,
+                    rate,
+                    avg_bytes_per_sec,
+                    block_align,
+                    bits_per_sample,
+                    22,
+                ),
                 valid_bits_per_sample: bits_per_sample,
                 channel_mask: default_channel_mask(channels),
                 sub_format: match spec.format {

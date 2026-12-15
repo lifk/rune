@@ -1,12 +1,15 @@
 mod cascade;
 mod choreo;
 mod enter_delay;
+mod exit_delay;
 mod phase_walk;
 mod presence_draw;
 mod proportional;
 mod quality;
 mod reduced_easing;
+mod rest_within;
 mod scene;
 mod siblings;
 mod spring;
 mod store;
+mod transition_opacity_motion;

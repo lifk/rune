@@ -5,7 +5,7 @@ use crate::bridge::{HostCtx, Val};
 use rune::{Anim, Color, Curve, Easing, El, LoopSpec, Spring};
 
 use super::Env;
-use super::values::{Value, name, read};
+use super::values::{Value, name, with_value};
 
 /// The most stops `El::linear_gradient` and `El::radial_gradient` take.
 const MAX_STOPS: usize = 16;
@@ -39,6 +39,13 @@ impl Gradient {
         self.cy = Some(y);
     }
 
+    /// Heap bytes owned by this gradient's stop list.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.colors
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Color>())
+    }
+
     /// Reads `gradient: ["#a", "#b", ...]` from a JS array: 2 to 16 colours, spread evenly.
     pub(crate) fn read_colors(
         &mut self,
@@ -55,13 +62,13 @@ impl Gradient {
         let mut colors = Vec::with_capacity(len);
         for i in 0..len {
             let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
-            let res = match read(ctx, item).as_ref() {
+            let res = with_value(ctx, item, |val| match val {
                 Value::Str(s) => env.resolve(s),
                 other => Err(format!(
                     "gradient[{i}] must be a color token or ui.hex(...), got {}",
                     name(other)
                 )),
-            };
+            });
             colors.push(res?);
         }
         self.colors = colors;
@@ -93,6 +100,7 @@ impl Gradient {
             return e;
         };
         #[cfg(test)]
+        #[cfg(feature = "compiler")]
         APPLIED.with(|a| a.borrow_mut().push((geometry, self.colors.clone())));
         let last = (self.colors.len() - 1) as f32;
         let stops: Vec<(f32, Color)> = self
@@ -118,6 +126,7 @@ pub(crate) enum Geometry {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 thread_local! {
     /// Every gradient [`Gradient::apply`] painted on this thread, for tests: Rune has no public
     /// read of an element's gradient.
@@ -126,8 +135,19 @@ thread_local! {
 
 /// `loop: "spin:<s>" | "slide:<s>:<dx>:<dy>" | "blink:<s>:<low>"`: a turn every `s` seconds; a
 /// sweep to `(dx, dy)` fractions of the node's own size; or opacity dipping to `low` and back.
+/// A trailing `:essential` keeps the loop running under reduced motion (`LoopSpec::essential`),
+/// for an indicator of ongoing work.
 pub(crate) fn parse_loop(s: &str) -> Result<LoopSpec, String> {
-    let mut parts = s.split(':');
+    let (body, essential) = match s.rsplit_once(':') {
+        Some((body, last)) if last.trim() == "essential" => (body, true),
+        _ => (s, false),
+    };
+    parse_loop_body(s, body).map(|spec| spec.essential(essential))
+}
+
+/// [`parse_loop`] without its `:essential` modifier: `body` of the whole prop `s`, which errors quote.
+fn parse_loop_body(s: &str, body: &str) -> Result<LoopSpec, String> {
+    let mut parts = body.split(':');
     let kind = parts.next().unwrap_or_default();
     let nums: Vec<f64> = parts
         .map(|p| {
@@ -161,10 +181,26 @@ pub(crate) fn parse_loop(s: &str) -> Result<LoopSpec, String> {
             }
             Ok(LoopSpec::opacity(period(&nums)?, 0.0, low as f32, 1.0))
         }
-        _ => Err(format!(
-            "loop must be \"spin:<s>\", \"slide:<s>:<dx>:<dy>\" or \"blink:<s>:<low>\", got {s:?}"
-        )),
+        _ => Err(loop_shape_err(s)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn loop_shape_err(s: &str) -> String {
+    format!("loop must be \"spin:<s>\", \"slide:<s>:<dx>:<dy>\" or \"blink:<s>:<low>\", each optionally ending \":essential\", got {s:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn bounce_range_err(n: f64) -> String {
+    format!("bounce must be at least 0 and below 1, got {n}")
+}
+
+#[cold]
+#[inline(never)]
+fn hover_range_err(n: f64) -> String {
+    format!("hoverTransition must be between 0 and {MAX_HOVER_SECONDS} seconds, got {n}")
 }
 
 /// `bounce`: `true` springs `scale` changes on SwiftUI's `.bouncy`; a number in `[0, 1)` is the
@@ -174,11 +210,8 @@ pub(crate) fn bounce(v: Value<'_>) -> Result<Option<Spring>, String> {
         Value::Bool(true) => Ok(Some(Spring::BOUNCY)),
         Value::Bool(false) | Value::Nil => Ok(None),
         Value::Num(n) if (0.0..1.0).contains(&n) => Ok(Some(Spring::new(0.5, n as f32))),
-        Value::Num(n) => Err(format!("bounce must be at least 0 and below 1, got {n}")),
-        other => Err(format!(
-            "bounce must be a boolean or number, got {}",
-            name(other)
-        )),
+        Value::Num(n) => Err(bounce_range_err(n)),
+        other => Err(["bounce must be a boolean or number, got ", name(other)].concat()),
     }
 }
 
@@ -193,12 +226,11 @@ pub(crate) fn hover_seconds(n: f64) -> Result<Anim, String> {
         n if n.is_finite() && n > 0.0 && n <= MAX_HOVER_SECONDS => {
             Ok(Curve::tween(n as f32, Easing::EASE).into())
         }
-        n => Err(format!(
-            "hoverTransition must be between 0 and {MAX_HOVER_SECONDS} seconds, got {n}"
-        )),
+        n => Err(hover_range_err(n)),
     }
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "effects_tests.rs"]
 mod tests;

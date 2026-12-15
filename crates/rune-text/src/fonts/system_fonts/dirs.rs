@@ -16,7 +16,9 @@ pub fn system_font_files(fragments: &[&str]) -> Vec<std::path::PathBuf> {
         .iter()
         .filter_map(|(name, path)| Some((fragments.iter().position(|fragment| name.contains(fragment))?, path)))
         .collect();
-    files.sort();
+    // Every path is distinct (`walk_font_dirs` dedups them), so no two entries compare equal
+    // and the unstable sort's order is the stable one's, without its merge scratch.
+    files.sort_unstable();
     files.into_iter().map(|(_, path)| path.clone()).collect()
 }
 
@@ -62,7 +64,13 @@ fn walk_font_dirs() -> Vec<(String, std::path::PathBuf)> {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => path.is_dir(),
+                Ok(_) => false,
+                Err(_) => path.is_dir(),
+            };
+            if is_dir {
                 stack.push(path);
                 continue;
             }
@@ -86,6 +94,27 @@ fn walk_font_dirs() -> Vec<(String, std::path::PathBuf)> {
 /// `path`'s file name, lowercase without spaces and dots, when it's a font file Rune loads.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn font_file_name(path: &std::path::Path) -> Option<String> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
-    [".ttf", ".otf", ".ttc", ".otc"].iter().any(|ext| name.ends_with(ext)).then(|| name.replace([' ', '.'], ""))
+    let raw = path.file_name()?.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let ext = &bytes[bytes.len() - 4..];
+    if ![b".ttf", b".otf", b".ttc", b".otc"]
+        .iter()
+        .any(|wanted| ext.eq_ignore_ascii_case(*wanted))
+    {
+        return None;
+    }
+    if raw.is_ascii() {
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.bytes() {
+            if b != b' ' && b != b'.' {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        Some(out)
+    } else {
+        Some(raw.to_lowercase().replace([' ', '.'], ""))
+    }
 }

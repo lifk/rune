@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::el::{El, PointerEvent, Tx};
-use crate::states::{States, StatesRef, downcast};
+use crate::states::{States, StatesRef};
+
+mod builders;
 
 /// Type-erased payload carried by an in-app drag session ([`El::on_drag_payload`],
 /// [`El::draggable`], [`El::drag_payload`]) to accepting drop targets ([`El::accepts_payload`],
@@ -44,6 +46,8 @@ pub struct DragPayload {
 impl DragPayload {
     /// Wraps `value` in a typed in-app drag payload.
     pub fn new<T: Any + Send + Sync + 'static>(value: T) -> Self {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        crate::window::app_drag::register_app_drag_hooks();
         Self {
             data: Arc::new(value),
             type_id: TypeId::of::<T>(),
@@ -188,6 +192,12 @@ pub enum PayloadDragOutcome {
         /// Release position in physical desktop pixels, when known.
         screen: Option<(i32, i32)>,
     },
+    /// The drag handed off to an OS drag-out session ([`El::drag_out`]) after leaving the
+    /// app's windows or via [`Tx::handoff_drag_out`].
+    ///
+    /// The external drag lifecycle continues through [`El::on_drag_start`] and
+    /// [`El::on_drag_end`] with its [`crate::DragOutcome`].
+    HandedOff,
     /// The drag ended without an accepting drop target (released inside a window over a
     /// non-accepting area, or cancelled by focus loss, a modal, or pointer reset).
     Cancelled,
@@ -203,6 +213,12 @@ impl PayloadDragOutcome {
             Self::ReleasedOutside { screen } => screen,
             _ => None,
         }
+    }
+
+    /// `true` when the in-app drag handed off to an OS [`El::drag_out`] session.
+    #[inline]
+    pub fn handed_off(self) -> bool {
+        matches!(self, Self::HandedOff)
     }
 }
 
@@ -299,6 +315,7 @@ pub struct ActiveAppDragInfo {
     pointer: Option<[f32; 2]>,
     grab_offset: [f32; 2],
     source_size: [f32; 2],
+    can_drag_out: bool,
 }
 
 impl ActiveAppDragInfo {
@@ -363,6 +380,13 @@ impl ActiveAppDragInfo {
     pub fn source_path(&self) -> &str {
         &self.source_path
     }
+
+    /// `true` when the drag source also carries [`El::drag_out`] on a host supporting OS drags,
+    /// so leaving app windows can hand off to an external OS drag.
+    #[inline]
+    pub fn can_drag_out(&self) -> bool {
+        self.can_drag_out
+    }
 }
 
 // ── Internal handler specs ───────────────────────────────────────────────────────────────────
@@ -385,210 +409,170 @@ pub(crate) struct AppDragSourceSpec {
     pub on_end: Option<PayloadDragEndFn>,
 }
 
+/// Registered drop handler(s) for an in-app drop target.
+///
+/// The single-type variant (`TypedOne`) stores the `TypeId` and handler inline inside
+/// `Box<AppDropSpec>` with zero `Vec` allocation; chaining a second distinct type promotes to
+/// `TypedMany`.
+#[derive(Clone, Default)]
+pub(crate) enum PayloadDropSlot {
+    #[default]
+    None,
+    /// Untyped drop handler from [`El::on_payload_drop`] or [`El::on_payload_drop_handler`].
+    Untyped(PayloadDropFn),
+    /// Single typed drop handler from [`El::on_payload_drop_as`] (zero `Vec` allocation).
+    TypedOne(TypeId, PayloadDropFn),
+    /// Multiple typed drop handlers from chained [`El::on_payload_drop_as`] calls (distinct
+    /// `TypeId`s in registration order; last handler for a given `TypeId` wins).
+    TypedMany(Vec<(TypeId, PayloadDropFn)>),
+}
+
+impl PayloadDropSlot {
+    #[inline]
+    pub(crate) fn has_drop(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Untyped(_) | Self::TypedOne(_, _) => true,
+            Self::TypedMany(entries) => !entries.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_type(&self, type_id: TypeId) -> bool {
+        match self {
+            Self::None | Self::Untyped(_) => true,
+            Self::TypedOne(ty, _) => *ty == type_id,
+            Self::TypedMany(entries) => entries.iter().any(|(ty, _)| *ty == type_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn handler_for(&self, type_id: TypeId) -> Option<PayloadDropFn> {
+        match self {
+            Self::None => None,
+            Self::Untyped(f) => Some(f.clone()),
+            Self::TypedOne(ty, f) => (*ty == type_id).then(|| f.clone()),
+            Self::TypedMany(entries) => {
+                entries.iter().find_map(|(ty, f)| (*ty == type_id).then(|| f.clone()))
+            }
+        }
+    }
+
+    pub(crate) fn set_untyped(&mut self, f: PayloadDropFn) {
+        match self {
+            Self::None | Self::Untyped(_) => {
+                *self = Self::Untyped(f);
+            }
+            Self::TypedOne(_, slot) => {
+                *slot = f;
+            }
+            Self::TypedMany(entries) => {
+                for (_, slot) in entries.iter_mut() {
+                    *slot = f.clone();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn insert_typed(&mut self, ty: TypeId, f: PayloadDropFn) {
+        match std::mem::take(self) {
+            Self::None | Self::Untyped(_) => {
+                *self = Self::TypedOne(ty, f);
+            }
+            Self::TypedOne(existing_ty, existing_f) => {
+                if existing_ty == ty {
+                    *self = Self::TypedOne(ty, f);
+                } else {
+                    *self = Self::TypedMany(vec![(existing_ty, existing_f), (ty, f)]);
+                }
+            }
+            Self::TypedMany(mut entries) => {
+                if let Some((_, slot)) = entries.iter_mut().find(|(existing_ty, _)| *existing_ty == ty) {
+                    *slot = f;
+                } else {
+                    entries.push((ty, f));
+                }
+                *self = Self::TypedMany(entries);
+            }
+        }
+    }
+
+    pub(crate) fn same_by_ptr(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::Untyped(a), Self::Untyped(b)) => Rc::ptr_eq(a, b),
+            (Self::TypedOne(ta, a), Self::TypedOne(tb, b)) => ta == tb && Rc::ptr_eq(a, b),
+            (Self::TypedMany(a), Self::TypedMany(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((ta, fa), (tb, fb))| ta == tb && Rc::ptr_eq(fa, fb))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) | (Self::Untyped(_), Self::Untyped(_)) => true,
+            (Self::TypedOne(ta, _), Self::TypedOne(tb, _)) => ta == tb,
+            (Self::TypedMany(a), Self::TypedMany(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|((ta, _), (tb, _))| ta == tb)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extra_heap_bytes(&self) -> usize {
+        match self {
+            Self::TypedMany(entries) => {
+                entries.capacity().saturating_mul(std::mem::size_of::<(TypeId, PayloadDropFn)>())
+            }
+            Self::None | Self::Untyped(_) | Self::TypedOne(_, _) => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn untyped(&self) -> Option<&PayloadDropFn> {
+        match self {
+            Self::Untyped(f) => Some(f),
+            _ => None,
+        }
+    }
+}
+
 /// Target configuration stored behind `Option<Box<AppDropSpec>>` on `Handlers`.
 #[derive(Clone, Default)]
 pub(crate) struct AppDropSpec {
-    pub required_type: Option<TypeId>,
     pub accepts: Option<AcceptsPayloadFn>,
     pub on_hover: Option<PayloadHoverFn>,
-    pub on_drop: Option<PayloadDropFn>,
+    pub drops: PayloadDropSlot,
 }
 
 impl AppDropSpec {
     #[inline]
     pub(crate) fn accepts_for_hover(&self, states: StatesRef<'_>, payload: &DragPayload) -> bool {
-        (self.on_drop.is_some() || self.on_hover.is_some()) && self.matches(states, payload)
+        (self.drops.has_drop() || self.on_hover.is_some()) && self.matches(states, payload)
     }
 
     #[inline]
     pub(crate) fn accepts_for_drop(&self, states: StatesRef<'_>, payload: &DragPayload) -> bool {
-        self.on_drop.is_some() && self.matches(states, payload)
+        self.drops.has_drop() && self.matches(states, payload)
+    }
+
+    #[inline]
+    pub(crate) fn drop_handler_for(&self, payload: &DragPayload) -> Option<PayloadDropFn> {
+        self.drops.handler_for(payload.type_id())
+    }
+
+    #[inline]
+    pub(crate) fn extra_heap_bytes(&self) -> usize {
+        self.drops.extra_heap_bytes()
     }
 
     #[inline]
     fn matches(&self, states: StatesRef<'_>, payload: &DragPayload) -> bool {
-        if let Some(ty) = self.required_type
-            && payload.type_id() != ty
-        {
-            return false;
-        }
-        self.accepts.as_ref().is_none_or(|f| f(states, payload))
-    }
-}
-
-// ── El builders ──────────────────────────────────────────────────────────────────────────────
-
-impl El {
-    /// Makes this element an in-app drag source carrying a typed [`DragPayload`].
-    ///
-    /// Once a primary press on this element travels past [`El::drag_threshold`] (default
-    /// [`crate::drag_out::DRAG_THRESHOLD`]), `f` reads the app state and returns `Some(payload)`
-    /// to begin an in-app drag session (or `None` to leave the press as an ordinary press).
-    /// Releasing before the threshold still fires [`El::on_press`].
-    ///
-    /// Active sessions are shared across windows of the same Rune process, so dragging into
-    /// another window delivers [`El::on_payload_hover`] and [`El::on_payload_drop`] to its
-    /// accepting targets.
-    pub fn on_drag_payload<S: 'static>(
-        mut self,
-        f: impl Fn(&S) -> Option<DragPayload> + 'static,
-    ) -> Self {
-        self.handlers.app_drag.get_or_insert_default().payload = Some(Rc::new(move |s| {
-            f(s.cast::<S>()
-                .expect("handler registered for a different state type than the app's"))
-        }));
-        self
-    }
-
-    /// Alias for [`El::on_drag_payload`]: marks this element draggable with a state-derived
-    /// [`DragPayload`].
-    pub fn draggable<S: 'static>(
-        self,
-        f: impl Fn(&S) -> Option<DragPayload> + 'static,
-    ) -> Self {
-        self.on_drag_payload(f)
-    }
-
-    /// Marks this element draggable with a fixed typed payload `payload`.
-    ///
-    /// Equivalent to [`El::on_drag_payload`] returning `Some(DragPayload::new(payload))`, cloning
-    /// the `Arc`-backed payload each time a drag begins.
-    pub fn drag_payload<T: Any + Send + Sync + 'static>(mut self, payload: T) -> Self {
-        let payload = DragPayload::new(payload);
-        self.handlers.app_drag.get_or_insert_default().payload =
-            Some(Rc::new(move |_| Some(payload.clone())));
-        self
-    }
-
-    /// Supplies a custom preview element drawn in a raised, non-hit-tested overlay that follows
-    /// the pointer during an in-app payload drag from this source.
-    ///
-    /// Rune preserves the source element's grab point under the pointer (shifted by
-    /// [`El::drag_ghost_offset`]) and moves the preview on every presented frame without
-    /// intercepting pointer hits or drop targets. Percent widths/heights on the returned element
-    /// (such as [`El::w_full`]) resolve against the source element's size.
-    ///
-    /// When neither `drag_preview` nor [`El::drag_preview_label`] is set, Rune draws a ghost copy
-    /// of the source element itself at [`DEFAULT_DRAG_PREVIEW_OPACITY`] (or
-    /// [`El::drag_preview_opacity`]).
-    pub fn drag_preview<S: 'static>(mut self, f: impl Fn(&S) -> El + 'static) -> Self {
-        self.handlers.app_drag.get_or_insert_default().preview_el = Some(Rc::new(move |s| {
-            f(s.cast::<S>()
-                .expect("handler registered for a different state type than the app's"))
-        }));
-        self
-    }
-
-    /// Sets an optional preview label on this in-app drag source, exposed through
-    /// [`ActiveAppDragInfo::preview_label`] and rendered as a compact pill following the pointer
-    /// when no custom [`El::drag_preview`] builder is set.
-    pub fn drag_preview_label(mut self, label: impl Into<String>) -> Self {
-        self.handlers.app_drag.get_or_insert_default().preview.label = Some(label.into());
-        self
-    }
-
-    /// Sets an optional opacity (`0.0..=1.0`) for the rendered in-app drag preview.
-    ///
-    /// Overrides the default opacity of the automatic source-element ghost
-    /// ([`DEFAULT_DRAG_PREVIEW_OPACITY`]), label pill, or custom [`El::drag_preview`] overlay.
-    /// Setting `0.0` suppresses Rune's built-in preview overlay while keeping drag metadata active.
-    pub fn drag_preview_opacity(mut self, alpha: f32) -> Self {
-        if alpha.is_finite() {
-            self.handlers.app_drag.get_or_insert_default().preview.opacity =
-                Some(alpha.clamp(0.0, 1.0));
-        }
-        self
-    }
-
-    /// Sets an optional ghost offset (in logical points) added to the preview's position relative
-    /// to the pointer, exposed through [`ActiveAppDragInfo::ghost_offset`].
-    pub fn drag_ghost_offset(mut self, dx: f32, dy: f32) -> Self {
-        self.handlers.app_drag.get_or_insert_default().preview.ghost_offset = [dx, dy];
-        self
-    }
-
-    /// Called once when an in-app drag from this source begins (after crossing
-    /// [`El::drag_threshold`]). Every start is paired with exactly one [`El::on_payload_drag_end`].
-    pub fn on_payload_drag_start<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &DragPayload, &mut Tx) + 'static,
-    ) -> Self {
-        self.handlers.app_drag.get_or_insert_default().on_start =
-            Some(Rc::new(move |s, payload, tx| f(downcast::<S>(s), payload, tx)));
-        self
-    }
-
-    /// Called once when an in-app drag started from this source finishes (dropped, released outside
-    /// every window, cancelled, or escaped), including when the drop or Escape happened in
-    /// another window or after this source element unmounted.
-    pub fn on_payload_drag_end<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, PayloadDragOutcome, &mut Tx) + 'static,
-    ) -> Self {
-        self.handlers.app_drag.get_or_insert_default().on_end =
-            Some(Rc::new(move |s, outcome, tx| f(downcast::<S>(s), outcome, tx)));
-        self
-    }
-
-    /// Restricts which in-app [`DragPayload`]s this drop target accepts, inspecting both app
-    /// state `&S` and `&DragPayload`.
-    ///
-    /// When `f` returns `false`, this element does not receive [`El::on_payload_hover`] or
-    /// [`El::on_payload_drop`] for that drag, and hit-testing continues to enclosing ancestor
-    /// targets.
-    pub fn accepts_payload<S: 'static>(
-        mut self,
-        f: impl Fn(&S, &DragPayload) -> bool + 'static,
-    ) -> Self {
-        self.handlers.app_drop.get_or_insert_default().accepts = Some(Rc::new(move |s, payload| {
-            f(
-                s.cast::<S>()
-                    .expect("handler registered for a different state type than the app's"),
-                payload,
-            )
-        }));
-        self
-    }
-
-    /// Observes an accepted in-app [`DragPayload`] entering, moving over, and leaving this
-    /// target, with local pointer coordinates and the dragged payload in [`PayloadHover`].
-    pub fn on_payload_hover<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &PayloadHover, &mut Tx) + 'static,
-    ) -> Self {
-        self.handlers.app_drop.get_or_insert_default().on_hover =
-            Some(Rc::new(move |s, hover, tx| f(downcast::<S>(s), hover, tx)));
-        self
-    }
-
-    /// Accepts an in-app [`DragPayload`] dropped on this target, delivering the payload and
-    /// element-local drop [`PointerEvent`] to `&mut S` and `&mut Tx`.
-    ///
-    /// Drop targets take no ordinary pointer hits, so placing one around or over interactive
-    /// elements leaves clicks, hover, and context menus untouched.
-    pub fn on_payload_drop<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &DragPayload, PointerEvent, &mut Tx) + 'static,
-    ) -> Self {
-        self.handlers.app_drop.get_or_insert_default().on_drop =
-            Some(Rc::new(move |s, payload, point, tx| f(downcast::<S>(s), payload, point, tx)));
-        self
-    }
-
-    /// Typed convenience over [`El::on_payload_drop`] that only accepts payloads of concrete type
-    /// `T` (combined with any [`El::accepts_payload`] predicate) and delivers `&T` directly.
-    pub fn on_payload_drop_as<S: 'static, T: Any + Send + Sync + 'static>(
-        mut self,
-        f: impl Fn(&mut S, &T, PointerEvent, &mut Tx) + 'static,
-    ) -> Self {
-        let spec = self.handlers.app_drop.get_or_insert_default();
-        spec.required_type = Some(TypeId::of::<T>());
-        spec.on_drop = Some(Rc::new(move |s, payload, point, tx| {
-            if let Some(typed) = payload.downcast_ref::<T>() {
-                f(downcast::<S>(s), typed, point, tx);
-            }
-        }));
-        self
+        self.drops.matches_type(payload.type_id())
+            && self.accepts.as_ref().is_none_or(|f| f(states, payload))
     }
 }
 
@@ -608,6 +592,7 @@ pub(crate) struct ActiveAppDrag {
     pub source_path: String,
     pub grab_offset: [f32; 2],
     pub source_size: [f32; 2],
+    pub can_drag_out: bool,
     pub prepared: Rc<RefCell<Option<crate::runtime::PreparedDragPreview>>>,
 }
 
@@ -621,6 +606,7 @@ impl ActiveAppDrag {
             pointer,
             grab_offset: self.grab_offset,
             source_size: self.source_size,
+            can_drag_out: self.can_drag_out,
         }
     }
 }
@@ -630,19 +616,14 @@ struct GlobalAppDrag {
     pending_ends: Vec<(AppDragWindowId, AppDragId, PayloadDragOutcome)>,
 }
 
-impl GlobalAppDrag {
-    const fn new() -> Self {
-        Self { active: None, pending_ends: Vec::new() }
-    }
-}
-
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DRAG_ID: AtomicU64 = AtomicU64::new(1);
 
 // All windows in a Rune event loop share the UI thread, so thread-local storage shares drags
 // across every window of the app without mutexes and isolates parallel test threads completely.
 thread_local! {
-    static APP_DRAG: RefCell<GlobalAppDrag> = const { RefCell::new(GlobalAppDrag::new()) };
+    static APP_DRAG: RefCell<GlobalAppDrag> =
+        const { RefCell::new(GlobalAppDrag { active: None, pending_ends: Vec::new() }) };
 }
 
 pub(crate) fn alloc_window_id() -> AppDragWindowId {
@@ -695,24 +676,14 @@ pub(crate) fn take_global() -> Option<ActiveAppDrag> {
 }
 
 pub(crate) fn take_global_if_id(id: AppDragId) -> Option<ActiveAppDrag> {
-    APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        if g.active.as_ref().is_some_and(|d| d.id == id) {
-            g.active.take()
-        } else {
-            None
-        }
-    })
+    APP_DRAG.with(|slot| slot.borrow_mut().active.take_if(|d| d.id == id))
 }
 
 pub(crate) fn clear_global_if_owner(window: AppDragWindowId, id: AppDragId) -> bool {
     let cleared = APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        if g.active.as_ref().is_some_and(|d| d.source_window == window && d.id == id) {
-            g.active.take()
-        } else {
-            None
-        }
+        slot.borrow_mut()
+            .active
+            .take_if(|d| d.source_window == window && d.id == id)
     });
     cleared.is_some()
 }
@@ -729,18 +700,11 @@ pub(crate) fn drain_pending_ends(
     source_window: AppDragWindowId,
 ) -> Vec<(AppDragId, PayloadDragOutcome)> {
     APP_DRAG.with(|slot| {
-        let mut g = slot.borrow_mut();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < g.pending_ends.len() {
-            if g.pending_ends[i].0 == source_window {
-                let (_, id, outcome) = g.pending_ends.remove(i);
-                out.push((id, outcome));
-            } else {
-                i += 1;
-            }
-        }
-        out
+        slot.borrow_mut()
+            .pending_ends
+            .extract_if(.., |(w, _, _)| *w == source_window)
+            .map(|(_, id, outcome)| (id, outcome))
+            .collect()
     })
 }
 

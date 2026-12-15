@@ -14,8 +14,9 @@ pub(crate) const OVERSIZED_KEEP_CHUNKS: usize = 2;
 /// `1080×2400` RGBA8 pipelined frames or two 8 MiB 1080p frames without pooling 32 MiB 4K
 /// host-visible upload buffers).
 pub(crate) const OVERSIZED_KEEP_BYTES: u64 = 20 << 20;
-/// Consecutive flushes without an oversized write before evicting the oversized pool.
-pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 60;
+/// Consecutive flushes without an oversized write before evicting the oversized pool
+/// (100 ms at 120 Hz, 200 ms at 60 Hz).
+pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 12;
 
 /// Lifecycle state of the oversized staging pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

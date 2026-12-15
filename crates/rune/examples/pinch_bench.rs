@@ -91,7 +91,7 @@ impl Draw {
         self.renderer.draw(&mut encoder, &self.out.view, rt.clear_color());
         self.renderer.submit(&self.gpu.queue, encoder);
     }
-    fn wait(&self) { self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok(); }
+    fn wait(&self) { self.gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok(); }
 }
 
 const METRICS: &[&str] = &["commits", "cpu_ms", "frame_ms", "encode_ms", "view_ms", "layout_ms", "allocations", "live_only_events"];
@@ -153,7 +153,7 @@ fn main() {
         let mode = if live == 1 { "live" } else { "rebuild" };
         for (m, name) in METRICS.iter().enumerate() {
             let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-            v.sort_by(f64::total_cmp);
+            v.sort_unstable_by(f64::total_cmp);
             let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
             println!("METRIC mode={mode} cards={cards} metric={name} median={:.4} p95={p95:.4} n={}", v[v.len() / 2], v.len());
         }

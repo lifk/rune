@@ -4,13 +4,19 @@ use crate::input::key_table;
 
 pub(crate) fn key_named(name: &str) -> Option<Key> {
     key_table::named_key_from_str(name).or_else(|| {
-        (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
+        // One character: stop after the second `char` instead of counting the whole name.
+        let mut chars = name.chars();
+        (chars.next().is_some() && chars.next().is_none()).then(|| Key::Text(name.to_owned()))
     })
 }
 
-/// A script step's modifier flags. `"cmd"` is the primary shortcut modifier, held as the shell
-/// reports it: with Super on macOS and with Ctrl elsewhere, so a script's "mod+k" works on every
-/// platform.
+/// Parses a script step's boolean modifier flags (`shift`, `ctrl`, `alt`, `logo`, `cmd`).
+///
+/// `"cmd": true` is the portable primary shortcut modifier (sets `Mods::cmd`, paired with
+/// Command/`logo` on macOS/iOS and Control/`ctrl` on Linux and Windows). `"ctrl": true` sets
+/// physical Control (`Mods::ctrl`, leaving `Mods::cmd` false): on non-Apple hosts it still
+/// matches `mod+...` chords via `Chord::matches`, but it does not set `Mods::cmd` and will not
+/// match `mod+...` chords on macOS/iOS.
 pub(crate) fn script_mods(e: &serde_json::Value) -> crate::Mods {
     let flag = |k: &str| e[k].as_bool().unwrap_or(false);
     key_table::mods_from_script(flag("shift"), flag("ctrl"), flag("alt"), flag("logo"), flag("cmd"))

@@ -1,6 +1,6 @@
 //! Sandboxed SVG and SVGZ decoding and rasterization.
 //!
-//! Enforces bounded SVGZ decompression, CSS Color 4 `color(display-p3 ...)` to sRGB conversion,
+//! Enforces bounded SVGZ decompression, CSS Color 4 sRGB and Display-P3 conversion,
 //! entity-aware XML nesting depth limits, pre-parse `<use>` / resource DAG (`<mask>`, `<marker>`,
 //! `<clipPath>`, `<pattern>`, `<filter>`, `<feImage>`), CSS, and `<tref>` budgets, bounded `data:`
 //! URL validation (validated raster formats plus bounded-depth/size `image/svg+xml`, refusing
@@ -15,17 +15,39 @@ mod budget;
 mod color;
 #[cfg(feature = "svg")]
 mod css;
+#[cfg(feature = "svg")]
+mod depth;
+#[cfg(feature = "native-svg")]
+#[doc(hidden)]
+pub mod native;
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg"))))]
+pub(crate) mod header;
+mod options;
+pub(crate) mod sanitize;
+
+pub use options::SvgRasterOptions;
 
 #[cfg(feature = "svg")]
 mod imp {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use resvg::{tiny_skia, usvg};
 
+    #[cfg(feature = "svg-text")]
+    use super::options::PreparedSvgFonts;
+    use super::options::SvgRasterOptions;
     use super::{budget, color};
     use crate::{ImageError, ImageLimits, MAX_SIDE, gzip, header};
+
+    pub(super) use super::depth::svg_exceeds_depth;
+
+    /// The decoded-pixel budget refusal, outlined off the render paths.
+    #[cold]
+    #[inline(never)]
+    fn over_budget() -> ImageError {
+        ImageError("SVG exceeds decoded pixel budget".into())
+    }
 
     /// Maximum raw or decompressed SVG byte length: 32 MiB.
     pub(super) const MAX_SVG_BYTES: usize = 32 << 20;
@@ -52,14 +74,34 @@ mod imp {
     /// `data:` URLs accept validated raster formats (satisfying [`MAX_SIDE`] and [`MAX_ALLOC`])
     /// and bounded `image/svg+xml` nested SVGs up to [`MAX_SUB_SVG_DEPTH`] and
     /// [`MAX_SUB_SVG_BYTES`] (`text/plain` SVG fall-through remains refused).
+    #[cfg(all(test, feature = "png"))]
     pub(super) fn svg_options(
         rejected: Arc<OnceLock<ImageError>>,
         sub_depth: usize,
         sub_count: Arc<AtomicUsize>,
         max_xml_depth: usize,
     ) -> usvg::Options<'static> {
+        svg_options_with_fonts(
+            rejected,
+            sub_depth,
+            sub_count,
+            max_xml_depth,
+            #[cfg(feature = "svg-text")]
+            None,
+        )
+    }
+
+    fn svg_options_with_fonts(
+        rejected: Arc<OnceLock<ImageError>>,
+        sub_depth: usize,
+        sub_count: Arc<AtomicUsize>,
+        max_xml_depth: usize,
+        #[cfg(feature = "svg-text")] fonts: Option<Arc<PreparedSvgFonts>>,
+    ) -> usvg::Options<'static> {
         use usvg::{ImageHrefResolver, ImageKind, Options};
-        Options {
+        #[cfg(feature = "svg-text")]
+        let sub_fonts = fonts.clone();
+        let opts = Options {
             max_depth: max_xml_depth as u32,
             image_href_resolver: ImageHrefResolver {
                 resolve_string: Box::new(|_, _| None),
@@ -96,6 +138,8 @@ mod imp {
                                 sub_depth + 1,
                                 Arc::clone(&rejected),
                                 Arc::clone(&sub_count),
+                                #[cfg(feature = "svg-text")]
+                                sub_fonts.clone(),
                             ) {
                                 Ok(tree) => Some(ImageKind::SVG(tree)),
                                 Err(err) => {
@@ -122,13 +166,27 @@ mod imp {
                 }),
             },
             ..Options::default()
-        }
+        };
+        #[cfg(feature = "svg-text")]
+        let opts = match fonts {
+            Some(prepared) => prepared.apply(opts),
+            None => opts,
+        };
+        opts
     }
 
     fn svg_tree(bytes: &[u8]) -> Result<usvg::Tree, ImageError> {
         let rejected = Arc::new(OnceLock::new());
         let sub_count = Arc::new(AtomicUsize::new(0));
-        svg_tree_at_depth(bytes, MAX_SVG_BYTES, 0, rejected, sub_count)
+        svg_tree_at_depth(
+            bytes,
+            MAX_SVG_BYTES,
+            0,
+            rejected,
+            sub_count,
+            #[cfg(feature = "svg-text")]
+            None,
+        )
     }
 
     fn svg_tree_at_depth(
@@ -137,6 +195,7 @@ mod imp {
         sub_depth: usize,
         rejected: Arc<OnceLock<ImageError>>,
         sub_count: Arc<AtomicUsize>,
+        #[cfg(feature = "svg-text")] fonts: Option<Arc<PreparedSvgFonts>>,
     ) -> Result<usvg::Tree, ImageError> {
         if bytes.len() > max_bytes {
             return Err(ImageError("SVG is too large".into()));
@@ -153,252 +212,22 @@ mod imp {
         if svg_exceeds_depth(text, max_xml_depth, max_bytes) {
             return Err(ImageError(format!("SVG exceeds maximum nesting depth of {max_xml_depth}")));
         }
-        let text = color::rewrite_display_p3(text);
+        let text = color::rewrite_colors(text);
         let xml_opt = usvg::roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_SVG_NODES as u32, ..Default::default() };
         let doc = usvg::roxmltree::Document::parse_with_options(&text, xml_opt)
             .map_err(|e| ImageError(format!("SVG: {e}")))?;
         budget::check_xml_budget(&doc, max_xml_depth, max_bytes)?;
-        let opts = svg_options(Arc::clone(&rejected), sub_depth, sub_count, max_xml_depth);
+        let opts = svg_options_with_fonts(
+            Arc::clone(&rejected),
+            sub_depth,
+            sub_count,
+            max_xml_depth,
+            #[cfg(feature = "svg-text")]
+            fonts,
+        );
         let tree = usvg::Tree::from_xmltree(&doc, &opts).map_err(|e| ImageError(format!("SVG: {e}")))?;
         if let Some(err) = rejected.get() { return Err(err.clone()); }
         Ok(tree)
-    }
-
-    /// Iterative byte scan for open XML element depth and expanded entity bytes, run before
-    /// `roxmltree` so deeply nested or amplified DTD entities cannot overflow the stack or heap.
-    pub(super) fn svg_exceeds_depth(text: &str, max_nested: usize, max_bytes: usize) -> bool {
-        let limit = max_nested + 1;
-        let mut entities: HashMap<&[u8], &[u8]> = HashMap::new();
-        let mut frames: Vec<(&[u8], usize)> = vec![(text.as_bytes(), 0)];
-        let (mut depth, mut entity_refs, mut expanded_bytes) = (0usize, 0usize, 0usize);
-
-        while let Some((b, mut i)) = frames.pop() {
-            if frames.is_empty() { entity_refs = 0; }
-            while i < b.len() {
-                let next_delim = b[i..].iter().position(|&c| c == b'<' || (c == b'&' && !entities.is_empty()));
-                let Some(rel) = next_delim else { break };
-                i += rel;
-                if b[i] == b'&' {
-                    let Some((name, after)) = parse_entity_ref(b, i) else {
-                        if is_long_entity_ref(b, i) { return true; }
-                        i += 1;
-                        continue;
-                    };
-                    if let Some(&val) = entities.get(name) {
-                        i = after;
-                        if frames.len() >= 10 || entity_refs >= 255 { return true; }
-                        expanded_bytes = expanded_bytes.saturating_add(val.len());
-                        if expanded_bytes > max_bytes { return true; }
-                        entity_refs += 1;
-                        frames.push((b, i));
-                        frames.push((val, 0));
-                        break;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b[i..].starts_with(b"<!--") {
-                    i += 4;
-                    let Some(end) = b[i..].windows(3).position(|w| w == b"-->") else { return false };
-                    i += end + 3;
-                } else if b[i..].starts_with(b"<![CDATA[") {
-                    i += 9;
-                    let Some(end) = b[i..].windows(3).position(|w| w == b"]]>") else { return false };
-                    i += end + 3;
-                } else if b[i..].starts_with(b"<?") {
-                    i += 2;
-                    let Some(end) = b[i..].windows(2).position(|w| w == b"?>") else { return false };
-                    i += end + 2;
-                } else if b[i..].starts_with(b"<!DOCTYPE") && frames.is_empty() {
-                    i = scan_doctype(b, i + 9, &mut entities);
-                } else if b[i..].starts_with(b"<!") {
-                    i = skip_decl(b, i + 2);
-                } else if b[i..].starts_with(b"</") {
-                    i += 2;
-                    depth = depth.saturating_sub(1);
-                    let mut quote = 0u8;
-                    while i < b.len() {
-                        let c = b[i];
-                        i += 1;
-                        if quote != 0 { if c == quote { quote = 0; } }
-                        else if c == b'"' || c == b'\'' { quote = c; }
-                        else if c == b'>' { break; }
-                    }
-                } else {
-                    i += 1;
-                    let (mut quote, mut last_non_ws, mut closed) = (0u8, 0u8, false);
-                    while i < b.len() {
-                        let c = b[i];
-                        i += 1;
-                        if quote != 0 {
-                            if c == quote {
-                                quote = 0;
-                            } else if c == b'&' && !entities.is_empty() {
-                                let Some(next) = expand_attr_entity(
-                                    b, i - 1, &entities, frames.len(), &mut entity_refs, &mut expanded_bytes, max_bytes,
-                                ) else {
-                                    return true;
-                                };
-                                i = next;
-                            }
-                        } else if c == b'"' || c == b'\'' {
-                            quote = c;
-                            last_non_ws = c;
-                        } else if c == b'>' {
-                            closed = true;
-                            break;
-                        } else if !c.is_ascii_whitespace() {
-                            last_non_ws = c;
-                        }
-                    }
-                    if !closed { return false; }
-                    if last_non_ws != b'/' {
-                        depth += 1;
-                        if depth > limit { return true; }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn is_entity_delim(c: u8) -> bool {
-        matches!(c, b';' | b'<' | b'>' | b'&' | b'"' | b'\'') || c.is_ascii_whitespace()
-    }
-
-    /// A non-numeric `&` whose name runs past 256 bytes without a delimiter could expand uncounted
-    /// inside `roxmltree`, so the pre-scan refuses it.
-    fn is_long_entity_ref(b: &[u8], start: usize) -> bool {
-        let Some(rest) = b.get(start + 1..) else { return false };
-        rest.first() != Some(&b'#') && !rest[..rest.len().min(256)].iter().any(|&c| is_entity_delim(c))
-    }
-
-    fn parse_entity_ref(b: &[u8], start: usize) -> Option<(&[u8], usize)> {
-        let rest = b.get(start + 1..)?;
-        let semi = rest[..rest.len().min(256)].iter().position(|&c| c == b';')?;
-        let name = &rest[..semi];
-        if name.is_empty() || name[0] == b'#' || name.iter().any(|&c| is_entity_delim(c)) {
-            return None;
-        }
-        Some((name, start + 1 + semi + 1))
-    }
-
-    fn expand_attr_entity(
-        b: &[u8],
-        amp: usize,
-        entities: &HashMap<&[u8], &[u8]>,
-        base_depth: usize,
-        entity_refs: &mut usize,
-        expanded_bytes: &mut usize,
-        max_bytes: usize,
-    ) -> Option<usize> {
-        let Some((name, after)) = parse_entity_ref(b, amp) else {
-            return (!is_long_entity_ref(b, amp)).then_some(amp + 1);
-        };
-        let Some(&root_val) = entities.get(name) else { return Some(after) };
-        if base_depth >= 10 || (base_depth > 0 && *entity_refs >= 255) { return None; }
-        *expanded_bytes = expanded_bytes.saturating_add(root_val.len());
-        if *expanded_bytes > max_bytes { return None; }
-        let mut refs = if base_depth == 0 { 0 } else { *entity_refs += 1; *entity_refs };
-        let mut stack = vec![(root_val, 0usize)];
-        while let Some((eb, mut ei)) = stack.pop() {
-            while let Some(rel) = eb[ei..].iter().position(|&c| c == b'&') {
-                ei += rel;
-                let Some((ename, eafter)) = parse_entity_ref(eb, ei) else {
-                    if is_long_entity_ref(eb, ei) { return None; }
-                    ei += 1;
-                    continue;
-                };
-                if let Some(&eval) = entities.get(ename) {
-                    if base_depth + 1 + stack.len() >= 10 || refs >= 255 { return None; }
-                    refs += 1;
-                    *expanded_bytes = expanded_bytes.saturating_add(eval.len());
-                    if *expanded_bytes > max_bytes { return None; }
-                    stack.push((eb, eafter));
-                    stack.push((eval, 0));
-                    break;
-                }
-                ei = eafter;
-            }
-        }
-        if base_depth > 0 { *entity_refs = refs; }
-        Some(after)
-    }
-
-    fn skip_decl(b: &[u8], mut i: usize) -> usize {
-        let (mut decl, mut quote) = (1usize, 0u8);
-        while i < b.len() && decl > 0 {
-            let c = b[i];
-            if quote != 0 { if c == quote { quote = 0; } }
-            else if c == b'"' || c == b'\'' { quote = c; }
-            else if c == b'<' { decl += 1; }
-            else if c == b'>' { decl -= 1; }
-            i += 1;
-        }
-        i
-    }
-
-    /// Walks a `<!DOCTYPE ...>` declaration and records internal general and `%` entity
-    /// definitions (matching `roxmltree`) so the scan counts expanded markup when reached.
-    fn scan_doctype<'a>(b: &'a [u8], mut i: usize, entities: &mut HashMap<&'a [u8], &'a [u8]>) -> usize {
-        let (mut quote, mut in_subset) = (0u8, false);
-        while i < b.len() {
-            if !in_subset {
-                let c = b[i];
-                i += 1;
-                if quote != 0 { if c == quote { quote = 0; } }
-                else if c == b'"' || c == b'\'' { quote = c; }
-                else if c == b'[' { in_subset = true; }
-                else if c == b'>' { return i; }
-                continue;
-            }
-            while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-            if i >= b.len() { return i; }
-            if b[i] == b']' {
-                i += 1;
-                while i < b.len() && b[i] != b'>' { i += 1; }
-                return (i + 1).min(b.len());
-            }
-            if b[i..].starts_with(b"<!--") {
-                i += 4;
-                let Some(end) = b[i..].windows(3).position(|w| w == b"-->") else { return b.len() };
-                i += end + 3;
-            } else if b[i..].starts_with(b"<?") {
-                i += 2;
-                let Some(end) = b[i..].windows(2).position(|w| w == b"?>") else { return b.len() };
-                i += end + 2;
-            } else if b[i..].starts_with(b"<!ENTITY") && b.get(i + 8).is_some_and(u8::is_ascii_whitespace) {
-                i = scan_entity_decl(b, i + 8, entities);
-            } else if b[i..].starts_with(b"<!") {
-                i = skip_decl(b, i + 2);
-            } else {
-                i += 1;
-            }
-        }
-        i
-    }
-
-    fn scan_entity_decl<'a>(b: &'a [u8], mut i: usize, entities: &mut HashMap<&'a [u8], &'a [u8]>) -> usize {
-        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if b.get(i) == Some(&b'%') {
-            i += 1;
-            while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        }
-        if i >= b.len() { return skip_decl(b, i); }
-        let name_start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' { i += 1; }
-        let name = &b[name_start..i];
-        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if let Some(&q @ (b'"' | b'\'')) = b.get(i) {
-            i += 1;
-            let val_start = i;
-            while i < b.len() && b[i] != q { i += 1; }
-            if i < b.len() {
-                if !name.is_empty() { entities.entry(name).or_insert(&b[val_start..i]); }
-                i += 1;
-            }
-        }
-        skip_decl(b, i)
     }
 
     /// The layer's integer bounds grown by `pad` a side, or `None` when a saturating `i32` edge (an extreme bbox resvg's own layer math overflows on) cannot represent them.
@@ -437,7 +266,7 @@ mod imp {
         let mut nodes = 0usize;
         let mut bytes = f64::from(canvas_w) * f64::from(canvas_h) * 4.0;
         if !bytes.is_finite() || bytes > max_alloc {
-            return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+            return Err(over_budget());
         }
 
         let max_bbox_for = |w: u32, h: u32| -> Option<tiny_skia::IntRect> {
@@ -454,7 +283,7 @@ mod imp {
         let mut add_bytes = |add: f64| -> Result<(), ImageError> {
             bytes += add;
             if !bytes.is_finite() || bytes > max_alloc {
-                return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+                return Err(over_budget());
             }
             Ok(())
         };
@@ -595,16 +424,35 @@ mod imp {
             .collect()
     }
 
+    pub(super) fn svg_preflight_dimensions(
+        bytes: &[u8],
+        limits: ImageLimits,
+    ) -> Result<(u32, u32), ImageError> {
+        let tree = svg_tree(bytes)?;
+        let size = tree.size();
+        let px = (size.width().max(size.height()) * 2.0)
+            .ceil()
+            .clamp(1.0, MAX_SVG_SIDE as f32) as u32;
+        let k = px as f32 / size.width().max(size.height());
+        let (w, h) = (
+            ((size.width() * k).round() as u32).clamp(1, px),
+            ((size.height() * k).round() as u32).clamp(1, px),
+        );
+        if !limits.fits(w, h, 4) {
+            return Err(over_budget());
+        }
+        Ok((w, h))
+    }
+
     pub(super) fn svg_rgba_with_size(bytes: &[u8], px: u32) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
         svg_rgba_with_size_and_limits(bytes, px, ImageLimits::new())
     }
 
-    pub(super) fn svg_rgba_with_size_and_limits(
-        bytes: &[u8],
+    fn render_tree_rgba_with_size_and_limits(
+        tree: &usvg::Tree,
         px: u32,
         limits: ImageLimits,
     ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-        let tree = svg_tree(bytes)?;
         let size = tree.size();
         let intrinsic = [size.width(), size.height()];
         let px = if px == 0 {
@@ -618,13 +466,46 @@ mod imp {
             ((size.height() * k).round() as u32).clamp(1, px),
         );
         if !limits.fits(w, h, 4) {
-            return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+            return Err(over_budget());
         }
         let t = tiny_skia::Transform::from_scale(k, k);
-        check_tree_budget(&tree, t, w, h, limits)?;
+        check_tree_budget(tree, t, w, h, limits)?;
         let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| ImageError("empty SVG".into()))?;
-        resvg::render(&tree, t, &mut pixmap.as_mut());
+        resvg::render(tree, t, &mut pixmap.as_mut());
         Ok((w, h, intrinsic, demultiply_rgba(&pixmap)))
+    }
+
+    pub(super) fn svg_rgba_with_size_and_limits(
+        bytes: &[u8],
+        px: u32,
+        limits: ImageLimits,
+    ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+        let tree = svg_tree(bytes)?;
+        render_tree_rgba_with_size_and_limits(&tree, px, limits)
+    }
+
+    #[cfg(feature = "svg-text")]
+    pub(super) fn svg_rgba_with_options(
+        bytes: &[u8],
+        options: &SvgRasterOptions,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        let fonts = PreparedSvgFonts::from_options(options)?.map(Arc::new);
+        let rejected = Arc::new(OnceLock::new());
+        let sub_count = Arc::new(AtomicUsize::new(0));
+        let tree = svg_tree_at_depth(bytes, MAX_SVG_BYTES, 0, rejected, sub_count, fonts)?;
+        let (w, h, _, rgba) =
+            render_tree_rgba_with_size_and_limits(&tree, options.max_side(), options.limits_value())?;
+        Ok((w, h, rgba))
+    }
+
+    #[cfg(not(feature = "svg-text"))]
+    pub(super) fn svg_rgba_with_options(
+        bytes: &[u8],
+        options: &SvgRasterOptions,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        let (w, h, _, rgba) =
+            svg_rgba_with_size_and_limits(bytes, options.max_side(), options.limits_value())?;
+        Ok((w, h, rgba))
     }
 
     pub(super) fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
@@ -662,10 +543,18 @@ pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError
     imp::svg_rgba(bytes, px)
 }
 
+/// The refusal every SVG entry point returns when built without the `svg` feature.
+#[cfg(not(feature = "svg"))]
+#[cold]
+#[inline(never)]
+fn needs_svg_feature() -> ImageError {
+    ImageError("SVG images need rune's `svg` feature".into())
+}
+
 #[cfg(not(feature = "svg"))]
 #[doc(hidden)]
 pub fn svg_rgba(_: &[u8], _: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 /// Like [`svg_rgba`], also returning the SVG document's resolved intrinsic CSS-pixel dimensions
@@ -677,7 +566,33 @@ pub(crate) fn svg_rgba_with_size(bytes: &[u8], px: u32) -> Result<(u32, u32, [f3
 
 #[cfg(not(feature = "svg"))]
 pub(crate) fn svg_rgba_with_size(_: &[u8], _: u32) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
+}
+
+/// Pre-flights an SVG or SVGZ document's default rasterized pixel dimensions `(w, h)` against
+/// `limits` without allocating a pixmap or rasterizing.
+#[cfg(feature = "svg")]
+pub(crate) fn svg_preflight_dimensions(
+    bytes: &[u8],
+    limits: crate::ImageLimits,
+) -> Result<(u32, u32), ImageError> {
+    imp::svg_preflight_dimensions(bytes, limits)
+}
+
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+pub(crate) fn svg_preflight_dimensions(
+    bytes: &[u8],
+    limits: crate::ImageLimits,
+) -> Result<(u32, u32), ImageError> {
+    header::probe_dimensions(bytes, limits)
+}
+
+#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
+pub(crate) fn svg_preflight_dimensions(
+    _: &[u8],
+    _: crate::ImageLimits,
+) -> Result<(u32, u32), ImageError> {
+    Err(needs_svg_feature())
 }
 
 #[cfg(feature = "svg")]
@@ -695,7 +610,7 @@ pub(crate) fn svg_rgba_with_size_and_limits(
     _: u32,
     _: crate::ImageLimits,
 ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
 /// An SVG centre-cropped to fill `px` square (`object-fit: cover`), as straight-alpha sRGB RGBA8,
@@ -707,9 +622,56 @@ pub fn svg_rgba_cover(bytes: &[u8], px: u32) -> Result<Vec<u8>, ImageError> {
 
 #[cfg(not(feature = "svg"))]
 pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
-    Err(ImageError("SVG images need rune's `svg` feature".into()))
+    Err(needs_svg_feature())
 }
 
-#[cfg(all(test, feature = "svg"))]
+/// The refusal [`svg_rgba_with_options`] returns when font bytes or a fallback family are
+/// supplied without the opt-in `svg-text` feature.
+#[cfg(all(feature = "svg", not(feature = "svg-text")))]
+#[cold]
+#[inline(never)]
+fn needs_svg_text_feature() -> ImageError {
+    ImageError("SVG text font rasterization needs rune's `svg-text` feature".into())
+}
+
+/// Rasterizes an SVG or SVGZ document to straight-alpha sRGB RGBA8 using `options`.
+///
+/// Scales the drawing to fit within `options`'s `max_side` (or twice its intrinsic CSS-pixel
+/// size when `0`, capped at 4096 px) while enforcing the configured [`crate::ImageLimits`] and
+/// Rune's SVG sandbox. When built with the opt-in `svg-text` feature, app-supplied font bytes
+/// and fallback family names are loaded into an isolated font database with zero host OS fonts;
+/// when built with `svg` alone, vector-only options succeed and any text font options return an
+/// [`ImageError`] naming `svg-text`.
+pub fn svg_rgba_with_options(
+    bytes: &[u8],
+    options: &SvgRasterOptions,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    #[cfg(not(feature = "svg"))]
+    {
+        let _ = (bytes, options);
+        Err(needs_svg_feature())
+    }
+    #[cfg(all(feature = "svg", not(feature = "svg-text")))]
+    {
+        if options.has_text_options() {
+            return Err(needs_svg_text_feature());
+        }
+        imp::svg_rgba_with_options(bytes, options)
+    }
+    #[cfg(feature = "svg-text")]
+    {
+        imp::svg_rgba_with_options(bytes, options)
+    }
+}
+
+#[cfg(all(test, feature = "svg", feature = "png"))]
 #[path = "svg_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "svg-text"))]
+#[path = "svg_text_tests.rs"]
+mod text_tests;
+
+#[cfg(all(test, feature = "svg", feature = "native-svg"))]
+#[path = "svg/diff_tests.rs"]
+mod diff_tests;

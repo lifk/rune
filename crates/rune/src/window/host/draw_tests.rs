@@ -41,15 +41,15 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     true
 }
 
-fn surface_config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn surface_config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 80,
         height: 40,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -91,16 +91,16 @@ impl MockWindowFrame {
             on_frame_drawn: None,
             on_close_request: None,
             on_quit_request: None,
-            on_close: None,
-            on_rest: None,
+            on_open_failed: None, on_close: None,
+            on_rest: None, on_memory_warning: None, on_active_trim: None,
             on_quit: None,
             on_quit_cleanup: None,
             keep_visible_during_quit_cleanup: false,
             on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
             on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_share: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
             turn_scope: None, turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
@@ -172,6 +172,8 @@ impl FrameHost for MockWindowFrame {
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
+            #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+            ReacquireReason::SurfaceUsage => true,
         }
     }
 
@@ -316,16 +318,16 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
-        on_close: None,
-        on_rest: None,
+        on_open_failed: None, on_close: None,
+        on_rest: None, on_memory_warning: None, on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_share: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
         turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
@@ -419,7 +421,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
         let gpu = Gpu::try_new(Gpu::instance(), None).ok()?;
         assert!(!gpu.is_lost());
         gpu.device.destroy();
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
         assert!(gpu.is_lost(), "a destroyed device must report is_lost()");
         Some(gpu)
     };
@@ -505,7 +507,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
 
 #[test]
 fn rebinding_does_not_commit_when_poll_fails_or_device_is_lost() {
-    let ok = Ok(wgpu::PollStatus::Poll);
+    let ok = Ok(rune_gpu::PollStatus::Poll);
     let lost = Err(rune_gpu::health::PollFailed::Lost);
     assert!(should_commit_rebind(&ok, false));
     assert!(!should_commit_rebind(&ok, true), "must not commit a rebinding swap chain on a lost device");
@@ -690,16 +692,16 @@ fn window_app_forwards_release_compositor_gpu() {
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
-        on_close: None,
-        on_rest: None,
+        on_open_failed: None, on_close: None,
+        on_rest: None, on_memory_warning: None, on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_share: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
         turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
@@ -797,16 +799,16 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
-        on_close: None,
-        on_rest: None,
+        on_open_failed: None, on_close: None,
+        on_rest: None, on_memory_warning: None, on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_share: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
         turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,

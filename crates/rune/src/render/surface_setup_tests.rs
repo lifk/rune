@@ -7,10 +7,10 @@ use crate::gpu::fallback::{Failure, Policy};
 use super::{InstanceFallback, SurfaceSetupError};
 use crate::render::Gpu;
 
-fn empty_instance() -> wgpu::Instance {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::empty();
-    wgpu::Instance::new(desc)
+fn empty_instance() -> rune_gpu::Instance {
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::empty();
+    rune_gpu::Instance::new(desc)
 }
 
 /// Switching backends (as Apple native Metal does when a driver lacks `MTLSharedEvent`) clears
@@ -28,7 +28,7 @@ fn switch_backend_recovers_same_adapter_after_device_create_failure() {
         Gpu::instance(),
         (),
         Some(Policy::Automatic),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surfaces += 1;
@@ -76,7 +76,7 @@ fn switch_backend_recovers_when_pinned_and_never_switches_on_transient_errors() 
         Gpu::instance(),
         (),
         Some(Policy::Pinned),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surfaces += 1;
@@ -129,7 +129,7 @@ fn switch_backend_recovers_from_missing_adapter_even_when_pinned() {
         empty_instance(),
         (),
         Some(Policy::Pinned),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         |_| {
             surfaces += 1;
@@ -162,7 +162,7 @@ fn try_picked_switches_backend_once_when_initial_instance_fails() {
     let gpu = Gpu::try_picked_with_fallback(
         empty_instance(),
         None,
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         true,
         true,
@@ -180,7 +180,7 @@ fn try_picked_switches_backend_once_when_initial_instance_fails() {
     let err = Gpu::try_picked_with_fallback(
         empty_instance(),
         None,
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         false,
         true,
         false,
@@ -224,13 +224,13 @@ fn device_and_surface_setup_fallbacks_emit_structured_diagnostics() {
     drop(Gpu::widen_to_unlimited_instance("surface unsupported"));
 
     // Site 9: surface_setup::report_surface_adapter_fallback.
-    let first = wgpu::AdapterInfo {
+    let first = rune_gpu::AdapterInfo {
         name: "Discrete GPU".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::DiscreteGpu, rune_gpu::Backend::Dx12)
     };
-    let chosen = wgpu::AdapterInfo {
+    let chosen = rune_gpu::AdapterInfo {
         name: "Microsoft Basic Render Driver".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Cpu, rune_gpu::Backend::Dx12)
     };
     super::report_surface_adapter_fallback(&first, "this surface", "configure refused", &chosen);
 
@@ -249,4 +249,380 @@ fn device_and_surface_setup_fallbacks_emit_structured_diagnostics() {
         assert_eq!(d.severity(), crate::DiagnosticSeverity::Degraded);
         assert_eq!(d.window(), None);
     }
+}
+
+#[test]
+fn should_refresh_stale_instance_retries_once_when_unpinned_and_not_oom() {
+    use super::should_refresh_stale_instance;
+
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::DeviceLost,
+        Failure::SurfaceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+    ] {
+        assert!(
+            should_refresh_stale_instance(false, false, kind, false),
+            "stale unpinned instance should refresh once for {kind:?}"
+        );
+    }
+    assert!(!should_refresh_stale_instance(false, false, Failure::OutOfMemory, false));
+    assert!(!should_refresh_stale_instance(true, false, Failure::DeviceCreate, false));
+    assert!(!should_refresh_stale_instance(false, true, Failure::DeviceCreate, false));
+    assert!(!should_refresh_stale_instance(false, false, Failure::DeviceCreate, true));
+}
+
+#[test]
+fn vendored_vulkan_wayland_surface_returns_instance_error_without_panic() {
+    // Regression guard for #4523: a failing vkCreateWaylandSurfaceKHR must return
+    // Err(InstanceError::with_source(...)) so window/overlay callers run their failed-open
+    // paths instead of aborting the process via .expect("WaylandSurface failed").
+    let instance_rs =
+        include_str!("../../../../vendor/wgpu-hal/src/vulkan/instance.rs").replace("\r\n", "\n");
+    let fn_start = instance_rs
+        .find("fn create_surface_from_wayland(")
+        .expect("create_surface_from_wayland present in vendored vulkan/instance.rs");
+    let next_fn_start = instance_rs[fn_start..]
+        .find("fn create_surface_android(")
+        .expect("create_surface_android follows create_surface_from_wayland");
+    let fn_body = &instance_rs[fn_start..fn_start + next_fn_start];
+    assert!(
+        !fn_body.contains(".expect(") && !fn_body.contains(".unwrap("),
+        "create_surface_from_wayland must not panic on Vulkan surface creation errors:\n{fn_body}"
+    );
+    assert!(
+        fn_body.contains("w_loader.create_wayland_surface(&info, None)")
+            && fn_body.contains(".map_err(")
+            && fn_body.contains("crate::InstanceError::with_source(")
+            && fn_body.contains("vkCreateWaylandSurfaceKHR failed")
+            && fn_body.contains("})?"),
+        "create_surface_from_wayland must map vk::Result into InstanceError::with_source:\n{fn_body}"
+    );
+
+    let patch = include_str!("../../../../vendor/wgpu-hal.patch").replace("\r\n", "\n");
+    assert!(
+        patch.contains(
+            "-            unsafe { w_loader.create_wayland_surface(&info, None) }.expect(\"WaylandSurface failed\")"
+        ),
+        "vendor/wgpu-hal.patch must remove the panicking .expect in create_surface_from_wayland"
+    );
+    assert!(
+        patch.contains(
+            "+            unsafe { w_loader.create_wayland_surface(&info, None) }.map_err(|e| {"
+        ) && patch.contains("+                    String::from(\"vkCreateWaylandSurfaceKHR failed\"),"),
+        "vendor/wgpu-hal.patch must map vkCreateWaylandSurfaceKHR failure to InstanceError::with_source"
+    );
+}
+
+fn gpu_init_unlocked_for_current_thread() -> bool {
+    for _ in 0..200 {
+        match super::super::device::GPU_INIT.try_lock() {
+            Ok(guard) => {
+                drop(guard);
+                return true;
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                drop(err.into_inner());
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn failed_adapter_picks_invoke_diagnostic_hook_outside_gpu_init_lock() {
+    use std::sync::{Arc, Mutex};
+
+    let run_case = |label: &str, f: fn() -> bool| {
+        let tid = std::thread::current().id();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        let _guard = crate::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                let unlocked = gpu_init_unlocked_for_current_thread();
+                sink.lock().unwrap().push((diag.code(), diag.severity(), unlocked));
+            }
+        });
+        assert!(f(), "{label}: empty-backend pick must fail");
+        let list = observed.lock().unwrap();
+        assert_eq!(list.len(), 1, "{label}: expected one GpuNoAdapter diagnostic");
+        assert_eq!(list[0].0, crate::DiagnosticCode::GpuNoAdapter, "{label}: code");
+        assert_eq!(list[0].1, crate::DiagnosticSeverity::Error, "{label}: severity");
+        assert!(list[0].2, "{label}: diagnostic hook ran while GPU_INIT was still locked");
+    };
+
+    run_case("Gpu::try_new", || Gpu::try_new(empty_instance(), None).is_err());
+    run_case("Gpu::pick_first_adapter", || {
+        Gpu::pick_first_adapter(&empty_instance(), None, None, false).is_err()
+    });
+    run_case("Gpu::pick_software_adapter", || {
+        Gpu::pick_software_adapter(&empty_instance(), None).is_err()
+    });
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_dx12_instances_do_not_require_gpu_init_lock() {
+    // Holding `GPU_INIT` on the current thread proves neither `Gpu::wgpu_instance` nor
+    // `Gpu::wgpu_dx12_hwnd_instance` acquires `GPU_INIT` on Windows, so a re-entrant `log`
+    // subscriber or diagnostic hook invoked during DX12 init cannot deadlock on `GPU_INIT`.
+    let _serial = super::super::device::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let main = Gpu::wgpu_instance();
+    let hwnd = Gpu::wgpu_dx12_hwnd_instance();
+    assert!(crate::gpu::dx12_compiler::instance_has_dx12(&main));
+    assert!(crate::gpu::dx12_compiler::instance_has_dx12(&hwnd));
+}
+
+#[test]
+fn initial_surface_setup_fallback_state_matrix() {
+    use super::fallback::{GlProbe, create_initial_surface_with_fallback};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FakeInst {
+        DirectVulkan,
+        UnlimitedVulkan,
+        Gl,
+    }
+
+    struct TrackedSurface {
+        tag: &'static str,
+        dropped: Option<std::rc::Rc<Cell<usize>>>,
+    }
+
+    impl Drop for TrackedSurface {
+        fn drop(&mut self) {
+            if let Some(d) = &self.dropped {
+                d.set(d.get() + 1);
+            }
+        }
+    }
+
+    // 1. Healthy primary fast path: 1 make_surface call, 0 widening, 0 GL probes.
+    let mut calls = 0usize;
+    let mut widen_calls = 0usize;
+    let mut gl_probes = 0usize;
+    let (inst, surf) = create_initial_surface_with_fallback(
+        FakeInst::DirectVulkan,
+        true,
+        Policy::Automatic,
+        false,
+        &mut |_| {
+            calls += 1;
+            Ok(TrackedSurface { tag: "vk", dropped: None })
+        },
+        |_| true,
+        |_| {
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |_| true,
+        || {
+            gl_probes += 1;
+            GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: true }
+        },
+        |_, _| true,
+    )
+    .expect("healthy primary must succeed immediately");
+    assert_eq!((inst, surf.tag, calls, widen_calls, gl_probes), (FakeInst::DirectVulkan, "vk", 1, 0, 0));
+
+    // 2. Empty Vulkan + allow_software_gl == true: software-only GL rescues surface creation.
+    let mut calls = 0usize;
+    let mut hw_checks = 0usize;
+    let (inst, surf) = create_initial_surface_with_fallback(
+        FakeInst::UnlimitedVulkan,
+        true,
+        Policy::Automatic,
+        true,
+        &mut |i| {
+            calls += 1;
+            match i {
+                FakeInst::Gl => Ok(TrackedSurface { tag: "gl-sw", dropped: None }),
+                _ => Err("vulkan surface unsupported".into()),
+            }
+        },
+        |_| false,
+        |_| unreachable!("not direct-driver"),
+        |i| matches!(i, FakeInst::UnlimitedVulkan),
+        || GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: false },
+        |_, _| {
+            hw_checks += 1;
+            false
+        },
+    )
+    .expect("allow_software_gl must allow software GL rescue");
+    assert_eq!((inst, surf.tag, calls, hw_checks), (FakeInst::Gl, "gl-sw", 2, 0));
+
+    // 3a. Empty Vulkan + allow_software_gl == false: hardware GL with supported surface succeeds.
+    let (inst, surf) = create_initial_surface_with_fallback(
+        FakeInst::UnlimitedVulkan,
+        true,
+        Policy::Automatic,
+        false,
+        &mut |i| match i {
+            FakeInst::Gl => Ok(TrackedSurface { tag: "gl-hw", dropped: None }),
+            _ => Err("no vulkan".into()),
+        },
+        |_| false,
+        |_| unreachable!(),
+        |_| true,
+        || GlProbe { instance: FakeInst::Gl, state: true, has_any: true, has_hardware: true },
+        |&supported, _| supported,
+    )
+    .expect("hardware GL with surface support must succeed when !allow_software_gl");
+    assert_eq!((inst, surf.tag), (FakeInst::Gl, "gl-hw"));
+
+    // 3b. Empty Vulkan + allow_software_gl == false: software-only GL rejects cleanly without creating GL surface.
+    let mut calls = 0usize;
+    let err = create_initial_surface_with_fallback(
+        FakeInst::UnlimitedVulkan,
+        true,
+        Policy::Automatic,
+        false,
+        &mut |_| {
+            calls += 1;
+            Err::<TrackedSurface, _>("no vulkan".into())
+        },
+        |_| false,
+        |_| unreachable!(),
+        |_| true,
+        || GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: false },
+        |_, _| unreachable!("must not check surface support when no hardware GL adapter exists"),
+    )
+    .err()
+    .expect("software-only GL must be rejected when !allow_software_gl");
+    assert_eq!((calls, err.kind, err.message.as_str()), (1, Failure::SurfaceCreate, "no vulkan"));
+
+    // 3c. Empty Vulkan + allow_software_gl == false: hardware GL adapter cannot present -> drops GL surface and preserves first_err.
+    let dropped = std::rc::Rc::new(Cell::new(0usize));
+    let drop_ref = std::rc::Rc::clone(&dropped);
+    let err = create_initial_surface_with_fallback(
+        FakeInst::UnlimitedVulkan,
+        true,
+        Policy::Automatic,
+        false,
+        &mut |i| match i {
+            FakeInst::Gl => Ok(TrackedSurface { tag: "gl-unsupported", dropped: Some(std::rc::Rc::clone(&drop_ref)) }),
+            _ => Err("vulkan create failed".into()),
+        },
+        |_| false,
+        |_| unreachable!(),
+        |_| true,
+        || GlProbe { instance: FakeInst::Gl, state: false, has_any: true, has_hardware: true },
+        |&supported, _| supported,
+    )
+    .err()
+    .expect("unsupported hardware GL surface must reject cleanly");
+    assert_eq!((dropped.get(), err.kind, err.message.as_str()), (1, Failure::SurfaceCreate, "vulkan create failed"));
+
+    // 4a. Direct-driver Vulkan widening under Automatic recovers without probing GL.
+    let mut widen_calls = 0usize;
+    let mut gl_probes = 0usize;
+    let (inst, surf) = create_initial_surface_with_fallback(
+        FakeInst::DirectVulkan,
+        true,
+        Policy::Automatic,
+        false,
+        &mut |i| match i {
+            FakeInst::UnlimitedVulkan => Ok(TrackedSurface { tag: "vk-wide", dropped: None }),
+            _ => Err("direct driver failed".into()),
+        },
+        |i| matches!(i, FakeInst::DirectVulkan),
+        |reason| {
+            assert_eq!(reason, "direct driver failed");
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |_| true,
+        || {
+            gl_probes += 1;
+            GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: true }
+        },
+        |_, _| true,
+    )
+    .expect("direct-driver widening must recover on unlimited Vulkan");
+    assert_eq!((inst, surf.tag, widen_calls, gl_probes), (FakeInst::UnlimitedVulkan, "vk-wide", 1, 0));
+
+    // 4b. Direct-driver Vulkan widening fails, then falls through to Step B lazy GL.
+    let mut widen_calls = 0usize;
+    let (inst, surf) = create_initial_surface_with_fallback(
+        FakeInst::DirectVulkan,
+        true,
+        Policy::Automatic,
+        true,
+        &mut |i| match i {
+            FakeInst::Gl => Ok(TrackedSurface { tag: "gl-after-widen", dropped: None }),
+            _ => Err("vulkan failed".into()),
+        },
+        |i| matches!(i, FakeInst::DirectVulkan),
+        |_| {
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |i| matches!(i, FakeInst::UnlimitedVulkan),
+        || GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: false },
+        |_, _| false,
+    )
+    .expect("failed widening must fall through to lazy GL");
+    assert_eq!((inst, surf.tag, widen_calls), (FakeInst::Gl, "gl-after-widen", 1));
+
+    // 4c. Policy::Pinned skips direct-driver widening, and !allow_fallback skips both widening and lazy GL.
+    let mut widen_calls = 0usize;
+    let mut gl_probes = 0usize;
+    let err = create_initial_surface_with_fallback::<_, _, ()>(
+        FakeInst::DirectVulkan,
+        true,
+        Policy::Pinned,
+        false,
+        &mut |_| Err::<TrackedSurface, _>("pinned direct failed".into()),
+        |i| matches!(i, FakeInst::DirectVulkan),
+        |_| {
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |_| false,
+        || {
+            gl_probes += 1;
+            GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: true }
+        },
+        |_, _| true,
+    )
+    .err()
+    .expect("Policy::Pinned must skip widening and return first_err when GL is disabled");
+    assert_eq!(
+        (widen_calls, gl_probes, err.kind, err.message.as_str()),
+        (0, 0, Failure::SurfaceCreate, "pinned direct failed")
+    );
+
+    let mut widen_calls = 0usize;
+    let mut gl_probes = 0usize;
+    let err = create_initial_surface_with_fallback::<_, _, ()>(
+        FakeInst::DirectVulkan,
+        false,
+        Policy::Automatic,
+        true,
+        &mut |_| Err::<TrackedSurface, _>("terminal direct failed".into()),
+        |i| matches!(i, FakeInst::DirectVulkan),
+        |_| {
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |_| true,
+        || {
+            gl_probes += 1;
+            GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: true }
+        },
+        |_, _| true,
+    )
+    .err()
+    .expect("!allow_fallback must skip both widening and lazy GL fallback");
+    assert_eq!(
+        (widen_calls, gl_probes, err.kind, err.message.as_str()),
+        (0, 0, Failure::SurfaceCreate, "terminal direct failed")
+    );
 }

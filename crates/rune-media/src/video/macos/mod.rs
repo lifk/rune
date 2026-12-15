@@ -3,15 +3,61 @@
 
 mod asset;
 mod park;
+#[cfg(target_os = "macos")]
+mod pip;
+#[cfg(target_os = "ios")]
+mod pip {
+    pub(super) use super::pip_state::PipSlot;
+    use super::Objects;
+    use crate::video::Shared;
+    use objc2::MainThreadMarker;
+    use std::sync::Arc;
+
+    /// No-op Picture-in-Picture controller stub on iOS (AppKit/AVKit host view is macOS-only).
+    pub(super) struct PipController;
+
+    impl PipController {
+        pub(super) fn update_bounds(&self, _: Option<(u32, u32)>) {}
+        pub(super) fn teardown(self) {}
+    }
+
+    pub(super) fn attach_to_objects(
+        _: &Arc<Shared>,
+        _: &Arc<PipSlot>,
+        _: &mut Objects,
+        _: Option<(u32, u32)>,
+        _: MainThreadMarker,
+    ) -> bool {
+        false
+    }
+
+    pub(in crate::video) fn can_enter_picture_in_picture(_: &Arc<Shared>) -> bool {
+        false
+    }
+
+    pub(in crate::video) fn request_picture_in_picture(_: &Arc<Shared>) {}
+
+    pub(in crate::video) fn exit_picture_in_picture(_: &Arc<Shared>) {}
+
+    pub(in crate::video) fn is_picture_in_picture(_: &Shared) -> bool {
+        false
+    }
+}
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+mod pip_state;
 mod playback;
 mod port;
+mod posters;
 mod probe;
+mod reader;
+mod stream;
 
 #[cfg(test)]
 pub(super) use asset::extension;
 #[cfg(test)]
 pub(crate) use asset::test_frames;
 pub(super) use asset::{decode, open_thumbnails, probe};
+pub(super) use pip::{can_enter_picture_in_picture, exit_picture_in_picture, is_picture_in_picture, request_picture_in_picture};
 pub(super) use self::probe::probe_info;
 #[cfg(test)]
 pub(super) use park::{
@@ -19,41 +65,41 @@ pub(super) use park::{
     take_other_parked_videos_keeping_self,
 };
 
-use super::phases::{Effect, Event, step};
+use super::phases::{Event, step};
 use super::turn::{self, Turn};
-use super::{Control, Kind, MediaSource, Meta, Shared, playback_enabled};
+use super::{Control, Kind, Shared, playback_enabled};
 use crate::lock::lock;
-use crate::native_surface::{ByteFrame, NativeSurface, Orient};
+use crate::native_surface::{NativeSurface, Orient};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_av_foundation::{AVAssetImageGenerator, AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
 use objc2_core_media::CMTime;
 use port::Av;
-use rune_core::machine::{Attempt, Effects};
+#[cfg(test)]
+use posters::{PosterDone, PosterJob, PosterPool, fail_poster_job, run_poster_job};
+use posters::{Posters, ask_posters, request_poster};
+use rune_core::machine::Attempt;
 use rune_core::main_queue::on_main;
 use rune_core::time::Instant;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-/// Posters never need more than this many pixels per side; headless frames keep full size.
-const POSTER_MAX: f64 = 1920.0;
-/// Maximum concurrent background OS threads for poster and audio metadata decodes.
-const MAX_POSTER_WORKERS: usize = 2;
 /// How often playing audio checks for its end, loops and loading.
 const AUDIO_TICK: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct Native {
-    /// Headless decodes reuse one generator.
-    pub(super) generator: Option<Retained<AVAssetImageGenerator>>,
+    /// Headless virtual-clock decodes reuse a sequential `AVAssetReader` session (with a
+    /// drawn-size-capped `AVAssetImageGenerator` fallback for non-local assets).
+    virtual_reader: Option<reader::VirtualReader>,
     pub(super) player: Option<Player>,
-    pub(super) posters: Arc<Mutex<Posters>>,
+    posters: Arc<Mutex<Posters>>,
     pub(super) decoded: Decoded,
     /// Consecutive in-place `AVPlayer` recreations carried across the teardown frame so a corrupt
     /// local video hits `MAX_STALL_RECREATES` instead of looping forever.
     pub(super) pending_recreates: u8,
+    pub(super) pip: Arc<pip::PipSlot>,
 }
 
 /// Audio AVFoundation can't read, decoded once on the load worker (or a headless probe) to a WAV
@@ -63,22 +109,10 @@ pub(super) type Decoded = Arc<std::sync::OnceLock<Result<Option<super::foreign::
 #[cfg(not(feature = "ogg-audio"))]
 #[derive(Clone, Default)]
 pub(super) struct Decoded;
-// SAFETY: the generator is only used under the Shared mutex. Player objects are created, used and
-// released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
+// SAFETY: `virtual_reader` is only accessed under the Shared mutex. Player objects are created,
+// used and released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
 #[allow(unsafe_code)]
 unsafe impl Send for Native {}
-
-/// A poster decode's answer: a video poster with its actual PTS and the clip's facts, a bare
-/// audio clip's facts, or why it failed.
-pub(super) type PosterDone = Result<(Option<(ByteFrame, f64)>, Meta), String>;
-
-#[derive(Default)]
-pub(super) struct Posters {
-    want: Option<(f64, Attempt)>,
-    busy: bool,
-    /// The asking attempt, and what that decode found.
-    pub(super) done: Option<(Attempt, PosterDone)>,
-}
 
 pub(super) struct Player {
     // Some until dropped; `Drop` moves the objects to the main thread.
@@ -124,6 +158,9 @@ pub(super) struct Objects {
     pub(super) end_observer: Option<Retained<objc2::runtime::AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
+    /// Keeps an in-memory stream's loader delegate alive while the item can still load.
+    pub(super) _stream: Option<stream::StreamHandle>,
+    pip: Option<pip::PipController>,
 }
 
 impl Player {
@@ -192,14 +229,15 @@ pub(super) fn created(shared: &Arc<Shared>) {
     }
 }
 
+fn live_audio_clips() -> Vec<Arc<Shared>> {
+    let mut audio = lock(&AUDIO);
+    audio.retain(|w| w.strong_count() > 0);
+    audio.iter().filter_map(Weak::upgrade).collect()
+}
+
 /// The window loop is starting: load audio clips made before it.
 pub(super) fn enable() {
-    let clips: Vec<Arc<Shared>> = {
-        let mut audio = lock(&AUDIO);
-        audio.retain(|w| w.strong_count() > 0);
-        audio.iter().filter_map(Weak::upgrade).collect()
-    };
-    for clip in clips {
+    for clip in live_audio_clips() {
         load_audio(&clip);
         on_main(move || drive(&clip));
     }
@@ -239,237 +277,14 @@ pub(super) fn preload(shared: &Arc<Shared>) {
     ask_posters(shared, &posters, &decoded, effects);
 }
 
-/// Starts the worker for a load `step` asked for. Call with no clip locks held.
-fn ask_posters(shared: &Arc<Shared>, posters: &Arc<Mutex<Posters>>, decoded: &Decoded, effects: Effects<Effect>) {
-    for effect in effects {
-        if let Effect::AskPoster(at, attempt) = effect {
-            request_poster(shared, posters, decoded, at, attempt);
+fn schedule_apply(shared: &Arc<Shared>) {
+    let clip = Arc::downgrade(shared);
+    on_main(move || {
+        if let Some(clip) = clip.upgrade() {
+            apply(&clip);
+            clip.wake_windows();
         }
-    }
-}
-
-struct PosterJob {
-    posters: Arc<Mutex<Posters>>,
-    clip: Weak<Shared>,
-    source: MediaSource,
-    headers: Vec<(String, String)>,
-    kind: Kind,
-    decoded: Decoded,
-}
-
-struct PosterPoolState<J> {
-    jobs: VecDeque<J>,
-    workers: usize,
-}
-
-/// Bounded on-demand FIFO worker pool: spawns at most `max_workers` OS threads, exits workers
-/// once the queue drains, prunes dead queued jobs on push, and settles stranded jobs without
-/// panicking if thread creation fails.
-struct PosterPool<J> {
-    state: Mutex<PosterPoolState<J>>,
-    max_workers: usize,
-}
-
-struct WorkerGuard<'a, J: Send + 'static> {
-    pool: &'a PosterPool<J>,
-    fail: fn(J),
-    active: bool,
-}
-
-impl<J: Send + 'static> Drop for WorkerGuard<'_, J> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let stranded: Vec<J> = {
-            let mut q = lock(&self.pool.state);
-            q.workers = q.workers.saturating_sub(1);
-            if q.workers == 0 {
-                q.jobs.drain(..).collect()
-            } else {
-                Vec::new()
-            }
-        };
-        for job in stranded {
-            (self.fail)(job);
-        }
-    }
-}
-
-impl<J: Send + 'static> PosterPool<J> {
-    const fn new(max_workers: usize) -> Self {
-        Self {
-            state: Mutex::new(PosterPoolState { jobs: VecDeque::new(), workers: 0 }),
-            max_workers,
-        }
-    }
-
-    fn enqueue(
-        &'static self,
-        job: J,
-        is_live: fn(&J) -> bool,
-        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
-        run: fn(J),
-        fail: fn(J),
-    ) {
-        let mut dropped = Vec::new();
-        let need_worker = {
-            let mut q = lock(&self.state);
-            let mut i = 0;
-            while i < q.jobs.len() {
-                if !is_live(&q.jobs[i]) {
-                    if let Some(dead) = q.jobs.remove(i) {
-                        dropped.push(dead);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            q.jobs.push_back(job);
-            let limit = self.max_workers.min(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
-            if q.workers < limit {
-                q.workers += 1;
-                true
-            } else {
-                false
-            }
-        };
-        drop(dropped);
-        if !need_worker {
-            return;
-        }
-        let spawned = spawn(Box::new(move || self.worker_loop(run, fail)));
-        if spawned.is_err() {
-            let stranded: Vec<J> = {
-                let mut q = lock(&self.state);
-                q.workers = q.workers.saturating_sub(1);
-                if q.workers == 0 {
-                    q.jobs.drain(..).collect()
-                } else {
-                    Vec::new()
-                }
-            };
-            for job in stranded {
-                fail(job);
-            }
-        }
-    }
-
-    fn worker_loop(&self, run: fn(J), fail: fn(J)) {
-        let mut guard = WorkerGuard { pool: self, fail, active: true };
-        while let Some(job) = self.next_job(&mut guard) {
-            run(job);
-        }
-    }
-
-    /// The next queued job. The last worker to leave marks its guard inactive, so its `Drop`
-    /// strands whatever it finds rather than leaving it queued for a worker that never comes.
-    fn next_job(&self, guard: &mut WorkerGuard<'_, J>) -> Option<J> {
-        let mut q = lock(&self.state);
-        let job = q.jobs.pop_front();
-        if job.is_none() {
-            q.workers = q.workers.saturating_sub(1);
-            guard.active = false;
-        }
-        job
-    }
-}
-
-static POSTER_POOL: PosterPool<PosterJob> = PosterPool::new(MAX_POSTER_WORKERS);
-
-fn run_poster_job(job: PosterJob) {
-    let PosterJob { posters, clip, source, headers, kind, decoded } = job;
-    let mut opened: Option<(Option<Retained<AVAssetImageGenerator>>, Meta)> = None;
-    while let Some((at, attempt)) = {
-        let mut slot = lock(&posters);
-        let want = slot.want.take();
-        if want.is_none() {
-            slot.busy = false;
-        }
-        want
-    } {
-        if clip.strong_count() == 0 {
-            lock(&posters).busy = false;
-            break;
-        }
-        // AVFoundation autoreleases; this thread has no pool of its own.
-        let result = objc2::rc::autoreleasepool(|_| {
-            if opened.is_none() {
-                let (asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
-                opened = Some(((kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX))), meta));
-            }
-            let (generator, meta) = opened.as_ref().unwrap();
-            let frame = match generator {
-                Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
-                None => None,
-            };
-            Ok((frame, *meta))
-        });
-        lock(&posters).done = Some((attempt, result));
-        let Some(clip) = clip.upgrade() else {
-            lock(&posters).busy = false;
-            break;
-        };
-        match kind {
-            Kind::Video => clip.wake_windows(),
-            Kind::Audio => on_main(move || drive(&clip)),
-        }
-    }
-    if opened.is_some() {
-        objc2::rc::autoreleasepool(|_| drop(opened));
-    }
-}
-
-fn fail_poster_job(job: PosterJob) {
-    let PosterJob { posters, clip, kind, .. } = job;
-    let failed = {
-        let mut slot = lock(&posters);
-        slot.busy = false;
-        if let Some((_, attempt)) = slot.want.take() {
-            slot.done = Some((attempt, Err("failed to spawn media poster worker".into())));
-            true
-        } else {
-            false
-        }
-    };
-    if !failed {
-        return;
-    }
-    let Some(clip) = clip.upgrade() else { return };
-    match kind {
-        Kind::Video => clip.wake_windows(),
-        Kind::Audio => on_main(move || drive(&clip)),
-    }
-}
-
-/// Enqueues a clip on the bounded poster worker pool so it opens and decodes the newest
-/// requested poster (none for audio), then wakes its windows, or for audio drives it on the
-/// main queue. Called only while no player runs, with no clip locks held, so a video's poster
-/// may land.
-fn request_poster(shared: &Arc<Shared>, posters: &Arc<Mutex<Posters>>, decoded: &Decoded, at: f64, attempt: Attempt) {
-    {
-        let mut slot = lock(posters);
-        slot.want = Some((at, attempt));
-        if slot.busy {
-            return;
-        }
-        slot.busy = true;
-    }
-    let job = PosterJob {
-        posters: posters.clone(),
-        clip: Arc::downgrade(shared),
-        source: shared.source.clone(),
-        headers: shared.headers.clone(),
-        kind: shared.kind,
-        decoded: decoded.clone(),
-    };
-    POSTER_POOL.enqueue(
-        job,
-        |job| job.clip.strong_count() > 0,
-        |work| std::thread::Builder::new().name("rune-media-poster".into()).spawn(work).map(|_| ()),
-        run_poster_job,
-        fail_poster_job,
-    );
+    });
 }
 
 /// Applies a handle edit at once on the main thread, so a paused, undrawn video stops (and goes
@@ -479,13 +294,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
-        let clip = Arc::downgrade(shared);
-        on_main(move || {
-            if let Some(clip) = clip.upgrade() {
-                apply(&clip);
-                clip.wake_windows();
-            }
-        });
+        schedule_apply(shared);
         return;
     };
     if shared.kind == Kind::Audio {
@@ -498,13 +307,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     // Already being pulled further up this stack (or momentarily locked): schedule a main-queue
     // pass so a `pause()` issued from a waker after `reconcile` still stops and parks the clip.
     let Ok(mut native) = shared.native.try_lock() else {
-        let clip = Arc::downgrade(shared);
-        on_main(move || {
-            if let Some(clip) = clip.upgrade() {
-                apply(&clip);
-                clip.wake_windows();
-            }
-        });
+        schedule_apply(shared);
         return;
     };
     if native.player.is_none() {
@@ -518,7 +321,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         }
         turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
         let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
-        (c.playing(), park::evictable_with(&c, seek_from_play, now))
+        (c.playing(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now))
     };
     drop(native);
     // Register paused clips immediately so ones scrolled off screen (never pulled again) are
@@ -621,10 +424,13 @@ pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
 /// `live`: the player's own position is the one to read (`Control::live`).
 #[allow(unsafe_code)]
 pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
-    if !live || shared.kind != Kind::Audio || MainThreadMarker::new().is_none() {
+    if !live || MainThreadMarker::new().is_none() {
         return None;
     }
     let native = shared.native.try_lock().ok()?;
+    if shared.kind != Kind::Audio && !native.pip.is_active() {
+        return None;
+    }
     let p = native.player.as_ref()?;
     // SAFETY: on the main thread (checked above) under `shared.native` lock; `player` is a live `AVPlayer`.
     let time = asset::seconds(unsafe { p.objects.as_ref()?.player.currentTime() });
@@ -662,7 +468,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
         let turn = turn::turn(&mut c, &mut av, now);
         (turn, av.asked, av.recreate, av.resume_at)
     };
-    if recreate && c.playing() && !c.failed() && MainThreadMarker::new().is_some() {
+    if recreate && !native.pip.pins_player() && c.playing() && !c.failed() && MainThreadMarker::new().is_some() {
         let old = native.player.take();
         if let Some(p) = &old {
             native.pending_recreates = p.stalls.recreates();
@@ -709,7 +515,7 @@ fn finish(
         Turn::Loading => true,
         Turn::Finished => {
             let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
-            let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, now));
+            let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
             drop(c);
             drop(native);
             if should_park { park::park(shared) } else { park::unpark(shared) }
@@ -743,13 +549,8 @@ fn step_audio(shared: &Arc<Shared>) -> bool {
 
 /// Main thread: drive every audio clip that might be playing.
 fn tick() {
-    let clips: Vec<Arc<Shared>> = {
-        let mut audio = lock(&AUDIO);
-        audio.retain(|w| w.strong_count() > 0);
-        audio.iter().filter_map(Weak::upgrade).collect()
-    };
     let mut busy = false;
-    for clip in &clips {
+    for clip in &live_audio_clips() {
         busy |= step_audio(clip);
         clip.settle(true);
     }

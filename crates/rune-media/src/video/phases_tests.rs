@@ -95,7 +95,6 @@ enum Cmd {
     Rate(f32),
     Restart(f32),
     Frame(u64),
-    Placeholder,
     Returned(bool),
     /// Checked for the main thread.
     OnMain,
@@ -331,11 +330,8 @@ impl New {
         if self.c.kind == Kind::Audio {
             return active;
         }
-        for effect in step(&mut self.c, Event::Drawn) {
-            if effect == Effect::Placeholder {
-                self.fake.log.push(Cmd::Placeholder);
-            }
-        }
+        let effects = step(&mut self.c, Event::Drawn);
+        assert!(effects.is_empty(), "Event::Drawn must not emit a placeholder frame: {effects:?}");
         active && !self.c.failed()
     }
 
@@ -402,7 +398,7 @@ impl New {
         assert_eq!(c.stage.has_player(), self.fake.player, "the stage says what the native side holds");
         let (created, player_muted, player_rate, settle, shown) = match c.stage {
             Stage::Loading { created, muted, .. } => (Some(created), muted, 0.0, Settle::Still, None),
-            Stage::Ready { created, muted, rate, settle, shown, .. } => (Some(created), muted, rate, settle, shown),
+            Stage::Ready { created, muted, rate, settle, .. } => (Some(created), muted, rate, settle, c.stage.shown()),
             _ => (None, false, 0.0, Settle::Still, None),
         };
         View {

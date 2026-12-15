@@ -3,19 +3,19 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 use crate::time::Instant;
 use super::{Wake, gpu::GpuSide};
 
 /// The GPU's hand-over frame, copied where the CPU can read it.
 pub(super) struct Readback {
-    pub(super) buffer: wgpu::Buffer,
+    pub(super) buffer: rune_staging::OwnedBuffer,
     pub(super) row: u32,
     pub(super) size: (u32, u32),
     /// The canvas's format is RGBA (the CPU paints BGRA).
     pub(super) rgba: bool,
     /// Present only on backends whose `map_async` needs explicit `Device::poll` (WebGL2).
-    pub(super) poll_device: Option<wgpu::Device>,
+    pub(super) poll_device: Option<rune_gpu::Device>,
 }
 
 impl Readback {
@@ -23,18 +23,24 @@ impl Readback {
     /// appends `[differing, of, max]` to `globalThis.__runeDrift` once the copy is mapped.
     pub(super) fn count(self, cpu: Vec<u8>) {
         let Readback { buffer, row, size: (w, h), rgba, poll_device } = self;
-        let buffer = Rc::new(buffer);
+        let buffer = Rc::new(buffer.into_inner());
         let done = Rc::new(Cell::new(false));
         let state = PageOnly((buffer.clone(), done.clone()));
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+        buffer.slice(..).map_async(rune_gpu::MapMode::Read, move |result| {
             let PageOnly((mapped, mark_done)) = &state;
             mark_done.set(true);
-            if result.is_err() { return; }
+            if result.is_err() {
+                mapped.destroy();
+                return;
+            }
             let (mut differing, mut max) = (0u32, 0u8);
             let mut bbox = [u32::MAX, u32::MAX, 0u32, 0u32];
             let mut worst = [0u32; 8];
             {
-                let Ok(gpu) = mapped.slice(..).get_mapped_range() else { return };
+                let Ok(gpu) = mapped.slice(..).get_mapped_range() else {
+                    mapped.destroy();
+                    return;
+                };
                 for y in 0..h as usize {
                     let g = &gpu[y * row as usize..y * row as usize + w as usize * 4];
                     let c = &cpu[y * w as usize * 4..(y + 1) * w as usize * 4];
@@ -51,6 +57,7 @@ impl Readback {
                 }
             }
             mapped.unmap();
+            mapped.destroy();
             let Ok(list) = js_sys::Reflect::get(&js_sys::global(), &"__runeDrift".into()) else { return };
             if !js_sys::Array::is_array(&list) { return; }
             let list: js_sys::Array = list.unchecked_into();
@@ -103,11 +110,11 @@ pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>, event: Wak
 /// objects only transition to `SIGNALED` across browser turns, and polling on rAF stays
 /// phase-locked to display vsync instead of drifting on a fixed timer). Stops as soon as `flag`
 /// flips, is dropped, the device reports an error, or `deadline` passes.
-pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
+pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
     use super::web_math::handover_machine::{GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent};
 
     struct PollLoop {
-        device: wgpu::Device,
+        device: rune_gpu::Device,
         weak: std::rc::Weak<Cell<bool>>,
         seq: RefCell<crate::machine::Seq>,
         state: RefCell<GlSyncPoll>,
@@ -117,9 +124,16 @@ pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadl
         for effect in effects {
             match effect {
                 GlSyncPollEffect::RequestAnimationFrame { attempt } => {
+                    if super::panic_hook::is_panicked() { return; }
                     let Some(window) = web_sys::window() else { return };
-                    let lp_cb = Rc::clone(lp);
+                    let lp_cb = std::panic::AssertUnwindSafe(Rc::clone(lp));
+                    let cleanup_slot: Rc<RefCell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
+                    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
                     let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+                        let std::panic::AssertUnwindSafe(lp_cb) = lp_cb;
+                        let _ = cb_slot.borrow_mut().take();
+                        if super::panic_hook::is_panicked() { return; }
                         let event = match lp_cb.weak.upgrade() {
                             Some(flag) if !flag.get() => {
                                 GlSyncPollEvent::AnimationFrame { attempt, now: Instant::now() }
@@ -129,12 +143,20 @@ pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadl
                         let eff = lp_cb.state.borrow_mut().step(&mut lp_cb.seq.borrow_mut(), event);
                         apply(&lp_cb, eff);
                     });
-                    if window.request_animation_frame(cb.unchecked_ref()).is_err() {
-                        let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
+                    match window.request_animation_frame(cb.unchecked_ref()) {
+                        Ok(raf_id) => {
+                            let cleanup_win = window.clone();
+                            *cleanup_slot.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
+                                cleanup_win.cancel_animation_frame(raf_id).ok();
+                            }));
+                        }
+                        Err(_) => {
+                            let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
+                        }
                     }
                 }
                 GlSyncPollEffect::PollDevice { attempt } => {
-                    let device_error = lp.device.poll(wgpu::PollType::Poll).is_err();
+                    let device_error = lp.device.poll(rune_gpu::PollType::Poll).is_err();
                     let completed = lp.weak.upgrade().is_none_or(|flag| flag.get());
                     let eff = lp.state.borrow_mut().step(
                         &mut lp.seq.borrow_mut(),

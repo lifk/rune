@@ -5,6 +5,12 @@ use super::*;
 use crate::web_image::{WebImageClip, WebImageDraw};
 
 impl RuntimeCore {
+    /// Visible `El::web_image` / `El::web_image_fit` elements from the last built frame.
+    #[inline]
+    pub(crate) fn web_images(&self) -> &[WebImageDraw] {
+        self.paint.web_images()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_web_image(
         &mut self,
@@ -52,7 +58,12 @@ impl RuntimeCore {
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
         {
-            let [a, b, c, d, tx, ty] = turn.mat;
+            if turn.is_singular() {
+                return;
+            }
+            let Some([a, b, c, d, tx, ty]) = turn.as_affine() else {
+                return;
+            };
             let e = (a * inner_px[0] + b * inner_px[1] + tx) / ws;
             let f = (c * inner_px[0] + d * inner_px[1] + ty) / ws + doc_y;
             let bbox = turn.bbox(inner_edges_px);
@@ -84,18 +95,53 @@ impl RuntimeCore {
             visible_px[3] / ws + doc_y,
         ];
         let mut rounded_clips = Vec::new();
-        let mut parent = self.tree.nodes[i].parent;
+        let mut parent = self.tree.nodes[i].parent();
         while let Some(p) = parent {
             let anc = &self.tree.nodes[p];
-            parent = anc.parent;
-            if self.paint.inh_scratch[p].turn != 0 {
+            parent = anc.parent();
+            if self.paint.inh_mod_of(&self.paint.inh_scratch[p]).turn != 0 {
                 continue;
             }
             if anc.vis.clip_radius.is_none() && anc.vis.clip_corners.is_none() {
                 continue;
             }
             let d = self.paint.drawn[p];
-            let clip_rect = [d[0] * z, d[1] * z + doc_y, d[2] * z, d[3] * z];
+            let s = self.env.scale;
+            let r_px = [d[0] * s, d[1] * s, (d[0] + d[2]) * s, (d[1] + d[3]) * s];
+            if r_px[2] <= r_px[0] || r_px[3] <= r_px[1] {
+                return;
+            }
+            let snap_off = self.paint.inh_scratch[p].snap_off() || anc.vis_flags.no_pixel_snap();
+            let mask_px = self.clamp_to_scroll_viewport(p, r_px, snap_off, s);
+            let (mw, mh) = ((mask_px[2] - mask_px[0]).max(0.0), (mask_px[3] - mask_px[1]).max(0.0));
+            if mw <= 0.0 || mh <= 0.0 {
+                return;
+            }
+            let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
+                if anc.vis.radii() != [0.0; 4] {
+                    self.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
+                } else {
+                    [anc.vis.clip_radius.unwrap_or(0.0); 4]
+                }
+            });
+            let half_px = mw.min(mh) * 0.5;
+            let sc_p = self.paint.inh_mod_of(&self.paint.inh_scratch[p]).scale;
+            let own_radii_px = raw_radii.map(|v| (v.max(0.0) * sc_p * s).min(half_px));
+            let border_inset_px = self.node_active_border_inset_px(p, s);
+            let (mask_px, radii_px) = if border_inset_px != [0.0; 4] {
+                let (inner_edges, inner_round) =
+                    border::inset_round_mask_for_border(r_px, (mask_px, own_radii_px), border_inset_px);
+                (inner_edges, inner_round.map_or([0.0; 4], |(_, ir)| ir))
+            } else {
+                (mask_px, own_radii_px)
+            };
+            let clip_rect = [
+                mask_px[0] / ws,
+                mask_px[1] / ws + doc_y,
+                (mask_px[2] - mask_px[0]) / ws,
+                (mask_px[3] - mask_px[1]) / ws,
+            ];
+            let clip_radii = radii_px.map(|v| v / ws);
             if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
                 return;
             }
@@ -104,16 +150,6 @@ impl RuntimeCore {
             {
                 return;
             }
-            let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
-                if anc.vis.radii() != [0.0; 4] {
-                    self.scene.presented(anc.id).map_or(anc.vis.radii(), |pr| pr.radius.0)
-                } else {
-                    [anc.vis.clip_radius.unwrap_or(0.0); 4]
-                }
-            });
-            let half = clip_rect[2].min(clip_rect[3]) * 0.5;
-            let sc_p = self.paint.inh_scratch[p].scale;
-            let clip_radii = raw_radii.map(|v| (v.max(0.0) * sc_p * z).min(half));
             if clip_radii.iter().any(|&v| v > 0.05) {
                 let max_l = clip_radii[0].max(clip_radii[3]);
                 let max_r = clip_radii[1].max(clip_radii[2]);

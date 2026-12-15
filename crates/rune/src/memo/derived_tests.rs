@@ -2,17 +2,17 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use crate::{Derived, Tracked, el, region, region_with, tracked_reads};
+use crate::{Selector, Tracked, el, region, region_with, tracked_reads};
 use super::*;
 
 pub(super) fn scope(cache: MemoCache) -> Guard {
     enter(cache, crate::Env::default(), crate::SystemAccent::DEFAULT, false, false, false, 0, true,
-        [0; 6], (200.0, 200.0), None, LayoutRects::default())
+        [0; 6], (200.0, 200.0), crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)), false, None, LayoutRects::default())
 }
 
 #[test]
 fn derived_cold_warm_key_and_selective_invalidation_outside_view() {
-    let cache = Derived::new();
+    let cache = Selector::new();
     let mut used = Tracked::new(3);
     let mut unused = Tracked::new(10);
     let calls = Cell::new(0);
@@ -32,8 +32,8 @@ fn derived_cold_warm_key_and_selective_invalidation_outside_view() {
 
 #[test]
 fn derived_nested_cold_and_warm_reads_reach_region_with() {
-    let inner = Derived::new();
-    let outer = Derived::new();
+    let inner = Selector::new();
+    let outer = Selector::new();
     let mut input = Tracked::new(3);
     let mut cache = MemoCache::default();
     for (key, expected_builds) in [(0, 1), (1, 2), (1, 2)] {
@@ -51,14 +51,14 @@ fn derived_nested_cold_and_warm_reads_reach_region_with() {
     let cache = guard.finish().0;
     assert_eq!(cache.builds, 3, "warm outer hits must propagate inner dependencies");
     assert_eq!(*outer.get(|| panic!("already recomputed")), 8);
-    assert!(result.memo.is_some());
+    assert!(result.cold.has_memo());
     assert!(!region_warnings().iter().any(|w| w.contains("derived-parent")));
 }
 
 #[test]
 fn derived_inner_warm_hit_reaches_new_outer_recording() {
-    let inner = Derived::new();
-    let outer = Derived::new();
+    let inner = Selector::new();
+    let outer = Selector::new();
     let mut input = Tracked::new(1);
     inner.get(|| *input);
     assert_eq!(*outer.get(|| *inner.get(|| panic!("inner warm")) + 1), 2);
@@ -68,7 +68,7 @@ fn derived_inner_warm_hit_reaches_new_outer_recording() {
 
 #[test]
 fn derived_panics_restore_enclosing_recorder_and_keep_old_entry() {
-    let cache = Derived::new();
+    let cache = Selector::new();
     let mut input = Tracked::new(1);
     let mut after = Tracked::new(2);
     let mut failed = Tracked::new(3);
@@ -92,8 +92,8 @@ fn derived_panics_restore_enclosing_recorder_and_keep_old_entry() {
 
 #[test]
 fn derived_empty_caches_are_independent_and_dependencies_are_replaced() {
-    let a = Derived::default();
-    let b = Derived::default();
+    let a = Selector::default();
+    let b = Selector::default();
     let mut left = Tracked::new(1);
     let mut right = Tracked::new(2);
     let choose_left = Tracked::new(Cell::new(true));
@@ -112,7 +112,7 @@ fn derived_empty_caches_are_independent_and_dependencies_are_replaced() {
 
 #[test]
 fn derived_replays_into_plain_region_after_poll_warmup() {
-    let derived = Derived::new();
+    let derived = Selector::new();
     let mut input = Tracked::new(12);
     derived.get(|| *input);
     let guard = scope(MemoCache::default());
@@ -126,8 +126,8 @@ fn derived_replays_into_plain_region_after_poll_warmup() {
 
 #[test]
 fn derived_direct_and_mutual_reentry_unwind_and_restore_recording() {
-    let a = Derived::<u32>::new();
-    let b = Derived::<u32>::new();
+    let a = Selector::<u32>::new();
+    let b = Selector::<u32>::new();
     let mut input = Tracked::new(4);
     let (_, reads) = tracked_reads(|| {
         let panic = catch_unwind(AssertUnwindSafe(|| a.get(|| *a.get(|| 0))));
@@ -154,7 +154,7 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
             if let Some(f) = self.0.take() { f(); }
         }
     }
-    let cache = Rc::new(Derived::new());
+    let cache = Rc::new(Selector::new());
     let weak = Rc::downgrade(&cache);
     let dropped = Rc::new(Cell::new(false));
     let flag = dropped.clone();
@@ -165,4 +165,84 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
     })))));
     cache.get_or_compute(1, || Value(None));
     assert!(dropped.get());
+}
+#[test]
+fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
+    let parity = Selector::new();
+    let mut input = Tracked::new(2u32);
+    let mut cache = MemoCache::default();
+    let mut first_rc: Option<Rc<bool>> = None;
+
+    let guard = scope(cache);
+    region("derived-eq", || {
+        let even = parity.get_eq(|| (*input).is_multiple_of(2));
+        first_rc = Some(even.clone());
+        el().w(if *even { 10.0 } else { 20.0 })
+    });
+    cache = guard.finish().0;
+    assert_eq!(cache.builds, 1);
+
+    // Same parity: outer region still rebuilds when `parity` was not revalidated ahead of the
+    // region (conservatively dirty), while `Selector::get_eq` reuses the original `Rc<bool>`.
+    *input = 4;
+    let mut reused = false;
+    let guard = scope(cache);
+    region("derived-eq", || {
+        let even = parity.get_eq(|| (*input).is_multiple_of(2));
+        reused = Rc::ptr_eq(first_rc.as_ref().unwrap(), &even);
+        el().w(if *even { 10.0 } else { 20.0 })
+    });
+    cache = guard.finish().0;
+    assert_eq!(cache.builds, 2);
+    assert!(reused, "equal recompute inside region reuses existing Rc");
+
+    // Flipping parity updates the region instead of pinning to stale `true`.
+    *input = 5;
+    let mut saw_even = true;
+    let guard = scope(cache);
+    region("derived-eq", || {
+        let even = parity.get_eq(|| (*input).is_multiple_of(2));
+        saw_even = *even;
+        el().w(if *even { 10.0 } else { 20.0 })
+    });
+    cache = guard.finish().0;
+    assert_eq!(cache.builds, 3);
+    assert!(!saw_even);
+    assert!(!region_warnings().iter().any(|w| w.contains("derived-eq")));
+}
+
+#[test]
+fn region_invalidates_when_dropped_tracked_slot_is_reused() {
+    std::thread::spawn(|| {
+        let mut cell = Some(Tracked::new(10u32));
+        let old_id = Tracked::id(cell.as_ref().unwrap());
+        let old_tok = Tracked::token(cell.as_ref().unwrap());
+        let mut cache = MemoCache::default();
+
+        let guard = scope(cache);
+        region("aba-region", || el().w(**cell.as_ref().unwrap() as f32));
+        cache = guard.finish().0;
+        assert_eq!(cache.builds, 1);
+
+        // Drop and immediately allocate a replacement on the same thread: reuses the internal
+        // slab slot via LOCAL_FREE while issuing a fresh never-reused Tracked::id and token.
+        drop(cell.take());
+        let replacement = Tracked::new(10u32);
+        assert_ne!(Tracked::id(&replacement), old_id);
+        assert_ne!(Tracked::token(&replacement), old_tok);
+        cell = Some(replacement);
+
+        let guard = scope(cache);
+        region("aba-region", || el().w(**cell.as_ref().unwrap() as f32));
+        cache = guard.finish().0;
+        assert_eq!(cache.builds, 2, "recycled slot generation mismatch must invalidate region");
+
+        // Next frame hits cache cleanly with the replacement cell's generation.
+        let guard = scope(cache);
+        region("aba-region", || el().w(**cell.as_ref().unwrap() as f32));
+        cache = guard.finish().0;
+        assert_eq!(cache.builds, 2, "live replacement cell caches normally");
+    })
+    .join()
+    .expect("region ABA thread panicked");
 }

@@ -12,7 +12,7 @@ use super::protocol::{
 use super::transport::{LineRead, read_bounded_line};
 use super::{
     DEFAULT_WAIT_TIMEOUT_S, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS, MAX_WAIT_TIMEOUT_S,
-    PROTOCOL_NAME, PROTOCOL_VERSION, TOOLING_DISABLED_ERROR, UNSUPPORTED_PLATFORM_ERROR,
+    PROTOCOL_NAME, PROTOCOL_VERSION, TOOLING_DISABLED_ERROR,
     VirtualClock, check_launch_support,
 };
 use crate::el::El;
@@ -143,10 +143,10 @@ fn parse_tree_and_snap_validation() {
         panic!("expected snap");
     };
     match req.method {
-        Method::Snap { window, path, rect } => {
-            assert_eq!(window.as_deref(), Some("main"));
-            assert_eq!(path, PathBuf::from("/tmp/out.png"));
-            assert_eq!(rect, Some([10.0, 20.0, 300.0, 200.0]));
+        Method::Snap(m) => {
+            assert_eq!(m.window.as_deref(), Some("main"));
+            assert_eq!(m.path, PathBuf::from("/tmp/out.png"));
+            assert_eq!(m.rect, Some([10.0, 20.0, 300.0, 200.0]));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -176,11 +176,12 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected inline input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, timeout } => {
-            assert_eq!(window.as_deref(), Some("auth"));
-            assert_eq!(events.len(), 3, "tap expands to move + down + up");
-            assert!(await_frame);
-            assert_eq!(timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
+        Method::Input(m) => {
+            assert_eq!(m.window.as_deref(), Some("auth"));
+            assert_eq!(m.events.len(), 3, "tap expands to move + down + up");
+            assert!(m.await_frame);
+            assert!(!m.paced);
+            assert_eq!(m.timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -192,11 +193,12 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected wrapped input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, timeout } => {
-            assert_eq!(window, None);
-            assert_eq!(events.len(), 2);
-            assert!(!await_frame);
-            assert_eq!(timeout, Duration::from_secs_f64(2.5));
+        Method::Input(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.events.len(), 2);
+            assert!(!m.await_frame);
+            assert!(!m.paced);
+            assert_eq!(m.timeout, Duration::from_secs_f64(2.5));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -208,7 +210,7 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected events array");
     };
     match req.method {
-        Method::Input { events, .. } => assert_eq!(events.len(), 2),
+        Method::Input(m) => assert_eq!(m.events.len(), 2),
         other => panic!("unexpected {other:?}"),
     }
 
@@ -249,13 +251,13 @@ fn parse_wait_and_clock_validation() {
         panic!("expected wait");
     };
     match req.method {
-        Method::Wait { window, condition, timeout } => {
-            assert_eq!(window, None);
-            assert_eq!(condition.key.as_deref(), Some("gallery"));
-            assert_eq!(condition.text.as_deref(), Some("Ready"));
-            assert!(condition.idle);
-            assert_eq!(condition.frame, Some(5));
-            assert_eq!(timeout, Duration::from_secs(3));
+        Method::Wait(m) => {
+            assert_eq!(m.window, None);
+            assert_eq!(m.condition.key.as_deref(), Some("gallery"));
+            assert_eq!(m.condition.text.as_deref(), Some("Ready"));
+            assert!(m.condition.idle);
+            assert_eq!(m.condition.frame, Some(5));
+            assert_eq!(m.timeout, Duration::from_secs(3));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -281,10 +283,10 @@ fn parse_wait_and_clock_validation() {
         panic!("expected clock");
     };
     match req.method {
-        Method::Clock { mode, advance, await_frame, .. } => {
-            assert_eq!(mode, Some(ClockMode::Virtual));
-            assert_eq!(advance, Some(0.016));
-            assert!(await_frame);
+        Method::Clock(m) => {
+            assert_eq!(m.mode, Some(ClockMode::Virtual));
+            assert_eq!(m.advance, Some(0.016));
+            assert!(m.await_frame);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -439,10 +441,10 @@ fn response_builders_and_hello_payload() {
 #[test]
 fn launch_support_gating_respects_dev_tooling_and_platform() {
     assert_eq!(check_launch_support(false).unwrap_err(), TOOLING_DISABLED_ERROR);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(check_launch_support(true).is_ok());
-    #[cfg(not(unix))]
-    assert_eq!(check_launch_support(true).unwrap_err(), UNSUPPORTED_PLATFORM_ERROR);
+    #[cfg(not(any(unix, windows)))]
+    assert_eq!(check_launch_support(true).unwrap_err(), super::UNSUPPORTED_PLATFORM_ERROR);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -466,7 +468,7 @@ fn reply_handle_sends_cancellation_on_drop_and_ignores_notifications() {
     assert!(rx2.try_recv().is_err(), "notifications must not emit replies");
 }
 
-#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+#[cfg(all(not(unix), not(windows), not(target_arch = "wasm32")))]
 #[test]
 fn non_unix_bind_returns_clear_unsupported_error() {
     use std::sync::Arc;
@@ -479,7 +481,7 @@ fn non_unix_bind_returns_clear_unsupported_error() {
     )
     .err()
     .expect("non-Unix bind must return Err");
-    assert_eq!(err, UNSUPPORTED_PLATFORM_ERROR);
+    assert_eq!(err, super::UNSUPPORTED_PLATFORM_ERROR);
 
     let err_no_tooling = InspectServer::bind(
         std::path::Path::new("C:/nonexistent/rune-inspect.sock"),
@@ -489,6 +491,336 @@ fn non_unix_bind_returns_clear_unsupported_error() {
     .err()
     .expect("bind without dev tooling must return Err");
     assert_eq!(err_no_tooling, TOOLING_DISABLED_ERROR);
+}
+
+fn parse_input_events(raw: &str) -> Vec<crate::tooling::Ev> {
+    let ParseOutcome::Request(req) = parse_line(raw) else {
+        panic!("expected valid input request for {raw}");
+    };
+    let Method::Input(m) = req.method else {
+        panic!("expected Method::Input for {raw}");
+    };
+    m.events
+}
+
+fn dispatch_raw<S: 'static>(
+    rt: &mut Runtime<S>,
+    raw: &str,
+    fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+) -> (Result<usize, String>, Vec<crate::tooling::InspectDismiss>) {
+    let events = parse_input_events(raw);
+    let (mut last_down, mut drag_target, mut dismissed) = ((0.0, 0.0), None, Vec::new());
+    let (core, mut app) = rt.split_mut();
+    let res = crate::tooling::dispatch_inspect_events(
+        core,
+        &mut app,
+        &events,
+        "main",
+        &mut last_down,
+        &mut drag_target,
+        fire_menu,
+        |d| dismissed.push(d),
+    );
+    (res, dismissed)
+}
+
+#[test]
+fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
+    use crate::file_dialog::FileDialogOptions;
+    use crate::tooling::{InspectDismiss, tree_json_core};
+
+    #[derive(Default)]
+    struct State {
+        single: Option<Option<PathBuf>>,
+        many: Option<Option<Vec<PathBuf>>>,
+        saved: Option<Option<PathBuf>>,
+        folder: Option<Option<PathBuf>>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el().key("root").size(200.0, 100.0) }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env { scale: 1.0, system_dark: false });
+    rt.frame(1.0 / 60.0);
+    let no_menu = |_: &str| Err(crate::MenuError::NotRunning);
+
+    // No pending file dialog: path, paths, and cancel all return ERR_INPUT-style Err without dismissing.
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"file-dialog","path":"/tmp/a.txt"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"file-dialog","paths":["/tmp/a.txt"]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"file-dialog-cancel"}}"#,
+    ] {
+        let (res, dismissed) = dispatch_raw(&mut rt, raw, no_menu);
+        let err = res.expect_err("must fail when no file dialog is open");
+        assert!(err.contains("no file dialog is open"), "unexpected err: {err}");
+        assert!(dismissed.is_empty());
+    }
+
+    // 1. Single-file open dialog (already transitioned to Showing, matching live native windows).
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions { title: "Open Doc".into(), ..Default::default() };
+        tx.open_file(opts, |s: &mut State, res, _| s.single = Some(res.unwrap()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core_mut().take_file_dialog().is_some(), "transition Requested -> Showing");
+    let tree = tree_json_core(rt.core(), rt.core().clock);
+    assert_eq!(tree["fileDialog"]["kind"], "open");
+    assert_eq!(tree["fileDialog"]["title"], "Open Doc");
+
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"type":"file-dialog","path":"/abs/doc.md"}}"#,
+        no_menu,
+    );
+    assert_eq!(res.expect("resolve open_file"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    assert!(rt.has_pending_input());
+    assert!(tree_json_core(rt.core(), rt.core().clock).get("fileDialog").is_none());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.single, Some(Some(PathBuf::from("/abs/doc.md"))));
+
+    // 2. Multi-file open dialog with `paths`.
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions { title: "Import CSVs".into(), ..Default::default() };
+        tx.open_files(opts, |s: &mut State, res, _| s.many = Some(res.unwrap()));
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = tree_json_core(rt.core(), rt.core().clock);
+    assert_eq!(tree["fileDialog"]["kind"], "open");
+    assert_eq!(tree["fileDialog"]["multiple"], true);
+
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"type":"file-dialog","paths":["/abs/a.csv","/abs/b.csv"]}}"#,
+        no_menu,
+    );
+    assert_eq!(res.expect("resolve open_files"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.many, Some(Some(vec![PathBuf::from("/abs/a.csv"), PathBuf::from("/abs/b.csv")])));
+
+    // 3. `file-dialog-cancel` cancels both single-file (`save_file`) and multi-file (`open_files`).
+    let cancel = r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"type":"file-dialog-cancel"}}"#;
+    rt.update(|_, tx| tx.save_file(FileDialogOptions::default(), |s: &mut State, res, _| s.saved = Some(res.unwrap())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "save");
+    let (res, dismissed) = dispatch_raw(&mut rt, cancel, no_menu);
+    assert_eq!(res.expect("cancel save_file"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.saved, Some(None));
+
+    rt.state.many = None;
+    rt.update(|_, tx| tx.open_files(FileDialogOptions::default(), |s: &mut State, res, _| s.many = Some(res.unwrap())));
+    rt.frame(1.0 / 60.0);
+    let (res, dismissed) = dispatch_raw(&mut rt, cancel, no_menu);
+    assert_eq!(res.expect("cancel open_files"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.many, Some(None));
+
+    // 4. Folder dialog + partial-batch dismissal: event 0 dismisses even when event 1 errors.
+    rt.update(|_, tx| tx.open_folder(FileDialogOptions::default(), |s: &mut State, res, _| s.folder = Some(res.unwrap())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "folder");
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"events":[{"type":"file-dialog","path":"/abs/dir"},{"type":"file-dialog-cancel"}]}}"#,
+        no_menu,
+    );
+    let err = res.expect_err("second event must fail after dialog closed");
+    assert!(err.contains("event 1:") && err.contains("no file dialog is open"), "unexpected err: {err}");
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.folder, Some(Some(PathBuf::from("/abs/dir"))));
+}
+
+#[test]
+fn inspect_input_resolves_popup_menu_and_native_menu_events() {
+    use crate::native_menu::MenuGuard;
+    use crate::tooling::{InspectDismiss, tree_json_core};
+    use crate::{App, AppSpec, MenuItem, PopupItem, PopupMenu, Tx};
+
+    #[derive(Default)]
+    struct State {
+        picked: Vec<Option<String>>,
+        menu_hits: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el().key("anchor").size(120.0, 40.0) }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env { scale: 1.0, system_dark: false });
+    rt.frame(1.0 / 60.0);
+    let no_menu = |_: &str| Err(crate::MenuError::NotRunning);
+
+    let pick_raw = r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"menu-pick","id":"rename"}}"#;
+    let (res, dismissed) = dispatch_raw(&mut rt, pick_raw, no_menu);
+    assert!(res.expect_err("must fail with no pop-up open").contains("pop-up menu"));
+    assert!(dismissed.is_empty());
+
+    // Open a pop-up menu with enabled + disabled items.
+    rt.update(|_, tx| {
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("rename", "Rename"))
+            .item(PopupItem::new("delete", "Delete").enabled(false));
+        tx.popup_menu(menu, "anchor", |s: &mut State, picked, _| s.picked.push(picked.map(str::to_owned)));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(tree_json_core(rt.core(), rt.core().clock).get("popupMenu").is_some());
+
+    // Unknown and disabled items error while keeping the pop-up open.
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"menu-pick","id":"missing"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"menu-pick","id":"delete"}}"#,
+    ] {
+        let (res, dismissed) = dispatch_raw(&mut rt, raw, no_menu);
+        assert!(res.is_err());
+        assert!(dismissed.is_empty());
+    }
+    assert!(rt.popup_menu().is_some(), "failed picks must leave pop-up open");
+
+    let (res, dismissed) = dispatch_raw(&mut rt, pick_raw, no_menu);
+    assert_eq!(res.expect("pick enabled item"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::PopupMenu]);
+    assert!(rt.core().stale());
+    assert!(rt.popup_menu().is_none());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, vec![Some("rename".to_owned())]);
+
+    // `menu-cancel` dismisses an open pop-up with `None`.
+    rt.update(|_, tx| {
+        let menu = PopupMenu::new().item(PopupItem::new("ok", "OK"));
+        tx.popup_menu(menu, "anchor", |s: &mut State, picked, _| s.picked.push(picked.map(str::to_owned)));
+    });
+    rt.frame(1.0 / 60.0);
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"type":"menu-cancel"}}"#,
+        no_menu,
+    );
+    assert_eq!(res.expect("cancel popup"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::PopupMenu]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, vec![Some("rename".to_owned()), None]);
+
+    // Native `{"menu": "..."}` fires through `MenuGuard::fire` and rejects disabled/unknown items.
+    let app_spec = App::new(AppSpec::new("MenuTest", (200.0, 100.0), State::default, view))
+        .menu_item(MenuItem::new("Save", |s: &mut State, _| s.menu_hits += 1).id("save"))
+        .menu_item(MenuItem::new("Disabled", |_: &mut State, _| {}).id("off").enabled(false));
+    let guard = MenuGuard::attach(&app_spec.shared, true);
+    let (res, _) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"menu":"save"}}"#,
+        |sel| guard.fire(sel),
+    );
+    assert_eq!(res.expect("fire menu"), 1);
+    for update in app_spec.shared.take().updates {
+        update(&mut rt.state, &mut Tx::default());
+    }
+    assert_eq!(rt.state.menu_hits, 1);
+
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"menu":"off"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"menu":"missing"}}"#,
+    ] {
+        let (res, _) = dispatch_raw(&mut rt, raw, |sel| guard.fire(sel));
+        let err = res.expect_err("disabled/unknown menu item must fail");
+        assert!(err.contains("menu:"), "unexpected err: {err}");
+    }
+}
+
+#[test]
+fn inspect_window_batch_supports_pointer_leave_and_cross_window_app_drag_and_drag_out() {
+    use crate::app_drag::{DragPayload, PayloadDragOutcome, reset_global_for_test};
+    use crate::drag_out::{DragItem, DragOutcome};
+    use crate::tooling::{
+        InspectWindowSet, SyntheticDragOut, dispatch_inspect_one_event, dispatch_inspect_window_batch,
+    };
+
+    reset_global_for_test();
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) { reset_global_for_test(); }
+    }
+    let _guard = ResetGuard;
+
+    #[derive(Clone, Copy)]
+    struct Card(u32);
+
+    #[derive(Default)]
+    struct State {
+        hovered: bool,
+        app_drops: Vec<u32>,
+        app_ends: Vec<PayloadDragOutcome>,
+        text_drops: Vec<String>,
+        drag_out_ends: Vec<DragOutcome>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        crate::col().size(240.0, 160.0).children([
+            crate::el().key("src").size(100.0, 40.0)
+                .on_hover_change(|s: &mut State, over, _| s.hovered = over)
+                .on_drag_payload(|_: &State| Some(DragPayload::new(Card(7))))
+                .on_payload_drag_end(|s: &mut State, o, _| s.app_ends.push(o)),
+            crate::el().key("tab").size(100.0, 40.0)
+                .drag_out(|_: &State| Some(DragItem::new().text("tab-1")))
+                .on_drag_end(|s: &mut State, o, _| s.drag_out_ends.push(o)),
+            crate::el().key("dst").size(160.0, 60.0)
+                .accepts_payload(|_: &State, p| p.is::<Card>())
+                .on_payload_drop(|s: &mut State, p, _, _| {
+                    if let Some(c) = p.downcast_ref::<Card>() { s.app_drops.push(c.0); }
+                })
+                .on_drop_text(|s: &mut State, t, _| s.text_drops.push(t.to_owned())),
+        ])
+    }
+
+    struct Pair {
+        wins: [(&'static str, Runtime<State>, (f32, f32), Option<(f32, f32)>); 2],
+    }
+    impl InspectWindowSet for Pair {
+        fn find_window(&self, key: &str) -> Option<usize> {
+            self.wins.iter().position(|(k, ..)| *k == key)
+        }
+        fn window_key(&self, idx: usize) -> &str { self.wins[idx].0 }
+        fn available_keys(&self) -> Vec<String> { self.wins.iter().map(|(k, ..)| (*k).to_owned()).collect() }
+        fn with_window_rt<R>(&mut self, idx: usize, f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R) -> R {
+            f(self.wins[idx].1.core_mut())
+        }
+        fn dispatch_one(&mut self, idx: usize, event_idx: usize, ev: &crate::tooling::Ev, active_drag_out: &mut Option<SyntheticDragOut>) -> Result<(), String> {
+            let (key, rt, last_down, drag_target) = &mut self.wins[idx];
+            let (core, mut app) = rt.split_mut();
+            dispatch_inspect_one_event(core, &mut app, event_idx, ev, key, last_down, drag_target, active_drag_out, |_| Err(crate::MenuError::NotRunning), |_| {})
+        }
+    }
+
+    let env = Env { scale: 1.0, system_dark: false };
+    let mut a = Runtime::new(State::default(), view, (240.0, 160.0), env);
+    let mut b = Runtime::new(State::default(), view, (240.0, 160.0), env);
+    a.frame(0.0);
+    b.frame(0.0);
+    let mut pair = Pair { wins: [("a", a, (0.0, 0.0), None), ("b", b, (0.0, 0.0), None)] };
+
+    // 1. Move + pointer-leave clears hover on window "a".
+    let leave_evs = parse_input_events(r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"events":[{"type":"move","key":"src"},{"type":"pointer-leave"}]}}"#);
+    assert_eq!(dispatch_inspect_window_batch(&mut pair, 0, &leave_evs).unwrap().dispatched, 2);
+    pair.wins[0].1.frame(1.0 / 60.0);
+    assert!(!pair.wins[0].1.state.hovered && pair.wins[0].1.pointer().is_none());
+
+    // 2. Cross-window AppDrag from "a" to "b" in one input batch.
+    let app_drag_evs = parse_input_events(r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"events":[{"type":"down","key":"src"},{"type":"move","x":85,"y":20},{"window":"b","type":"move","key":"dst"},{"type":"up"}]}}"#);
+    let out = dispatch_inspect_window_batch(&mut pair, 0, &app_drag_evs).unwrap();
+    assert_eq!(out.final_key, "b");
+    assert_eq!(out.touched, vec![0, 1]);
+    pair.wins[1].1.frame(1.0 / 60.0);
+    pair.wins[0].1.frame(1.0 / 60.0);
+    assert_eq!(pair.wins[1].1.state.app_drops, vec![7]);
+    assert_eq!(pair.wins[0].1.state.app_ends, vec![PayloadDragOutcome::Dropped]);
+
+    // 3. Cross-window drag_out from "a" to "b" in one input batch.
+    let drag_out_evs = parse_input_events(r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"events":[{"type":"down","key":"tab"},{"type":"move","x":85,"y":60},{"window":"b","type":"move","key":"dst"},{"type":"up"}]}}"#);
+    let out = dispatch_inspect_window_batch(&mut pair, 0, &drag_out_evs).unwrap();
+    assert_eq!(out.final_key, "b");
+    pair.wins[1].1.frame(1.0 / 60.0);
+    pair.wins[0].1.frame(1.0 / 60.0);
+    assert_eq!(pair.wins[1].1.state.text_drops, vec!["tab-1".to_owned()]);
+    assert_eq!(pair.wins[0].1.state.drag_out_ends, vec![DragOutcome::Copied]);
 }
 
 #[cfg(unix)]
@@ -505,8 +837,7 @@ mod unix_roundtrip {
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
-    use super::super::transport::{InspectServer, SnapWriteJob};
-    use crate::frame::capture::FramePixels;
+    use super::super::transport::InspectServer;
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -626,38 +957,5 @@ mod unix_roundtrip {
             .expect("should replace stale socket");
         drop(server);
         assert!(!stale.exists());
-    }
-
-    #[test]
-    fn snap_writer_encodes_png_off_ui_thread() {
-        let path = temp_sock_path("snap");
-        let png_path = PathBuf::from(format!("/tmp/rune-insp-shot-{}.png", std::process::id()));
-        let _clean_sock = CleanPath(path.clone());
-        let _clean_png = CleanPath(png_path.clone());
-
-        let server = InspectServer::bind(&path, true, Arc::new(|| {})).unwrap();
-        let writer = server.snap_writer().expect("snap writer active");
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let reply = super::super::transport::ReplyHandle::new(Some(json!(5)), tx);
-        let pixels = FramePixels {
-            width: 2,
-            height: 2,
-            scale: 2.0,
-            rgba: Arc::from([255u8; 16]),
-        };
-        writer.submit(SnapWriteJob {
-            window: "main".into(),
-            frame: 11,
-            path: png_path.clone(),
-            pixels,
-            reply,
-        });
-        let resp = rx.recv_timeout(Duration::from_secs(3)).expect("snap reply");
-        assert_eq!(resp["id"], 5);
-        assert_eq!(resp["result"]["frame"], 11);
-        assert_eq!(resp["result"]["width"], 2);
-        assert_eq!(resp["result"]["height"], 2);
-        let bytes = std::fs::read(&png_path).expect("png written");
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

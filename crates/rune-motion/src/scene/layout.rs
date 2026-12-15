@@ -34,9 +34,34 @@ impl Scene {
     /// [`set_frame`](Self::set_frame) for a node drawn `drawn[0]` away from its scene rect,
     /// moving `drawn[1]` faster: a screen path starts there, at that speed.
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
-        let Some(i) = self.slot(id) else { return };
+        let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
+        let i = match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => i,
+            Some(SlotRef::Resting(r)) => {
+                if self.resting.target_frame(r) == frame && !has_store_frame {
+                    return;
+                }
+                if anim == LayoutAnim::INSTANT && !has_store_frame {
+                    if self.resting.is_presented(&self.resting.nodes[r]) {
+                        self.resting.queue_pending_frame(r, frame);
+                    } else {
+                        self.resting.nodes[r].frame = frame;
+                        self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+                    }
+                    return;
+                }
+                self.promote_resting(r)
+            }
+            None => return,
+        };
         let old = self.nodes[i].frame;
-        if old == frame && self.nodes[i].path.is_none() && self.nodes[i].tracks[prop::FRAME.id.0 as usize].is_none() {
+        let pending_store_diff =
+            has_store_frame && self.store.get(id, prop::FRAME).is_some_and(|v| v != frame);
+        if old == frame
+            && !has_store_frame
+            && !self.nodes[i].has_path()
+            && self.node_track(i, prop::FRAME.id).is_none()
+        {
             return;
         }
         if frame.w != old.w {
@@ -45,20 +70,47 @@ impl Scene {
         if frame.h != old.h {
             self.rebase_vertical(i, frame.h - old.h);
         }
-        let had_path = self.nodes[i].path.is_some();
+        let had_path = self.nodes[i].has_path();
         // An explicit landing also cancels motion toward an unchanged target. Comparing only
         // target frames here used to leave a spring running after Runtime::settle_all().
         if anim == LayoutAnim::INSTANT && !had_path && self.in_flight_to(id, prop::FRAME, frame) {
             return;
         }
-        if anim == LayoutAnim::INSTANT && (had_path || self.store.is_animating(id, prop::FRAME)) {
-            self.end_path(i);
+        if anim == LayoutAnim::INSTANT
+            && (had_path || pending_store_diff || self.store.is_animating(id, prop::FRAME))
+        {
+            if had_path {
+                self.end_path(i);
+            }
             self.nodes[i].frame = frame;
-            self.track_set(i, prop::FRAME, frame);
+            if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+                self.nodes[i].set_edge_frame(false);
+                self.track_set(i, prop::FRAME, frame);
+            } else {
+                self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+            }
             self.mark_dirty(i);
             return;
         }
         if old == frame && !had_path {
+            let store_target_diff = has_store_frame
+                && self.store.track_id(id, prop::FRAME).is_some_and(|tid| {
+                    let t = tid.index_usize();
+                    !(self.store.is_scene_owned(tid) && self.store.is_active_decay(t))
+                        && self.store.lane_targets_4(t) != frame.edges()
+                });
+            if !store_target_diff {
+                return;
+            }
+        }
+        if anim == LayoutAnim::INSTANT
+            && !has_store_frame
+            && self.node_track(i, prop::FRAME.id).is_none()
+        {
+            self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
+            self.nodes[i].frame = frame;
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+            self.mark_dirty(i);
             return;
         }
         let ms = match anim.x.curve {
@@ -69,7 +121,7 @@ impl Scene {
         if anim.travel == Travel::Screen && !self.store.reduced_motion() {
             // A path restarts from where it was drawn: under the origin the last frame drew it
             // against, which an ancestor laid out elsewhere in this commit has already moved.
-            let (mut start, mut vel) = match self.nodes[i].path {
+            let (mut start, mut vel) = match self.node_path(i) {
                 Some(path) => {
                     let e = self.path_dual(i, path, path.origin);
                     (e.map(|d| d.x), e.map(|d| d.v))
@@ -111,34 +163,46 @@ impl Scene {
             let lv = [wv[0] - pv.x, wv[1] - pv.y, wv[2] - pv.x, wv[3] - pv.y];
             self.end_path(i);
             self.track_set(i, prop::FRAME, local);
-            let t = self.nodes[i].tracks[prop::FRAME.id.0 as usize].unwrap();
+            let t = self.node_track(i, prop::FRAME.id).unwrap();
             // Give the lanes their velocity, then retarget per axis.
             let tid = t.index_usize();
             self.store.animate_raw(tid, &local.edges(), Anim::new(Curve::Spring(Spring::SMOOTH)), Some(&lv));
-        } else if self.nodes[i].tracks[prop::FRAME.id.0 as usize].is_none() {
-            self.track_set(i, prop::FRAME, old);
+        } else if self.node_track(i, prop::FRAME.id).is_none_or(|tid| !self.store.contains(tid)) {
+            if let Some(tid) = self.store.track_id(id, prop::FRAME) {
+                self.set_node_track(i, prop::FRAME.id, tid);
+            } else {
+                self.track_set(i, prop::FRAME, old);
+            }
         }
         self.nodes[i].frame = frame;
-        let t = self.nodes[i].tracks[prop::FRAME.id.0 as usize].unwrap().index_usize();
+        self.nodes[i].set_edge_frame(false);
+        let tid = self.node_track(i, prop::FRAME.id).unwrap();
+        self.store.set_scene_owned(tid, true);
+        let t = tid.index_usize();
         let mut cur = self.store.lane_targets_4(t);
         let e = frame.edges();
+        let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
         if let Some((lead, trail)) = anim.lead {
+            let lead_anim = Anim { token: 0, ..lead };
+            let trail_anim = Anim { token: 0, ..trail };
             for axis in 0..2 {
                 let (a, b) = (axis, axis + 2);
-                let (sa, sb) = if e[a] + e[b] > cur[a] + cur[b] { (trail, lead) } else { (lead, trail) };
+                let (sa, sb) = if e[a] + e[b] > cur[a] + cur[b] { (trail_anim, lead_anim) } else { (lead_anim, trail_anim) };
                 let mut tg = cur;
                 tg[a] = e[a];
                 self.store.animate_raw(t, &tg, sa, None);
                 cur[a] = e[a];
                 let mut tg = cur;
                 tg[b] = e[b];
+                let sb = if axis == 1 { Anim { token, ..sb } } else { sb };
                 self.store.animate_raw(t, &tg, sb, None);
                 cur[b] = e[b];
             }
         } else {
             // X edges on the X curve, Y edges on the Y curve; unchanged lanes are skipped.
-            self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], anim.x, None);
-            self.store.animate_raw(t, &e, anim.y, None);
+            // Pass the completion token once on the final axis so a 4-lane frame never self-cancels.
+            self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], Anim { token: 0, ..anim.x }, None);
+            self.store.animate_raw(t, &e, Anim { token, ..anim.y }, None);
         }
         self.mark_dirty(i);
     }
@@ -178,12 +242,13 @@ impl Scene {
         let mut error = 0.0f32;
         for &slot in &self.order {
             let i = slot as usize;
-            let Some(p) = self.nodes[i].last else { continue };
-            if !self.nodes[i].alive { continue; }
+            let n = &self.nodes[i];
+            if !n.is_alive() || !n.last.is_presented() { continue; }
+            let shown_rect = snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h), self.presented_scale);
             let w = self.world_dual(i);
             let o = self.origin_dual(i);
             let ideal = [o[0].x, o[1].x, o[0].x + w[2].x - w[0].x, o[1].x + w[3].x - w[1].x];
-            for (shown, exact) in p.rect.edges().into_iter().zip(ideal) {
+            for (shown, exact) in shown_rect.edges().into_iter().zip(ideal) {
                 error = error.max((shown - exact).abs() * self.store.pixel_scale());
                 count += 1;
             }
@@ -202,15 +267,14 @@ impl Scene {
 
     /// Overwrites `out` with the property's exact lanes, if its track has a sample.
     pub(super) fn lanes_dual(&self, i: usize, p: PropId, out: &mut [D]) {
-        let Some((x, v)) = self.nodes[i].tracks[p.0 as usize].and_then(|t| self.sample(t)) else { return };
+        let Some((x, v)) = self.node_track(i, p).and_then(|t| self.sample(t)) else { return };
         for (k, o) in out.iter_mut().enumerate() {
             *o = D { x: x[k], v: v[k] };
         }
     }
 
     pub(super) fn world_dual(&self, i: usize) -> [D; 4] {
-        let n = &self.nodes[i];
-        if let Some(path) = n.path {
+        if let Some(path) = self.node_path(i) {
             return self.path_dual(i, path, self.parent_target_origin(i));
         }
         self.laid_dual(i)
@@ -236,13 +300,12 @@ impl Scene {
     pub(super) fn origin_dual(&self, i: usize) -> [D; 2] {
         let w = self.world_dual(i);
         let mut off = [D::c(0.0); 2];
-        if self.nodes[i].path.is_none() {
+        if !self.nodes[i].has_path() {
             self.lanes_dual(i, prop::OFFSET.id, &mut off);
         }
         let mut p = [D::c(1.0)];
         self.lanes_dual(i, prop::PRESENCE.id, &mut p);
-        let n = &self.nodes[i];
-        let (at0, at1) = n.presence.pair();
+        let (at0, at1) = self.presence_pair(i);
         let fx = |k: usize| D::c(at0[k]).mul(D::c(1.0).sub(p[0])).add(D::c(at1[k]).mul(p[0]));
         let size = [w[2].sub(w[0]), w[3].sub(w[1])];
         let reduced = self.store.reduced_motion();
@@ -255,3 +318,7 @@ impl Scene {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "layout_tests.rs"]
+mod tests;

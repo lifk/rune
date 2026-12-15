@@ -165,14 +165,16 @@ fn render_frame(
     }
     rt.frame(tick as f64 / 60.0);
     let size = (target.width, target.height);
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.set_fade_stops(rt.fade_stops());
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    let paint = rt.paint_buffers_mut();
+    renderer.upload_images(&gpu.device, &gpu.queue, paint.images);
+    #[cfg(feature = "media")]
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, paint.surfaces, size);
+    renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, rt.clear_color());
     renderer.submit(&gpu.queue, encoder);
-    if let Err(err) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+    if let Err(err) = gpu.device.poll(rune_gpu::PollType::wait_indefinitely()) {
         panic!("device poll failed: {err}");
     }
 }
@@ -206,7 +208,7 @@ fn run_sample(warm: bool, frames: usize) {
         if warm {
             renderer.bench_wait_effect_warm();
         }
-        if let Err(err) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+        if let Err(err) = gpu.device.poll(rune_gpu::PollType::wait_indefinitely()) {
         panic!("device poll failed: {err}");
     }
         std::thread::sleep(Duration::from_millis(50));
@@ -292,7 +294,7 @@ struct Stats {
 }
 
 fn summarize(mut values: Vec<f64>) -> Stats {
-    values.sort_by(f64::total_cmp);
+    values.sort_unstable_by(f64::total_cmp);
     let n = values.len();
     let median = if n % 2 == 1 {
         values[n / 2]

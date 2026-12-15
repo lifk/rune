@@ -1,0 +1,448 @@
+mod builder;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
+
+use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_row_height};
+use super::state::KeyOutcome;
+use super::tree::{self, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
+use super::window::{self, BandParams, ColumnPlan};
+use super::{Cell, SortDir, TableColumn, TableState, TableStyle, ViewportScrollBar, Width};
+use crate::Kit;
+
+type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
+type RowFn<S> = Rc<dyn Fn(&S, usize, El) -> El>;
+pub(super) type GetFn<S> = Rc<dyn Fn(&S) -> &TableState>;
+pub(super) type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
+pub(super) type LenFn<S> = Rc<dyn Fn(&S) -> usize>;
+pub(super) type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
+type ReorderFn<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
+type SortFn<S> = Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>;
+pub(super) type RowActFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
+type HeaderMenuFn<S> = Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>;
+
+pub(super) struct RowSpec {
+    pub(super) cols: Rc<[TableColumn]>,
+    pub(super) sizes: Rc<[Width]>,
+    pub(super) plan: Rc<ColumnPlan>,
+    pub(super) style: TableStyle,
+    pub(super) bg: Color,
+    pub(super) zebra: bool,
+    pub(super) cursor_outline: bool,
+    pub(super) selectable_cells: bool,
+    pub(super) selection: Color,
+    pub(super) focus: Color,
+    pub(super) hover_motion: Option<(Anim, Anim)>,
+    pub(super) tree: Option<TreeVisuals>,
+    pub(super) auto_row_height: bool,
+}
+
+pub(super) trait TableBind {
+    fn bind_header_row_layout(&self, header: El) -> El;
+    fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El;
+    fn bind_header_sort(&self, cell: El, id: String) -> El;
+    fn bind_header_secondary_press(&self, cell: El, id: String) -> El;
+    fn bind_header_reorder(&self, cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El;
+    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>) -> El;
+    fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
+    fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
+    fn bind_content_layout(&self, content: El, band: BandParams) -> El;
+    fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El;
+}
+
+pub(super) struct TableHandlers<S> {
+    get: GetFn<S>,
+    get_mut: GetMutFn<S>,
+    len: LenFn<S>,
+    row_id: RowIdFn<S>,
+    cell: Option<CellFn<S>>,
+    pub(super) header_cell: Option<HeaderCellFn<S>>,
+    row: Option<RowFn<S>>,
+    pub(super) row_heights: Option<RowHeightFn<S>>,
+    pub(super) row_heights_version: Option<u64>,
+    pub(super) row_nesting: Option<NestingFn<S>>,
+    on_sort: Option<SortFn<S>>,
+    on_select: Option<RowActFn<S>>,
+    on_open: Option<RowActFn<S>>,
+    pub(super) on_toggle: Option<ToggleFn<S>>,
+    on_header_secondary_press: Option<HeaderMenuFn<S>>,
+    on_column_fit: Option<RowActFn<S>>,
+    on_reorder: Option<ReorderFn<S>>,
+}
+
+impl<S: 'static> TableBind for TableHandlers<S> {
+    fn bind_header_row_layout(&self, header: El) -> El {
+        let get_mut = self.get_mut.clone();
+        header.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_header_width(r[2], tx))
+    }
+
+    fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El {
+        let get_mut = self.get_mut.clone();
+        cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_column_width(&id, r[2], live_only, tx))
+    }
+
+    fn bind_header_sort(&self, cell: El, id: String) -> El {
+        let (get_mut, on_sort) = (self.get_mut.clone(), self.on_sort.clone());
+        cell.on_press(move |s: &mut S, tx: &mut Tx| {
+            let dir = get_mut(s).sort_click(&id);
+            if let Some(f) = &on_sort {
+                f(s, &id, dir, tx);
+            }
+        })
+    }
+
+    fn bind_header_secondary_press(&self, cell: El, id: String) -> El {
+        let Some(f) = self.on_header_secondary_press.clone() else {
+            return cell;
+        };
+        cell.on_secondary_press(move |s: &mut S, press, tx| f(s, &id, press, tx))
+    }
+
+    fn bind_header_reorder(&self, mut cell: El, index: usize, columns: Rc<[TableColumn]>, held: bool) -> El {
+        let Some(f) = self.on_reorder.clone() else {
+            return cell;
+        };
+        // While a header is held, every header hears where the pointer goes: a move its drag
+        // never hears means the release was lost (the header unmounted, or a modal took it).
+        if held {
+            let get_mut = self.get_mut.clone();
+            cell = cell.on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
+                if !get_mut(s).column_pointer([p.window_x, p.window_y]) {
+                    tx.live_only();
+                }
+            });
+        }
+        let get_mut = self.get_mut.clone();
+        cell.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            if let Some((from, to)) = get_mut(s).reorder_drag(&columns, index, d) {
+                f(s, from, to, tx);
+            }
+        })
+    }
+
+    fn bind_resize(&self, handle: El, left: TableColumn, right: Option<TableColumn>) -> El {
+        let get_mut = self.get_mut.clone();
+        let left_id = left.id.clone();
+        let right_id = right.as_ref().map(|c| c.id.clone());
+        let on_fit = self.on_column_fit.clone();
+        handle
+            .on_drag({
+                let get_mut = get_mut.clone();
+                move |s: &mut S, d, _tx| get_mut(s).resize_drag(&left, right.as_ref(), d)
+            })
+            .on_double_press(move |s: &mut S, tx: &mut Tx| {
+                if let Some(f) = &on_fit {
+                    f(s, &left_id, tx);
+                } else {
+                    get_mut(s).reset_divider_widths(&left_id, right_id.as_deref());
+                }
+            })
+    }
+
+    fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El {
+        let (get, get_mut, len, row_id) = (self.get.clone(), self.get_mut.clone(), self.len.clone(), self.row_id.clone());
+        let (cell, row_hook, sel, open) = (self.cell.clone(), self.row.clone(), self.on_select.clone(), self.on_open.clone());
+        let (row_nesting, on_toggle) = (self.row_nesting.clone(), self.on_toggle.clone());
+        let (row_heights, row_heights_version) = (self.row_heights.clone(), self.row_heights_version);
+        let row_heights_build = row_heights.clone();
+        let row_height = spec.style.row_height;
+        let auto_row_height = spec.auto_row_height;
+        let build_row = move |s: &S, i: usize| -> El {
+            let st = get(s);
+            let id = row_id(s, i);
+            let resolved_h = resolve_row_height(row_heights_build.as_ref().map(|f| f(s, i)), auto_row_height, row_height);
+            let focus_gm = get_mut.clone();
+            let bind_toggle = |chev: El| match &row_nesting {
+                Some(nf) => tree::bind_chevron_toggle(chev, i, len.clone(), row_id.clone(), nf.clone(), on_toggle.clone()),
+                None => chev,
+            };
+            let row_tree = row_nesting.as_ref().map(|nf| RowTreeBind { nesting: nf(s, i), bind_toggle: &bind_toggle });
+            let mut r = build_row_el(
+                st,
+                &id,
+                i,
+                resolved_h,
+                &spec,
+                &|col| cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s, i, col)),
+                &|el, col_id, in_base| {
+                    let gm = focus_gm.clone();
+                    let cid = col_id.to_owned();
+                    el.on_focus_within_change(move |s: &mut S, within, tx: &mut Tx| {
+                        gm(s).set_focused_column(&cid, within, in_base, tx);
+                    })
+                },
+                row_tree,
+            );
+            let sel = sel.clone();
+            let (get_mut, len_at, id_at) = (get_mut.clone(), len.clone(), row_id.clone());
+            r = r.on_press(move |s: &mut S, tx: &mut Tx| {
+                let (len, row_id) = (&len_at, &id_at);
+                let n = len(s);
+                if i >= n {
+                    return;
+                }
+                let mods = tx.mods();
+                // Row ids borrow `s`; work on a copy of the state's selection, then store it.
+                let mut st = std::mem::take(get_mut(s));
+                st.click(i, n, mods, &|j| row_id(s, j));
+                *get_mut(s) = st;
+                if let Some(f) = &sel {
+                    let id = row_id(s, i).into_owned();
+                    f(s, &id, tx);
+                }
+            });
+            if let Some(f) = open.clone() {
+                let (len, row_id) = (len.clone(), row_id.clone());
+                r = r.on_double_press(move |s: &mut S, tx: &mut Tx| {
+                    if i < len(s) {
+                        let id = row_id(s, i).into_owned();
+                        f(s, &id, tx);
+                    }
+                });
+            }
+            if let Some(f) = &row_hook {
+                r = f(s, i, r);
+            }
+            r
+        };
+        let key = self.row_id.clone();
+        let mut rows = rows.virtual_rows(count, row_height, move |s: &S, i| key(s, i), build_row);
+        if let Some(heights) = row_heights {
+            rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
+            if let Some(version) = row_heights_version {
+                rows = rows.virtual_row_heights_version(version);
+            }
+        }
+        rows
+    }
+
+    fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El {
+        let get_mut = self.get_mut.clone();
+        // Inside a scrolling page this reports every frame of the scroll; only a new height
+        // changes what the view reads.
+        viewport.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
+            get_mut(s).update_viewport(r[0], r[2], (r[3] - header_inset).max(0.0), row_height, tx)
+        })
+    }
+
+    fn bind_content_layout(&self, content: El, band: BandParams) -> El {
+        let get_mut = self.get_mut.clone();
+        content.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
+            get_mut(s).update_scroll_x(r[0], band, tx);
+        })
+    }
+
+    fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El {
+        let (get_mut, len, row_id) = (self.get_mut.clone(), self.len.clone(), self.row_id.clone());
+        let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
+        let tree_ctx = self.row_nesting.clone().map(|nesting| TreeKeyCtx {
+            get: self.get.clone(), get_mut: get_mut.clone(), len: len.clone(),
+            row_id: row_id.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
+        });
+        root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if let Some(ctx) = &tree_ctx && tree::handle_tree_key(s, ev, ctx, tx) {
+                return true;
+            }
+            if let Some((vp, total_w)) = &wide_scroll
+                && get_mut(s).handle_horizontal_key(ev, vp, *total_w, tx)
+            {
+                return true;
+            }
+            let n = len(s);
+            let mut st = std::mem::take(get_mut(s));
+            let out = st.handle_key(ev, n, &|j| row_id(s, j), tx);
+            let cursor = st.cursor.clone();
+            *get_mut(s) = st;
+            match out {
+                KeyOutcome::Ignored => false,
+                KeyOutcome::Handled => true,
+                KeyOutcome::Moved => {
+                    if let (Some(f), Some(id)) = (&on_select, cursor) {
+                        f(s, &id, tx);
+                    }
+                    true
+                }
+                KeyOutcome::Open(r) => {
+                    if let Some(f) = &on_open {
+                        let id = row_id(s, r).into_owned();
+                        f(s, &id, tx);
+                    }
+                    true
+                }
+            }
+        })
+    }
+}
+
+pub(super) struct TableCore {
+    columns: Vec<TableColumn>,
+    pub(super) header_els: HashMap<String, El>,
+    zebra: bool,
+    stick_bottom: bool,
+    cursor_outline: bool,
+    scroll_wide: bool,
+    scroll_bar: ViewportScrollBar,
+    selectable_cells: bool,
+    virtual_columns: bool,
+    frozen_columns: usize,
+    frozen_trailing_columns: usize,
+    virtual_overscan: Option<(f32, f32)>,
+    pub(super) auto_row_height: bool,
+    pub(super) tree_column: Option<String>,
+    pub(super) tree_indent: f32,
+    style: Option<TableStyle>,
+    name: Option<String>,
+}
+
+/// The columns a table shows, in order, with their widths, and every declared column (which a
+/// header drag needs to work out the new order).
+pub(super) struct Layout {
+    pub(super) declared: Rc<[TableColumn]>,
+    pub(super) columns: Rc<[TableColumn]>,
+    pub(super) sizes: Rc<[Width]>,
+}
+
+impl Layout {
+    fn new(declared: Vec<TableColumn>, state: &TableState) -> Layout {
+        let columns = state.visible_columns(&declared);
+        let sizes: Vec<Width> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
+        Layout { declared: Rc::from(declared), columns: Rc::from(columns), sizes: Rc::from(sizes) }
+    }
+}
+
+impl TableCore {
+    fn header(self, state: &TableState, k: &Kit, bind: &dyn TableBind, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
+        let style = self.style.unwrap_or_else(|| TableStyle::from_kit(k));
+        let layout = Layout::new(self.columns, state);
+        let plan = ColumnPlan::all(&layout.columns);
+        header_row(k, state, &layout, &plan, &style, bind, custom_header)
+    }
+
+    fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
+        let TableCore {
+            columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, scroll_bar,
+            selectable_cells, virtual_columns, frozen_columns, frozen_trailing_columns, virtual_overscan,
+            auto_row_height, tree_column, tree_indent, style, name,
+        } = self;
+        let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
+        let bar_style = scroll_bar.resolve(k);
+        let viewport_path = if bar_style.is_some() { &state.viewport_bar_key } else { &state.viewport_key };
+        let layout = Layout::new(columns, state);
+        let view_w = if scroll_wide {
+            rune::memo::layout_with(viewport_path, |r| r[2]).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let pinned = if scroll_wide && virtual_columns {
+            window::pinned_indices(state, &layout.columns)
+        } else {
+            Vec::new()
+        };
+        let plan = Rc::new(ColumnPlan::compute(
+            &layout.columns,
+            &layout.sizes,
+            scroll_wide,
+            virtual_columns,
+            (frozen_columns, frozen_trailing_columns),
+            view_w,
+            state.columns.anchor_x(),
+            &pinned,
+        ));
+        let col_count = layout.columns.len();
+        let header = header_row(k, state, &layout, &plan, &style, bind, custom_header);
+        let Layout { columns, sizes, .. } = layout;
+        let tree = has_nesting.then(|| tree::resolve_tree_visuals(k, &columns, tree_column.as_deref(), tree_indent));
+        let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
+        let mut rows = bind.bind_virtual_rows(
+            rows_base,
+            count,
+            RowSpec {
+                cols: columns, sizes, plan: Rc::clone(&plan), style, bg: k.c.bg_base,
+                zebra, cursor_outline, selectable_cells, selection: k.selection(),
+                focus: k.c.border_focus, hover_motion: k.motion.hover, tree, auto_row_height,
+            },
+        );
+        if let Some((overscan, edge)) = virtual_overscan {
+            rows = rows.virtual_overscan(overscan, edge);
+        }
+        let role = if has_nesting {
+            rune_headless::table::TableRole::TreeGrid
+        } else {
+            rune_headless::table::TableRole::Grid
+        };
+        let mut root = rune_headless::table::aria_table(
+            col().key(state.key.clone()),
+            role,
+            None,
+            Some(count + 1),
+            Some(col_count),
+        )
+        .focusable(true)
+        .w_full()
+        .clip_soft(0.0);
+        if let Some(n) = name {
+            root = root.label(n);
+        }
+        // Focus stays on the table; the row under the cursor is what a screen reader follows.
+        if let Some(id) = &state.cursor {
+            root = root.active_descendant(id.clone());
+        }
+        if scroll_wide {
+            let header = header.fill(k.c.bg_base).sticky_top(0.0);
+            let content_w = plan.total_width.max(view_w);
+            let mut content = if content_w > 0.0 {
+                col().key("content").w(content_w)
+            } else {
+                col().key("content").w_full()
+            }
+            .child(header)
+            .child(rows);
+            if let Some(band) = plan.band {
+                content = bind.bind_content_layout(content, band);
+            }
+            let live_x = state.columns.live_x_handle();
+            let mut viewport = bind
+                .bind_viewport_layout(
+                    col()
+                        .key("viewport")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec { stick_bottom })
+                        .scroll_xy()
+                        .on_scroll_offset(move |pos| {
+                            live_x.set((pos.offset[0], pos.max[0], pos.direction == rune::Direction::Rtl));
+                        }),
+                    style.header_height,
+                    style.row_height,
+                )
+                .child(content);
+            if let Some(bar) = bar_style {
+                let v = if bar.top_offset() == 0.0 { bar.track_offset(style.header_height, bar.end_offset()) } else { bar };
+                viewport = crate::ScrollBar::scroll_bars_xy_styled(viewport, v, bar.horizontal());
+            }
+            bind.bind_root_key(root, Some((viewport_path.clone(), plan.total_width))).child(viewport)
+        } else {
+            let mut viewport = bind
+                .bind_viewport_layout(
+                    col().key("viewport").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom }),
+                    0.0,
+                    style.row_height,
+                )
+                .child(rows);
+            if let Some(bar) = bar_style {
+                viewport = crate::ScrollBar::scroll_bar_styled(viewport, bar);
+            }
+            bind.bind_root_key(root, None).child(header).child(viewport)
+        }
+    }
+}
+
+/// A virtualised table over the app's rows in its state `S`.
+pub struct Table<S> {
+    pub(super) core: TableCore,
+    pub(super) handlers: TableHandlers<S>,
+}

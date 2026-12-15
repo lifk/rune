@@ -204,7 +204,7 @@ fn same_turn_tx_appearance_coalesces_into_single_transition() {
 
 #[test]
 fn windows_recreation_toggles_no_redirection_bitmap_and_restores_resize_sync_handover() {
-    let visual = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    let visual = rune_gpu::Dx12SwapchainKind::DxgiFromVisual;
     // Opaque initial window: no WS_EX_NOREDIRECTIONBITMAP, ResizeSync gets Handover(topmost=false).
     assert!(!needs_no_redirection_bitmap(false, visual));
     assert_eq!(
@@ -314,7 +314,7 @@ fn recreation_preserves_placement_maximized_hooks_and_in_view_keyboard_focus() {
     assert_eq!(rt.presented_focus_key(), Some("editor"));
 
     // Simulate the runtime steps performed across `teardown_native_window_keeping_gpu` + `try_create`.
-    rt.core_mut().keys_lost();
+    rt.keys_lost();
     rt.core_mut().cancel_pointer();
     rt.set_transparent(true);
     rt.core_mut().settle_reveal();
@@ -322,7 +322,7 @@ fn recreation_preserves_placement_maximized_hooks_and_in_view_keyboard_focus() {
     assert!(rt.transparent());
     assert_eq!(rt.presented_focus_key(), Some("editor"));
 
-    rt.core_mut().keys_lost();
+    rt.keys_lost();
     rt.set_transparent(false);
     rt.core_mut().settle_reveal();
     rt.frame(0.0);

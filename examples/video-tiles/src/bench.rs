@@ -1,5 +1,5 @@
 //! No window/pixel readback. Import/encode/submit CPU and GPU render-pass timestamp duration.
-use rune::native_surface::{NativeSurface, SurfaceDraw, SurfaceFit, SurfaceRenderer, synthetic};
+use rune::native_surface::{ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace, SurfaceRenderer, synthetic};
 use rune::render::{Gpu, OFFSCREEN_FORMAT};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,14 +10,14 @@ pub fn run() {
     for (tiles, w, h) in [(1, 1920, 1080), (4, 1920, 1080), (9, 1920, 1080), (1, 3840, 2160), (1, 5120, 2880)] {
         let columns = (tiles as f32).sqrt() as u32;
         let size = (w * columns, h * columns);
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("video benchmark"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
@@ -40,6 +40,8 @@ pub fn run() {
             .map(|(i, s)| SurfaceDraw {
                 surface: s.clone(),
                 fit: SurfaceFit::Fit,
+                place: SurfacePlace::CENTRED,
+                filter: ImageFilter::Linear,
                 before_instance: 0,
                 rect: [(i as u32 % columns * w) as f32, (i as u32 / columns * h) as f32, w as f32, h as f32],
                 radii: [0.0; 4],
@@ -58,10 +60,10 @@ pub fn run() {
                     .collect()
             })
             .collect();
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(7);
         for run in 0..8 {
             timings.lock().unwrap().clear();
-            let mut cpu = Vec::new();
+            let mut cpu = Vec::with_capacity(30);
             for frame in 0..30 {
                 let begin = rune::time::now();
                 for (i, s) in surfaces.iter().enumerate() {
@@ -76,15 +78,15 @@ pub fn run() {
                 renderer.prepare(&gpu.device, &gpu.queue, &draws, size);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                         label: Some("video benchmark"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                             view: &view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
+                            ops: rune_gpu::Operations {
+                                load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                                store: rune_gpu::StoreOp::Store,
                             },
                         })],
                         depth_stencil_attachment: None,
@@ -104,31 +106,41 @@ pub fn run() {
                     std::thread::sleep(wait);
                 }
             }
-            let gpu_ms = timings.lock().unwrap().clone();
-            if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let mut gpu_ms = timings.lock().unwrap().clone();
+            if gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
                 assert_eq!(gpu_ms.len(), 30, "every submitted frame must have a valid GPU timestamp pair");
             }
             for s in &surfaces {
                 assert_eq!(s.last_error(), None);
             }
             if run > 0 {
-                runs.push(serde_json::json!({"cpu_p50_ms":median(&cpu),"cpu_p95_ms":percentile(&cpu,0.95),"gpu_samples":gpu_ms.len(),"gpu_p50_ms":median(&gpu_ms),"gpu_p95_ms":percentile(&gpu_ms,0.95)}));
+                cpu.sort_unstable_by(f64::total_cmp);
+                gpu_ms.sort_unstable_by(f64::total_cmp);
+                runs.push(serde_json::json!({
+                    "cpu_p50_ms": percentile_sorted(&cpu, 0.5),
+                    "cpu_p95_ms": percentile_sorted(&cpu, 0.95),
+                    "gpu_samples": gpu_ms.len(),
+                    "gpu_p50_ms": percentile_sorted(&gpu_ms, 0.5),
+                    "gpu_p95_ms": percentile_sorted(&gpu_ms, 0.95),
+                }));
             }
         }
         let cpu: Vec<_> = runs.iter().map(|r| r["cpu_p50_ms"].as_f64().unwrap()).collect();
         let gpu_ms: Vec<_> = runs.iter().filter_map(|r| r["gpu_p50_ms"].as_f64()).collect();
+        let cpu_median = median(cpu);
+        let gpu_median = median(gpu_ms);
         println!(
             "{}",
             serde_json::json!({"tiles":tiles,"source":[w,h],"target":[size.0,size.1],"hz":60,"warmup_runs":1,"runs":runs,
-            "cpu_median_ms":median(&cpu),"gpu_median_ms":median(&gpu_ms),"cpu_per_tile_ms":median(&cpu).map(|v|v/tiles as f64),"gpu_per_tile_ms":median(&gpu_ms).map(|v|v/tiles as f64)})
+            "cpu_median_ms":cpu_median,"gpu_median_ms":gpu_median,"cpu_per_tile_ms":cpu_median.map(|v|v/tiles as f64),"gpu_per_tile_ms":gpu_median.map(|v|v/tiles as f64)})
         );
     }
 }
-fn median(xs: &[f64]) -> Option<f64> {
-    percentile(xs, 0.5)
+fn median(mut xs: Vec<f64>) -> Option<f64> {
+    xs.sort_unstable_by(f64::total_cmp);
+    percentile_sorted(&xs, 0.5)
 }
-fn percentile(xs: &[f64], p: f64) -> Option<f64> {
-    let mut xs = xs.to_vec();
-    xs.sort_by(f64::total_cmp);
+
+fn percentile_sorted(xs: &[f64], p: f64) -> Option<f64> {
     xs.get((xs.len() as f64 * p) as usize).copied()
 }

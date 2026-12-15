@@ -18,6 +18,20 @@ pub struct Eps {
     pub vel: f32,
 }
 
+impl Eps {
+    /// Builds a position-only settle threshold from a positive finite position epsilon.
+    ///
+    /// Velocity is set to `f32::INFINITY` so `Layer::settle_after` and `Layer::decay` settle
+    /// as soon as the remaining future position envelope stays within `pos`, without waiting for
+    /// a coupled `10 * pos` speed tail. [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from) keep their
+    /// explicit position + velocity thresholds unchanged.
+    #[inline]
+    pub(crate) fn from_pos(pos: f32) -> Eps {
+        Eps { pos, vel: f32::INFINITY }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Kind {
@@ -134,11 +148,17 @@ impl Layer {
             let b = (v0 + sigma * a) / wd;
             (Kind::Under, [a, b, b * wd - sigma * a, -a * wd - sigma * b, sigma, wd])
         } else {
-            let root = (zeta * zeta - 1.0).sqrt();
-            let r1 = -omega * (zeta - root);
-            let r2 = -omega * (zeta + root);
-            let c1 = (v0 - r2 * a) / (r1 - r2);
-            (Kind::Over, [c1, a - c1, r1, r2, 0.0, 0.0])
+            // Rationalized roots in f64 avoid catastrophic cancellation in `zeta - sqrt(zeta^2 - 1)`
+            // when `zeta` is large (e.g., `bounce = -0.9999`), keeping `r2 < r1 < 0`.
+            let w = f64::from(omega);
+            let z = f64::from(zeta);
+            let sum = z + (z * z - 1.0).sqrt();
+            let r1 = -w / sum;
+            let r2 = -w * sum;
+            let inv_diff = 1.0 / (r1 - r2);
+            let c1 = (f64::from(v0) - r2 * f64::from(a)) * inv_diff;
+            let c2 = (r1 * f64::from(a) - f64::from(v0)) * inv_diff;
+            (Kind::Over, [c1 as f32, c2 as f32, r1 as f32, r2 as f32, 0.0, 0.0])
         };
         Layer { t0, end: f64::INFINITY, c, kind, easing: Easing::Linear }
     }
@@ -169,9 +189,12 @@ impl Layer {
         }
         let a = -v0 / k;
         let mut layer = Layer { t0, end: 0.0, c: [a, k, 0.0, 0.0, 0.0, 0.0], kind: Kind::Decay, easing: Easing::Linear };
-        let tp = ((a.abs() / eps.pos) as f64).ln();
-        let tv = ((v0.abs() / eps.vel) as f64).ln();
-        layer.end = t0 + (tp.max(tv) / k as f64).clamp(0.0, MAX_SETTLE);
+        let mut tau = (f64::from(a.abs()) / f64::from(eps.pos)).ln();
+        if eps.vel.is_finite() {
+            tau = tau.max((f64::from(v0.abs()) / f64::from(eps.vel)).ln());
+        }
+        let t = tau / f64::from(k);
+        layer.end = t0 + if t.is_nan() { MAX_SETTLE } else { t.clamp(0.0, MAX_SETTLE) };
         layer
     }
 
@@ -203,20 +226,34 @@ impl Layer {
         match self.kind {
             Kind::Under => {
                 let e = exp(-c[4] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
                 let (s, co) = sin_cos(c[5] * tau);
                 (e * (c[0] * co + c[1] * s), e * (c[2] * co + c[3] * s))
             }
             Kind::Critical => {
                 let e = exp(-c[4] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
+                if tau == 0.0 {
+                    return (c[0], c[2]);
+                }
                 ((c[0] + c[1] * tau) * e, (c[2] + c[3] * tau) * e)
             }
             Kind::Over => {
                 let e1 = exp(c[2] * tau);
                 let e2 = exp(c[3] * tau);
-                (c[0] * e1 + c[1] * e2, c[0] * c[2] * e1 + c[1] * c[3] * e2)
+                let (p1, v1) = if e1 == 0.0 { (0.0, 0.0) } else { (c[0] * e1, c[0] * c[2] * e1) };
+                let (p2, v2) = if e2 == 0.0 { (0.0, 0.0) } else { (c[1] * e2, c[1] * c[3] * e2) };
+                (p1 + p2, v1 + v2)
             }
             Kind::Decay => {
                 let e = exp(-c[1] * tau);
+                if e == 0.0 {
+                    return (0.0, 0.0);
+                }
                 (c[0] * e, -c[1] * c[0] * e)
             }
             Kind::Tween => {
@@ -237,17 +274,21 @@ impl Layer {
         }
     }
 
-    /// Seconds after `t0` until both |offset| ≤ eps.pos and |velocity| ≤ eps.vel for good.
+    /// Seconds after `t0` until the remaining future `|offset| ≤ eps.pos` (and, when `eps.vel`
+    /// is finite, remaining future `|velocity| ≤ eps.vel`) for good.
     fn settle_after(&self, eps: Eps) -> f64 {
         let c = self.c.map(f64::from);
-        let (ep, ev) = (eps.pos as f64, eps.vel as f64);
+        let (ep, ev) = (f64::from(eps.pos), f64::from(eps.vel));
+        let check_vel = ev.is_finite();
         let t = match self.kind {
             Kind::Under => {
                 // Envelopes: |offset| ≤ hypot(A, B) e^{−στ}, |v| ≤ hypot(C, D) e^{−στ}.
                 let sigma = c[4];
-                let tp = (c[0].hypot(c[1]) / ep).ln();
-                let tv = (c[2].hypot(c[3]) / ev).ln();
-                tp.max(tv) / sigma
+                let mut tau = (c[0].hypot(c[1]) / ep).ln();
+                if check_vel {
+                    tau = tau.max((c[2].hypot(c[3]) / ev).ln());
+                }
+                tau / sigma
             }
             Kind::Critical => {
                 // Each of offset and velocity is (a + bτ) e^{−ωτ}: its remaining maximum is at τ or
@@ -258,19 +299,35 @@ impl Layer {
                     let ext = if b == 0.0 { -1.0 } else { 1.0 / omega - a / b };
                     at(t).max(if ext > t { at(ext) } else { 0.0 })
                 };
-                let ok = |t: f64| tail(c[0], c[1], t) <= ep && tail(c[2], c[3], t) <= ev;
+                let ok = |t: f64| tail(c[0], c[1], t) <= ep && (!check_vel || tail(c[2], c[3], t) <= ev);
                 bisect(ok, 1.0 / omega)
             }
             Kind::Over => {
-                let env = |t: f64| c[0].abs() * (c[2] * t).exp() + c[1].abs() * (c[3] * t).exp();
-                let envv = |t: f64| {
-                    (c[0] * c[2]).abs() * (c[2] * t).exp() + (c[1] * c[3]).abs() * (c[3] * t).exp()
+                // Each of offset and velocity is a e^{r1 τ} + b e^{r2 τ} with r2 < r1 < 0: at most
+                // one stationary point, so the remaining maximum is at τ or at that extremum.
+                let (r1, r2) = (c[2], c[3]);
+                let tail = |a: f64, b: f64, t: f64| {
+                    let at = |t: f64| (a * (r1 * t).exp() + b * (r2 * t).exp()).abs();
+                    let mut peak = at(t);
+                    if a != 0.0 && b != 0.0 && r1 < 0.0 && r2 < r1 {
+                        let ratio = -(b * r2) / (a * r1);
+                        if ratio > 0.0 && ratio.is_finite() {
+                            let ext = ratio.ln() / (r1 - r2);
+                            if ext > t {
+                                peak = peak.max(at(ext));
+                            }
+                        }
+                    }
+                    peak
                 };
-                bisect(|t| env(t) <= ep && envv(t) <= ev, -1.0 / c[2])
+                let ok = |t: f64| {
+                    tail(c[0], c[1], t) <= ep && (!check_vel || tail(c[0] * r1, c[1] * r2, t) <= ev)
+                };
+                bisect(ok, -1.0 / r1)
             }
             _ => 0.0,
         };
-        if t.is_finite() { t.clamp(0.0, MAX_SETTLE) } else { MAX_SETTLE }
+        if t.is_nan() { MAX_SETTLE } else { t.clamp(0.0, MAX_SETTLE) }
     }
 }
 

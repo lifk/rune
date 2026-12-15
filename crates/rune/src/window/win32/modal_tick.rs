@@ -69,7 +69,7 @@ impl Host {
             || rt.live_pending()
             || rt.text.async_fallbacks_ready()
             || rt.has_pending_input()
-            || (self.trace.is_some() && self.args.frames.is_some());
+            || self.has_trace_frames();
         let redraw_pending = matches!(
             w.redraw.get(),
             Redraw::Wants | Redraw::PaintingAgain | Redraw::Asked { .. }
@@ -77,8 +77,15 @@ impl Host {
         let next_deadline = self
             .poll_deadline()
             .into_iter()
+            .chain(w.frame_cap_deadline(crate::time::now()))
             .chain(w.backoff.deadline())
-            .chain(w.native.video_layers.opaque_deadline())
+            .chain({
+                #[cfg(feature = "media")]
+                { w.native.video_layers.opaque_deadline() }
+                #[cfg(not(feature = "media"))]
+                { None }
+            })
+            .chain(w.native.under_alpha.opaque_deadline())
             .min();
         compute_modal_demand(ModalDemandInputs {
             drawable,

@@ -18,6 +18,7 @@ fn has(effects: &[Effect], target: Effect) -> bool {
 
 fn frame_done(animating: bool, wake_after_secs: Option<f64>) -> Event {
     Event::FrameDone {
+        drew: true,
         animating,
         wake_after_secs,
         editor: None,
@@ -478,7 +479,7 @@ fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
     assert_eq!(s.long_press_secs, Some(0.4));
     // Touch arriving while detached is ignored cleanly.
     assert!(run(&mut s, Event::Touch {
-        action: ACTION_DOWN, flags: 0, pointer_id: 0, x_px: 300.0, y_px: 600.0, time_ms: 100,
+        action: ACTION_DOWN, flags: 0, pointer_id: 0, x_px: 300.0, y_px: 600.0, time_ms: 100, telemetry: Default::default(),
     }).is_empty());
 
     let _ = run(&mut s, Event::Resumed);
@@ -488,32 +489,33 @@ fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
     let _ = run(&mut s, frame_done(false, None));
 
     // Batched touch sequence schedules exactly one Choreographer frame across multiple samples.
+    let t2 = crate::el::PointerTelemetry::touch(2, None);
     let down = run(&mut s, Event::Touch {
-        action: ACTION_DOWN, flags: 0, pointer_id: 2, x_px: 300.0, y_px: 600.0, time_ms: 1_000,
+        action: ACTION_DOWN, flags: 0, pointer_id: 2, x_px: 300.0, y_px: 600.0, time_ms: 1_000, telemetry: Default::default(),
     });
     assert_eq!(down, [
-        Effect::Touch { id: 2, phase: TouchPhase::Started, x: 100.0, y: 200.0, time_secs: 1.0 },
+        Effect::Touch { id: 2, phase: TouchPhase::Started, x: 100.0, y: 200.0, time_secs: 1.0, telemetry: t2 },
         Effect::ScheduleFrame,
     ]);
     let mv = run(&mut s, Event::Touch {
-        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_008,
+        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_008, telemetry: Default::default(),
     });
     assert_eq!(mv, [
-        Effect::Touch { id: 2, phase: TouchPhase::Moved, x: 110.0, y: 190.0, time_secs: 1.008 },
+        Effect::Touch { id: 2, phase: TouchPhase::Moved, x: 110.0, y: 190.0, time_secs: 1.008, telemetry: t2 },
     ]);
-    // Non-touch actions and non-finite coordinates emit nothing.
+    // Finger hover and non-finite coordinates emit nothing.
     assert!(run(&mut s, Event::Touch {
-        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_010,
+        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_010, telemetry: Default::default(),
     }).is_empty());
     assert!(run(&mut s, Event::Touch {
-        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: f32::NAN, y_px: 570.0, time_ms: 1_012,
+        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: f32::NAN, y_px: 570.0, time_ms: 1_012, telemetry: Default::default(),
     }).is_empty());
     // FLAG_CANCELED maps ACTION_UP to TouchPhase::Cancelled.
     let up = run(&mut s, Event::Touch {
-        action: ACTION_UP, flags: FLAG_CANCELED, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_016,
+        action: ACTION_UP, flags: FLAG_CANCELED, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_016, telemetry: Default::default(),
     });
     assert_eq!(up, [
-        Effect::Touch { id: 2, phase: TouchPhase::Cancelled, x: 110.0, y: 190.0, time_secs: 1.016 },
+        Effect::Touch { id: 2, phase: TouchPhase::Cancelled, x: 110.0, y: 190.0, time_secs: 1.016, telemetry: t2 },
     ]);
 
     // Accessibility setting updated on resume forwards immediately; invalid timeout restores default.
@@ -534,6 +536,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Focusing an editable field enables the InputConnection and shows the keyboard.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -545,6 +548,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Steady frame while focused emits no duplicate IME calls.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -556,6 +560,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Resetting mid-composition (e.g. caret jump) restarts input while keeping keyboard open.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -581,6 +586,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
     assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
     assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -592,6 +598,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Blurring hides the keyboard.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: None,
@@ -603,6 +610,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Destroying while enabled hides the keyboard without restarting input.
     let _ = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -846,4 +854,79 @@ fn split_screen_started_without_resumed_and_direct_stop_from_resumed() {
         [Effect::CancelFrame, Effect::SetActive(false), Effect::SetVisible(false)],
     );
     assert!(!s.started && !s.resumed);
+}
+
+#[test]
+fn accent_and_reduced_transparency_replay_dedup_and_schedule_frames() {
+    let mut s = State::default();
+    assert_eq!(s.accent, None);
+    assert!(!s.reduced_transparency);
+
+    let custom = crate::SystemAccent::new(
+        crate::Color { r: 0.1, g: 0.2, b: 0.8, a: 1.0 },
+        crate::Color { r: 0.1, g: 0.2, b: 0.8, a: 1.0 },
+    );
+    // Arrival before SurfaceCreated stores, emits Effect, and sets pending_wake without scheduling.
+    assert_eq!(run(&mut s, Event::AccentChanged(custom)), [Effect::SetAccent(custom)]);
+    assert!(run(&mut s, Event::AccentChanged(custom)).is_empty(), "duplicate accent is ignored");
+    assert_eq!(
+        run(&mut s, Event::ReducedTransparencyChanged(true)),
+        [Effect::SetReducedTransparency(true)],
+    );
+    assert!(
+        run(&mut s, Event::ReducedTransparencyChanged(true)).is_empty(),
+        "duplicate reduced_transparency is ignored",
+    );
+
+    // SurfaceCreated replays cached accent and reduced_transparency.
+    let _ = run(&mut s, Event::Started);
+    let _ = run(&mut s, Event::Resumed);
+    let created = run(
+        &mut s,
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true },
+    );
+    assert!(has(&created, Effect::SetAccent(custom)));
+    assert!(has(&created, Effect::SetReducedTransparency(true)));
+
+    // Finish initial frame so subsequent live changes schedule a fresh frame.
+    let _ = run(&mut s, Event::Frame);
+    let _ = run(&mut s, frame_done(false, None));
+
+    let next = custom.with_selection(crate::Color::WHITE, crate::Color::WHITE);
+    assert_eq!(
+        run(&mut s, Event::AccentChanged(next)),
+        [Effect::SetAccent(next), Effect::ScheduleFrame],
+    );
+    let _ = run(&mut s, Event::Frame);
+    let _ = run(&mut s, frame_done(false, None));
+
+    assert_eq!(
+        run(&mut s, Event::ReducedTransparencyChanged(false)),
+        [Effect::SetReducedTransparency(false), Effect::ScheduleFrame],
+    );
+}
+
+#[test]
+fn touch_controls_defaults_true_replays_false_for_tv_and_dedups() {
+    let mut s = State::default();
+    assert!(s.touch_controls);
+    assert!(run(&mut s, Event::TouchControlsChanged(true)).is_empty());
+
+    assert_eq!(run(&mut s, Event::TouchControlsChanged(false)), [Effect::SetTouchControls(false)]);
+    assert!(run(&mut s, Event::TouchControlsChanged(false)).is_empty());
+
+    let _ = run(&mut s, Event::Started);
+    let _ = run(&mut s, Event::Resumed);
+    let created = run(
+        &mut s,
+        Event::SurfaceCreated { width_px: 1920, height_px: 1080, scale: 2.0, dark: true },
+    );
+    assert!(has(&created, Effect::SetTouchControls(false)));
+
+    let _ = run(&mut s, Event::Frame);
+    let _ = run(&mut s, frame_done(false, None));
+    assert_eq!(
+        run(&mut s, Event::TouchControlsChanged(true)),
+        [Effect::SetTouchControls(true), Effect::ScheduleFrame],
+    );
 }

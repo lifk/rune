@@ -7,17 +7,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::fonts::fallback;
+use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 
+mod select;
 mod xml;
 
 use xml::parse_familyset;
 
-use super::coverage::script_tags;
 use super::installed::{RawFamily, push_weight_range, reader_sfnt_meta};
 
-const SYSTEM_CONFIG_PATHS: &[&str] = &["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"];
-const SYSTEM_FONT_DIRS: &[&str] = &["/system/fonts", "/product/fonts", "/system_ext/fonts"];
+const SYSTEM_CONFIG_PATHS: [&str; 2] = ["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"];
+const SYSTEM_FONT_DIRS: [&str; 3] = ["/system/fonts", "/product/fonts", "/system_ext/fonts"];
 const MAX_XML_BYTES: u64 = 4 * 1024 * 1024;
 
 static CONFIG: OnceLock<FontConfig> = OnceLock::new();
@@ -33,35 +33,35 @@ pub(super) enum FamilyVariant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XmlFont {
     pub(super) path: PathBuf,
-    pub(super) file_name: String,
-    pub(super) base_stem: String,
+    pub(super) file_name: Box<str>,
+    pub(super) base_stem: Box<str>,
     pub(super) weight: u16,
     pub(super) italic: bool,
     pub(super) index: u32,
-    pub(super) fallback_for: Option<String>,
-    pub(super) wght_axis_values: Vec<u16>,
+    pub(super) fallback_for: Option<Box<str>>,
+    pub(super) wght_axis_values: Box<[u16]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XmlFamily {
-    pub(super) name: Option<String>,
-    pub(super) langs: Vec<LangTag>,
+    pub(super) name: Option<Box<str>>,
+    pub(super) langs: Box<[LangTag]>,
     pub(super) variant: FamilyVariant,
-    pub(super) fonts: Vec<XmlFont>,
+    pub(super) fonts: Box<[XmlFont]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XmlAlias {
-    pub(super) name: String,
-    pub(super) to: String,
+    pub(super) name: Box<str>,
+    pub(super) to: Box<str>,
     pub(super) weight: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LangTag {
-    pub(super) lang: String,
-    pub(super) script: Option<String>,
-    pub(super) region: Option<String>,
+    pub(super) lang: Box<str>,
+    pub(super) script: Option<Box<str>>,
+    pub(super) region: Option<Box<str>>,
 }
 
 impl LangTag {
@@ -71,28 +71,20 @@ impl LangTag {
             return None;
         }
         let mut parts = trimmed.split(['-', '_']).filter(|p| !p.is_empty());
-        let lang = parts.next()?.to_ascii_lowercase();
+        let lang = parts.next()?.to_ascii_lowercase().into_boxed_str();
         let mut script = None;
         let mut region = None;
         for part in parts {
-            let lower = part.to_ascii_lowercase();
-            if script.is_none() && lower.len() == 4 && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
-                script = Some(lower);
+            if script.is_none() && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+                script = Some(part.to_ascii_lowercase().into_boxed_str());
             } else if region.is_none()
-                && ((lower.len() == 2 && lower.bytes().all(|b| b.is_ascii_alphabetic()))
-                    || (lower.len() == 3 && lower.bytes().all(|b| b.is_ascii_digit())))
+                && ((part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+                    || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))
             {
-                region = Some(lower);
+                region = Some(part.to_ascii_lowercase().into_boxed_str());
             }
         }
         Some(Self { lang, script, region })
-    }
-
-    fn effective_script(&self) -> Option<&str> {
-        if let Some(script) = self.script.as_deref() {
-            return Some(script);
-        }
-        default_script_for_lang(&self.lang)
     }
 }
 
@@ -137,13 +129,24 @@ impl FontConfig {
         let parsed = parse_familyset(xml, resolve_file);
         let mut named_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, fam) in parsed.families.iter().enumerate() {
-            if let Some(name) = fam.name.as_deref() {
-                named_index.entry(name.to_lowercase()).or_default().push(i);
+            if let Some(name) = fam.name.as_deref()
+                && !with_lowercase(name, |k| {
+                    if let Some(list) = named_index.get_mut(k) {
+                        list.push(i);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            {
+                named_index.insert(to_lowercase_owned(name), vec![i]);
             }
         }
         let mut alias_index: HashMap<String, usize> = HashMap::new();
         for (i, alias) in parsed.aliases.iter().enumerate() {
-            alias_index.entry(alias.name.to_lowercase()).or_insert(i);
+            if !with_lowercase(&alias.name, |k| alias_index.contains_key(k)) {
+                alias_index.insert(to_lowercase_owned(&alias.name), i);
+            }
         }
         Self {
             families: parsed.families,
@@ -157,25 +160,27 @@ impl FontConfig {
     /// Resolves an alias chain `name -> ... -> target`, returning the final target lowercase name
     /// and the first weight filter along the chain (with a cycle guard).
     fn resolve_alias(&self, lower_name: &str) -> Option<(String, Option<u16>)> {
-        let mut cur = lower_name.to_owned();
-        let mut weight = None;
-        let mut seen = HashSet::new();
-        let mut resolved = false;
-        for _ in 0..16 {
-            if !seen.insert(cur.clone()) {
-                return None;
-            }
+        let &first_idx = self.alias_index.get(lower_name)?;
+        let first = &self.aliases[first_idx];
+        let mut weight = first.weight;
+        let mut cur = to_lowercase_owned(&first.to);
+        let mut seen = [0usize; 16];
+        seen[0] = first_idx;
+        for seen_len in 1..16 {
             let Some(&idx) = self.alias_index.get(&cur) else {
                 break;
             };
+            if seen[..seen_len].contains(&idx) {
+                return None;
+            }
+            seen[seen_len] = idx;
             let alias = &self.aliases[idx];
             if weight.is_none() {
                 weight = alias.weight;
             }
-            cur = alias.to.to_lowercase();
-            resolved = true;
+            cur = to_lowercase_owned(&alias.to);
         }
-        resolved.then_some((cur, weight))
+        Some((cur, weight))
     }
 
     fn push_named_family(&self, lower_name: &str, weight_filter: Option<u16>, out: &mut Vec<PathBuf>) -> bool {
@@ -187,7 +192,7 @@ impl FontConfig {
             let fam = &self.families[idx];
             if let Some(target_w) = weight_filter {
                 let mut matched_weight = false;
-                for font in &fam.fonts {
+                for font in &*fam.fonts {
                     if font.weight == target_w || font.wght_axis_values.contains(&target_w) {
                         push_unique(out, &font.path);
                         matched_weight = true;
@@ -198,7 +203,7 @@ impl FontConfig {
                     continue;
                 }
             }
-            for font in &fam.fonts {
+            for font in &*fam.fonts {
                 push_unique(out, &font.path);
                 added = true;
             }
@@ -215,46 +220,46 @@ impl FontConfig {
             if name.is_empty() {
                 continue;
             }
-            let lower = name.to_lowercase();
+            with_lowercase(name, |lower| {
+                // 1. Direct `<family name="...">` match.
+                if self.push_named_family(lower, None, &mut out) {
+                    return;
+                }
 
-            // 1. Direct `<family name="...">` match.
-            if self.push_named_family(&lower, None, &mut out) {
-                continue;
-            }
+                // 2. `<alias name="..." to="..." weight="...">` match.
+                if let Some((target, weight)) = self.resolve_alias(lower)
+                    && self.push_named_family(&target, weight, &mut out)
+                {
+                    return;
+                }
 
-            // 2. `<alias name="..." to="..." weight="...">` match.
-            if let Some((target, weight)) = self.resolve_alias(&lower)
-                && self.push_named_family(&target, weight, &mut out)
-            {
-                continue;
-            }
-
-            // 3. Exact file name (e.g. `Roboto-Regular.ttf`) or normalized base stem (e.g.
-            //    `Noto Color Emoji` -> `notocoloremoji`, `Droid Sans Mono` -> `droidsansmono`).
-            let norm = normalize_query(name);
-            let mut matched = false;
-            for fam in &self.families {
-                for font in &fam.fonts {
-                    if font.file_name.eq_ignore_ascii_case(name)
-                        || (!norm.is_empty() && font.base_stem == norm)
-                    {
-                        push_unique(&mut out, &font.path);
-                        matched = true;
+                // 3. Exact file name (e.g. `Roboto-Regular.ttf`) or normalized base stem (e.g.
+                //    `Noto Color Emoji` -> `notocoloremoji`, `Droid Sans Mono` -> `droidsansmono`).
+                let has_norm = name.bytes().any(|b| b.is_ascii_alphanumeric());
+                let mut matched = false;
+                for fam in &self.families {
+                    for font in &*fam.fonts {
+                        if font.file_name.eq_ignore_ascii_case(name)
+                            || (has_norm && eq_normalized_query(&font.base_stem, name))
+                        {
+                            push_unique(&mut out, &font.path);
+                            matched = true;
+                        }
                     }
                 }
-            }
-            if matched {
-                continue;
-            }
-
-            // 4. Cached SFNT family name map (populated when `installed_families()` runs).
-            if let Some(sfnt) = self.sfnt_index.get()
-                && let Some(paths) = sfnt.get(&lower)
-            {
-                for path in paths {
-                    push_unique(&mut out, path);
+                if matched {
+                    return;
                 }
-            }
+
+                // 4. Cached SFNT family name map (populated when `installed_families()` runs).
+                if let Some(sfnt) = self.sfnt_index.get()
+                    && let Some(paths) = sfnt.get(lower)
+                {
+                    for path in paths {
+                        push_unique(&mut out, path);
+                    }
+                }
+            });
         }
         out
     }
@@ -278,7 +283,7 @@ impl FontConfig {
         }
         if out.is_empty() {
             for fam in &self.families {
-                for font in &fam.fonts {
+                for font in &*fam.fonts {
                     if font.base_stem.contains("emoji") {
                         push_unique(&mut out, &font.path);
                     }
@@ -286,187 +291,6 @@ impl FontConfig {
             }
         }
         out
-    }
-
-    /// Fallback font files for `chars` in `locale`, honouring script tags, CJK language order,
-    /// `compact` vs `elegant` variants, and excluding `fallbackFor="serif"` faces from default
-    /// sans fallbacks.
-    pub(super) fn fallback_family_files(&self, chars: &[char], locale: Option<&str>) -> Vec<PathBuf> {
-        if chars.is_empty() || self.families.is_empty() {
-            return Vec::new();
-        }
-        let locale_tag = locale.and_then(LangTag::parse);
-        let scripts = script_tags(chars);
-        let mut needs_emoji = false;
-        let mut needs_math = false;
-        let mut needs_symbols = false;
-        for &ch in chars {
-            if fallback::is_emoji(ch.encode_utf8(&mut [0; 4])) || fallback::is_pictographic(ch) {
-                needs_emoji = true;
-            } else if fallback::is_math_alphanumeric(ch) {
-                needs_math = true;
-            } else if fallback::needs_symbols(ch)
-                || (!ch.is_ascii() && char_script_is_common_or_inherited(ch))
-            {
-                needs_symbols = true;
-            }
-        }
-
-        let mut out = Vec::new();
-        for script in &scripts {
-            match script {
-                b"Hani" => self.push_han_fallbacks(locale_tag.as_ref(), &mut out),
-                b"Hira" | b"Kana" => self.push_cjk_bucket(CjkBucket::Jpan, &mut out),
-                b"Hang" => self.push_cjk_bucket(CjkBucket::Kore, &mut out),
-                b"Bopo" => {
-                    let before = out.len();
-                    self.push_script_fallbacks(b"Bopo", locale_tag.as_ref(), &mut out);
-                    if out.len() == before {
-                        self.push_cjk_bucket(CjkBucket::Hant, &mut out);
-                    }
-                }
-                _ => {
-                    let before = out.len();
-                    self.push_script_fallbacks(script, locale_tag.as_ref(), &mut out);
-                    if out.len() == before && matches!(script, b"Latn" | b"Cyrl" | b"Grek") {
-                        self.push_named_family("sans-serif", None, &mut out);
-                    }
-                }
-            }
-        }
-
-        if needs_math {
-            self.push_tagged_or_stem("zmth", &["notosansmath", "math"], &mut out);
-        }
-        if needs_symbols {
-            self.push_tagged_or_stem("zsym", &["notosanssymbols", "notosanssymbols2"], &mut out);
-        }
-        if needs_emoji {
-            for path in self.emoji_files() {
-                push_unique(&mut out, &path);
-            }
-        }
-
-        if out.is_empty() {
-            // Last-resort unnamed, untagged fallback families (e.g. legacy `DroidSansFallback.ttf`).
-            for fam in &self.families {
-                if fam.name.is_none() && fam.langs.is_empty() {
-                    for font in sans_fallback_fonts(fam) {
-                        if !needs_emoji && font.base_stem.contains("emoji") {
-                            continue;
-                        }
-                        push_unique(&mut out, &font.path);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn push_han_fallbacks(&self, locale: Option<&LangTag>, out: &mut Vec<PathBuf>) {
-        let order: &[CjkBucket] = match locale {
-            Some(l) if l.lang == "ja" || l.script.as_deref() == Some("jpan") => {
-                &[CjkBucket::Jpan, CjkBucket::Hans, CjkBucket::Hant, CjkBucket::Kore]
-            }
-            Some(l) if l.lang == "ko" || l.script.as_deref() == Some("kore") => {
-                &[CjkBucket::Kore, CjkBucket::Hans, CjkBucket::Hant, CjkBucket::Jpan]
-            }
-            Some(l)
-                if l.lang == "zh"
-                    && matches!(l.region.as_deref(), Some("hk" | "mo")) =>
-            {
-                &[
-                    CjkBucket::HantHk,
-                    CjkBucket::Hant,
-                    CjkBucket::Hans,
-                    CjkBucket::Jpan,
-                    CjkBucket::Kore,
-                ]
-            }
-            Some(l)
-                if l.lang == "zh"
-                    && (l.script.as_deref() == Some("hant")
-                        || l.region.as_deref() == Some("tw")) =>
-            {
-                &[CjkBucket::Hant, CjkBucket::Hans, CjkBucket::Jpan, CjkBucket::Kore]
-            }
-            _ => &[CjkBucket::Hans, CjkBucket::Hant, CjkBucket::Jpan, CjkBucket::Kore],
-        };
-        for &bucket in order {
-            self.push_cjk_bucket(bucket, out);
-        }
-    }
-
-    fn push_cjk_bucket(&self, bucket: CjkBucket, out: &mut Vec<PathBuf>) {
-        let mut matches: Vec<(FamilyVariant, usize)> = self
-            .families
-            .iter()
-            .enumerate()
-            .filter(|(_, fam)| fam.langs.iter().any(|tag| tag_matches_cjk(tag, bucket)))
-            .map(|(i, fam)| (fam.variant, i))
-            .collect();
-        matches.sort_by_key(|&(variant, i)| (variant, i));
-        for (_, idx) in matches {
-            push_sans_fallback_fonts(&self.families[idx], out);
-        }
-    }
-
-    fn push_script_fallbacks(&self, script: &[u8; 4], locale: Option<&LangTag>, out: &mut Vec<PathBuf>) {
-        let script_lower = std::str::from_utf8(script).unwrap_or_default().to_ascii_lowercase();
-        let locale_lang = locale.map(|l| l.lang.as_str()).filter(|l| *l != "und");
-
-        let mut ranked: Vec<(u8, FamilyVariant, usize)> = Vec::new();
-        for (i, fam) in self.families.iter().enumerate() {
-            if fam.langs.is_empty() {
-                continue;
-            }
-            let mut best_tier: Option<u8> = None;
-            for tag in &fam.langs {
-                let tag_script = tag.effective_script();
-                if tag_script != Some(script_lower.as_str()) {
-                    continue;
-                }
-                let tier = if let Some(loc_lang) = locale_lang
-                    && tag.lang == loc_lang
-                {
-                    0u8
-                } else if tag.lang == "und" || is_generic_lang_for_script(&tag.lang, &script_lower) {
-                    1u8
-                } else {
-                    2u8
-                };
-                best_tier = Some(best_tier.map_or(tier, |prev| prev.min(tier)));
-            }
-            if let Some(tier) = best_tier {
-                ranked.push((tier, fam.variant, i));
-            }
-        }
-        ranked.sort_by_key(|&(tier, variant, i)| (tier, variant, i));
-        let has_primary = ranked.iter().any(|&(tier, _, _)| tier <= 1);
-        for (tier, _, idx) in ranked {
-            if has_primary && tier > 1 {
-                break;
-            }
-            push_sans_fallback_fonts(&self.families[idx], out);
-        }
-    }
-
-    fn push_tagged_or_stem(&self, script_lower: &str, stems: &[&str], out: &mut Vec<PathBuf>) {
-        let before = out.len();
-        for fam in &self.families {
-            if fam.langs.iter().any(|t| t.script.as_deref() == Some(script_lower)) {
-                push_sans_fallback_fonts(fam, out);
-            }
-        }
-        if out.len() == before {
-            for fam in &self.families {
-                for font in sans_fallback_fonts(fam) {
-                    if stems.iter().any(|s| font.base_stem == *s) {
-                        push_unique(out, &font.path);
-                    }
-                }
-            }
-        }
     }
 
     /// Reads lightweight SFNT headers for every named family's font files so every returned
@@ -484,7 +308,7 @@ impl FontConfig {
             };
             let xml_mono = xml_name.eq_ignore_ascii_case("monospace")
                 || xml_name.eq_ignore_ascii_case("serif-monospace");
-            for font in &fam.fonts {
+            for font in &*fam.fonts {
                 if !seen_faces.insert((font.path.clone(), font.index)) {
                     continue;
                 }
@@ -502,8 +326,16 @@ impl FontConfig {
                 if let Some((min, max)) = meta.wght_axis {
                     push_weight_range(&mut weights, min, max);
                 }
-                let entry = sfnt_map.entry(meta.family.to_lowercase()).or_default();
-                push_unique(entry, &font.path);
+                if !with_lowercase(&meta.family, |k| {
+                    if let Some(entry) = sfnt_map.get_mut(k) {
+                        push_unique(entry, &font.path);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    sfnt_map.insert(to_lowercase_owned(&meta.family), vec![font.path.clone()]);
+                }
                 raw.push(RawFamily {
                     name: meta.family,
                     monospace: meta.monospace || xml_mono,
@@ -517,86 +349,15 @@ impl FontConfig {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CjkBucket {
-    Hans,
-    Hant,
-    HantHk,
-    Jpan,
-    Kore,
+fn is_sans_fallback(font: &XmlFont) -> bool {
+    font.fallback_for
+        .as_deref()
+        .is_none_or(|t| t.eq_ignore_ascii_case("sans-serif"))
 }
 
-fn tag_matches_cjk(tag: &LangTag, bucket: CjkBucket) -> bool {
-    match bucket {
-        CjkBucket::Hans => {
-            tag.script.as_deref() == Some("hans")
-                || (tag.lang == "zh"
-                    && tag.script.is_none()
-                    && matches!(tag.region.as_deref(), None | Some("cn" | "sg")))
-        }
-        CjkBucket::Hant => {
-            tag.script.as_deref() == Some("hant")
-                || (tag.lang == "zh"
-                    && tag.script.is_none()
-                    && matches!(tag.region.as_deref(), Some("tw" | "hk" | "mo")))
-        }
-        CjkBucket::HantHk => {
-            tag.lang == "zh" && matches!(tag.region.as_deref(), Some("hk" | "mo"))
-        }
-        CjkBucket::Jpan => {
-            tag.lang == "ja" || matches!(tag.script.as_deref(), Some("jpan" | "hira" | "kana"))
-        }
-        CjkBucket::Kore => {
-            tag.lang == "ko" || matches!(tag.script.as_deref(), Some("kore" | "hang"))
-        }
-    }
-}
-
-const GENERIC_LANG_SCRIPTS: &[(&str, &str)] = &[
-    ("ar", "arab"), ("he", "hebr"), ("iw", "hebr"), ("hi", "deva"), ("bn", "beng"),
-    ("th", "thai"), ("lo", "laoo"), ("my", "mymr"), ("km", "khmr"), ("bo", "tibt"),
-    ("am", "ethi"), ("ta", "taml"), ("te", "telu"), ("kn", "knda"), ("ml", "mlym"),
-    ("gu", "gujr"), ("pa", "guru"), ("or", "orya"), ("si", "sinh"), ("ka", "geor"),
-    ("hy", "armn"), ("el", "grek"),
-];
-
-fn default_script_for_lang(lang: &str) -> Option<&'static str> {
-    if let Some(&(_, script)) = GENERIC_LANG_SCRIPTS.iter().find(|&&(l, _)| l == lang) {
-        return Some(script);
-    }
-    match lang {
-        "fa" | "ur" | "ps" | "ug" => Some("arab"),
-        "yi" => Some("hebr"),
-        "mr" | "ne" | "sa" => Some("deva"),
-        "as" => Some("beng"),
-        "ti" => Some("ethi"),
-        "ru" | "uk" | "bg" | "sr" | "be" => Some("cyrl"),
-        "ja" => Some("jpan"),
-        "ko" => Some("kore"),
-        "zh" => Some("hani"),
-        _ => None,
-    }
-}
-
-fn is_generic_lang_for_script(lang: &str, script: &str) -> bool {
-    GENERIC_LANG_SCRIPTS.iter().any(|&(l, s)| l == lang && s == script)
-}
-
-fn sans_fallback_fonts(fam: &XmlFamily) -> Vec<&XmlFont> {
-    let default_fonts: Vec<&XmlFont> = fam
-        .fonts
-        .iter()
-        .filter(|f| {
-            f.fallback_for
-                .as_deref()
-                .is_none_or(|t| t.eq_ignore_ascii_case("sans-serif"))
-        })
-        .collect();
-    if !default_fonts.is_empty() {
-        default_fonts
-    } else {
-        fam.fonts.iter().collect()
-    }
+fn sans_fallback_fonts(fam: &XmlFamily) -> impl Iterator<Item = &XmlFont> {
+    let has_default = fam.fonts.iter().any(is_sans_fallback);
+    fam.fonts.iter().filter(move |f| !has_default || is_sans_fallback(f))
 }
 
 fn push_sans_fallback_fonts(fam: &XmlFamily, out: &mut Vec<PathBuf>) {
@@ -628,14 +389,24 @@ fn resolve_font_in_dirs(file: &str, font_dirs: &[&Path]) -> Option<PathBuf> {
     None
 }
 
-fn normalize_query(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+fn eq_normalized_query(stem: &str, name: &str) -> bool {
+    stem.bytes().eq(name
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase()))
 }
 
-fn normalize_base_stem(file_name: &str) -> String {
+fn normalize_query(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    }
+    out
+}
+
+fn normalize_base_stem(file_name: &str) -> Box<str> {
     let stem = file_name
         .rsplit_once('.')
         .map_or(file_name, |(base, _)| base);
@@ -643,7 +414,7 @@ fn normalize_base_stem(file_name: &str) -> String {
         .split(['-', '['])
         .next()
         .unwrap_or(stem);
-    normalize_query(base)
+    normalize_query(base).into_boxed_str()
 }
 
 fn parse_weight(raw: &str) -> Option<u16> {
@@ -651,15 +422,10 @@ fn parse_weight(raw: &str) -> Option<u16> {
     (1..=1000).contains(&w).then(|| w.clamp(100, 900))
 }
 
-fn char_script_is_common_or_inherited(ch: char) -> bool {
-    use icu_properties::{CodePointMapData, props::Script as UScript};
-    matches!(CodePointMapData::<UScript>::new().get(ch), UScript::Common | UScript::Inherited)
-}
-
 fn system_config() -> &'static FontConfig {
     CONFIG.get_or_init(|| {
-        let configs: Vec<&Path> = SYSTEM_CONFIG_PATHS.iter().map(Path::new).collect();
-        let dirs: Vec<&Path> = SYSTEM_FONT_DIRS.iter().map(Path::new).collect();
+        let configs = SYSTEM_CONFIG_PATHS.map(Path::new);
+        let dirs = SYSTEM_FONT_DIRS.map(Path::new);
         FontConfig::load_from_paths(&configs, &dirs)
     })
 }

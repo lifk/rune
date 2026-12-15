@@ -3,14 +3,18 @@ package dev.rune
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 
@@ -21,7 +25,7 @@ import android.window.OnBackInvokedDispatcher
  * (defaulting to `rune_app`), requests [Window.FEATURE_NO_TITLE] so no system action bar covers
  * the edge-to-edge surface even when an app omits a `NoActionBar` theme, configures
  * `SOFT_INPUT_ADJUST_NOTHING` so soft keyboards report [dev.rune.RuneView] IME overlap without
- * resizing the layout viewport, forwards dark mode and lifecycle events, and delegates Back
+ * resizing the layout viewport, forwards dark mode, system font scale, and lifecycle events, and delegates Back
  * presses to Rune (as `Key::Escape`). When Back is unconsumed, task-root activities move to the
  * back (preserving app state across launcher re-entry) while non-root activities finish.
  */
@@ -30,11 +34,26 @@ open class RuneActivity : Activity() {
     protected lateinit var runeView: RuneView
         private set
 
+    private class RetainedInstance(
+        val hostToken: Long,
+        val pendingPickRequestId: Long?,
+        val pendingCredentialId: Long?,
+    )
+
     private var lastDark: Boolean = false
+    private var lastFontScale: Float = 1f
+    private var lastLocaleTags: String = ""
+    private var retainedHostToken: Long = 0L
     private var backCallback: Any? = null
+    private var backGestureInterceptEnabled: Boolean = false
     private var pendingPickRequestId: Long? = null
     private lateinit var userPresence: RuneUserPresence
     private lateinit var displayFeatures: RuneDisplayFeatures
+
+    @Suppress("DEPRECATION")
+    private fun takeRetainedInstance(): RetainedInstance? {
+        return lastNonConfigurationInstance as? RetainedInstance
+    }
 
     /** Override to supply the Rust cdylib name without manifest meta-data. */
     protected open fun nativeLibraryName(): String {
@@ -45,6 +64,15 @@ open class RuneActivity : Activity() {
 
     private fun isDark(config: Configuration): Boolean {
         return (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun fontScale(config: Configuration): Float {
+        val scale = config.fontScale
+        return if (scale.isFinite() && scale > 0f) scale else 1f
+    }
+
+    private fun localeTags(config: Configuration): String {
+        return RuneView.resolveLocaleTags(this, config)
     }
 
     @Suppress("DEPRECATION")
@@ -68,8 +96,16 @@ open class RuneActivity : Activity() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         configureEdgeToEdge()
         lastDark = isDark(resources.configuration)
-        runeView = RuneView(this, nativeLibraryName())
+        lastFontScale = fontScale(resources.configuration)
+        lastLocaleTags = localeTags(resources.configuration)
+        val retained = takeRetainedInstance()
+        val hostToken = retained?.hostToken ?: 0L
+        pendingPickRequestId = retained?.pendingPickRequestId
+        RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))
+        runeView = RuneView(this, nativeLibraryName(), hostToken)
+        runeView.autoRegisterMemoryCallbacks = false
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
+        retained?.pendingCredentialId?.let { userPresence.restorePendingCredentialId(it) }
         displayFeatures = RuneDisplayFeatures(this, runeView)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
@@ -78,23 +114,95 @@ open class RuneActivity : Activity() {
             launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
         }
         setContentView(runeView)
+        runeView.requestFocus()
         actionBar?.hide()
         if (savedInstanceState == null) {
+            configureInspectSocketFromIntent(intent)
             dispatchViewIntent(intent)
+            dispatchShareIntent(intent)
         }
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            val cb = OnBackInvokedCallback {
+        runeView.onBackGestureInterceptChanged = { enabled ->
+            setBackGestureInterceptEnabled(enabled)
+        }
+    }
+
+    /**
+     * Toggles interception of Android 13+ system Back / Android 14+ predictive back gestures on
+     * this activity's [OnBackInvokedDispatcher].
+     *
+     * Registers [OnBackAnimationCallback] (API 34+) / [OnBackInvokedCallback] (API 33) only while
+     * [enabled] is `true` and unregisters it cleanly when `false`, allowing Android to play its
+     * native predictive back-to-home animation whenever Rune has no active `on_back_gesture`
+     * handler, poppable overlay, or stacked page.
+     */
+    fun setBackGestureInterceptEnabled(enabled: Boolean) {
+        if (backGestureInterceptEnabled == enabled) {
+            if (enabled && backCallback == null) {
+                registerBackCallback()
+            }
+            return
+        }
+        backGestureInterceptEnabled = enabled
+        if (enabled) {
+            registerBackCallback()
+        } else {
+            unregisterBackCallback()
+        }
+    }
+
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 ||
+            !backGestureInterceptEnabled ||
+            backCallback != null ||
+            isDestroyed ||
+            !::runeView.isInitialized
+        ) {
+            return
+        }
+        val cb: OnBackInvokedCallback = if (Build.VERSION.SDK_INT >= 34) {
+            Api34BackCallback.create(runeView, ::onUnhandledBack)
+        } else {
+            OnBackInvokedCallback {
                 if (!runeView.handleBack()) {
                     onUnhandledBack()
                 }
             }
-            backCallback = cb
+        }
+        backCallback = cb
+        try {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 cb,
             )
+        } catch (_: Throwable) {
+            backCallback = null
         }
+    }
+
+    private fun unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return
+        }
+        val cb = backCallback as? OnBackInvokedCallback ?: return
+        backCallback = null
+        try {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+        } catch (_: Throwable) {
+            // Ignore teardown races if the window dispatcher is already unavailable.
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (backGestureInterceptEnabled) {
+            registerBackCallback()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        unregisterBackCallback()
+        super.onDetachedFromWindow()
     }
 
     override fun onStart() {
@@ -105,6 +213,7 @@ open class RuneActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        lastLocaleTags = localeTags(resources.configuration)
         runeView.onResume()
     }
 
@@ -120,10 +229,60 @@ open class RuneActivity : Activity() {
         super.onStop()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::runeView.isInitialized) {
+            val bytes = runeView.saveInstanceState()
+            if (bytes != null) {
+                if (bytes.size <= RuneView.MAX_SAVED_STATE_BYTES) {
+                    outState.putByteArray(KEY_SAVED_STATE, bytes)
+                } else {
+                    Log.w(
+                        TAG,
+                        "Dropping saved state (${bytes.size} bytes exceeds ${RuneView.MAX_SAVED_STATE_BYTES}-byte limit)",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::runeView.isInitialized) {
+            runeView.onTrimMemory(level)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Android 14; kept as fallback for older APIs.")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::runeView.isInitialized) {
+            runeView.onLowMemory()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         dispatchViewIntent(intent)
+        dispatchShareIntent(intent)
+    }
+
+    /**
+     * Forwards the opt-in `dev.rune.INSPECT_SOCKET` string extra to [RuneView.configureInspectSocket]
+     * only when this APK is debuggable (`ApplicationInfo.FLAG_DEBUGGABLE`) and the intent was not
+     * replayed from Recents history.
+     */
+    private fun configureInspectSocketFromIntent(intent: Intent?) {
+        if (intent == null || !::runeView.isInitialized) return
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val endpoint = intent.getStringExtra(EXTRA_INSPECT_SOCKET)
+        if (!endpoint.isNullOrEmpty()) {
+            runeView.configureInspectSocket(endpoint)
+        }
     }
 
     /**
@@ -136,12 +295,33 @@ open class RuneActivity : Activity() {
         return runeView.handleViewIntent(intent)
     }
 
+    /**
+     * Forwards shared text, subject, HTML, and `content://` stream URIs of an
+     * [Intent.ACTION_SEND] or [Intent.ACTION_SEND_MULTIPLE] intent to `App::on_share`, skipping
+     * intents replayed from Android Recents ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]) and
+     * empty shares.
+     */
+    protected open fun dispatchShareIntent(intent: Intent?): Boolean {
+        if (!::runeView.isInitialized) return false
+        return runeView.handleShareIntent(intent)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val dark = isDark(newConfig)
         if (dark != lastDark) {
             lastDark = dark
             runeView.onDarkModeChanged(dark)
+        }
+        val scale = fontScale(newConfig)
+        if (scale != lastFontScale) {
+            lastFontScale = scale
+            runeView.onTextScaleChanged(scale)
+        }
+        val locales = localeTags(newConfig)
+        if (locales != lastLocaleTags) {
+            lastLocaleTags = locales
+            runeView.onLocalesChanged(locales)
         }
     }
 
@@ -215,22 +395,103 @@ open class RuneActivity : Activity() {
         }
     }
 
-    override fun onDestroy() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            (backCallback as? OnBackInvokedCallback)?.let { cb ->
-                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
-            }
-            backCallback = null
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Android framework; used to keep dev.rune free of AndroidX dependencies.")
+    override fun onRetainNonConfigurationInstance(): Any? {
+        val hostToken = if (::runeView.isInitialized) {
+            runeView.detachForConfigChange()
+        } else {
+            0L
         }
-        displayFeatures.stop()
-        userPresence.onDestroy()
-        runeView.onDestroy()
+        retainedHostToken = hostToken
+        val pickId = pendingPickRequestId
+        pendingPickRequestId = null
+        val credId = if (::userPresence.isInitialized) {
+            userPresence.takePendingCredentialId()
+        } else {
+            null
+        }
+        if (hostToken == 0L && pickId == null && credId == null) {
+            return null
+        }
+        return RetainedInstance(
+            hostToken = hostToken,
+            pendingPickRequestId = pickId,
+            pendingCredentialId = credId,
+        )
+    }
+
+    override fun onDestroy() {
+        unregisterBackCallback()
+        if (::displayFeatures.isInitialized) {
+            displayFeatures.stop()
+        }
+        if (isChangingConfigurations) {
+            retainedHostToken = 0L
+            if (::userPresence.isInitialized) {
+                userPresence.detachForConfigChange()
+            }
+            if (::runeView.isInitialized) {
+                runeView.onDocumentPick = null
+                runeView.onUserPresence = null
+                runeView.onBackGestureInterceptChanged = null
+                runeView.detachForConfigChange()
+            }
+        } else {
+            val abandonedToken = retainedHostToken
+            retainedHostToken = 0L
+            if (abandonedToken != 0L) {
+                RuneView.destroyParkedHost(abandonedToken)
+            }
+            if (::userPresence.isInitialized) {
+                userPresence.onDestroy()
+            }
+            if (::runeView.isInitialized) {
+                runeView.onDocumentPick = null
+                runeView.onUserPresence = null
+                runeView.onBackGestureInterceptChanged = null
+                runeView.onDestroy()
+            }
+        }
         super.onDestroy()
+    }
+
+    /** Isolated API 34+ helper so ART on API 26–33 never verifies `OnBackAnimationCallback`. */
+    private object Api34BackCallback {
+        fun create(
+            view: RuneView,
+            onUnhandled: () -> Unit,
+        ): OnBackInvokedCallback = object : OnBackAnimationCallback {
+            override fun onBackStarted(backEvent: BackEvent) {
+                view.handleBackStarted(backEvent.touchY, backEvent.swipeEdge)
+            }
+
+            override fun onBackProgressed(backEvent: BackEvent) {
+                view.handleBackProgressed(
+                    backEvent.progress,
+                    backEvent.touchY,
+                    backEvent.swipeEdge,
+                )
+            }
+
+            override fun onBackCancelled() {
+                view.handleBackCancelled()
+            }
+
+            override fun onBackInvoked() {
+                if (!view.handleBackCommitted()) {
+                    onUnhandled()
+                }
+            }
+        }
     }
 
     companion object {
         const val META_LIB_NAME: String = "dev.rune.lib_name"
         const val DEFAULT_LIB_NAME: String = "rune_app"
+        const val KEY_SAVED_STATE: String = "dev.rune.saved_state"
+        const val EXTRA_INSPECT_SOCKET: String = "dev.rune.INSPECT_SOCKET"
+        private const val TAG: String = "RuneActivity"
         private const val REQUEST_CODE_DOCUMENT_PICK: Int = 0x5255
         private const val REQUEST_CODE_USER_PRESENCE: Int = 0x5256
     }

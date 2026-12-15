@@ -1,5 +1,6 @@
 //! Static metadata for Rune's tooling command-line flags, shared with `Args::parse_split`.
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 use super::args::dev_tooling_enabled;
 
 /// How a Rune CLI flag in [`FlagSpec`] accepts a value.
@@ -67,6 +68,7 @@ pub struct FlagSpec {
     pub experimental: bool,
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 macro_rules! define_flags {
     ($(
         $(#[$meta:meta])*
@@ -113,6 +115,7 @@ macro_rules! define_flags {
     (@bool $v:expr) => { $v };
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 define_flags! {
     #[cfg(feature = "hot")]
     Hot => {
@@ -139,6 +142,11 @@ define_flags! {
         name: "--snap",
         value: FlagValue::Required("OUT.png"),
         description: "render offscreen (no window) to a PNG at --at seconds",
+    },
+    Plan => {
+        name: "--plan",
+        value: FlagValue::Required("FILE.json|-"),
+        description: "capture a JSON batch plan of playground snapshots in one process (- for stdin)",
     },
     Scene => {
         name: "--scene",
@@ -197,7 +205,13 @@ define_flags! {
         name: "--inspect-socket",
         value: FlagValue::Required("PATH"),
         experimental: true,
-        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a real window (Unix)",
+        description: "listen on a local JSON-RPC 2.0 socket (or stdin) to inspect and drive a window (or headless with --realtime)",
+    },
+    InspectBackground => {
+        name: "--inspect-background",
+        value: FlagValue::None,
+        experimental: true,
+        description: "keep driven windows non-activating in the background while using --inspect-socket",
     },
     ListScenes => {
         name: "--list-scenes",
@@ -234,6 +248,11 @@ define_flags! {
         value: FlagValue::Required("WxH"),
         description: "viewport size in points",
     },
+    Stage => {
+        name: "--stage",
+        value: FlagValue::Required("WxH"),
+        description: "playground stage size in points (sizes the window around it)",
+    },
     Scale => {
         name: "--scale",
         value: FlagValue::Required("N"),
@@ -243,6 +262,16 @@ define_flags! {
         name: "--theme",
         value: FlagValue::Required("dark|light"),
         description: "system appearance",
+    },
+    Prefer => {
+        name: "--prefer",
+        value: FlagValue::Required("LIST"),
+        description: "accessibility preferences: comma-separated reduce-motion, reduce-transparency, increase-contrast",
+    },
+    TextScale => {
+        name: "--text-scale",
+        value: FlagValue::Required("N"),
+        description: "system text-size scale factor (default 1.0, clamped to 0.25..=5.0)",
     },
     ScrollBars => {
         name: "--scroll-bars",
@@ -274,6 +303,11 @@ define_flags! {
         value: FlagValue::Required("N"),
         description: "frame rate for dumped frames and video (default 60)",
     },
+    Shutter => {
+        name: "--shutter",
+        value: FlagValue::Required("N[:ANGLE]"),
+        description: "render N subframes per captured frame and average in linear light (default angle 180)",
+    },
     Out => {
         name: "--out",
         value: FlagValue::Required("DIR"),
@@ -283,6 +317,26 @@ define_flags! {
         name: "--video",
         value: FlagValue::Required("OUT.mp4"),
         description: "stream frames into ffmpeg (.mp4, .mov, .webm)",
+    },
+    Codec => {
+        name: "--codec",
+        value: FlagValue::Required("CODEC"),
+        description: "video codec override for --video: h264 or hevc (Main 10 for >8-bit)",
+    },
+    Prores => {
+        name: "--prores",
+        value: FlagValue::Required("PROFILE"),
+        description: "ProRes profile override for .mov --video: 4444, 4444xq, or 422hq",
+    },
+    Crf => {
+        name: "--crf",
+        value: FlagValue::Required("N"),
+        description: "constant rate factor override for --video (0-51 H.264/HEVC, 0-63 VP9)",
+    },
+    Bitrate => {
+        name: "--bitrate",
+        value: FlagValue::Required("RATE"),
+        description: "target video bitrate override for --video (for example 20M or 8000k)",
     },
     Duration => {
         name: "--duration",
@@ -418,6 +472,7 @@ define_flags! {
     },
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn lookup_flag(arg: &str) -> Option<FlagId> {
     FLAG_NAMES
         .iter()
@@ -425,11 +480,12 @@ pub(crate) fn lookup_flag(arg: &str) -> Option<FlagId> {
         .map(|(id, _, _)| *id)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 pub(crate) const fn flag_names() -> &'static [(FlagId, &'static str, Option<&'static str>)] {
     FLAG_NAMES
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
     if dev_tooling { FLAGS } else { &[] }
 }
@@ -439,44 +495,37 @@ pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
 /// feature stays out, as the hand-written help always left it out.
 ///
 /// Experimental flags follow their own heading, in the order they are declared.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(super) fn help_text() -> String {
     let mut regular = String::from("usage: <app> [window]\n");
     let mut experimental = String::from("\nExperimental flags (subject to change):\n");
     for spec in flags_for(true) {
-        let Some(line) = help_line(spec) else { continue };
-        if spec.experimental {
-            experimental.push_str(&line);
-        } else {
-            regular.push_str(&line);
-        }
+        let out = if spec.experimental { &mut experimental } else { &mut regular };
+        push_help_line(out, spec);
     }
     regular.push_str(&experimental);
     regular.push_str("\n  other arguments are passed to the app (rune::tooling::extra_args)\n");
     regular
 }
 
-/// One flag's help line, `  --name [VALUE]  description`, in the first column that fits; `None`
-/// for a flag gated behind a Cargo feature.
-fn help_line(spec: &FlagSpec) -> Option<String> {
+/// Appends one flag's help line, `  --name [VALUE]  description`, in the first column that fits;
+/// nothing for a flag gated behind a Cargo feature. Writes straight into `out`: no per-line
+/// `String`, usage buffer or `" ".repeat(pad)` allocation (`{:pad$}` pads in place).
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+fn push_help_line(out: &mut String, spec: &FlagSpec) {
+    use std::fmt::Write as _;
     if spec.feature.is_some() {
-        return None;
+        return;
     }
-    let mut usage = spec.name.to_owned();
-    match spec.value {
-        FlagValue::None => {}
-        FlagValue::Required(value) => {
-            usage.push(' ');
-            usage.push_str(value);
-        }
-        FlagValue::Optional(value) => {
-            usage.push_str(" [");
-            usage.push_str(value);
-            usage.push(']');
-        }
-    }
+    let (open, value, close) = match spec.value {
+        FlagValue::None => ("", "", ""),
+        FlagValue::Required(value) => (" ", value, ""),
+        FlagValue::Optional(value) => (" [", value, "]"),
+    };
     const COLUMN: usize = 22;
-    let pad = COLUMN.saturating_sub(usage.len()).max(1);
-    Some(format!("  {usage}{}{}\n", " ".repeat(pad), spec.description))
+    let usage_len = spec.name.len() + open.len() + value.len() + close.len();
+    let pad = COLUMN.saturating_sub(usage_len).max(1);
+    writeln!(out, "  {}{open}{value}{close}{:pad$}{}", spec.name, "", spec.description).ok();
 }
 
 /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.
@@ -507,5 +556,12 @@ fn help_line(spec: &FlagSpec) -> Option<String> {
 /// # assert_eq!(lines.len(), flags().len());
 /// ```
 pub const fn flags() -> &'static [FlagSpec] {
-    flags_for(dev_tooling_enabled())
+    #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+    {
+        &[]
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+    {
+        flags_for(dev_tooling_enabled())
+    }
 }

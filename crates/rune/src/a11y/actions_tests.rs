@@ -1,6 +1,6 @@
 //! Accessibility value actions on ranged controls, including degenerate and non-finite inputs.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, TreeId};
 
 use crate::{Cx, El, Env, Runtime, TextEdit, col, el, row, text_input};
 
@@ -405,7 +405,7 @@ fn spinbutton_with_on_set_value_handles_both_numeric_and_text_set_value() {
     assert_eq!(rt.state.text.text, "24");
 }
 
-fn node_by_key<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> &'a accesskit::Node {
+fn node_by_key<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> &'a rune_a11y::Node {
     tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(_, n)| n).expect("node keyed so")
 }
 
@@ -816,7 +816,7 @@ fn indexed_a11y_actions_resolve_click_caret_browse_and_scroll_without_touching_e
     assert!(rt.accessibility_action(
         "sc-0",
         Ak::ScrollDown,
-        Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item)),
+        Some(ActionData::ScrollUnit(rune_a11y::ScrollUnit::Item)),
     ));
     rt.frame(0.016);
     assert_eq!(rt.state.clicks, 1);
@@ -833,9 +833,9 @@ fn indexed_a11y_actions_resolve_click_caret_browse_and_scroll_without_touching_e
         .unwrap();
     rt.update(|s, _| s.epoch = 1);
     rt.frame(0.016);
-    assert!(!rt.core_mut().a11y_action(&accesskit::ActionRequest {
+    assert!(!rt.core_mut().a11y_action(&rune_a11y::ActionRequest {
         action: Ak::ScrollDown,
-        target_tree: accesskit::TreeId::ROOT,
+        target_tree: rune_a11y::TreeId::ROOT,
         target_node: sc0_node,
         data: None,
     }));
@@ -854,15 +854,15 @@ fn scroll_actions_match_the_axes_a_viewport_can_actually_scroll() {
     // The scroll step lands the viewport limits after the first layout.
     rt.frame(0.5 / 60.0);
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).expect("strip").id;
-    assert!(rt.scroll.scrolls[&id].x.max > 0.0, "fixture must overflow horizontally");
-    assert_eq!(rt.scroll.scrolls[&id].max, 0.0, "fixture must not overflow vertically");
+    assert!(rt.core().semantic_view().scroll_state(id).unwrap().x.max > 0.0, "fixture must overflow horizontally");
+    assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().max, 0.0, "fixture must not overflow vertically");
 
-    let item = || Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Item));
+    let item = || Some(ActionData::ScrollUnit(rune_a11y::ScrollUnit::Item));
     // Nothing to reveal vertically: the strip takes neither vertical action.
     assert!(!rt.accessibility_action("strip", Ak::ScrollDown, item()));
     assert!(!rt.accessibility_action("strip", Ak::ScrollUp, item()));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.scroll.scrolls[&id].offset, 0.0);
+    assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().offset, 0.0);
 
     // A viewport with no scroll at all takes neither axis.
     assert!(!rt.accessibility_action("fixed", Ak::ScrollDown, item()));
@@ -871,5 +871,5 @@ fn scroll_actions_match_the_axes_a_viewport_can_actually_scroll() {
     // The overflowing horizontal axis still scrolls.
     assert!(rt.accessibility_action("strip", Ak::ScrollRight, item()));
     rt.frame(2.0 / 60.0);
-    assert!(rt.scroll.scrolls[&id].x.offset > 0.0, "ScrollRight reveals the right of the strip");
+    assert!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset > 0.0, "ScrollRight reveals the right of the strip");
 }

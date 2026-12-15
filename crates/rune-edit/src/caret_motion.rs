@@ -3,7 +3,8 @@
 //! as a browser's caret moves through mixed Arabic or Hebrew and Latin; a word back and forward
 //! go by the text's order; Up and Down keep the column they started in.
 
-use parley::{Affinity, Layout};
+use rune_core::Affinity;
+use rune_text::parley::Layout;
 
 use rune_text::Ink;
 
@@ -157,6 +158,12 @@ pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
+    next_word_in_on(s, i, pills, super::KeyPlatform::current())
+}
+
+/// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
+#[doc(hidden)]
+pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
     let pill_after = |at: usize| pills.iter().find(|&&(a, b)| a <= at && at < b).map(|&(_, b)| b);
     let clip_to_pill_start = |from: usize, end: usize| {
         pills.iter().filter(|&&(a, _)| from < a && a < end).map(|&(a, _)| a).min().unwrap_or(end)
@@ -164,7 +171,7 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
     let len = s.len();
     let mut cache: Option<CachedLine> = None;
     let mut j = i.min(len);
-    if !cfg!(any(target_os = "macos", target_os = "ios")) {
+    if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,
             None => match run_after_in(s, j, &mut cache) {
@@ -229,17 +236,21 @@ impl TextEdit {
     }
 
     pub(super) fn next_word(&self, i: usize) -> usize {
+        self.next_word_on(i, super::KeyPlatform::current())
+    }
+
+    pub(super) fn next_word_on(&self, i: usize, platform: super::KeyPlatform) -> usize {
         if self.is_masked() {
             return self.text.len();
         }
         if self.has_display_transforms() {
             let disp = self.display_plain();
             let atomic = self.display_atomic_ranges();
-            let d = next_word_in(&disp, self.transform_model_to_display(i), &atomic);
+            let d = next_word_in_on(&disp, self.transform_model_to_display(i), &atomic, platform);
             return self.transform_display_to_model(d);
         }
         let pills = self.pill_ranges();
-        next_word_in(&self.text, i, &pills)
+        next_word_in_on(&self.text, i, &pills, platform)
     }
 }
 
@@ -373,6 +384,8 @@ pub enum CaretMove {
     WordRight,
     Up,
     Down,
+    ParagraphUp,
+    ParagraphDown,
     LineStart,
     LineEnd,
     DocStart,
@@ -385,7 +398,7 @@ pub enum CaretMove {
 /// visual line edges). Shared by `TextEdit::home_end_target` and caret browsing.
 #[doc(hidden)]
 pub fn home_end_is_doc(m: super::Mods, macos: bool, line_home_end: bool) -> bool {
-    m.ctrl || (macos && (m.cmd || !line_home_end))
+    m.ctrl || (macos && (m.cmd || m.logo || !line_home_end))
 }
 
 /// Classifies a logical key event into a caret-navigation movement and whether `Shift` extends
@@ -393,12 +406,19 @@ pub fn home_end_is_doc(m: super::Mods, macos: bool, line_home_end: bool) -> bool
 /// `TextEdit::key_in_read_only`.
 #[doc(hidden)]
 pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool) -> Option<(CaretMove, bool)> {
+    let platform = if macos { super::KeyPlatform::Mac } else { super::KeyPlatform::Linux };
+    classify_caret_key_on(ev, platform, line_home_end)
+}
+
+/// [`classify_caret_key`] evaluated under `platform`'s modifier and control-key conventions.
+#[doc(hidden)]
+pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform, line_home_end: bool) -> Option<(CaretMove, bool)> {
     use super::Key;
     if matches!(ev.key, Key::Modifier { .. } | Key::Media(_)) {
         return None;
     }
     let m = ev.mods;
-    if let Some(c) = ev.control_binding() {
+    if let Some(c) = ev.control_binding_on(platform) {
         let mov = match c {
             'a' => CaretMove::LineStart,
             'e' => CaretMove::LineEnd,
@@ -410,11 +430,21 @@ pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool
         };
         return Some((mov, m.shift));
     }
-    if ev.is_command_chord() || ev.is_window_menu_chord() {
+    if ev.is_command_chord_on(platform) || ev.is_window_menu_chord_on(platform) {
         return None;
     }
+    let macos = platform.mac();
     let word = m.alt || (m.ctrl && !macos);
-    let line = m.cmd && (macos || !m.ctrl);
+    let line = if macos {
+        super::keys::held(m, platform) & super::keys::PRIMARY != 0
+    } else {
+        m.cmd && !m.ctrl && !m.logo
+    };
+    let paragraph = if macos {
+        m.alt && !m.ctrl && !m.cmd && !m.logo
+    } else {
+        m.ctrl && !m.alt && !m.logo
+    };
     let mov = match &ev.key {
         Key::Left if line => CaretMove::LineStart,
         Key::Left if word => CaretMove::WordLeft,
@@ -423,8 +453,10 @@ pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool
         Key::Right if word => CaretMove::WordRight,
         Key::Right => CaretMove::Right,
         Key::Up if line => CaretMove::DocStart,
+        Key::Up if paragraph => CaretMove::ParagraphUp,
         Key::Up => CaretMove::Up,
         Key::Down if line => CaretMove::DocEnd,
+        Key::Down if paragraph => CaretMove::ParagraphDown,
         Key::Down => CaretMove::Down,
         Key::Home => if home_end_is_doc(m, macos, line_home_end) { CaretMove::DocStart } else { CaretMove::LineStart },
         Key::End => if home_end_is_doc(m, macos, line_home_end) { CaretMove::DocEnd } else { CaretMove::LineEnd },
@@ -442,11 +474,15 @@ pub fn classify_caret_key(ev: &super::KeyEvent, macos: bool, line_home_end: bool
 #[doc(hidden)]
 pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize, focus: usize, right: bool) -> usize {
     let Some(l) = layout else { return if right { b } else { a } };
-    let (ca, cb) = (l.caret(a, Affinity::Downstream, 0.0), l.caret(b, Affinity::Upstream, 0.0));
+    let (ca, cb) = (l.caret(a, rune_text::affinity_to_parley(Affinity::Downstream), 0.0), l.caret(b, rune_text::affinity_to_parley(Affinity::Upstream), 0.0));
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
-    let forward = right == (l.piece_at(focus).flow == rune_text::Flow::Ltr);
+    let is_ltr = match l {
+        rune_text::TextFlow::Custom(_) => true,
+        _ => l.piece_at(focus).flow == rune_text::Flow::Ltr,
+    };
+    let forward = right == is_ltr;
     if forward { b } else { a }
 }
 
@@ -456,6 +492,9 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
 /// stops of their own that leave the caret on the same byte, so it steps on past them.
 #[doc(hidden)]
 pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, rune_text::Flow)> {
+    if matches!(text, rune_text::TextFlow::Custom(_)) {
+        return None;
+    }
     let p = text.piece_at(at);
     if CaretMotion::of(p.layout, hidden) == CaretMotion::Logical {
         return None;
@@ -468,9 +507,9 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
     };
     let (mut from, mut side) = (p.shaped(at), side);
     for _ in 0..4 {
-        match rune_text::visual_step(p.layout, from, side, right, word) {
-            Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, s),
-            Some((j, s)) => return Some((Landing::At(p.content(j), s), p.flow)),
+        match rune_text::visual_step(p.layout, from, rune_text::affinity_to_parley(side), right, word) {
+            Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, rune_text::affinity_from_parley(s)),
+            Some((j, s)) => return Some((Landing::At(p.content(j), rune_text::affinity_from_parley(s)), p.flow)),
             None => return Some((Landing::Edge, p.flow)),
         }
     }
@@ -482,8 +521,11 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
 /// right-to-left run to the left. A word forward goes on past it off macOS.
 #[doc(hidden)]
 pub fn space_ahead(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, right: bool) -> bool {
+    if matches!(text, rune_text::TextFlow::Custom(_)) {
+        return false;
+    }
     let p = text.piece_at(at);
-    rune_text::space_ahead(p.layout, p.shaped(at), side, right)
+    rune_text::space_ahead(p.layout, p.shaped(at), rune_text::affinity_to_parley(side), right)
 }
 
 #[cfg(test)]

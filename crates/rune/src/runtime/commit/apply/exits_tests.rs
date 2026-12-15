@@ -210,7 +210,7 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
     });
     rt.frame(1.0 / 120.0);
     let c12 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-12")).expect("c-12 exiting");
-    assert!(c12.collapsing, "c-12 should collapse between c-11 and revived c-13");
+    assert!(c12.collapsing(), "c-12 should collapse between c-11 and revived c-13");
     assert_eq!(c12.local.w, 0.0);
     // Seam should sit between `c-11`'s new right edge (12 * 20 = 240) and `c-13`'s new left edge (240).
     assert!((c12.local.x - 240.0).abs() < 0.5, "unexpected collapse seam: {}", c12.local.x);
@@ -252,4 +252,261 @@ fn apply_reuses_shared_old_finder_across_two_out_of_step_commits() {
     let after2 = rt.commit.apply_scratch.old_finder.map_builds();
     assert!(after2 - after1 <= 1, "at most one Finder map build on second commit, got {}", after2 - after1);
     assert!(rt.commit.apply_scratch.pruned.is_empty(), "pruned scratch cleared after apply");
+}
+
+#[test]
+fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
+    use crate::{col, el};
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain 32 bytes");
+    }
+    assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
+
+    for bad in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let item = el().exit_delay(bad);
+        assert!(item.vis.cold.is_empty(), "exit_delay({bad:?}) must not allocate VisualCold");
+        assert_eq!(item.vis.exit_delay, 0.0);
+    }
+    let cleared = el().exit_delay(0.2).exit_delay(0.0);
+    assert_eq!(cleared.vis.exit_delay, 0.0);
+
+    let d0 = el().exit_delay(0.0);
+    let d1a = el().exit_delay(0.1);
+    let d1b = el().exit_delay(0.1);
+    let d2 = el().exit_delay(0.2);
+    assert!(memo_reuse::same_visual(&d1a.vis, &d1b.vis));
+    assert!(!memo_reuse::same_visual(&d0.vis, &d1a.vis));
+    assert!(!memo_reuse::same_visual(&d1a.vis, &d2.vis));
+
+    // Under Transition::hold_layout, a delayed exit pops (keeps full height while waiting whole)
+    // and preserves its sibling stacking slot (`exit_slots`) ahead of later siblings.
+    struct HoldState {
+        rows: Vec<&'static str>,
+    }
+    fn hold_view(s: &HoldState, _: &mut Cx<HoldState>) -> El {
+        col().w_full().children(s.rows.iter().map(|&k| {
+            el().key(k)
+                .w_full()
+                .h(44.0)
+                .fill(Color::WHITE)
+                .transition(Transition::opacity().hold_layout())
+                .exit_delay(0.2)
+        }))
+    }
+    let mut rt = Runtime::new(
+        HoldState { rows: vec!["a", "b", "c"] },
+        hold_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| s.rows.retain(|&k| k != "b"));
+    rt.frame(1.0 / 60.0);
+
+    let b = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b")).expect("b waiting to exit");
+    let c = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c")).expect("c present");
+    assert!(!b.collapsing(), "delayed exit under hold_layout must pop instead of squashing");
+    assert_eq!(rt.tree.exit_slots.get(&b.id), Some(&c.id), "exit_slots preserves b before c");
+    let (b_rect, b_op) = rt.presented("b").expect("b presented while waiting");
+    assert!((b_rect[3] - 44.0).abs() < 0.01, "b keeps full 44 pt height while waiting: {b_rect:?}");
+    assert_eq!(b_op, 1.0);
+}
+
+#[test]
+fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shadows() {
+    use crate::{col, el, text};
+
+    struct TabState {
+        tab: u8,
+        hovers: Vec<bool>,
+    }
+
+    fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        let body = if s.tab == 0 {
+            let mut panel = col().key("tab-0").w_full().child(
+                el().key("hover-btn")
+                    .size(120.0, 32.0)
+                    .fill(Color::WHITE)
+                    .on_hover_change(|st: &mut TabState, inside: bool, _| {
+                        st.hovers.push(inside);
+                    }),
+            );
+            for i in 0..12 {
+                panel = panel.child(text(format!("tab0-row-{i}")).key(format!("t0-{i}")));
+            }
+            panel
+        } else {
+            let mut panel = col().key("tab-1").w_full();
+            for i in 0..4 {
+                panel = panel.child(text(format!("tab1-row-{i}")).key(format!("t1-{i}")));
+            }
+            panel
+        };
+        col().w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(
+        TabState { tab: 0, hovers: Vec::new() },
+        tab_view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let tab0_id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("tab-0"))
+        .expect("tab-0 mounted")
+        .id;
+
+    let (hx, hy) = rt.find("hover-btn").expect("hover-btn laid out");
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, vec![true], "hover-btn entered");
+
+    // Seed a retreating shadow on the cut root right before the cut commit so the hover frame
+    // cannot retire it early, and assert the precondition before committing the cut.
+    rt.motion.retreating_shadows.insert(
+        tab0_id,
+        vec![crate::runtime::motion::tracks::RetreatingShadow {
+            slot: 0,
+            alpha_cast: false,
+            shadow: crate::el::Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 4.0,
+                spread: 0.0,
+                color: Color::BLACK,
+                inset: false,
+            },
+        }],
+    );
+    assert!(
+        !rt.motion.retreating_shadows.is_empty(),
+        "retreating shadow precondition must hold right before cut commit",
+    );
+
+    // Instant tab swap unmounts the entire tab-0 subtree immediately.
+    rt.state.tab = 1;
+    let mut tx = rt.transaction();
+    tx.instant();
+    rt.commit(&tx);
+
+    assert_eq!(
+        rt.tree.nodes.len(),
+        rt.commit.memo.present_len,
+        "immediate cut-root unmount must push zero zombie nodes onto nodes[present_len..]",
+    );
+    assert!(!rt.tree.node_index.contains_key(&tab0_id), "cut root must not remain in node_index");
+    assert!(!rt.scene.contains(tab0_id), "cut root must not remain in scene");
+    assert!(
+        rt.paint.layer_paint_order().is_empty(),
+        "empty exiting tail must not trigger layer_paint_order rebuild",
+    );
+    assert!(
+        rt.motion.retreating_shadows.is_empty(),
+        "cut root retreating shadow must be removed on immediate unmount",
+    );
+    assert!(rt.commit.apply_scratch.pruned.is_empty(), "pruned scratch cleared after apply");
+
+    // Next frame delivers the queued hover leave and keeps nodes.len() == present_len.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, vec![true, false], "hovered descendant under cut root must hear leave");
+    assert_eq!(rt.tree.nodes.len(), rt.commit.memo.present_len);
+}
+
+#[test]
+fn scratch_exit_slots_preserves_chaining_across_sequential_and_multi_parent_deletions_and_trims_on_rest() {
+    use crate::{col, el, row};
+
+    struct ChurnState {
+        left: Vec<(&'static str, i16)>,
+        right: Vec<&'static str>,
+    }
+    fn churn_view(s: &ChurnState, _: &mut Cx<ChurnState>) -> El {
+        let mk = |k: &'static str, order: i16| {
+            let mut e = el()
+                .key(k)
+                .size(60.0, 20.0)
+                .fill(Color::WHITE)
+                .transition(Transition::opacity().hold_layout())
+                .exit_delay(0.25);
+            if order != 0 {
+                e = e.paint_order(order);
+            }
+            e
+        };
+        row()
+            .w_full()
+            .h_full()
+            .child(col().key("left").children(s.left.iter().map(|&(k, o)| mk(k, o))))
+            .child(col().key("right").children(s.right.iter().map(|&k| mk(k, 0))))
+    }
+
+    let mut rt = Runtime::new(
+        ChurnState {
+            left: vec![("a", 0), ("b", 0), ("c", 0), ("d", 0), ("r1", 2), ("r2", 2)],
+            right: vec!["x1", "x2", "x3"],
+        },
+        churn_view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let id_of = |rt: &Runtime<ChurnState>, k: &str| {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let (id_b, id_c, id_d, id_r1, id_r2, id_x1, id_x2) = (
+        id_of(&rt, "b"),
+        id_of(&rt, "c"),
+        id_of(&rt, "d"),
+        id_of(&rt, "r1"),
+        id_of(&rt, "r2"),
+        id_of(&rt, "x1"),
+        id_of(&rt, "x2"),
+    );
+
+    // Step 1: single-parent deletion (b before c, plus ranked r1 before r2).
+    rt.update(|s, _| s.left.retain(|&(k, _)| k != "b" && k != "r1"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.tree.exit_slots.get(&id_b), Some(&id_c));
+    assert_eq!(rt.tree.exit_slots.get(&id_r1), Some(&id_r2));
+    assert!(rt.commit.apply_scratch.exit_live_slots.is_empty());
+    assert!(rt.commit.apply_scratch.exit_slots_prev.is_empty());
+    assert!(rt.commit.apply_scratch.exit_slot_parents.is_empty());
+    assert!(rt.commit.apply_scratch.exit_next_ranked.is_empty());
+
+    // Step 2: overlapping multi-parent deletion while b & r1 are still exiting (c before d, x1 before x2).
+    rt.update(|s, _| {
+        s.left.retain(|&(k, _)| k != "c");
+        s.right.retain(|&k| k != "x1");
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.tree.exit_slots.get(&id_b), Some(&id_c));
+    assert_eq!(rt.tree.exit_slots.get(&id_c), Some(&id_d));
+    assert_eq!(rt.tree.exit_slots.get(&id_r1), Some(&id_r2));
+    assert_eq!(rt.tree.exit_slots.get(&id_x1), Some(&id_x2));
+    assert!(rt.commit.apply_scratch.exit_slots_prev.capacity() > 0, "double-buffered prev map keeps capacity");
+    assert!(rt.commit.apply_scratch.exit_live_slots.is_empty());
+    assert!(rt.commit.apply_scratch.exit_slots_prev.is_empty());
+    assert!(rt.commit.apply_scratch.exit_parent_map.is_empty());
+    assert!(rt.commit.apply_scratch.exit_next_by_parent.is_empty());
+    assert!(rt.commit.apply_scratch.estimated_bytes() > 0);
+
+    // Step 3: settle all exits and verify rest() trims scratch cleanly.
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+    assert!(rt.tree.exit_slots.is_empty());
+    assert!(rt.commit.apply_scratch.exit_live_slots.capacity() <= 32);
+    assert!(rt.commit.apply_scratch.exit_slots_prev.capacity() <= 32);
+    assert!(rt.commit.apply_scratch.exit_slot_parents.capacity() <= 16);
+    assert!(rt.commit.apply_scratch.exit_next_ranked.capacity() <= 16);
 }

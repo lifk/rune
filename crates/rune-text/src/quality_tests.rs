@@ -180,52 +180,66 @@ fn a_view_shown_again_after_a_while_does_not_reshape() {
     assert_eq!(text.shaped, shaped);
 }
 
+fn stale_budget_entry_count(style: TextStyle, pad: &str) -> usize {
+    let mut probe = TextSystem::default();
+    probe.layout_rich(&format!("label 0000 {pad}"), &[], style, 2.0, None);
+    let entry_bytes = probe.layouts.heap_bytes().max(1);
+    (STALE_BYTES / entry_bytes + 64).max(600)
+}
+
 #[test]
 fn stale_layouts_stay_within_their_budget_newest_kept() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    // Each 451-byte entry costs 451 * 64 + 2048 = 30,912 B; 600 entries = ~17.69 MiB > 16 MiB.
-    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
+    let count = stale_budget_entry_count(style, &pad);
+    let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
+        // Second commit hit promotes the entry into the protected SLRU working set.
+        text.layout_rich(label, &[], style, 2.0, None);
+        text.end_commit();
     }
-    // Two more, so even the last label is stale.
-    for _ in 0..2 { text.end_commit(); }
-    let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost <= STALE_BYTES, "{cost}");
-    assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
+    // One more commit so even the last label is stale (age >= 1).
+    text.end_commit();
+    let heap = text.layouts.heap_bytes();
+    assert!(heap <= STALE_BYTES, "{heap}");
+    assert!(heap > STALE_BYTES * 9 / 10, "{heap}");
     let key = |label: &str| text_hash(label, &[], style, 2.0, None);
-    assert!(text.layouts.contains_key(&key(&labels[599])));
+    assert!(text.layouts.contains_key(&key(&labels[count - 1])));
     assert!(!text.layouts.contains_key(&key(&labels[0])));
 }
 
 /// A view's labels all share the commit it was last shown in.
 #[test]
 fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
+    let _lang = ThreadLanguageGuard::new();
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "x".repeat(440);
-    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
+    let count = stale_budget_entry_count(style, &pad);
+    let labels: Vec<String> = (0..count).map(|i| format!("label {i:04} {pad}")).collect();
     let show = |text: &mut TextSystem| for label in &labels { text.layout_rich(label, &[], style, 2.0, None); };
     show(&mut text);
-    for _ in 0..2 {
-        text.end_commit();
-        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
-    }
     text.end_commit();
-    let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost <= STALE_BYTES, "{cost}");
-    assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // Second commit hit promotes the viewed working set into the protected SLRU segment.
+    show(&mut text);
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES SLRU immediately.
+    text.end_commit();
+    let heap = text.layouts.heap_bytes();
+    assert!(heap <= STALE_BYTES, "{heap}");
+    assert!(heap > STALE_BYTES * 9 / 10, "{heap}");
     let kept = text.layouts.len();
     let shaped = text.shaped;
     show(&mut text);
-    assert_eq!((text.shaped - shaped) as usize, 600 - kept, "shown again, only what was dropped reshapes");
-    for _ in 0..2 {
-        text.end_commit();
-        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
-    }
+    assert_eq!((text.shaped - shaped) as usize, count - kept, "shown again, only what was dropped reshapes");
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
 }
 
 #[test]
@@ -314,9 +328,9 @@ fn atlas_capacity_never_overwrites_current_or_pinned_placements() {
 #[test]
 fn atlas_eviction_preserves_cached_empty_outlines() {
     let mut atlas = Atlas::new();
-    let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
+    let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     atlas.map.insert(key, super::atlas::fill::Residency::Blank);
-    let icon_key = IconKey { icon: 0, size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let icon_key = IconKey { icon: IconCacheKey::Static(0), size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(icon_key, None);
     atlas.evict_page(0);
     assert!(atlas.map.contains_key(&key));
@@ -326,13 +340,13 @@ fn atlas_eviction_preserves_cached_empty_outlines() {
 #[test]
 fn colour_budget_retires_unused_scales_without_flushing_active_images() {
     let mut text = TextSystem::default();
-    let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
+    let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     let pixels = rune_image::pixels::Pixels::new();
     pixels.set(1, 1, vec![255; 4]);
     text.color_pixels = vec![pixels.clone(), pixels];
     let active = ColorGlyph { index: 2, used: true, left: 0, top: 0, w: 4096, h: 4096 };
     text.color_glyphs.insert(key, ColorGlyph { index: 1, used: false, ..active });
-    let active_key = GlyphKey { glyph: 1, ..key };
+    let active_key = key.with_glyph(1);
     text.color_glyphs.insert(active_key, active);
     text.color_bytes = COLOR_GLYPH_BUDGET + 1;
     text.begin_frame();
@@ -359,7 +373,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
     let mut text = TextSystem::default();
     // Unplaceable request must not poison the icon cache with `Some(None)`.
     assert!(text.icon_quad(&ICON, ATLAS_SIZE, [0.0, 0.0]).is_none());
-    assert!(!text.atlas.icons.contains_key(&IconKey { icon: &ICON as *const Icon as usize, size: ATLAS_SIZE, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q }));
+    assert!(!text.atlas.icons.contains_key(&IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: ATLAS_SIZE, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q }));
 
     let sample = "The quick brown fox jumps over the lazy dog 0123456789";
     let mut quads = Vec::new();
@@ -575,7 +589,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false,
+        redacted: false, masked_display: false,
         by_line: false,
         by_paragraph: true,
         dir: TextDir::Plaintext(None),

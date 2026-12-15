@@ -2,6 +2,21 @@
 //! reorder index math, pin/group partition constraints, and WAI-ARIA `tablist`/`tab` wiring
 //! building on [`crate::Tabs`].
 
+mod builder;
+mod drag;
+
+#[cfg(test)]
+#[path = "tab_strip/tests.rs"]
+mod strip_tests;
+
+pub use builder::{
+    TabReorderHandler, TabStrip, TabStripItem, TabStripItemState, aria_tab_close,
+};
+pub use drag::{
+    TAB_DRAG_SLOP, TabDragCommit, TabDragPhase, TabDragState, tab_partition_for_groups,
+    tab_strip_drag_auto_scroll,
+};
+
 use std::ops::Range;
 
 use rune::{El, Orientation};
@@ -83,7 +98,7 @@ pub fn next_enabled_after_close(
     if let Some(right) = ((closed + 1)..len).find(|&i| !is_disabled(i)) {
         return Some(right - 1);
     }
-    (0..closed).rev().find(|&i| !is_disabled(i))
+    (0..closed).rfind(|&i| !is_disabled(i))
 }
 
 /// ID-based wrapper over [`next_active_after_close`]: returns the tab ID that should become
@@ -114,7 +129,7 @@ pub fn partition_bounds(
     let (base_lo, base_hi) = if is_pinned { (0, pinned) } else { (pinned, count) };
     let i = index.clamp(base_lo, base_hi.saturating_sub(1));
     let has_barrier = |j: usize| barriers.get(j).copied().unwrap_or(false);
-    let lo = (base_lo..=i).rev().find(|&j| has_barrier(j)).unwrap_or(base_lo);
+    let lo = (base_lo..=i).rfind(|&j| has_barrier(j)).unwrap_or(base_lo);
     let hi = ((i + 1)..base_hi).find(|&j| has_barrier(j)).unwrap_or(base_hi);
     lo..hi
 }
@@ -128,7 +143,8 @@ pub fn normalize_group_ranges(ranges: &mut [Range<usize>], pinned: usize, count:
         let end = r.end.clamp(start, count);
         *r = start..end;
     }
-    ranges.sort_by_key(|r| (r.start, r.end));
+    // Ranges equal under `(start, end)` are identical values, so an unstable sort is exact.
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
     let mut cursor = pinned;
     for r in ranges.iter_mut() {
         let start = r.start.max(cursor);
@@ -241,8 +257,11 @@ pub fn apply_tab_reorder<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool 
     if from == to || from >= items.len() || to >= items.len() {
         return false;
     }
-    let item = items.remove(from);
-    items.insert(to, item);
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else {
+        items[to..=from].rotate_right(1);
+    }
     true
 }
 
@@ -257,8 +276,12 @@ pub fn apply_group_reorder<T>(items: &mut Vec<T>, from: Range<usize>, to: usize)
     if dest == from.start {
         return false;
     }
-    let moved: Vec<T> = items.drain(from).collect();
-    items.splice(dest..dest, moved);
+    let len = from.len();
+    if dest < from.start {
+        items[dest..from.end].rotate_right(len);
+    } else {
+        items[from.start..dest + len].rotate_left(len);
+    }
     true
 }
 

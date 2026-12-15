@@ -21,6 +21,7 @@ pub fn intent_for(kind: &str) -> MotionIntent {
         "excursion" => MotionIntent::BOUNCE,
         "reversal" => MotionIntent::RECOIL | MotionIntent::JIGGLE,
         "jiggle" => MotionIntent::JIGGLE,
+        "pixel-jitter" | "pinned-tail-jitter" => MotionIntent::JIGGLE,
         "jerk" | "stop-start" => MotionIntent::IMPULSE,
         "step-snap" => MotionIntent::STEP | MotionIntent::IMPULSE,
         "jump" | "appear-then-jump" | "offset-jump" | "changes-twice" => MotionIntent::STEP,
@@ -34,6 +35,7 @@ pub fn intent_for(kind: &str) -> MotionIntent {
 
 /// Element tunes: a distance of 1 is a change seen at once (see `paint::CHANNELS`).
 pub fn tune(hz: f64) -> Tune {
+    let hz = super::safe_hz(hz);
     Tune {
         snap: rule("snap"),
         flash: rule("flash"),
@@ -116,7 +118,7 @@ pub fn painted(rec: &Recording, loops: &HashSet<usize>) -> Vec<(usize, Finding)>
 /// through where the other was. Back within the flash window, it's a `flash`.
 fn z_order(rec: &Recording) -> Vec<(usize, Finding)> {
     let n = rec.frames;
-    let horizon = (0.4 * rec.hz).round() as usize;
+    let horizon = (0.4 * super::safe_hz(rec.hz)).round() as usize;
     let tr = &rec.tracks;
     let inside = |a: &str, b: &str| a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/';
     // Frame → the solid surfaces showing, with their rank and visible part.
@@ -140,7 +142,7 @@ fn z_order(rec: &Recording) -> Vec<(usize, Finding)> {
                 if (ra > rb) == (pa > pb) || !meets(&va, &vb) || !meets(&pva, &pvb) || inside(&tr[a].path, &tr[b].path) || inside(&tr[b].path, &tr[a].path) { continue; }
                 if rec.inputs.iter().any(|x| x.0 + 1 >= k && x.0 <= k) || flipped.contains(&(a.min(b), a.max(b))) { continue; }
                 // Back within the window: the order it had returns.
-                let back = (k + 1..n.min(k + horizon + 1)).find(|&j| {
+                let back = (k + 1..n.min(k.saturating_add(horizon).saturating_add(1))).find(|&j| {
                     let (Some(p), Some(q)) = (tr[a].paint_at(j), tr[b].paint_at(j)) else { return false };
                     (p.rank > q.rank) == (pa > pb)
                 });
@@ -153,7 +155,7 @@ fn z_order(rec: &Recording) -> Vec<(usize, Finding)> {
                 flipped.insert((a.min(b), a.max(b)));
                 out.push((who, Finding { kind, element: short(&tr[who].path), frame: k,
                     detail: format!("z-order: paints {} {} in one frame{}", if over { "over" } else { "under" }, short(&tr[other].path),
-                        back.map_or(String::new(), |j| format!(", and back at frame {j}"))) }));
+                        back.map_or_else(String::new, |j| format!(", and back at frame {j}"))) }));
             }
         }
         prev = cur;

@@ -1,27 +1,49 @@
-//! Open a local file or folder in its default application ([`Tx::open_path`]) or reveal it
-//! selected in the system file manager ([`Tx::reveal_path`]).
+//! Open a local file or folder in its default application ([`crate::Tx::open_path`], [`open_path`])
+//! or reveal it selected in the system file manager ([`crate::Tx::reveal_path`], [`reveal_path`]).
 //!
-//! Only syntax is checked in the handler: empty paths return [`OpenPathError::Empty`], paths with
+//! Only syntax is checked synchronously: empty paths return [`OpenPathError::Empty`], paths with
 //! embedded NUL bytes return [`OpenPathError::Invalid`], and non-desktop targets (`wasm32`, iOS,
-//! Android) return [`OpenPathError::Unsupported`]. No filesystem calls run on the UI thread during
-//! a frame. Once the frame finishes, desktop hosts execute the request off the UI thread:
+//! Android) return [`OpenPathError::Unsupported`]. Product-specific confinement, root allowlists,
+//! and executable/script extension blocking remain the caller's responsibility. No filesystem calls
+//! run on the UI thread; desktop hosts execute the request off the UI thread:
 //!
 //! - macOS: `NSWorkspace` (`openURL:configuration:completionHandler:` / `openURL:` and
 //!   `activateFileViewerSelectingURLs:`), resolving and checking the path on a background worker
 //!   thread first so the UI thread never stats the filesystem.
-//! - Windows: a background STA worker thread running `ShellExecuteW` for open and
-//!   `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` for reveal.
+//! - Windows: a background STA worker thread running `ShellExecuteExW` (explicit `"open"` verb,
+//!   `SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC`) for open and `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` for
+//!   reveal.
 //! - Linux: the shared portal worker (`org.freedesktop.portal.OpenURI.OpenFile` for open,
 //!   `org.freedesktop.FileManager1.ShowItems` then `OpenURI.OpenDirectory` for reveal), falling
 //!   back to `xdg-open` when D-Bus or the portal is unavailable.
 //!
-//! Headless runs and tests never launch external apps: they record each request for
-//! [`crate::Runtime::take_path_requests`].
+//! Headless runs and tests never launch external apps: `Tx` calls record each request for
+//! [`crate::Runtime::take_path_requests`], and standalone [`open_path`] / [`reveal_path`] validate
+//! and return `Ok(())`.
 
 use std::ffi::OsStr;
 #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test))]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+mod freedesktop;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows_shell;
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+use freedesktop::dispatch_native;
+#[cfg(target_os = "macos")]
+use macos::dispatch_native;
+#[cfg(target_os = "windows")]
+use windows_shell::dispatch_native;
+
+#[cfg(all(test, target_os = "macos"))]
+use macos::build_macos_file_url;
+#[cfg(all(test, target_os = "windows"))]
+use windows_shell::build_shell_execute_info;
 
 /// Why a local path was refused or couldn't be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,14 +118,12 @@ impl crate::Tx {
     /// use std::path::Path;
     /// use rune::{el, Tx};
     ///
-    /// let _ = el().on_press_tx(|_: &mut (), tx: &mut Tx| {
+    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     let _ = tx.open_path(Path::new("/tmp/notes.txt"));
     /// });
     /// ```
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-        let path = check(path.as_ref())?;
-        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Open });
-        Ok(())
+        self.queue_path(path.as_ref(), PathAction::Open)
     }
 
     /// Reveal a local file or folder selected in the system file manager (Finder on macOS,
@@ -118,20 +138,88 @@ impl crate::Tx {
     /// use std::path::Path;
     /// use rune::{el, Tx};
     ///
-    /// let _ = el().on_press_tx(|_: &mut (), tx: &mut Tx| {
+    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     let _ = tx.reveal_path(Path::new("/tmp/notes.txt"));
     /// });
     /// ```
     pub fn reveal_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-        let path = check(path.as_ref())?;
-        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Reveal });
+        self.queue_path(path.as_ref(), PathAction::Reveal)
+    }
+
+    fn queue_path(&mut self, path: &Path, action: PathAction) -> Result<(), OpenPathError> {
+        self.cold_mut().open_paths.push(make_request(path, action, SUPPORTED_PLATFORM)?);
         Ok(())
     }
 }
 
-/// Validates `path` syntactically without performing any filesystem I/O.
-pub(crate) fn check(path: &Path) -> Result<PathBuf, OpenPathError> {
-    check_for_platform(path, SUPPORTED_PLATFORM)
+/// Open a local file or folder in the system's default application without a [`crate::Tx`], for
+/// windowless app-half services and background worker callers.
+///
+/// Validates `path` syntactically (`Empty`, embedded NUL -> `Invalid`, web/mobile -> `Unsupported`)
+/// and dispatches through the same off-UI-thread OS launcher as [`crate::Tx::open_path`]. Does
+/// **not** enforce application-level root confinement or executable blocking — callers must verify
+/// untrusted paths before calling this function.
+///
+/// Returning `Ok(())` means the request was queued for off-thread launch (not that the target
+/// existed or opened successfully); on macOS, `NSWorkspace` dispatch requires a running main queue.
+/// Under headless runs (including background worker threads while any scoped headless `try_run*` is
+/// active), tests, and offscreen dialog suppression, this validates `path` and returns `Ok(())`
+/// without launching an external program. When a [`crate::Tx`] is available, prefer
+/// [`crate::Tx::open_path`] so headless runtimes record requests for [`crate::Runtime::take_path_requests`].
+pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    dispatch_path_for_platform(
+        path.as_ref(),
+        PathAction::Open,
+        SUPPORTED_PLATFORM,
+        headless(),
+        dispatch_native,
+    )
+}
+
+/// Reveal a local file or folder selected in the system file manager without a [`crate::Tx`], for
+/// windowless app-half services and background worker callers.
+///
+/// Shares the exact syntax validation, caller confinement responsibility, headless no-op, and
+/// off-thread OS launcher guarantees of [`open_path`] and [`crate::Tx::reveal_path`].
+pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    dispatch_path_for_platform(
+        path.as_ref(),
+        PathAction::Reveal,
+        SUPPORTED_PLATFORM,
+        headless(),
+        dispatch_native,
+    )
+}
+
+fn headless() -> bool {
+    cfg!(test)
+        || crate::credentials::headless_runtime_noted()
+        || crate::credentials::any_scoped_headless_active()
+        || crate::tooling::headless_run().is_some()
+        || crate::is_headless()
+        || crate::compose::offscreen_dialogs_suppressed()
+}
+
+fn make_request(
+    path: &Path,
+    action: PathAction,
+    supported: bool,
+) -> Result<PathRequest, OpenPathError> {
+    Ok(PathRequest { path: check_for_platform(path, supported)?, action })
+}
+
+fn dispatch_path_for_platform(
+    path: &Path,
+    action: PathAction,
+    supported: bool,
+    is_headless: bool,
+    launch: impl FnOnce(PathRequest) -> Result<(), OpenPathError>,
+) -> Result<(), OpenPathError> {
+    let request = make_request(path, action, supported)?;
+    if is_headless {
+        return Ok(());
+    }
+    launch(request)
 }
 
 fn check_for_platform(path: &Path, supported: bool) -> Result<PathBuf, OpenPathError> {
@@ -249,7 +337,15 @@ fn xdg_open_arg(path: &Path) -> OsString {
     }
 }
 
-/// Converts UTF-16 path units for Windows Shell APIs (`ShellExecuteW`, `ILCreateFromPathW`):
+/// Explicit NUL-terminated UTF-16 `"open"` verb passed to `ShellExecuteExW` (matching downstream
+/// safe-launch policy) so Windows never invokes arbitrary non-open default Shell verbs such as
+/// `runas`, `install`, `print`, or `edit`. File types without a registered `"open"` verb (such as
+/// `.ttf`, `.otf`, `.iso`, or `.icc`) return `ERROR_NO_ASSOCIATION` instead of running a custom
+/// default verb.
+#[cfg(any(target_os = "windows", test))]
+static WINDOWS_OPEN_VERB: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+/// Converts UTF-16 path units for Windows Shell APIs (`ShellExecuteExW`, `ILCreateFromPathW`):
 /// strips `\\?\` from drive paths, turns `\\?\UNC\` into `\\`, normalizes `/` to `\`,
 /// and appends a terminating NUL.
 #[cfg(any(target_os = "windows", test))]
@@ -305,378 +401,6 @@ fn resolve_path(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
-    use std::sync::{OnceLock, mpsc};
-    static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
-    let tx = WORKER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<PathRequest>();
-            std::thread::Builder::new()
-                .name("rune-open-path".into())
-                .spawn(move || {
-                    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-                    // SAFETY: STA COM initialization for this dedicated worker thread; Shell APIs
-                    // (`SHOpenFolderAndSelectItems`, `ShellExecuteW`) expect an STA apartment.
-                    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok();
-                    while let Ok(req) = rx.recv() {
-                        let verb = req.action.verb();
-                        let display = req.path.display().to_string();
-                        if let Err(e) = run_windows(&req) {
-                            eprintln!("rune: {verb}({display}): {e}");
-                        }
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(tx)
-        })
-        .as_ref()
-        .map_err(|e| OpenPathError::Failed(e.clone()))?;
-    tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    use windows::core::PCWSTR;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-
-    let resolved = resolve_path(&request.path);
-    let units: Vec<u16> = resolved.as_os_str().encode_wide().collect();
-    let wide = windows_shell_wide_from_units(&units);
-    match request.action {
-        PathAction::Open => {
-            // SAFETY: `wide` is NUL-terminated and outlives the call; NULL verb uses the file's
-            // default Shell verb (falling back to "open" for folders and standard associations).
-            let result = unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    wide.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            if result as usize > 32 {
-                Ok(())
-            } else {
-                Err(OpenPathError::Failed(format!("ShellExecuteW returned {}", result as usize)))
-            }
-        }
-        PathAction::Reveal => {
-            // SAFETY: `wide` is NUL-terminated and outlives `ILCreateFromPathW`; non-null PIDL is
-            // freed with `ILFree` right after `SHOpenFolderAndSelectItems`. Passing `None` with a
-            // full item PIDL opens its parent folder and selects the item.
-            let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
-            if pidl.is_null() {
-                return Err(OpenPathError::Failed("path could not be resolved by the shell".into()));
-            }
-            // SAFETY: `pidl` is non-null from `ILCreateFromPathW` and remains valid until `ILFree` below.
-            let hr = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
-            // SAFETY: `pidl` was allocated by `ILCreateFromPathW` above and is freed once here.
-            unsafe { ILFree(Some(pidl)) };
-            hr.map_err(|e| OpenPathError::Failed(format!("SHOpenFolderAndSelectItems failed: {e}")))
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
-    use std::sync::{OnceLock, mpsc};
-    static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
-    let tx = WORKER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<PathRequest>();
-            std::thread::Builder::new()
-                .name("rune-open-path".into())
-                .spawn(move || {
-                    while let Ok(req) = rx.recv() {
-                        let verb = req.action.verb();
-                        let display = req.path.display().to_string();
-                        if let Err(e) = run_macos(req) {
-                            eprintln!("rune: {verb}({display}): {e}");
-                        }
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(tx)
-        })
-        .as_ref()
-        .map_err(|e| OpenPathError::Failed(e.clone()))?;
-    tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
-}
-
-#[cfg(target_os = "macos")]
-fn build_macos_file_url(path: &str, is_dir: bool) -> objc2::rc::Retained<objc2_foundation::NSURL> {
-    use objc2_foundation::{NSString, NSURL};
-    // `fileURLWithPath:isDirectory:` skips the synchronous `stat()` that `fileURLWithPath:` does.
-    NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), is_dir)
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
-    use objc2::{class, msg_send, rc::{Retained, autoreleasepool}, runtime::{AnyClass, AnyObject, Bool}};
-    use objc2_foundation::{NSArray, NSError};
-
-    // Resolve and stat off the main thread so the UI thread never performs filesystem I/O.
-    let resolved = resolve_path(&request.path);
-    let meta = match request.action {
-        PathAction::Open => std::fs::metadata(&resolved),
-        PathAction::Reveal => std::fs::symlink_metadata(&resolved),
-    }
-    .map_err(|e| OpenPathError::Failed(e.to_string()))?;
-    let is_dir = meta.is_dir();
-    let path_str = resolved
-        .to_str()
-        .ok_or_else(|| OpenPathError::Failed("path is not valid UTF-8".into()))?
-        .to_owned();
-    let action = request.action;
-
-    // Hop to the main queue before calling AppKit's `NSWorkspace` (`activateFileViewerSelectingURLs:`
-    // and `openURL:configuration:completionHandler:` require the main thread on recent macOS).
-    autoreleasepool(|_| {
-        // SAFETY: dispatches an Objective-C block onto NSOperationQueue.mainQueue so NSWorkspace/NSURL calls run on the main thread.
-        unsafe {
-        let block = block2::RcBlock::new(move || {
-            autoreleasepool(|_| {
-                let url = build_macos_file_url(&path_str, is_dir);
-                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-                if workspace.is_null() {
-                    eprintln!("rune: {}({path_str}): NSWorkspace unavailable", action.verb());
-                    return;
-                }
-                match action {
-                    PathAction::Open => {
-                        if let Some(cfg_cls) = AnyClass::get(c"NSWorkspaceOpenConfiguration") {
-                            let config: *mut AnyObject = msg_send![cfg_cls, configuration];
-                            if !config.is_null() {
-                                let label_path = path_str.clone();
-                                let done = block2::RcBlock::new(move |_app: *mut AnyObject, error: *mut NSError| {
-                                    if let Some(err) = error.as_ref() {
-                                        eprintln!("rune: open_path({label_path}): {}", err.localizedDescription());
-                                    }
-                                });
-                                let _: () = msg_send![
-                                    workspace,
-                                    openURL: &*url,
-                                    configuration: config,
-                                    completionHandler: &*done
-                                ];
-                                return;
-                            }
-                        }
-                        let opened: Bool = msg_send![workspace, openURL: &*url];
-                        if !opened.as_bool() {
-                            eprintln!("rune: open_path({path_str}): no app opened it");
-                        }
-                    }
-                    PathAction::Reveal => {
-                        let urls = NSArray::from_retained_slice(&[url]);
-                        let _: () = msg_send![workspace, activateFileViewerSelectingURLs: &*urls];
-                    }
-                }
-            });
-        });
-        let main: Retained<AnyObject> = msg_send![class!(NSOperationQueue), mainQueue];
-        let _: () = msg_send![&main, addOperationWithBlock: &*block];
-        }
-    });
-    Ok(())
-}
-
-#[cfg(all(target_os = "linux", feature = "dbus"))]
-fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
-    crate::platform::portal::spawn(move || run_linux_portal(request))
-        .map_err(OpenPathError::Failed)
-}
-
-#[cfg(all(target_os = "linux", feature = "dbus"))]
-async fn run_linux_portal(request: PathRequest) {
-    use std::os::unix::ffi::OsStrExt;
-    use std::time::Duration;
-    use zbus::Connection;
-
-    const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-    let verb = request.action.verb();
-    let resolved = resolve_path(&request.path);
-    let display = resolved.display().to_string();
-
-    let conn = crate::platform::portal::timeout(RPC_TIMEOUT, Connection::session())
-        .await
-        .and_then(Result::ok);
-
-    match request.action {
-        PathAction::Open => {
-            if let Some(conn) = conn {
-                crate::platform::portal::register_app_id(&conn).await;
-                match open_uri_portal(&conn, &resolved, "OpenFile", RPC_TIMEOUT).await {
-                    PortalStep::Done => { conn.close().await.ok(); return; }
-                    PortalStep::Failed(msg) => {
-                        conn.close().await.ok();
-                        eprintln!("rune: {verb}({display}): {msg}");
-                        return;
-                    }
-                    PortalStep::Fallback => { conn.close().await.ok(); }
-                }
-            }
-            if let Err(e) = spawn_xdg_open(&resolved) {
-                eprintln!("rune: {verb}({display}): {e}");
-            }
-        }
-        PathAction::Reveal => {
-            if let Some(conn) = conn {
-                if let Some(uri) = file_uri_from_bytes(resolved.as_os_str().as_bytes()) {
-                    let uris = [uri.as_str()];
-                    let showed = crate::platform::portal::timeout(
-                        RPC_TIMEOUT,
-                        conn.call_method(
-                            Some("org.freedesktop.FileManager1"),
-                            "/org/freedesktop/FileManager1",
-                            Some("org.freedesktop.FileManager1"),
-                            "ShowItems",
-                            &(&uris[..], ""),
-                        ),
-                    )
-                    .await;
-                    if matches!(showed, Some(Ok(_))) {
-                        conn.close().await.ok();
-                        return;
-                    }
-                }
-                crate::platform::portal::register_app_id(&conn).await;
-                match open_uri_portal(&conn, &resolved, "OpenDirectory", RPC_TIMEOUT).await {
-                    PortalStep::Done => { conn.close().await.ok(); return; }
-                    PortalStep::Failed(msg) => {
-                        conn.close().await.ok();
-                        eprintln!("rune: {verb}({display}): {msg}");
-                        return;
-                    }
-                    PortalStep::Fallback => { conn.close().await.ok(); }
-                }
-            }
-            let target = reveal_fallback_target(&resolved);
-            if let Err(e) = spawn_xdg_open(&target) {
-                eprintln!("rune: {verb}({display}): {e}");
-            }
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "dbus"))]
-enum PortalStep {
-    Done,
-    Fallback,
-    Failed(String),
-}
-
-#[cfg(all(target_os = "linux", feature = "dbus"))]
-async fn open_uri_portal(
-    conn: &zbus::Connection,
-    path: &Path,
-    method: &str,
-    rpc_timeout: std::time::Duration,
-) -> PortalStep {
-    use std::collections::HashMap;
-    use zbus::{Proxy, zvariant::{Fd, Value}};
-    use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
-
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PortalStep::Failed(e.to_string()),
-        Err(_) => return PortalStep::Fallback,
-    };
-    let proxy = match portal::timeout(
-        rpc_timeout,
-        Proxy::new(conn, DEST, PATH, "org.freedesktop.portal.OpenURI"),
-    )
-    .await
-    {
-        Some(Ok(proxy)) => proxy,
-        Some(Err(e)) if portal::is_unavailable(&e) => return PortalStep::Fallback,
-        Some(Err(e)) => return PortalStep::Failed(e.to_string()),
-        None => return PortalStep::Fallback,
-    };
-    let token = portal::next_token("open_path");
-    let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
-    let fd = Fd::from(&file);
-    let body = ("", fd, options);
-    match portal::request(
-        conn,
-        &proxy,
-        &token,
-        method,
-        &body,
-        RequestTimeouts { rpc: rpc_timeout, response: None },
-        std::future::pending::<()>(),
-    )
-    .await
-    {
-        // Status 0 = opened, 1 = user cancelled app chooser, 2 = ended otherwise.
-        Ok((0..=2, _)) => PortalStep::Done,
-        Ok((status, _)) => PortalStep::Failed(format!("OpenURI portal response {status}")),
-        Err(RequestError::Unavailable) => PortalStep::Fallback,
-        Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => PortalStep::Fallback,
-        Err(RequestError::Dbus(e)) => PortalStep::Failed(e.to_string()),
-        Err(RequestError::TimedOut) => PortalStep::Failed("OpenURI portal timed out".into()),
-        Err(RequestError::Disconnected) => PortalStep::Failed("OpenURI portal disconnected".into()),
-        Err(RequestError::Cancelled) => PortalStep::Done,
-    }
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "macos", target_os = "ios", target_os = "android")),
-    not(all(target_os = "linux", feature = "dbus")),
-))]
-fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
-    use std::sync::{OnceLock, mpsc};
-    static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
-    let tx = WORKER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<PathRequest>();
-            std::thread::Builder::new()
-                .name("rune-open-path".into())
-                .spawn(move || {
-                    while let Ok(req) = rx.recv() {
-                        let verb = req.action.verb();
-                        let resolved = resolve_path(&req.path);
-                        let target = match req.action {
-                            PathAction::Open => resolved.clone(),
-                            PathAction::Reveal => reveal_fallback_target(&resolved),
-                        };
-                        if let Err(e) = spawn_xdg_open(&target) {
-                            eprintln!("rune: {verb}({}): {e}", resolved.display());
-                        }
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(tx)
-        })
-        .as_ref()
-        .map_err(|e| OpenPathError::Failed(e.clone()))?;
-    tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-fn spawn_xdg_open(path: &Path) -> Result<(), OpenPathError> {
-    let arg = xdg_open_arg(path);
-    let mut child = std::process::Command::new("xdg-open")
-        .arg(arg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| OpenPathError::Failed(e.to_string()))?;
-    // Reap the child so it does not linger as a zombie.
-    std::thread::spawn(move || { child.wait().ok(); });
-    Ok(())
 }
 
 #[cfg(not(any(

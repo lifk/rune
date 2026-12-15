@@ -86,6 +86,8 @@ impl OverlayCore {
         let deadline = deadline.filter(|_| !self.waits_for_slot());
         #[cfg(target_os = "macos")]
         let deadline = deadline.filter(|_| !self.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced()));
+        #[cfg(target_os = "windows")]
+        let deadline = deadline.filter(|_| !self.surface.live().is_some_and(|l| l.compositor_pace.paced()));
         #[cfg(target_os = "macos")]
         let deadline = deadline.into_iter().chain(self.panel.as_ref().and_then(|p| p.pointer_deadline(self.presence.occluded()))).min();
         // A Windows fade-out steps its alpha once a frame.
@@ -114,11 +116,14 @@ impl OverlayCore {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub(in crate::overlay) fn set_slot_wake_ticketed(&mut self, wake: SlotWake) {
+        self.slot_wake = Some(wake);
+    }
+
     pub(in crate::overlay) fn connect(&mut self, app: &mut dyn OverlayApp, wake: Waker, _frame_wake: Waker, _slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         { self.frame_wake = Some(_frame_wake); }
-        #[cfg(target_os = "windows")]
-        { self.slot_wake = Some(_slot_wake); }
         // All live sources (including Pixels) must share this registration: a second
         // set_live_waker call replaces the wake lane and resets its subscriptions.
         {
@@ -131,6 +136,7 @@ impl OverlayCore {
         self.clipboard.connect(wake.clone());
         self.frame_capture.connect(wake.clone());
         self.popup.connect(wake.clone());
+        self.file_dialog.connect(wake.clone());
         self.gpu_pool = gpu;
         {
             let mut slot = self.shared.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -179,8 +185,10 @@ impl OverlayCore {
         app.popup_cancel(&mut self.popup);
         app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         self.close_after_presented(app);
+        self.close_after_committed(app);
         self.hide(app);
         self.release();
+        crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
         self.set_availability(Availability::Unavailable);
     }
 }

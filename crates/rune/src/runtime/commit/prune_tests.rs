@@ -409,7 +409,7 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
         rt.frame(0.0);
         let gone_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gone")).unwrap().path.clone();
         let stay_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("stay")).unwrap().path.clone();
-        assert!(rt.edit.input_scroll[&gone_path] > 100.0, "gone input scrolled");
+        assert!(rt.edit.input_scroll[gone_path.as_str()] > 100.0, "gone input scrolled");
 
         // Directly unmount the scrolled focused input without blurring it first, while focusing its sibling.
         rt.update(|s, tx| {
@@ -419,10 +419,10 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
         });
         rt.frame(1.0 / 60.0);
         assert!(
-            !rt.edit.input_scroll.contains_key(&gone_path),
+            !rt.edit.input_scroll.contains_key(gone_path.as_str()),
             "direct unmount (reduced_motion={reduced_motion}, tx_instant={tx_instant}) must prune input_scroll",
         );
-        let stay_scroll = rt.edit.input_scroll.get(&stay_path).copied().unwrap_or(0.0);
+        let stay_scroll = rt.edit.input_scroll.get(stay_path.as_str()).copied().unwrap_or(0.0);
         assert!(stay_scroll > 100.0, "mounted single-line sibling must scroll and stay tracked");
 
         // An unrelated commit keeps the mounted single-line field's input_scroll intact.
@@ -431,7 +431,7 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
             if tx_instant { tx.instant(); }
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.edit.input_scroll.get(&stay_path).copied(), Some(stay_scroll));
+        assert_eq!(rt.edit.input_scroll.get(stay_path.as_str()).copied(), Some(stay_scroll));
 
         // Directly unmounting the remaining scrolled focused field leaves input_scroll empty.
         rt.update(|s, tx| {
@@ -468,20 +468,20 @@ fn input_scroll_prunes_when_unpainted_exit_finishes() {
     let mut rt = Runtime::new(S { present: true, edit }, view, (200.0, 80.0), Env::new(false, 2.0));
     rt.frame(0.0);
     let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fading")).unwrap().path.clone();
-    assert!(rt.edit.input_scroll[&path] > 100.0, "input scrolled before unmount");
+    assert!(rt.edit.input_scroll[path.as_str()] > 100.0, "input scrolled before unmount");
 
     // Start an animated exit without painting it (as when scrolled out of view).
     rt.state.present = false;
     rt.commit(&Tx::default());
     assert!(rt.tree.nodes.iter().any(|n| n.path == path), "field stays mounted while exiting");
-    assert!(rt.edit.input_scroll.contains_key(&path), "commit keeps input_scroll while exiting node is still in tree");
+    assert!(rt.edit.input_scroll.contains_key(path.as_str()), "commit keeps input_scroll while exiting node is still in tree");
 
     // Once the exit finishes and prunes with no further commit, input_scroll is cleaned up too.
     rt.scene.set_time(10.0);
     rt.scene.frame();
     rt.prune_exited();
     assert!(!rt.tree.nodes.iter().any(|n| n.path == path), "field finished exiting");
-    assert!(!rt.edit.input_scroll.contains_key(&path), "prune_exited must prune finished exiting field's input_scroll");
+    assert!(!rt.edit.input_scroll.contains_key(path.as_str()), "prune_exited must prune finished exiting field's input_scroll");
 }
 
 #[test]
@@ -509,12 +509,12 @@ fn input_scroll_prunes_on_multiline_replacement_and_stays_bounded_across_unmount
     let mut rt = Runtime::new(S { key_id: Some(0), single_line: true, edit }, view, (200.0, 80.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let path0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field-0")).unwrap().path.clone();
-    assert!(rt.edit.input_scroll[&path0] > 100.0);
+    assert!(rt.edit.input_scroll[path0.as_str()] > 100.0);
 
     // Switching the same path to multi-line prunes its stale single-line scroll entry.
     rt.update(|s, _| s.single_line = false);
     rt.frame(1.0 / 60.0);
-    assert!(!rt.edit.input_scroll.contains_key(&path0), "multi-line replacement must prune stale input_scroll");
+    assert!(!rt.edit.input_scroll.contains_key(path0.as_str()), "multi-line replacement must prune stale input_scroll");
 
     // Repeated direct mounts and unmounts of distinct keyed focused inputs never accumulate entries.
     for k in 1..=40 {
@@ -528,4 +528,232 @@ fn input_scroll_prunes_on_multiline_replacement_and_stays_bounded_across_unmount
     rt.update(|s, _| s.key_id = None);
     rt.frame(1.0 / 60.0);
     assert!(rt.edit.input_scroll.is_empty(), "unmounting the last single-line field leaves input_scroll empty");
+}
+
+#[test]
+fn incremental_path_ids_pruning_matches_full_retain_including_parked_and_reveals() {
+    use crate::memo;
+
+    struct S {
+        show_tab: bool,
+        show_rev: bool,
+        dyn_count: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let tab = s.show_tab.then(|| {
+            memo("parked-tab", 0u32, || {
+                col()
+                    .w_full()
+                    .children((0..12).map(|i| el().key(format!("p{i}")).h(16.0).child(text(format!("parked {i}")))))
+            })
+        });
+        let rev = s.show_rev.then(|| {
+            text("streaming words stay pinned").key("rev").w(200.0).wrap().reveal(0.2)
+        });
+        col()
+            .key("root")
+            .size(320.0, 400.0)
+            .children((0..120).map(|i| el().key(format!("s{i}")).h(12.0)))
+            .children((0..s.dyn_count).map(|i| el().key(format!("d{i}")).h(12.0)))
+            .children(tab)
+            .children(rev)
+    }
+
+    let mut rt = Runtime::new(
+        S { show_tab: true, show_rev: true, dyn_count: 6 },
+        view,
+        (320.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let parked_paths: Vec<(String, NodeId)> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.path.contains("parked-tab"))
+        .map(|n| (n.path.to_string(), n.id))
+        .collect();
+    assert!(parked_paths.len() >= 12);
+    let rev_path = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("rev"))
+        .unwrap()
+        .path
+        .to_string();
+    let rev_id = rt.tree.path_ids[rev_path.as_str()];
+
+    // Park `parked-tab` and unmount `rev` (keeping `rev` pinned by `motion.has_reveal`).
+    rt.update(|s, tx| {
+        s.show_tab = false;
+        s.show_rev = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo.parked.parked_id_count() >= 12, "parked tab must register parked_ids");
+    assert!(rt.motion.has_reveal(rev_id), "unmounted reveal must remain pinned");
+    for (p, id) in &parked_paths {
+        assert_eq!(rt.tree.path_ids.get(p.as_str()).copied(), Some(*id));
+    }
+    assert_eq!(rt.tree.path_ids.get(rev_path.as_str()).copied(), Some(rev_id));
+
+    // Unmount 3 dynamic rows out of ~150 paths (`3 * 4 < 150`): must take O(removed) incremental path!
+    super::prune::reset_path_prune_stats();
+    rt.update(|s, tx| {
+        s.dyn_count = 3;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    let (inc, full) = super::prune::path_prune_stats();
+    assert!(
+        inc >= 1 && full == 0,
+        "small unmount must use O(removed) incremental path_ids prune (inc={inc}, full={full})"
+    );
+
+    // Every unmounted dynamic row is pruned while every live, parked, and reveal-pinned path survives.
+    for i in 3..6 {
+        assert!(
+            !rt.tree.path_ids.contains_key(format!("root/d{i}").as_str()),
+            "unmounted root/d{i} must be pruned"
+        );
+    }
+    for i in 0..3 {
+        assert!(rt.tree.path_ids.contains_key(format!("root/d{i}").as_str()));
+    }
+    for (p, id) in &parked_paths {
+        assert_eq!(
+            rt.tree.path_ids.get(p.as_str()).copied(),
+            Some(*id),
+            "parked path {p} must survive incremental prune"
+        );
+    }
+    assert_eq!(
+        rt.tree.path_ids.get(rev_path.as_str()).copied(),
+        Some(rev_id),
+        "reveal-pinned path must survive incremental prune"
+    );
+
+    // Exact parity check against full `retain` predicate.
+    let expected: HashSet<(String, NodeId)> = rt
+        .tree
+        .path_ids
+        .iter()
+        .filter(|(_, id)| {
+            rt.tree.node_index.contains_key(id)
+                || rt.commit.memo.parked.contains_node_id(**id)
+                || rt.scroll.scrolls.contains_key(id)
+                || rt.motion.stacks.contains_key(id)
+                || rt.motion.grows.contains_key(id)
+                || rt.motion.has_reveal(**id)
+        })
+        .map(|(p, &id)| (p.to_string(), id))
+        .collect();
+    let actual: HashSet<(String, NodeId)> = rt
+        .tree
+        .path_ids
+        .iter()
+        .map(|(p, &id)| (p.to_string(), id))
+        .collect();
+    assert_eq!(actual, expected, "incremental path_ids prune must match full retain identically");
+
+    // Once the reveal expires, the next incremental prune retires both the newly unmounted row and
+    // the unpinned reveal path without falling back to a full sweep.
+    rt.motion.clear_reveals_for_test();
+    super::prune::reset_path_prune_stats();
+    rt.update(|s, tx| {
+        s.dyn_count = 2;
+        tx.instant();
+    });
+    rt.frame(3.0 / 60.0);
+    let (inc2, full2) = super::prune::path_prune_stats();
+    assert!(
+        inc2 >= 1 && full2 == 0,
+        "expired reveal + 1 unmount must stay on incremental prune (inc={inc2}, full={full2})"
+    );
+    assert!(!rt.tree.path_ids.contains_key("root/d2"));
+    assert!(
+        !rt.tree.path_ids.contains_key(rev_path.as_str()),
+        "expired reveal path must be pruned once unpinned"
+    );
+
+    // Idle `rest()` takes the full-retain teardown path and drops parked paths cleanly.
+    rt.rest();
+    for (p, _) in &parked_paths {
+        assert!(!rt.tree.path_ids.contains_key(p.as_str()), "rest() must drop parked path {p}");
+    }
+    assert!(rt.tree.pinned_unmounted_paths.is_empty());
+}
+
+#[test]
+fn detached_picked_path_never_evades_pruning_after_active_trim_with_parked_tab() {
+    use crate::memo;
+
+    struct S {
+        show_tab: bool,
+        show_picked: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let tab = s.show_tab.then(|| {
+            memo("trim-park-tab", 0u32, || {
+                col()
+                    .w_full()
+                    .children((0..12).map(|i| el().key(format!("tp{i}")).h(12.0).child(text(format!("tp {i}")))))
+            })
+        });
+        let picked = s.show_picked.then(|| el().key("picked-row").h(16.0));
+        col()
+            .key("root")
+            .size(320.0, 400.0)
+            .children((0..80).map(|i| el().key(format!("st{i}")).h(12.0)))
+            .children(tab)
+            .children(picked)
+    }
+
+    let mut rt = Runtime::new(
+        S { show_tab: true, show_picked: true },
+        view,
+        (320.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Park the tab, then run active `trim_unused()` so parked `path_ids` entries are stripped
+    // while `parked_id_count()` remains non-zero.
+    rt.update(|s, tx| {
+        s.show_tab = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo.parked.parked_id_count() >= 12);
+    rt.core_mut().trim_unused();
+    assert!(!rt.tree.parked_paths_exact, "trim_unused() must mark parked path residency unverified");
+
+    // Hold a live `NodePath` clone (simulating a `Picked` reference keeping `strong_count == 3`)
+    // across unmount so `NodePath::drop` does not hit `2 -> 1`, then verify it still prunes!
+    let picked_path = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("picked-row"))
+        .unwrap()
+        .path
+        .clone();
+    assert_eq!(picked_path.strong_count(), 3);
+
+    rt.update(|s, tx| {
+        s.show_picked = false;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(
+        !rt.tree.path_ids.contains_key(picked_path.as_str()),
+        "detached Picked path must never evade pruning even when parked_id_count > 0 after trim_unused"
+    );
+    // Zero TLS strong `Rc` retention: dropping `picked_path` leaves no background references.
+    assert_eq!(picked_path.strong_count(), 1);
+    drop(picked_path);
 }

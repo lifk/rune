@@ -34,6 +34,7 @@ fn sync_host<S: 'static>(rt: &mut Runtime<S>, host: &mut State) -> Vec<Effect> {
     machine::step(
         host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,
@@ -64,6 +65,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2_0001,
             ime_options: base,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Single-line text field gets IME_ACTION_DONE.
@@ -73,6 +75,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x01,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
 
@@ -83,6 +86,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x21,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -91,6 +95,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x11,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -99,6 +104,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x02,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -107,6 +113,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2002,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -115,6 +122,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x03,
             ime_options: base | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Search always uses IME_ACTION_SEARCH (whether single_line is set or not).
@@ -124,6 +132,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x01,
             ime_options: base | IME_ACTION_SEARCH,
             autofill: None,
+            accepts_content: false,
         }),
     );
     assert_eq!(
@@ -132,6 +141,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x01,
             ime_options: base | IME_ACTION_SEARCH,
             autofill: None,
+            accepts_content: false,
         }),
     );
 
@@ -142,6 +152,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x81,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Multi-line secret note/key preserves multi-line + password + NO_PERSONALIZED_LEARNING.
@@ -151,6 +162,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2_0081,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Secret numeric PIN pad uses TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD (0x12).
@@ -160,6 +172,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x12,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
     // Secret decimal preserves both number password and decimal flag (0x2012).
@@ -169,6 +182,7 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
             input_type: 0x2012,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
             autofill: None,
+            accepts_content: false,
         }),
     );
 
@@ -347,6 +361,7 @@ fn password_field_raises_password_keyboard_accepts_committed_text_and_drops_pree
         input_type: 0x81,
         ime_options: base_options() | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
         autofill: None,
+        accepts_content: false,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -399,7 +414,7 @@ fn password_field_raises_password_keyboard_accepts_committed_text_and_drops_pree
     let done = map_editor_action(IME_ACTION_DONE).unwrap();
     assert!(apply_text_input(
         rt.core_mut(),
-        TextInputAction::KeyDown { event: done, repeat: false },
+        TextInputAction::key_down(done, false),
     ));
     rt.frame(0.016);
     assert_eq!(rt.state.submitted, ["s3cret"]);
@@ -428,6 +443,7 @@ fn switching_between_field_kinds_restarts_input_and_none_mode_hides_keyboard() {
             input_type: expected_type,
             ime_options: expected_opts,
             autofill: None,
+            accepts_content: false,
         };
         assert_eq!(
             sync_host(&mut rt, &mut host),
@@ -478,6 +494,7 @@ fn tapping_already_focused_field_reshows_keyboard_without_restarting() {
         input_type: 0x21,
         ime_options: base_options() | IME_ACTION_DONE,
         autofill: None,
+        accepts_content: false,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -519,6 +536,7 @@ fn tapping_already_focused_field_reshows_keyboard_without_restarting() {
         input_type: 0x81,
         ime_options: base_options() | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
         autofill: None,
+        accepts_content: false,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -695,6 +713,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
     let e1: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: plain_snap.config,
@@ -717,6 +736,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
         machine::step(
             &mut host,
             Event::FrameDone {
+                drew: true,
                 animating: false,
                 wake_after_secs: None,
                 editor: otp_snap.config,
@@ -736,6 +756,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
         input_type: otp_cfg.input_type,
         ime_options: otp_cfg.ime_options,
         autofill: Some(Autofill::Off),
+        accepts_content: false,
     };
     assert!(off_cfg.autofill_off());
     assert_eq!(

@@ -3,10 +3,11 @@
 //! decodes its first frame.
 use crate::{ImageError, ImageLimits};
 
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 mod codec;
-#[cfg_attr(not(any(test, target_arch = "wasm32", feature = "avif")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
 mod limits;
+pub(crate) mod orientation;
 
 /// An AVIF brand an ISO-BMFF `ftyp` box declares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,33 +57,39 @@ pub(super) fn is_avif(bytes: &[u8]) -> bool {
 /// Decodes an AVIF still to straight-alpha sRGB RGBA8 under `limits`, enforcing the budget in
 /// preflight, inside `rav1d` (`Dav1dSettings::frame_size_limit`), and again before allocating the
 /// RGBA8 conversion buffer.
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let icc = limits::inspect_with(bytes, limits)?;
+    let orientation = orientation::parse_orientation(bytes).unwrap_or_default();
     let (w, h, mut pixels) = codec::decode_avif(bytes, limits)?;
     super::icc::convert_rgba_to_srgb(icc, &mut pixels);
-    Ok((w, h, pixels))
+    orientation.apply_rgba(w, h, pixels)
 }
 
-#[cfg(not(all(feature = "avif", not(target_arch = "wasm32"))))]
+#[cfg(all(feature = "avif", target_arch = "arm"))]
+pub(super) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    Err(ImageError("AVIF decoding is not supported on 32-bit ARM targets".into()))
+}
+
+#[cfg(any(not(feature = "avif"), all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     Err(ImageError("AVIF images need rune's `avif` feature".into()))
 }
 
 #[cfg(test)]
-#[cfg_attr(not(feature = "avif"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
 pub(super) fn rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError> {
     rgba_with_limits(bytes, ImageLimits::new())
 }
 
 /// Validates decoded dimensions and checked RGBA8 byte size against [`ImageLimits`] before
 /// allocating a conversion buffer.
-#[cfg_attr(not(any(test, all(feature = "avif", not(target_arch = "wasm32")))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
 pub(super) fn checked_rgba_bytes_with(w: usize, h: usize, limits: ImageLimits) -> Result<(u32, u32, usize), ImageError> {
     checked_rgba_bytes_raw(w, h, limits.max_side(), limits.max_pixels(), limits.max_alloc())
 }
 
-#[cfg_attr(not(any(test, all(feature = "avif", not(target_arch = "wasm32")))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
 pub(super) fn checked_rgba_bytes_raw(
     w: usize,
     h: usize,
@@ -102,16 +109,31 @@ pub(super) fn checked_rgba_bytes_raw(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize), ImageError> {
     checked_rgba_bytes_with(w, h, ImageLimits::new())
 }
 
-/// Validates an AVIF container and its AV1 headers against `limits`.
-#[cfg_attr(not(any(test, target_arch = "wasm32", feature = "avif")), allow(dead_code))]
-pub(super) fn check_limits_with(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
-    limits::check_with(bytes, limits)
+/// Validates an AVIF container and returns its declared primary `(width, height)`.
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
+pub(super) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
+    limits::dimensions_with(bytes, limits)
+}
+
+/// Returns display `[width, height]` for an AVIF still from its primary item's `irot` and `imir`
+/// properties, or `None` for AVIF sequences (`avis`) or malformed/unbounded containers.
+pub(super) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
+    if ftyp_brand(bytes) != Some(FtypBrand::Still) {
+        return None;
+    }
+    let orientation = orientation::parse_orientation(bytes)?;
+    Some(orientation.upright_dimensions(w, h))
 }
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "png"))]
+#[path = "orientation_tests.rs"]
+pub(crate) mod orientation_tests;

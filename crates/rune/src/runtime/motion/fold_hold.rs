@@ -19,6 +19,42 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     (viewport_h * 0.55).min(320.0)
 }
 
+/// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
+/// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
+/// between row `j` and the header.
+fn fold_leading_top_header(nodes: &[Node], tables: &types::NodeTables, j: usize, end: usize) -> Option<(usize, f32)> {
+    let h = (j + 1..end).find(|&i| {
+        nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
+    })?;
+    let row_content_bottom = nodes[j].target[3] - tables.node_inset(&nodes[j])[3] - 0.5;
+    let valid_chain = std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
+        .take_while(|&p| p > j)
+        .all(|p| {
+            nodes[p].in_flow()
+                && nodes[p].scroll.is_none()
+                && nodes[p].growth.is_none()
+                && !nodes[p].clips_y()
+                && nodes[p].vis.clip_radius.is_none()
+                && nodes[p].vis.clip_corners.is_none()
+                && nodes[p].target[3] >= row_content_bottom
+        });
+    if !valid_chain {
+        return None;
+    }
+    let is_ancestor = |k: usize| {
+        std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
+            .take_while(|&p| p > j)
+            .any(|p| p == k)
+    };
+    let leading = (j + 1..h).all(|k| {
+        !nodes[k].in_flow() || nodes[k].target[3] - nodes[k].target[1] <= 0.5 || is_ancestor(k)
+    });
+    let inset = nodes[h].sticky.as_ref().and_then(|st| st.vertical()).map_or(0.0, |(_, inset, tail)| {
+        if tail { inset - (nodes[h].target[3] - nodes[h].target[1]) } else { inset }
+    });
+    leading.then_some((h, inset))
+}
+
 impl RuntimeCore {
     /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
@@ -29,19 +65,73 @@ impl RuntimeCore {
         let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
         let hold = self.scroll.requests.keeps().filter_map(|k| k.hold.as_ref()).find(|h| within(&h.path))?;
         let mut end = j + 1;
-        while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
+        while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let header = (j + 1..end).find(|&i| nodes[i].path == hold.path)?;
         if to > nodes[header].target[3] - nodes[j].target[1] + 0.5 { return None; }
+        // Only the innermost shutting fold owns `header`: when a nested fold is the last child
+        // of an outer fold, both satisfy `to <= header_bottom + 0.5`, so defer to the inner
+        // shutting fold here and let `cut_enclosing_shutting_folds` propagate its single cut up.
+        let inner_fold_owns_header = std::iter::successors(nodes[header].parent(), |&p| nodes[p].parent())
+            .take_while(|&p| p > j)
+            .any(|anc| {
+                nodes[anc].glide.is_some()
+                    && nodes[anc].parent().is_some_and(|stack| {
+                        stack > j
+                            && nodes[stack].growth.is_some()
+                            && !nodes[stack].instant_changes()
+                            && self.commit.virtuals.get(nodes[stack].path.as_str()).is_none_or(|v| v.uses_growth_rows())
+                    })
+                    && {
+                        let anc_to = nodes[anc].target[3] - nodes[anc].target[1];
+                        anc_to <= nodes[header].target[3] - nodes[anc].target[1] + 0.5
+                            && self.motion.grows.get(&nodes[anc].id).is_some_and(|g| {
+                                anc_to < g.target - 1e-4 && g.h > anc_to + 0.01
+                            })
+                    }
+            });
+        if inner_fold_owns_header {
+            return None;
+        }
         let header_id = nodes[header].id;
         let was = self.tree.nodes.iter().position(|n| n.id == header_id)
             .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?;
-        Some((self.scroll.stuck[was], hold.path.clone())).filter(|&(s, _)| s > 0.5)
+        Some((self.scroll.stuck[was][1], hold.path.clone())).filter(|&(s, _)| s > 0.5)
+    }
+
+    /// A nested fold in growth stack `c` dropped the part hidden below the viewport
+    /// and the part hidden above its held header. Subtract `cut` from every enclosing `shutting_fold()` track up
+    /// to that viewport (without lifting its own contents, which the inner fold already lifted) so
+    /// outer and inner fold heights stay locked 1:1 and rows below never jump.
+    pub(in crate::runtime) fn cut_enclosing_shutting_folds(&mut self, nodes: &[Node], c: usize, cut: f32) {
+        if cut <= 0.0 {
+            return;
+        }
+        for anc in std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent()) {
+            if nodes[anc].scroll.is_some() && nodes[anc].scroll_axes.y() {
+                break;
+            }
+            if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id) {
+                if g_anc.shutting_fold() {
+                    g_anc.cut_nested_above(cut);
+                } else if nodes[anc].parent().is_some_and(|p| nodes[p].growth.is_some()) {
+                    // Bottom-up `apply_growth_stacks` cuts inner folds before outer stacks run:
+                    // subtract the offscreen cut from the enclosing row now so outer delegation
+                    // sees only the animated nested deficit.
+                    let new_h = (nodes[anc].target[3] - nodes[anc].target[1]).max(0.0);
+                    let take = cut.min((g_anc.h - new_h).max(0.0));
+                    if take > 0.0 {
+                        g_anc.set_exact_h((g_anc.exact_h() - f64::from(take)).max(0.0));
+                        g_anc.target = (f64::from(g_anc.target) - f64::from(take)).max(f64::from(new_h)) as f32;
+                    }
+                }
+            }
+        }
     }
 
     /// The scroll viewport around growth stack `c` of the commit's `nodes` steps `cut` points
     /// back, as the folds in it dropped that much above what shows.
     pub(in crate::runtime) fn scroll_by_cut(&mut self, nodes: &[Node], c: usize, cut: f32) {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
         let Some(st) = self.scroll.scrolls.get_mut(&nodes[s].id) else { return };
         let cut = f64::from(cut);
@@ -53,7 +143,7 @@ impl RuntimeCore {
             st.note_source(crate::ScrollSource::Programmatic);
         }
         st.max = (st.max - cut).max(0.0);
-        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
     }
 
     /// Folds `held` (id, points cut below the window) in growth stack `c` of the commit's
@@ -62,7 +152,7 @@ impl RuntimeCore {
     /// instead each header comes down the share of the fold's travel the end can't take, so the
     /// bottom slides `slack` points over the whole shut, on the same spring.
     pub(in crate::runtime) fn give_way(&mut self, nodes: &[Node], c: usize, held: &[(NodeId, f32)]) {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
         let Some(st) = self.scroll.scrolls.get(&nodes[s].id) else { return };
         // How far the content's end sits below the viewport's bottom once the cuts land.
@@ -75,12 +165,126 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether `header_path` belongs to a fold row currently shutting with `give_way`.
+    #[inline]
+    pub(in crate::runtime) fn fold_header_giving(&self, header_path: &str) -> bool {
+        !self.motion.fold_headers.is_empty()
+            && self.motion.fold_headers.iter().any(|(id, path)| {
+                path == header_path
+                    && self.motion.grows.get(id).is_some_and(|g| g.give.is_some())
+            })
+    }
+
+    /// Whether `header_path` belongs to a fold row actively collapsing (`GrowTrack::shut` and
+    /// still `GrowTrack::moving`), excluding post-landing frames where exiting descendants keep
+    /// `shut()` true after collapse motion has finished.
+    #[inline]
+    pub(in crate::runtime) fn fold_header_shut(&self, header_path: &str) -> bool {
+        !self.motion.fold_headers.is_empty()
+            && self.motion.fold_headers.iter().any(|(id, path)| {
+                path == header_path
+                    && self.motion.grows.get(id).is_some_and(|g| g.shut() && g.moving())
+            })
+    }
+
+    /// Marks any `Hold` whose shutting fold just landed (`GrowTrack::moving()` flipped
+    /// `true -> false`) so `scroll_pose` and `follow_keeps` recognize that single final landing
+    /// step without suppressing subsequent post-landing compensations while descendants exit.
+    pub(in crate::runtime) fn finish_shut_hold(&mut self, row: NodeId) {
+        let Some(header) = self.motion.fold_headers.get(&row) else { return };
+        for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
+            if let Some(h) = &mut k.hold {
+                h.just_finished_shut_frames = 2;
+            }
+        }
+    }
+
+    /// Resting vertical scroll offset for a fold header held on viewport `i` when `RigidGlide`
+    /// should target-lock onto that offset during the collapse: `st.laid().unwrap_or(st.max)` for
+    /// `give_way` descent, or `(hdr_doc_y - h.inset)` clamped to `[0.0, end]` while a shutting
+    /// fold's shrinking bottom edge clamps its held header (`hdr_doc_y - st.offset <= h.inset - 1/64`).
+    #[inline]
+    pub(in crate::runtime) fn viewport_fold_hold_target_y(&self, i: usize, st: &ScrollState) -> Option<f64> {
+        if !self.scroll.requests.has_keeps() {
+            return None;
+        }
+        let vp = self.tree.nodes[i].path.as_str();
+        for k in self.scroll.requests.keeps() {
+            if k.viewport != vp {
+                continue;
+            }
+            let Some(h) = &k.hold else { continue };
+            if h.just_finished_give || self.fold_header_giving(&h.path) {
+                return Some(st.laid().unwrap_or(st.max));
+            }
+            if !(h.just_finished_shut_frames > 0
+                || self.fold_header_shut(&h.path)
+                || self.fold_hold_spine_moving(&h.path, vp))
+            {
+                continue;
+            }
+            let Some(hi) = self.live_index(&h.path) else { continue };
+            let Some(fi) = self.fold_row_for_header(&h.path, hi, i) else { continue };
+            let Some(g) = self.motion.grows.get(&self.tree.nodes[fi].id) else { continue };
+            let hdr_doc_y = f64::from(self.tree.nodes[hi].target[1] - self.tree.nodes[i].target[1])
+                + self.virtual_layout_origin_between(hi, i);
+            if hdr_doc_y - st.offset > f64::from(h.inset) - 1.0 / 64.0 {
+                continue;
+            }
+            let fold_doc_y = f64::from(self.tree.nodes[fi].target[1] - self.tree.nodes[i].target[1])
+                + self.virtual_layout_origin_between(fi, i);
+            let hdr_h = f64::from(self.tree.nodes[hi].local.h);
+            if fold_doc_y + f64::from(g.h) <= st.offset + f64::from(h.inset) + hdr_h + 1e-3 {
+                let end = st.laid().unwrap_or(st.max).max(0.0);
+                return Some((hdr_doc_y - f64::from(h.inset)).clamp(0.0, end));
+            }
+        }
+        None
+    }
+
+    /// Whether the shutting fold row for `header_path` or any ancestor up to (excluding)
+    /// `viewport_path` still has an active `prop::FRAME` or `prop::OFFSET` track.
+    #[inline]
+    pub(in crate::runtime) fn fold_hold_spine_moving(
+        &self,
+        header_path: &str,
+        viewport_path: &str,
+    ) -> bool {
+        let Some(hi) = self.live_index(header_path) else { return false };
+        let Some(vi) = self.live_index(viewport_path) else { return false };
+        let Some(fi) = self.fold_row_for_header(header_path, hi, vi) else { return false };
+        let store = self.scene.store();
+        std::iter::successors(Some(fi), |&a| self.tree.nodes[a].parent())
+            .take_while(|&a| a != vi)
+            .any(|a| {
+                let id = self.tree.nodes[a].id;
+                store.is_moving(id, prop::FRAME) || store.is_moving(id, prop::OFFSET)
+            })
+    }
+
+    fn fold_row_for_header(&self, header_path: &str, hi: usize, viewport: usize) -> Option<usize> {
+        self.motion
+            .fold_headers
+            .iter()
+            .find_map(|(id, path)| if path == header_path { self.tree.node_index.get(id).copied() } else { None })
+            .or_else(|| {
+                std::iter::successors(self.tree.nodes[hi].parent(), |&a| self.tree.nodes[a].parent())
+                    .take_while(|&a| a != viewport)
+                    .find(|&a| self.tree.nodes[a].growth.is_none() && self.motion.grows.contains_key(&self.tree.nodes[a].id))
+            })
+    }
+
     /// Fold `row`, shutting under its held header with `GrowTrack::give`, shut `d` points
-    /// further times its share: the hold on its header expects it that much lower.
-    pub(in crate::runtime) fn lower_hold(&mut self, row: NodeId, d: f32) {
+    /// further times its share: the hold on its header expects it that much lower. When `finished`
+    /// is true (`GrowTrack::give` just cleared on its final step), marks `Hold::just_finished_give`
+    /// for the single `follow_keeps` pass that consumes this final descent delta.
+    pub(in crate::runtime) fn lower_hold(&mut self, row: NodeId, d: f32, finished: bool) {
         let Some(header) = self.motion.fold_headers.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
             k.was += d;
+            if finished && let Some(h) = &mut k.hold {
+                h.just_finished_give = true;
+            }
         }
     }
 
@@ -91,7 +295,12 @@ impl RuntimeCore {
     pub(in crate::runtime) fn end_takes_over(&mut self) {
         if self.motion.fold_headers.is_empty() || !self.scroll.requests.has_keeps() { return; }
         let giving: Vec<&String> = self.motion.fold_headers.iter()
-            .filter(|(id, _)| self.motion.grows.get(id).is_some_and(|g| g.give.is_some_and(|share| (g.h - g.target) * (1.0 - share) < 0.5)))
+            .filter(|(id, _)| self.motion.grows.get(id).is_some_and(|g| {
+                g.give.is_some_and(|share| {
+                    let rem = g.h - g.target;
+                    if share >= 1.0 - 1e-4 { rem < 0.5 } else { rem * (1.0 - share) < 0.5 }
+                })
+            }))
             .map(|(_, p)| p).collect();
         if giving.is_empty() { return; }
         let pinned = |viewport: &str| self.tree.path_ids.get(viewport).and_then(|id| self.scroll.scrolls.get(id)).is_some_and(|st| st.pinned());
@@ -103,11 +312,11 @@ impl RuntimeCore {
     /// use `stack_h` for `c`, `stack_extent` for already-applied outer/sibling stacks, and
     /// `target[3]` otherwise, compared against `nodes[s].target[3]`.
     pub(in crate::runtime) fn viewport_spare(&self, nodes: &[Node], c: usize, stack_h: f32) -> f32 {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let content_bottom = (s + 1..nodes.len())
-            .take_while(|&k| nodes[k].parent >= Some(s))
-            .filter(|&k| nodes[k].parent == Some(s) && nodes[k].in_flow && !self.is_exiting(nodes[k].id))
+            .take_while(|&k| nodes[k].parent() >= Some(s))
+            .filter(|&k| nodes[k].parent() == Some(s) && nodes[k].in_flow() && !self.is_exiting(nodes[k].id))
             .map(|k| {
                 if k == c {
                     nodes[c].target[1] + stack_h
@@ -119,7 +328,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - content_bottom).max(0.0)
+        (nodes[s].target[3] - self.tree.tables.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
@@ -132,13 +341,13 @@ impl RuntimeCore {
     /// room remaining below the viewport's presented content; returns how much of `spare` this
     /// fold consumes.
     pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let viewport = &nodes[s].path;
         let pinned = self.scroll.scrolls.get(&nodes[s].id).is_some_and(|st| st.pinned());
         if !pinned && !giving { return 0.0; }
         let mut end = j + 1;
-        while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
+        while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
             k.viewport == *viewport
                 && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
@@ -166,8 +375,8 @@ impl RuntimeCore {
         {
             let was = sticky::keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, v);
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
-                path: below.path.clone(),
-                viewport: viewport.clone(),
+                path: below.path.to_string(),
+                viewport: viewport.to_string(),
                 was,
                 virtual_row: None,
                 hold: None,
@@ -175,13 +384,23 @@ impl RuntimeCore {
                 explicit: false,
             })));
         }
-        // How far below the viewport's top the fold's top showed: its header rises that far.
-        let shown = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
+        // How far below the viewport's top the fold's top (or its leading sticky top header)
+        // showed: its header rises that far.
+        let raw_row_y = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
             let row = self.tree.nodes.iter().position(|n| n.id == nodes[j].id)?;
             let view = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)?;
-            let scale = self.paint.drawn_scale.get(view).copied().filter(|&k| k > 1e-4)?;
-            Some(((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale).max(0.0))
-        }).flatten().unwrap_or(0.0);
+            let scale = self.paint.drawn_scale_at(view);
+            if scale <= 1e-4 { return None; }
+            Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
+        }).flatten();
+        let shown = raw_row_y.unwrap_or(0.0).max(0.0);
+        let leading_hdr = fold_leading_top_header(nodes, &self.tree.tables, j, end);
+        let hdr_shown = match (raw_row_y, leading_hdr) {
+            (Some(ry), Some((h, inset))) => {
+                (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)
+            }
+            _ => shown,
+        };
         let Some(g) = self.motion.grows.get_mut(&nodes[j].id) else { return 0.0 };
         // And what its contents hid below its bottom edge shows: for a fold opening from rest,
         // all it opens, so its spring carries it whole with its contents still in its layout.
@@ -194,11 +413,18 @@ impl RuntimeCore {
         // frames. Only a single growth owner can land an offscreen remainder atomically
         // with the viewport offset; nested folds must traverse their full spring instead.
         let nested = nodes[j + 1..end].iter().any(|n| n.growth.is_some())
-            || std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+            || std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
                 .take_while(|&p| p != s).any(|p| nodes[p].growth.is_some());
-        let sweep = if already_lifted || nested { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
+        let sweep = if already_lifted || nested { f32::INFINITY } else { hdr_shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
         let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
-        g.ride_up_within(shown + below, sweep, spare);
+        g.ride_up_within(hdr_shown + below, sweep, spare);
+        let lifts = g.has_lift();
+        if lifts
+            && !self.motion.fold_headers.contains_key(&nodes[j].id)
+            && let Some((h, _)) = leading_hdr
+        {
+            self.motion.insert_fold_header(nodes[j].id, nodes[h].path.to_string());
+        }
         consumed
     }
 
@@ -214,9 +440,16 @@ impl RuntimeCore {
         st.offset += delta;
         st.note_anchor_shift(delta);
         st.max = st.max.max(st.offset);
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut st.mode {
+            *to = (*to + delta).max(0.0);
+        }
         let Some(&ri) = self.tree.node_index.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
             if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fold_hold_tests.rs"]
+mod tests;

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ahash::HashSet;
-use tracing::{info, warn};
+use crate::tracing::{info, warn};
 
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
@@ -140,6 +140,9 @@ pub struct WindowState {
     /// Whether we should decorate the frame.
     decorate: bool,
 
+    /// Rune: bottom corner radius (in logical points) requested by Rune's own Wayland CSD frame.
+    content_corner_radius: f32,
+
     /// Min size.
     min_inner_size: LogicalSize<u32>,
     max_inner_size: Option<LogicalSize<u32>>,
@@ -214,6 +217,7 @@ impl WindowState {
             selected_cursor: Default::default(),
             cursor_visible: true,
             decorate: true,
+            content_corner_radius: 0.,
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -311,7 +315,7 @@ impl WindowState {
         configure: WindowConfigure,
         shm: &Shm,
         subcompositor: &Option<Arc<SubcompositorState>>,
-    ) -> bool {
+    ) -> ConfigureOutcome {
         // NOTE: when using fractional scaling or wl_compositor@v6 the scaling
         // should be delivered before the first configure, thus apply it to
         // properly scale the physical sizes provided by the users.
@@ -441,10 +445,16 @@ impl WindowState {
             // NOTE: `None` is present for the initial configure, thus we must always resize.
             .unwrap_or(true);
 
+        let occluded = suspended_occlusion_transition(
+            self.window.xdg_toplevel().version(),
+            old_state,
+            new_state,
+        );
+
         // NOTE: Set the configure before doing a resize, since we query it during it.
         self.last_configure = Some(configure);
 
-        if state_change_requires_resize || new_size != self.inner_size() {
+        let resized = if state_change_requires_resize || new_size != self.inner_size() {
             self.resize(new_size);
             true
         } else {
@@ -453,7 +463,9 @@ impl WindowState {
             // state.
             self.reload_transparency_hint();
             false
-        }
+        };
+
+        ConfigureOutcome { resized, occluded }
     }
 
     /// Compute the bounds for the inner size of the surface.
@@ -681,21 +693,40 @@ impl WindowState {
         Some((server, tiled, capabilities))
     }
 
-    /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-    /// corners, which the client-side frame leaves it (the frame's visible border lies just
-    /// outside it). Zero when no client-side frame is drawn, and when the frame draws the window
-    /// square: maximized, tiled or fullscreen.
+    /// Rune: floating bottom corner radius (in logical points) for Wayland client-side frames,
+    /// used both by `reload_transparency_hint` to exclude the rounded corner squares from
+    /// `wl_surface.set_opaque_region` and by Rune's Wayland backdrop mask.
     #[inline]
     pub fn content_corner_radius(&self) -> f32 {
-        #[cfg(feature = "sctk-adwaita")]
-        if let Some(frame) = self
-            .frame
-            .as_ref()
-            .filter(|frame| self.decorate && !frame.is_hidden())
+        let floating = self.last_configure.as_ref().is_none_or(|configure| {
+            !configure.is_maximized() && !configure.is_fullscreen() && !configure.is_tiled()
+        });
+        if !floating {
+            return 0.;
+        }
+        if self.content_corner_radius > 0. {
+            return self.content_corner_radius;
+        }
+        if self.decorate
+            && self
+                .last_configure
+                .as_ref()
+                .is_some_and(|configure| configure.decoration_mode == DecorationMode::Client)
         {
-            return frame.content_corner_radius();
+            return 10.;
         }
         0.
+    }
+
+    /// Rune: updates the floating bottom corner radius for Rune's own Wayland CSD frame and
+    /// refreshes `wl_surface.set_opaque_region` when it changes.
+    #[inline]
+    pub fn set_content_corner_radius(&mut self, radius: f32) {
+        let radius = if radius.is_finite() && radius > 0. { radius } else { 0. };
+        if self.content_corner_radius != radius {
+            self.content_corner_radius = radius;
+            self.reload_transparency_hint();
+        }
     }
 
     /// Get the outer size of the window.
@@ -705,6 +736,18 @@ impl WindowState {
             .as_ref()
             .map(|frame| frame.add_borders(self.size.width, self.size.height).into())
             .unwrap_or(self.size)
+    }
+
+    /// Rune: logical `(x, y, width, height)` matching `xdg_surface.set_window_geometry`.
+    #[inline]
+    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
+        if let Some(frame) = self.frame.as_ref() {
+            let (x, y) = frame.location();
+            let (width, height) = frame.add_borders(self.size.width, self.size.height);
+            (x, y, width, height)
+        } else {
+            (0, 0, self.size.width, self.size.height)
+        }
     }
 
     /// Register pointer on the top-level.
@@ -859,7 +902,7 @@ impl WindowState {
             RootCustomCursor { inner: PlatformCustomCursor::Wayland(cursor) } => cursor.0,
             #[cfg(x11_platform)]
             RootCustomCursor { inner: PlatformCustomCursor::X(_) } => {
-                tracing::error!("passed a X11 cursor to Wayland backend");
+                crate::tracing::error!("passed a X11 cursor to Wayland backend");
                 return;
             },
         };
@@ -1438,6 +1481,36 @@ impl<S: PartialEq> ActiveTouches<S> {
     }
 }
 
+/// Rune: outcome of applying an `xdg_toplevel::configure` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigureOutcome {
+    /// Whether the window should emit `WindowEvent::Resized`.
+    pub resized: bool,
+    /// Ordered `WindowEvent::Occluded` transition when `xdg_toplevel` v6
+    /// `XdgWindowState::SUSPENDED` changes (or is set on the initial configure).
+    pub occluded: Option<bool>,
+}
+
+/// Rune: computes any `WindowEvent::Occluded` transition implied by `xdg_toplevel` v6
+/// `XdgWindowState::SUSPENDED` changing between `old_state` and `new_state`.
+///
+/// Compositors bound below `xdg_toplevel` v6 cannot report `SUSPENDED`, so this returns `None`.
+/// On v6+, an initial configure (`old_state == None`) assumes a newly created window starts
+/// visible and emits `Some(true)` only when the toplevel starts suspended.
+#[inline]
+pub(crate) fn suspended_occlusion_transition(
+    xdg_toplevel_version: u32,
+    old_state: Option<XdgWindowState>,
+    new_state: XdgWindowState,
+) -> Option<bool> {
+    if xdg_toplevel_version < 6 {
+        return None;
+    }
+    let was_suspended = old_state.is_some_and(|state| state.contains(XdgWindowState::SUSPENDED));
+    let is_suspended = new_state.contains(XdgWindowState::SUSPENDED);
+    (is_suspended != was_suspended).then_some(is_suspended)
+}
+
 /// Whether a surface-local logical coordinate lies inside a surface of `size`.
 fn position_within_surface(position: LogicalPosition<f64>, size: LogicalSize<u32>) -> bool {
     position.x >= 0.0
@@ -1491,5 +1564,48 @@ mod touch_serial_tests {
         assert!(!position_within_surface(LogicalPosition::new(f64::NEG_INFINITY, 10.0), size));
         assert!(!position_within_surface(LogicalPosition::new(0.0, 0.0), LogicalSize::new(0, 480)));
         assert!(!position_within_surface(LogicalPosition::new(0.0, 0.0), LogicalSize::new(640, 0)));
+    }
+
+    #[test]
+    fn suspended_occlusion_transition_tracks_v6_minimize_restore_and_deduplicates() {
+        use super::{suspended_occlusion_transition, XdgWindowState};
+
+        let empty = XdgWindowState::empty();
+        let activated = XdgWindowState::ACTIVATED;
+        let maximized = XdgWindowState::MAXIMIZED;
+        let suspended = XdgWindowState::SUSPENDED;
+
+        // Initial configure assumes visible: no spurious Occluded(false) unless initially suspended.
+        assert_eq!(suspended_occlusion_transition(6, None, empty), None);
+        assert_eq!(suspended_occlusion_transition(6, None, activated), None);
+        assert_eq!(suspended_occlusion_transition(6, None, suspended), Some(true));
+
+        // Focus-only and resize/maximize-only configures emit no occlusion event.
+        assert_eq!(suspended_occlusion_transition(6, Some(empty), activated), None);
+        assert_eq!(suspended_occlusion_transition(6, Some(activated), empty), None);
+        assert_eq!(suspended_occlusion_transition(6, Some(activated), activated | maximized), None);
+
+        // Minimize -> Occluded(true); repeated suspended configures deduplicate.
+        assert_eq!(suspended_occlusion_transition(6, Some(activated), suspended), Some(true));
+        assert_eq!(suspended_occlusion_transition(6, Some(empty), suspended), Some(true));
+        assert_eq!(suspended_occlusion_transition(6, Some(suspended), suspended), None);
+        assert_eq!(suspended_occlusion_transition(6, Some(suspended), suspended | maximized), None);
+
+        // Restore -> Occluded(false); repeated visible configures deduplicate.
+        assert_eq!(suspended_occlusion_transition(6, Some(suspended), empty), Some(false));
+        assert_eq!(suspended_occlusion_transition(6, Some(suspended), activated), Some(false));
+        assert_eq!(suspended_occlusion_transition(6, Some(empty), empty), None);
+
+        // Future xdg-shell versions >= 6 remain active.
+        assert_eq!(suspended_occlusion_transition(7, Some(empty), suspended), Some(true));
+        assert_eq!(suspended_occlusion_transition(7, Some(suspended), activated), Some(false));
+
+        // Compositors on xdg-shell < v6 cannot advertise SUSPENDED: never emit false occlusion.
+        for version in [1, 5] {
+            assert_eq!(suspended_occlusion_transition(version, None, empty), None);
+            assert_eq!(suspended_occlusion_transition(version, None, suspended), None);
+            assert_eq!(suspended_occlusion_transition(version, Some(empty), suspended), None);
+            assert_eq!(suspended_occlusion_transition(version, Some(suspended), empty), None);
+        }
     }
 }

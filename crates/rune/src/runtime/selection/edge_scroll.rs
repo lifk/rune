@@ -221,6 +221,17 @@ impl EdgeScroll {
 
     /// Stepping, or about to: not idle, nor resting at an end.
     pub(in crate::runtime) fn running(&self) -> bool { matches!(self.state, State::Running { .. } | State::Laying { .. }) }
+
+    /// Whether selection edge auto-scroll is actively holding viewport `id` on axis `h` (`true` = X).
+    #[inline]
+    pub(in crate::runtime) fn holds(&self, id: NodeId, h: bool) -> bool {
+        match self.state {
+            State::Idle => false,
+            State::Running { scroll, .. }
+            | State::Laying { scroll, .. }
+            | State::AtEnd { scroll, .. } => scroll.id == id && scroll.horizontal == h,
+        }
+    }
 }
 
 /// Points a second for a pointer `past` points beyond the edge.
@@ -252,6 +263,7 @@ impl caret::TextInputState {
     pub(in crate::runtime) fn clear_input_click(&mut self) {
         if self.input_click.dragging_path().is_some() { self.stop_edge_scroll(); }
         self.input_click.clear();
+        self.text_drag.cancel();
     }
 
     /// Stops following a dragged text field and stops any edge scroll it was driving.
@@ -259,6 +271,7 @@ impl caret::TextInputState {
     pub(in crate::runtime) fn drop_input_drag(&mut self) {
         if self.input_click.dragging_path().is_some() { self.stop_edge_scroll(); }
         self.input_click.drop_drag();
+        self.text_drag.cancel();
     }
 
     /// Updates input-click and handle-drag state for a focus change and stops any edge scroll if
@@ -267,6 +280,7 @@ impl caret::TextInputState {
     pub(in crate::runtime) fn on_input_focus_change(&mut self, focused: Option<&str>) {
         let was = self.input_click.dragging_path().is_some();
         self.input_click.on_focus_change(focused);
+        self.text_drag.on_focus_change(focused);
         let dropped_handle = self.handle_drag.field_path().is_some_and(|p| Some(p) != focused);
         if dropped_handle {
             self.handle_drag = super::touch_ui::HandleDrag::Idle;
@@ -287,9 +301,13 @@ impl RuntimeCore {
     }
 
     /// Position in view points currently driving edge scroll (a dragged touch handle, else a held
-    /// pointer).
+    /// pointer or an active selection drag).
     fn edge_scroll_pos(&self) -> Option<(f32, f32)> {
-        self.edit.handle_drag.pos().or_else(|| self.pointer.pressing().then_some(self.pointer.pos).flatten())
+        self.edit.handle_drag.pos().or_else(|| {
+            (self.pointer.pressing() || self.edit.selectable.phase.dragging())
+                .then_some(self.pointer.pos)
+                .flatten()
+        })
     }
 
     /// The node holding the active selection drag: a selectable text or a multiline `text_input`.
@@ -303,7 +321,7 @@ impl RuntimeCore {
 
     /// The held pointer moved to (`x`, `y`): step while it's at or past an edge the selection's
     /// viewport can still scroll past, and stop when it isn't.
-    pub(in crate::runtime) fn edge_scroll_moved(&mut self, x: f32, y: f32) {
+    pub(in crate::runtime) fn edge_scroll_moved_impl(&mut self, x: f32, y: f32) {
         if !self.dragging_selection() && self.edit.selectable.edge.state == State::Idle { return; }
         let edge = self.edge_at(x, y);
         let now = self.now_clock();
@@ -312,7 +330,7 @@ impl RuntimeCore {
     }
 
     /// Takes the step due by this frame.
-    pub(in crate::runtime) fn fire_edge_scroll(&mut self) {
+    pub(in crate::runtime) fn fire_edge_scroll_impl(&mut self) {
         let Some(attempt) = self.edit.selectable.edge.attempt() else { return };
         let edge = self.edge_scroll_pos().and_then(|(x, y)| self.edge_at(x, y));
         let effects = self.edit.selectable.edge.step(Event::Due { attempt, now: self.clock, edge });
@@ -387,23 +405,38 @@ impl RuntimeCore {
     /// lets go of it even when the step leaves it within the half point the wheel pins in.
     fn edge_scroll_by(&mut self, view: View, by: f64) {
         let id = view.id;
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        let moved = if view.horizontal {
-            let before = st.x.offset;
-            st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
-            st.x.motion = XMotion::Rest;
-            st.moved();
-            st.x.offset != before
-        } else {
-            let before = st.offset;
-            st.offset = (st.offset + by).clamp(0.0, st.max);
-            st.moved();
-            st.land(false);
-            st.offset != before
+        let delta = {
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+            let delta = if view.horizontal {
+                let before = st.x.offset;
+                st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                st.x.offset - before
+            } else {
+                let before = st.offset;
+                st.offset = (st.offset + by).clamp(0.0, st.max);
+                st.moved();
+                st.land(false);
+                st.offset - before
+            };
+            if delta != 0.0 {
+                st.note_source(crate::ScrollSource::Direct);
+            }
+            delta
         };
-        if moved {
-            st.note_source(crate::ScrollSource::Direct);
-            self.pointer.scroll_cancels_press(&self.tree, id);
+        if delta != 0.0 {
+            if !view.horizontal { self.cancel_glide_reveal_for(id); }
+            self.note_continuous_scroll_snap(id, view.horizontal);
+            self.scroll_cancels_press(id);
+            if self.edit.handle_drag.is_host() {
+                self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);
+                if view.horizontal {
+                    self.edit.selectable.host_scroll_delta[0] += delta as f32;
+                } else {
+                    self.edit.selectable.host_scroll_delta[1] += delta as f32;
+                }
+            }
         }
     }
 
@@ -412,12 +445,18 @@ impl RuntimeCore {
     /// scroll that way, then the innermost horizontal one's left or right (as drawn, inside its
     /// clips and the window), how fast that scrolls, and how far it still can.
     fn edge_at(&self, x: f32, y: f32) -> Option<Edge> {
-        if !self.edit.handle_drag.is_active() && (!self.dragging_selection() || !self.pointer.pressing()) {
+        if !self.edit.handle_drag.is_active()
+            && (!self.dragging_selection() || !(self.pointer.pressing() || self.edit.selectable.phase.dragging()))
+        {
             return None;
         }
-        let holder = self.drag_holder()?;
+        let host_group = self.edit.handle_drag.host_group_path();
+        let holder = if host_group.is_some() { None } else { Some(self.drag_holder()?) };
         let innermost = |horizontal: bool| {
-            std::iter::successors(Some(holder), |&p| self.tree.nodes[p].parent)
+            if let Some(gp) = host_group {
+                return self.host_edge_scroll_viewport(gp, horizontal);
+            }
+            std::iter::successors(holder, |&p| self.tree.nodes[p].parent())
                 .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal))
         };
         let v = innermost(false).and_then(|i| self.edge_of(i, false, y));
@@ -432,7 +471,7 @@ impl RuntimeCore {
     fn edge_of(&self, i: usize, horizontal: bool, at: f32) -> Option<Edge> {
         let id = self.tree.nodes[i].id;
         let st = self.scroll.scrolls.get(&id)?;
-        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent).map(|v| v / self.env.scale);
+        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale);
         let vis_h = if !horizontal && self.edit.handle_drag.is_active() {
             let kb = self.host.keyboard_inset();
             if kb > 0.0 { (self.viewport.1 - kb / self.host.zoom.k.max(1e-3)).max(0.0) } else { self.viewport.1 }

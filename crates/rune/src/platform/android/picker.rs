@@ -76,6 +76,10 @@ const ERR_PATH_UNSUPPORTED: &str =
 /// Claims the next pending file dialog from `rt`, refusing path-based and folder dialogs and
 /// translating handle-based open/save dialogs into a [`PickRequest`].
 pub(crate) fn take_pick(rt: &mut RuntimeCore) -> PickStep {
+    if let Some((id, _)) = rt.take_photo_picker() {
+        rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
+        return PickStep::Refused;
+    }
     let Some((kind, _)) = rt.file_dialog() else {
         return PickStep::None;
     };
@@ -186,8 +190,10 @@ pub(crate) fn open_mime_types(filters: &[(String, Vec<String>)]) -> (String, Vec
     }
     if !any_extension || mimes.is_empty() {
         ("*/*".into(), Vec::new())
-    } else if mimes.len() == 1 {
-        (mimes.remove(0), Vec::new())
+    } else if mimes.len() == 1
+        && let Some(mime) = mimes.pop()
+    {
+        (mime, Vec::new())
     } else {
         ("*/*".into(), mimes)
     }

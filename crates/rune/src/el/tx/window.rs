@@ -14,9 +14,9 @@ pub enum Shell {
     Relaunch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Shell {
     /// What follows the app's exit for this request, when it quits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn after(self) -> Option<crate::quit::After> {
         match self {
             Shell::Close => None,
@@ -91,24 +91,9 @@ impl Tx {
         self.cold_mut().user_close_request = true;
     }
 
-    /// Quit the app after this handler, whether or not it keeps running without a window. Every
-    /// open window's `App::on_quit` runs as it ends; no `on_close` does.
-    pub fn quit(&mut self) {
-        let cold = self.cold_mut();
-        cold.shell = cold.shell.max(Some(Shell::Quit));
-    }
-
-    /// Quit the app as [`Tx::quit`] does, then start it again, with the same arguments, once
-    /// this process has exited, as Electron's `app.relaunch()` and `app.quit()` do: a menu's
-    /// Restart, or an update put in place. A system shutdown or logoff that ends the app first
-    /// doesn't start it again.
-    pub fn relaunch(&mut self) {
-        self.cold_mut().shell = Some(Shell::Relaunch);
-    }
-
     /// Minimize this window after this handler, as its minimize button would (winit's
     /// `set_minimized` off macOS). On Windows and Linux, resizable borderless windows
-    /// (`WindowOptions { borderless: true, ..Default::default() }`) minimize when
+    /// (`WindowOptions::default().borderless(true)`) minimize when
     /// `WindowButtons::MINIMIZE` is enabled; does nothing (logging in debug builds) for a
     /// hidden window, a panel or launcher, a click-through overlay, a non-resizable
     /// borderless window, a borderless window on macOS, or a window without a minimize button.
@@ -153,7 +138,7 @@ impl Tx {
     ///
     /// ```
     /// # use rune::{el, Tx};
-    /// let _button = el().on_press_tx(|_: &mut (), tx: &mut Tx| tx.set_full_screen(true));
+    /// let _button = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_full_screen(true));
     /// ```
     pub fn set_full_screen(&mut self, full_screen: bool) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Set(full_screen));
@@ -185,9 +170,9 @@ impl Tx {
     /// system's appearance. Ignored on overlays, web, and headless.
     ///
     /// ```no_run
-    /// use rune::{ColorScheme, El, el};
+    /// use rune::{ColorScheme, El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_color_scheme(ColorScheme::Dark));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_color_scheme(ColorScheme::Dark));
     /// let _ = button;
     /// ```
     pub fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
@@ -213,9 +198,9 @@ impl Tx {
     /// unfocused). Ignored on web and headless.
     ///
     /// ```no_run
-    /// use rune::{El, WindowBackdrop, el};
+    /// use rune::{El, Tx, WindowBackdrop, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_backdrop(WindowBackdrop::Mica);
     /// });
     /// let _ = button;
@@ -241,15 +226,26 @@ impl Tx {
     /// [`Runtime::set_transparent`](crate::Runtime::set_transparent) in headless tests).
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_transparent(true);
     /// });
     /// let _ = button;
     /// ```
     pub fn set_window_transparent(&mut self, transparent: bool) {
         self.cold_mut().window_transparent = Some(transparent);
+    }
+
+    /// Sets this window's opacity (`0.0..=1.0`) on this change's spring (`Tx::motion`, else
+    /// `Tx::color_motion`, else [`tok::motion::DEFAULT`](crate::tok::motion::DEFAULT));
+    /// `Tx::instant`, Reduce Motion, and [`Spring::NONE`](crate::Spring::NONE) land in one frame.
+    /// Clamps non-finite/`< 0.0`/`> 1.0` into `[0.0, 1.0]` (`NaN` -> `1.0`), clears any
+    /// [`WindowHandle::bind_opacity`](crate::WindowHandle::bind_opacity) (last call wins), and
+    /// passes pointer hits through at `0.0`. Applied on macOS (`NSWindow.alphaValue`), Windows
+    /// (`SetLayeredWindowAttributes`), and `--desktop`; ignored on Linux, mobile, overlays, and web.
+    pub fn set_window_opacity(&mut self, opacity: f32) {
+        self.cold_mut().window_opacity = Some(crate::window::opacity::clamp_opacity(opacity));
     }
 
     /// Sets or clears this window's represented document path on macOS (`NSWindow.representedURL`),
@@ -263,9 +259,9 @@ impl Tx {
     ///
     /// ```no_run
     /// use std::path::PathBuf;
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_represented_file(Some(PathBuf::from("/tmp/notes.md")));
     /// });
     /// let _ = button;
@@ -282,33 +278,73 @@ impl Tx {
     /// until `set_document_edited(false)` is called.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_document_edited(true));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_document_edited(true));
     /// let _ = button;
     /// ```
     pub fn set_document_edited(&mut self, edited: bool) {
         self.cold_mut().document_edited = Some(edited);
     }
 
+    /// On web (`wasm32`), arms (`true`) or disarms (`false`) the browser's native "Leave site?"
+    /// confirmation prompt (`beforeunload` with `preventDefault()` and `returnValue = ""`) when
+    /// the user closes, reloads, or navigates away from the tab.
+    ///
+    /// Rune attaches the `beforeunload` listener only while `confirm` is `true` and detaches it
+    /// immediately when set back to `false` (or when the app quits or unmounts), so clean tabs
+    /// keep full browser back/forward cache (bfcache) eligibility. Repeated calls with the same
+    /// value are a no-op; multiple calls in one turn merge last-call-wins. Pair with
+    /// [`App::on_quit`](crate::App::on_quit) to flush unsaved state synchronously on `pagehide`.
+    /// No-op on native desktop, mobile, overlays, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, Tx, el};
+    ///
+    /// App::new(AppSpec::new("Draft", (640.0, 480.0), || false, |_, _| {
+    ///     el().on_press(|dirty: &mut bool, tx: &mut Tx| {
+    ///         *dirty = true;
+    ///         tx.set_confirm_leave(true);
+    ///     })
+    /// }))
+    /// .run();
+    /// ```
+    pub fn set_confirm_leave(&mut self, confirm: bool) {
+        self.cold_mut().confirm_leave = Some(confirm);
+    }
+
     /// Have a screen reader say `text` after this handler, without moving focus: a reply that
     /// finished, a request that arrived, an item that moved. `Polite` waits for the reader to
     /// finish what it's saying; `Assertive` interrupts it (errors and requests that block
-    /// work). Each window keeps one announcement, a live region of its own that draws nothing;
-    /// the last call in a frame wins, and saying the same words again says them again. With no
-    /// assistive technology listening it costs one string.
+    /// work). Calls with [`LiveRegion::Off`](crate::LiveRegion::Off) or blank text are ignored.
+    ///
+    /// Multiple announcements queued within the same frame or delivery cycle are retained in
+    /// bounded per-politeness queues (oldest dropped per lane on overflow) and flushed with
+    /// `Assertive` strictly ahead of `Polite`, so a later `Polite` update never overwrites or
+    /// downgrades an undelivered `Assertive` alert. Saying the same words again says them again.
+    /// With no assistive technology listening it costs only the queued string.
+    #[inline]
     pub fn announce(&mut self, text: impl Into<String>, how: crate::LiveRegion) {
-        if how != crate::LiveRegion::Off { self.cold_mut().announce = Some((text.into(), how)); }
+        if how == crate::LiveRegion::Off { return; }
+        self.announce_text(text.into(), how);
+    }
+
+    /// The non-generic body of [`Tx::announce`], shared by every `text` type.
+    fn announce_text(&mut self, text: String, how: crate::LiveRegion) {
+        if text.trim().is_empty() { return; }
+        self.cold_mut().announcements.push((text, how));
     }
 
     /// Open `url` in the system's default handler once this handler's frame is done: a browser
     /// for `http:` and `https:`, the mail app for `mailto:`. Other schemes (`file:`, an app's
     /// own) and malformed links are refused here with the reason and nothing opens. Headless
     /// runs and tests open nothing; read the requests with `Runtime::take_url_requests`.
-    /// [`Tx::open_url_then`] also says whether the open worked.
+    /// [`Tx::open_url_then`] also says whether the open worked; failure logs strip userinfo,
+    /// non-root paths, queries, fragments, and `mailto:` recipients, and
+    /// [`Tx::open_url_redacted`] / [`Tx::open_url_redacted_then`] omit the URL completely.
     pub fn open_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, redact_logs: false, opened: None });
         Ok(())
     }
 
@@ -316,10 +352,49 @@ impl Tx {
     /// [`App::same_tab_router`](crate::App::same_tab_router) gets it first (a single-page app
     /// routes it with `history.pushState`), else the browser loads it with `location.assign`.
     /// On web a link without a scheme (`/notes/42`) is relative to the page. Native opens it as
-    /// `open_url` does, and headless runs record it with the others.
+    /// `open_url` does, and headless runs record it with the others. Use
+    /// [`Tx::open_url_same_tab_redacted`] or [`Tx::open_url_same_tab_redacted_then`] to omit
+    /// the URL completely from failure logs.
     pub fn open_url_same_tab(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check_same_tab(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, redact_logs: false, opened: None });
+        Ok(())
+    }
+
+    /// On web, pushes a new browser history entry via `history.pushState` and updates
+    /// [`Cx::current_url`](crate::Cx::current_url) without reloading the page or re-firing
+    /// [`App::on_url_change`](crate::App::on_url_change).
+    ///
+    /// Accepts relative paths, queries, and fragments (`/notes/42`, `?tab=info`, `#top`) or
+    /// same-origin `http:`/`https:` URLs. Malformed URLs, `mailto:`, and non-HTTP schemes are
+    /// refused here with [`OpenUrlError`](crate::OpenUrlError); cross-origin targets and browser
+    /// `SecurityError` rejections are caught cleanly without updating the cached URL.
+    ///
+    /// Headless runs resolve relative URLs against [`Runtime::current_url`](crate::Runtime::current_url),
+    /// update it, and record the request for
+    /// [`Runtime::take_history_requests`](crate::Runtime::take_history_requests). Clean no-op on
+    /// live native windows.
+    pub fn push_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
+        let url = crate::open_url::check_history_url(url)?;
+        self.cold_mut().history_urls.push(crate::open_url::HistoryRequest {
+            url,
+            action: crate::open_url::HistoryAction::Push,
+        });
+        Ok(())
+    }
+
+    /// On web, replaces the current browser history entry via `history.replaceState` and updates
+    /// [`Cx::current_url`](crate::Cx::current_url) without pushing a new Back/Forward entry or
+    /// re-firing [`App::on_url_change`](crate::App::on_url_change).
+    ///
+    /// Uses the same URL validation, cross-origin safety, headless recording, and native no-op
+    /// behavior as [`Self::push_url`].
+    pub fn replace_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
+        let url = crate::open_url::check_history_url(url)?;
+        self.cold_mut().history_urls.push(crate::open_url::HistoryRequest {
+            url,
+            action: crate::open_url::HistoryAction::Replace,
+        });
         Ok(())
     }
 
@@ -343,9 +418,9 @@ impl Tx {
     /// recreation; last call in a turn wins. Applies before any resize queued in the same turn.
     ///
     /// ```no_run
-    /// use rune::{El, ResizeAnchor, el};
+    /// use rune::{El, ResizeAnchor, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_resize_anchor(ResizeAnchor::Bottom);
     /// });
     /// let _ = button;
@@ -364,9 +439,9 @@ impl Tx {
     /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Ignored on overlays and web.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_size_limits(Some((200.0, 240.0)), None);
     ///     tx.resize_window((200.0, 240.0));
     /// });
@@ -391,9 +466,9 @@ impl Tx {
     /// iOS, Android, web, overlays, and headless runs without a desktop.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_aspect_ratio(Some((9.0, 19.5)));
     /// });
     /// let _ = button;
@@ -410,13 +485,25 @@ impl Tx {
     /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_keep_awake(true));
     /// let _ = button;
     /// ```
     pub fn set_keep_awake(&mut self, keep_awake: bool) {
         self.cold_mut().keep_awake = Some(keep_awake);
+    }
+
+    /// Updates per-screen mobile system chrome preferences (supported orientations, status bar
+    /// visibility and style, home indicator auto-hide, and deferred system-gesture edges); the
+    /// last call in a turn wins.
+    ///
+    /// Applied immediately on iOS via `UIViewController` appearance and orientation refresh hooks;
+    /// tracked in [`Cx::system_chrome`](crate::Cx::system_chrome) and
+    /// [`Runtime::system_chrome`](crate::Runtime::system_chrome) as a zero-overhead no-op on
+    /// desktop and web.
+    pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.cold_mut().system_chrome = Some(chrome);
     }
 
     /// Resize this window's content to `size` points, as an onboarding window changes height
@@ -443,6 +530,38 @@ impl Tx {
     /// [`Tx::resize_window`] without the animation.
     pub fn resize_window_instant(&mut self, size: (f32, f32)) {
         self.frame_request(crate::window::frame::FrameRequest { size: Some(size), ..Default::default() });
+    }
+
+    /// Move and resize this window's content frame to `frame` (`[x, y, width, height]` in
+    /// top-down logical desktop points) on this change's spring (`Tx::motion`, else
+    /// `tok::motion::DEFAULT`). `Tx::instant`, `Spring::NONE`, and Reduce Motion jump.
+    ///
+    /// Negative `x`/`y` coordinates are valid for secondary displays left of or above the primary
+    /// display; non-finite coordinates and non-finite or non-positive sizes are ignored. Size and
+    /// position are clamped to the target display's usable work area without shrinking below the
+    /// window's minimum size (respecting any active aspect ratio). A request issued while another
+    /// frame move is in flight retargets the single four-component spring keeping its velocity,
+    /// firing [`App::on_frame_landed`](crate::App::on_frame_landed) /
+    /// [`WindowSpec::on_frame_landed`](crate::WindowSpec::on_frame_landed) with
+    /// `superseded: true` for the replaced request and `superseded: false` once the new target
+    /// lands. Multiple calls inside the same commit merge last-call-wins.
+    ///
+    /// - **macOS:** steps `NSWindow::setFrame:display:` each display frame on one spring.
+    /// - **Windows / X11:** applies atomically (`SetWindowPos` on Windows) and notifies once
+    ///   applied.
+    /// - **Wayland:** position is compositor-owned; applies the clamped size, ignores origin, and
+    ///   reports the applied frame.
+    /// - **`--desktop` / headless:** animates all four components on the virtual clock and fires
+    ///   `on_frame_landed` on the exact frame the spring settles.
+    /// - **Overlays / embedded layers:** ignored.
+    pub fn set_window_frame(&mut self, frame: [f32; 4]) {
+        let Some([x, y, w, h]) = crate::window::frame::sanitize_frame(frame) else { return };
+        self.frame_request(crate::window::frame::FrameRequest {
+            origin: Some((x, y)),
+            size: Some((w, h)),
+            animate: true,
+            ..Default::default()
+        });
     }
 
     /// Centre the window on its screen as AppKit's `center` does: centred across, slightly
@@ -472,6 +591,30 @@ impl Tx {
     /// })
     /// # ;
     /// ```
+    /// Start an interactive OS/compositor-driven window move (winit's `Window::drag_window`,
+    /// or `NSPanel::drag_window` on adopted macOS panels).
+    ///
+    /// Inside [`App::on_window_event`](crate::App::on_window_event) (and pointer handlers
+    /// running under [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate)), the
+    /// drag begins synchronously during the triggering press event so Wayland press serials
+    /// and AppKit `mouseDown:` drags remain valid. For static drag regions without custom
+    /// hit-testing, prefer [`El::window_drag`](crate::El::window_drag). Ignored on the web
+    /// and in headless runs.
+    pub fn drag_window(&mut self) {
+        self.cold_mut().drag_window = true;
+    }
+
+    /// Overrides this window's OS cursor shape programmatically (`Some(cursor)`), or clears
+    /// the override (`None`) to resume normal [`El::cursor`](crate::El::cursor) resolution.
+    ///
+    /// Routed through Rune's per-window cursor tracker so subsequent frames keep the
+    /// requested cursor (including macOS custom image cursors and Windows custom bitmaps)
+    /// until cleared with `set_cursor(None)` or until the pointer leaves the window. When
+    /// called multiple times in one turn, the last call wins.
+    pub fn set_cursor(&mut self, cursor: Option<crate::Cursor>) {
+        self.cold_mut().cursor_override = Some(cursor);
+    }
+
     pub fn drag_resize_window(&mut self, edge: crate::ResizeEdge) {
         self.frame_request(crate::window::frame::FrameRequest { resize_drag: Some(edge), ..Default::default() });
     }
@@ -502,8 +645,9 @@ impl Tx {
 
     /// The key of the window this handler or hook is running in: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`Cx::window_key`](crate::Cx::window_key) and
     /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///

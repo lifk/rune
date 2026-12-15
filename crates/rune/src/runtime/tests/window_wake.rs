@@ -178,7 +178,7 @@ fn a_zero_wake_does_not_hide_a_later_wake_in_a_coarse_frame() {
 #[test]
 fn timed_wakes_from_handlers_survive_transaction_merging() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("button").size(100.0, 100.0).on_press_tx(|_: &mut (), tx| {
+        el().key("button").size(100.0, 100.0).on_press(|_: &mut (), tx: &mut Tx| {
             tx.wake_after(std::time::Duration::from_millis(250));
         })
     }
@@ -561,7 +561,7 @@ fn a_handler_that_queues_work_or_requests_a_poll_has_its_work_polled_in_the_same
     #[derive(Default)]
     struct App { queued: Vec<u32>, done: Vec<u32>, request: bool }
     fn view(_: &App, _: &mut Cx<App>) -> El {
-        el().key("go").size(40.0, 40.0).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        el().key("go").size(40.0, 40.0).on_press(|s: &mut App, tx: &mut Tx| {
             s.queued.push(1);
             if s.request { tx.request_poll(); }
         })
@@ -595,7 +595,7 @@ fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers()
     }
     fn view(_: &Seen, cx: &mut Cx<Seen>) -> El {
         let max = cx.is_maximized();
-        el().key("btn").size(60.0, 40.0).on_press_tx(move |s: &mut Seen, tx: &mut Tx| {
+        el().key("btn").size(60.0, 40.0).on_press(move |s: &mut Seen, tx: &mut Tx| {
             s.view = max;
             s.press = tx.window_maximized();
         })
@@ -646,4 +646,53 @@ fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers()
     rt.pointer_up(30.0, 20.0);
     rt.frame(5.0 / 60.0);
     assert!(!rt.state.view && !rt.state.press);
+}
+
+#[test]
+fn has_native_menubar_rebuilds_view_and_memos_on_change() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        builds: Rc<Cell<usize>>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let native = cx.has_native_menubar();
+        let m = s.memo_builds.clone();
+        crate::col()
+            .child(el().key(if native { "native-bar" } else { "fallback-bar" }).size(40.0, 20.0))
+            .child(crate::memo("bar-memo", 0u64, move || {
+                m.set(m.get() + 1);
+                el().key("memo-inner").size(20.0, 10.0)
+            }))
+    }
+
+    let builds = Rc::new(Cell::new(0usize));
+    let memo_builds = Rc::new(Cell::new(0usize));
+    let mut rt = Runtime::new(
+        State { builds: builds.clone(), memo_builds: memo_builds.clone() },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("fallback-bar").is_some(), "headless defaults to no native menubar");
+    assert_eq!(memo_builds.get(), 1);
+
+    rt.set_has_native_menubar(false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(builds.get(), 1, "setting the same value does not dirty the view");
+
+    rt.set_has_native_menubar(true);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("native-bar").is_some());
+    assert_eq!(memo_builds.get(), 2, "memo rebuilds when has_native_menubar changes");
+
+    rt.set_has_native_menubar(false);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("fallback-bar").is_some());
+    assert_eq!(memo_builds.get(), 3);
 }

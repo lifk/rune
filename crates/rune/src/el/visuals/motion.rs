@@ -13,16 +13,112 @@ impl El {
     /// scales with its drawn rect—or the scaled subtree will paint over siblings and take their
     /// presses. A change springs on the element's layout
     /// spring (or [`Self::scale_motion`]); under Reduce Motion, and in an instant transaction, it
-    /// lands at once. Multiplies with transitions, `live_scale` and `press_scale`. Anything not
+    /// lands at once. Multiplies with transitions, `live_scale`, `hover_scale`, `group_scale` and `press_scale`. Anything not
     /// finite or below zero is `1.0`.
     pub fn scale(mut self, k: f32) -> Self {
         self.scale = if k.is_finite() && k >= 0.0 { k } else { 1.0 };
+        if self.scale != 1.0 {
+            rune_render::layers::register_layer_effects();
+        }
         self
     }
 
     /// The curve [`Self::scale`] changes on.
     pub fn scale_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().scale_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Scale this element and its entire subtree independently along X and Y by `(sx, sy)` about
+    /// its [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    ///
+    /// Negative factors mirror/flip the subtree (for example `scale_xy(-1.0, 1.0)` flips
+    /// horizontally), while `0.0` collapses it cleanly to an empty, non-hittable rect. Strictly
+    /// positive uniform pairs (`sx > 0.0 && sx == sy`) with no [`Self::skew_xy`] or
+    /// [`Self::transform_matrix`] stay on the crisp vector/text [`Self::scale`] path without
+    /// allocating an offscreen layer; non-uniform or negative scales composite through an isolated
+    /// affine layer with exact inverse-matrix hit testing.
+    ///
+    /// Multiplies with [`Self::scale`] and composes in CSS order
+    /// (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about [`Self::origin`].
+    /// Non-finite components default to `1.0`.
+    pub fn scale_xy(mut self, sx: f32, sy: f32) -> Self {
+        let clean = |v: f32| if v.is_finite() { if v == 0.0 { 0.0 } else { v } } else { 1.0 };
+        let next = [clean(sx), clean(sy)];
+        if next == [1.0, 1.0] && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.scale_xy = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
+    /// Skew (shear) this element and its entire subtree by `(ax, ay)` radians about its
+    /// [`origin`](Self::origin), matching CSS `skew(ax, ay)`:
+    /// `(x, y) -> (x + tan(ax) * y, tan(ay) * x + y)` relative to `origin`.
+    ///
+    /// Unlike [`Self::slant`] (which leans only the element's own outer box while keeping children
+    /// upright), `skew_xy` isolates and transforms the entire subtree together with exact
+    /// inverse-matrix hit testing. Non-finite angles and `|angle| >= FRAC_PI_2` normalize to
+    /// `0.0`. Singular combinations (such as `skew_xy(FRAC_PI_4, FRAC_PI_4)` where
+    /// `tan(ax) * tan(ay) == 1.0`) collapse cleanly to an empty, non-hittable rect.
+    ///
+    /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`].
+    pub fn skew_xy(mut self, ax: f32, ay: f32) -> Self {
+        let clean = |rad: f32| {
+            if rad.is_finite() && rad.abs() < std::f32::consts::FRAC_PI_2 {
+                let t = rad.tan();
+                if t.is_finite() && t != 0.0 { t } else { 0.0 }
+            } else {
+                0.0
+            }
+        };
+        let next = [clean(ax), clean(ay)];
+        if next == [0.0, 0.0] && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.skew_xy = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
+    /// Apply a general 2×3 affine transform `[a, b, c, d, tx, ty]` to this element and its entire
+    /// subtree about its [`origin`](Self::origin), in column-major CSS `matrix()` /
+    /// `rune_motion::Transform::to_affine` order:
+    /// `(x, y) -> (a * x + c * y + tx, b * x + d * y + ty)`, with `(x, y)` and `(tx, ty)` in
+    /// logical points relative to `origin`.
+    ///
+    /// Any matrix containing a non-finite value resets to identity. Singular or near-singular
+    /// finite matrices (zero determinant, e.g. `[1.0, 2.0, 2.0, 4.0, 0.0, 0.0]`) are preserved and
+    /// collapse the subtree cleanly to an empty, non-hittable rect without `NaN` or panics.
+    ///
+    /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`].
+    pub fn transform_matrix(mut self, matrix: [f32; 6]) -> Self {
+        let next = if matrix.iter().all(|v| v.is_finite()) {
+            let clean = matrix.map(|v| if v == 0.0 { 0.0 } else { v });
+            (clean != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).then_some(clean)
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.matrix = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
         self
     }
 
@@ -42,7 +138,11 @@ impl El {
     /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
-        if r != 0.0 || !self.vis.cold.is_empty() {
+        if r != 0.0 {
+            rune_render::layers::register_layer_effects();
+            rune_render::effect_warm::register_effect_warm();
+        }
+        if r != 0.0 || self.vis.cold.rotate != 0.0 {
             self.vis.cold_mut().rotate = r;
         }
         self
@@ -51,6 +151,177 @@ impl El {
     /// The curve [`Self::rotate`] changes on.
     pub fn rotate_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().rotate_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Turn this element and its entire subtree `radians` about the vertical axis through its
+    /// [`origin`](Self::origin) with perspective foreshortening (controlled by
+    /// [`Self::perspective`], defaulting to `1000.0` pt), like CSS
+    /// `transform: perspective(d) rotateY(a)` / SwiftUI `rotation3DEffect`.
+    ///
+    /// Uses right-handed screen orientation: positive angles turn the right edge away from the
+    /// viewer (shorter) and the left edge nearer (taller). Layout keeps the upright box so
+    /// siblings do not move; the subtree draws into an isolated layer composited as a
+    /// perspective-projected quad and hit testing follows the inverse homography. Composes in CSS
+    /// order (`perspective * rotate * rotate_y * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`]. Faces turned to or past ±90° (`cos(radians) <= 1e-6`) are culled and
+    /// neither draw nor receive pointer hits.
+    ///
+    /// A change springs on the element's layout spring (or [`Self::rotate_y_motion`]); under
+    /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
+    /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_y`]. Non-finite
+    /// values and `-0.0` normalize to `0.0`.
+    pub fn rotate_y(mut self, radians: f32) -> Self {
+        let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
+        if r != 0.0 {
+            rune_render::layers::register_layer_effects();
+            rune_render::effect_warm::register_effect_warm();
+        }
+        if r != 0.0 || self.vis.cold.rotate_y != 0.0 {
+            self.vis.cold_mut().rotate_y = r;
+        }
+        self
+    }
+
+    /// The curve [`Self::rotate_y`] changes on.
+    pub fn rotate_y_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().rotate_y_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Tilt this element and its entire subtree `radians` about the horizontal axis through its
+    /// [`origin`](Self::origin) with perspective foreshortening (controlled by
+    /// [`Self::perspective`], defaulting to `1000.0` pt), like CSS
+    /// `transform: perspective(d) rotateX(a)`.
+    ///
+    /// Positive angles tip the top edge away from the viewer (narrower) and bring the bottom edge
+    /// nearer (wider). Composes in order
+    /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
+    /// [`Self::origin`]. Faces turned to or past ±90° (`cos(radians) <= 1e-6`) are culled and
+    /// neither draw nor receive pointer hits.
+    ///
+    /// A change springs on the element's layout spring (or [`Self::rotate_x_motion`]); under
+    /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
+    /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_x`]. Non-finite
+    /// values and `-0.0` normalize to `0.0`.
+    pub fn rotate_x(mut self, radians: f32) -> Self {
+        let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
+        if r != 0.0 {
+            rune_render::layers::register_layer_effects();
+            rune_render::effect_warm::register_effect_warm();
+        }
+        if r != 0.0 || self.vis.cold.rotate_x != 0.0 {
+            self.vis.cold_mut().rotate_x = r;
+        }
+        self
+    }
+
+    /// The curve [`Self::rotate_x`] changes on.
+    pub fn rotate_x_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().rotate_x_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Rotate this element and its entire subtree by `radians` about the arbitrary 3D axis
+    /// `(x, y, z)` through its [`origin`](Self::origin) using Rodrigues' axis-angle formula,
+    /// matching CSS `rotate3d(x, y, z, a)`.
+    ///
+    /// Around `(1, 0, 0)` this matches [`Self::rotate_x`]; around `(0, 1, 0)` it matches
+    /// [`Self::rotate_y`]; around `(0, 0, 1)` it matches [`Self::rotate`]. The axis vector is
+    /// normalized safely in `f64`; a zero-length axis, zero angle, or any non-finite input is a
+    /// no-op with zero cold allocation. Composes in order
+    /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
+    /// [`Self::origin`].
+    pub fn rotate_3d(mut self, x: f32, y: f32, z: f32, radians: f32) -> Self {
+        let next = if x.is_finite() && y.is_finite() && z.is_finite() && radians.is_finite() && radians != 0.0 {
+            let (ax, ay, az) = (f64::from(x), f64::from(y), f64::from(z));
+            let len = (ax * ax + ay * ay + az * az).sqrt();
+            if len.is_finite() && len > 1e-12 {
+                let clean = |v: f64| {
+                    let f = v as f32;
+                    if f == 0.0 { 0.0 } else { f }
+                };
+                let (ux, uy, uz) = (clean(ax / len), clean(ay / len), clean(az / len));
+                (ux.is_finite() && uy.is_finite() && uz.is_finite()).then_some([ux, uy, uz, radians])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.transform_3d.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.transform_3d.get_or_insert_with(|| Box::new(crate::el::Transform3d::IDENTITY));
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.rotate_3d = next;
+        if tr.is_identity() {
+            cold.transform_3d = None;
+        }
+        self
+    }
+
+    /// Apply a general column-major 4×4 matrix `m` (CSS `matrix3d` / OpenGL order, with
+    /// translation `[m[12], m[13], m[14]]` in logical points) to this element and its entire
+    /// subtree about its [`origin`](Self::origin), projected cleanly onto the `z = 0` plane as a
+    /// 3×3 homography.
+    ///
+    /// When `m` already encodes perspective in its bottom row (`m[3]`, `m[7]`, or `m[11]`
+    /// non-zero) and no additional 3D rotation or custom [`Self::perspective`] is set, it projects
+    /// directly without double-applying the default perspective distance; otherwise
+    /// [`Self::perspective`] (default `1000.0` pt) applies around [`Self::origin`]. Any matrix
+    /// containing a non-finite value resets to identity without cold allocation; singular or
+    /// behind-camera finite matrices collapse cleanly to an empty, non-hittable rect.
+    ///
+    /// Composes in order
+    /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
+    /// [`Self::origin`].
+    pub fn transform_4x4(mut self, m: [f32; 16]) -> Self {
+        const IDENTITY_4X4: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let next = if m.iter().all(|v| v.is_finite()) {
+            let clean = m.map(|v| if v == 0.0 { 0.0 } else { v });
+            (clean != IDENTITY_4X4).then_some(clean)
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.transform_3d.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.transform_3d.get_or_insert_with(|| Box::new(crate::el::Transform3d::IDENTITY));
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.matrix_4x4 = next;
+        if tr.is_identity() {
+            cold.transform_3d = None;
+        }
+        self
+    }
+
+    /// Set the perspective viewing distance in logical points for [`Self::rotate_y`],
+    /// [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::live_rotate_y`],
+    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at its
+    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    ///
+    /// Smaller positive values strengthen foreshortening; larger values approach orthographic
+    /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
+    /// Has zero overhead (no isolated layer) when the element has no active 3D transform.
+    pub fn perspective(mut self, distance: f32) -> Self {
+        let d = if distance.is_finite() && distance > 0.0 && distance != crate::el::DEFAULT_PERSPECTIVE_PT {
+            distance
+        } else {
+            0.0
+        };
+        if d != 0.0 {
+            rune_render::layers::register_layer_effects();
+            rune_render::effect_warm::register_effect_warm();
+        }
+        if d != 0.0 || self.vis.cold.perspective != 0.0 {
+            self.vis.cold_mut().perspective = d;
+        }
         self
     }
 
@@ -74,7 +345,7 @@ impl El {
         } else {
             0.0
         };
-        if t != 0.0 || !self.vis.cold.is_empty() {
+        if t != 0.0 || self.vis.cold.slant != 0.0 {
             self.vis.cold_mut().slant = t;
         }
         self
@@ -83,12 +354,12 @@ impl El {
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// [`Self::rotate_y`], [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::perspective`], `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `live_rotate_y`, `live_rotate_x`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {
         let o = (x.is_finite() && y.is_finite() && (x, y) != (0.5, 0.5)).then_some([x, y]);
-        if o.is_some() || !self.vis.cold.is_empty() {
+        if o.is_some() || self.vis.cold.origin.is_some() {
             self.vis.cold_mut().origin = o;
         }
         self
@@ -201,7 +472,7 @@ impl El {
     }
 
     /// Curves of this element's own for its [`Self::group_opacity`], [`Self::group_color`],
-    /// [`Self::group_fill`], and [`Self::group_border`]:
+    /// [`Self::group_fill`], [`Self::group_border`], and [`Self::group_scale`]:
     /// `enter` when its hover group lights or keyboard focus shows it, `exit` when neither
     /// does any more. Without it the element follows its group's hover track, so everything
     /// the group reveals moves on the group's curves ([`Self::hover_motion`]); with it, one
@@ -232,7 +503,7 @@ impl El {
     /// hit testing keep the upright box.
     pub fn icon_rotation(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
-        if r != 0.0 || !self.vis.cold.is_empty() {
+        if r != 0.0 || self.vis.cold.icon_turn != 0.0 {
             self.vis.cold_mut().icon_turn = r;
         }
         self

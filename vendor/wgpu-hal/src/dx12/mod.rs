@@ -92,7 +92,14 @@ mod suballocation;
 mod types;
 mod view;
 
-use alloc::{borrow::ToOwned as _, collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::ToOwned as _,
+    boxed::Box,
+    collections::VecDeque,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 
 use arrayvec::ArrayVec;
@@ -143,6 +150,26 @@ impl DynLib {
             libloading::os::windows::Library::load_with_flags(
                 filename,
                 libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map(|inner| Self {
+            inner: inner.into(),
+        })
+    }
+
+    // Rune: load an explicit absolute DLL path (such as dxcompiler.dll) resolving sibling
+    // dependencies (such as dxil.dll) from the DLL's own directory, the application directory,
+    // or System32 — never from the current working directory or PATH.
+    unsafe fn new_from_path<P>(filename: P) -> Result<Self, libloading::Error>
+    where
+        P: AsRef<std::ffi::OsStr>,
+    {
+        unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                filename,
+                libloading::os::windows::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | libloading::os::windows::LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                    | libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         }
         .map(|inner| Self {
@@ -671,6 +698,14 @@ impl Surface {
         Some(self.swap_chain.read().as_ref()?.raw.clone())
     }
 
+    /// Rune: number of back buffers in the configured `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap
+    /// chain, or `None` when unconfigured.
+    pub fn buffer_count(&self) -> Option<u32> {
+        let sc = self.swap_chain.read();
+        let count = sc.as_ref()?.resources.len();
+        u32::try_from(count).ok().filter(|&n| n >= 2)
+    }
+
     /// Rune: the only rectangles the next present changed, in the swap chain's pixels; the rest of
     /// the buffer holds what the frame before showed. Cleared by the present.
     pub fn set_present_rects(&self, rects: &[Foundation::RECT]) {
@@ -967,7 +1002,7 @@ impl DrainTracker {
         Some((slot, tag))
     }
 
-    pub(super) fn track_submitted(&self, command_buffers: &[&CommandBuffer]) -> bool {
+    pub(super) fn track_submitted_markers(&self, markers: &[(u32, u32)]) -> bool {
         let Some(state) = self.marker.as_ref() else {
             return !self.is_removed();
         };
@@ -989,11 +1024,9 @@ impl DrainTracker {
                 .pending
                 .retain(|&(slot, tag)| latest_tag[slot as usize] == tag && state.read(slot) != tag);
         }
-        for cmd_buf in command_buffers {
-            if let Some((slot, tag)) = cmd_buf.marker {
-                in_flight.latest_tag[slot as usize] = tag;
-                in_flight.pending.push_back((slot, tag));
-            }
+        for &(slot, tag) in markers {
+            in_flight.latest_tag[slot as usize] = tag;
+            in_flight.pending.push_back((slot, tag));
         }
         true
     }
@@ -1072,6 +1105,8 @@ impl LazyCommandSignatures {
 
 struct DeviceShared {
     adapter: DxgiAdapter,
+    /// PCI vendor ID cached from `IDXGIAdapter1::GetDesc1` (e.g. `0x10DE` for NVIDIA).
+    vendor_id: u32,
     zero_buffer: Direct3D12::ID3D12Resource,
     cmd_signatures: LazyCommandSignatures,
     heap_views: descriptor::GeneralHeap,
@@ -1103,13 +1138,21 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    /// Rune: weak cache of immutable internal sampler index buffers keyed by sampler-heap index
+    /// sequence, avoiding repeated `CreateCommittedResource` calls across bind groups that share
+    /// the same sampler indices while freeing resources as soon as the last `BindGroup` drops.
+    sampler_index_buffers: Mutex<HashMap<Box<[sampler::SamplerIndex]>, Weak<SamplerIndexBuffer>>>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        self.rtv_pool.lock().free_handle(self.null_rtv_handle);
+        let retired = {
+            let mut pool = self.rtv_pool.lock();
+            pool.free_handle(self.null_rtv_handle)
+        };
+        drop(retired);
         if self
             .shared
             .private_caps
@@ -1124,9 +1167,217 @@ impl Drop for Device {
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
+/// Single-submission command allocator and reusable command-list cache for
+/// non-absorbable `CommandBufferInner::BarriersOnly` runs flushed inside
+/// `Queue::submit`. Created lazily only when a submission contains a barrier-only
+/// command buffer that cannot be appended onto an immediately preceding open list.
+struct BarrierAllocator {
+    allocator: Direct3D12::ID3D12CommandAllocator,
+    free_lists: Vec<(
+        Direct3D12::ID3D12GraphicsCommandList,
+        Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    )>,
+}
+
+struct ActiveBarrierBatch {
+    alloc: BarrierAllocator,
+    used_lists: Vec<(
+        Direct3D12::ID3D12GraphicsCommandList,
+        Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    )>,
+}
+
+impl ActiveBarrierBatch {
+    fn record_run(
+        &mut self,
+        device: &Direct3D12::ID3D12Device,
+        drain: &DrainTracker,
+        batches: &[&command::BarrierBatch],
+    ) -> Result<(Direct3D12::ID3D12GraphicsCommandList, Option<(u32, u32)>), crate::DeviceError> {
+        let (list, list2) = loop {
+            if let Some((list, list2)) = self.alloc.free_lists.pop() {
+                if unsafe { list.Reset(&self.alloc.allocator, None) }.is_ok() {
+                    break (list, list2);
+                }
+            } else {
+                let list: Direct3D12::ID3D12GraphicsCommandList = unsafe {
+                    device.CreateCommandList(
+                        0,
+                        Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &self.alloc.allocator,
+                        None,
+                    )
+                }
+                .into_device_result("Create barrier command list")?;
+                let list2 = if drain.has_marker() {
+                    list.cast::<Direct3D12::ID3D12GraphicsCommandList2>().ok()
+                } else {
+                    None
+                };
+                break (list, list2);
+            }
+        };
+
+        for batch in batches {
+            batch.emit(&list);
+        }
+        let marker = drain.record(list2.as_ref());
+        unsafe { list.Close() }.into_device_result("Barrier GraphicsCommandList::close")?;
+        let cloned = list.clone();
+        self.used_lists.push((list, list2));
+        Ok((cloned, marker))
+    }
+}
+
+/// Maximum number of already-retired idle barrier allocators retained in `BarrierPool::free`.
+/// Excess completed allocators are dropped after transient multi-submit bursts; in-flight
+/// allocators are never dropped before their private fence value completes.
+const MAX_IDLE_BARRIER_ALLOCATORS: usize = 4;
+
+struct InFlightBarrierBatch {
+    batch: ActiveBarrierBatch,
+    fence_value: u64,
+}
+
+/// Queue-owned pool of barrier-only command allocators retired via a private monotonic fence.
+///
+/// Retiring completed entries on every `acquire()` and `wait_for_idle()` bounds allocator count
+/// to the number of GPU-in-flight submissions that actually needed a standalone barrier list
+/// (plus up to [`MAX_IDLE_BARRIER_ALLOCATORS`] cached idle allocators), even when callers keep
+/// many idle `CommandEncoder`s pooled across windows. Using a private lazy `ID3D12Fence` with a
+/// strictly increasing counter guarantees direct HAL callers passing `(&fence, 0)` or reusing
+/// an external fence cannot prematurely reset an in-flight GPU barrier allocator.
+struct BarrierPool {
+    device: Direct3D12::ID3D12Device,
+    /// Created lazily on the first `acquire()`; never shares `Queue::idle_fence`.
+    fence: Option<Direct3D12::ID3D12Fence>,
+    next_fence_value: u64,
+    free: Vec<BarrierAllocator>,
+    in_flight: VecDeque<InFlightBarrierBatch>,
+    /// Parked batches on a removed device or after a failed `Signal` so allocators
+    /// stay alive and are never reset while GPU/WARP workers may still touch them.
+    parked: Vec<ActiveBarrierBatch>,
+}
+
+impl BarrierPool {
+    fn new(device: Direct3D12::ID3D12Device) -> Self {
+        Self {
+            device,
+            fence: None,
+            next_fence_value: 0,
+            free: Vec::new(),
+            in_flight: VecDeque::new(),
+            parked: Vec::new(),
+        }
+    }
+
+    fn push_free(&mut self, alloc: BarrierAllocator) {
+        if self.free.len() < MAX_IDLE_BARRIER_ALLOCATORS {
+            self.free.push(alloc);
+        }
+    }
+
+    fn retire_completed(&mut self, drain: &DrainTracker) {
+        if drain.is_removed() {
+            return;
+        }
+        let Some(ref fence) = self.fence else {
+            return;
+        };
+        // SAFETY: `fence` is a live `ID3D12Fence` owned by `BarrierPool`.
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            // D3D12 reports `u64::MAX` after device removal; never reset.
+            return;
+        }
+        while let Some(front) = self.in_flight.front() {
+            if completed < front.fence_value {
+                break;
+            }
+            let mut entry = self.in_flight.pop_front().unwrap();
+            entry.batch.alloc.free_lists.append(&mut entry.batch.used_lists);
+            // SAFETY: private monotonic fence reached `fence_value`, so GPU finished `used_lists`.
+            if unsafe { entry.batch.alloc.allocator.Reset() }.is_ok() {
+                self.push_free(entry.batch.alloc);
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        drain: &DrainTracker,
+    ) -> Result<(ActiveBarrierBatch, Direct3D12::ID3D12Fence), crate::DeviceError> {
+        self.retire_completed(drain);
+        let fence = if let Some(ref existing) = self.fence {
+            existing.clone()
+        } else {
+            let created: Direct3D12::ID3D12Fence = unsafe {
+                self.device
+                    .CreateFence(0, Direct3D12::D3D12_FENCE_FLAG_NONE)
+            }
+            .into_device_result("Barrier pool fence creation")?;
+            self.fence = Some(created.clone());
+            created
+        };
+        let alloc = if let Some(alloc) = self.free.pop() {
+            alloc
+        } else {
+            let allocator: Direct3D12::ID3D12CommandAllocator = unsafe {
+                self.device
+                    .CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT)
+            }
+            .into_device_result("Barrier command allocator creation")?;
+            BarrierAllocator {
+                allocator,
+                free_lists: Vec::new(),
+            }
+        };
+        Ok((
+            ActiveBarrierBatch {
+                alloc,
+                used_lists: Vec::new(),
+            },
+            fence,
+        ))
+    }
+
+    fn next_signal_value(&mut self) -> Option<u64> {
+        // Reserve `u64::MAX` for D3D12's device-removed sentinel returned by `GetCompletedValue`.
+        let next = self.next_fence_value.checked_add(1)?;
+        if next == u64::MAX {
+            return None;
+        }
+        self.next_fence_value = next;
+        Some(next)
+    }
+
+    fn recycle_unsubmitted(&mut self, mut batch: ActiveBarrierBatch, drain: &DrainTracker) {
+        if drain.is_removed() {
+            self.parked.push(batch);
+            return;
+        }
+        batch.alloc.free_lists.append(&mut batch.used_lists);
+        // SAFETY: `batch` was never passed to `ExecuteCommandLists`.
+        if unsafe { batch.alloc.allocator.Reset() }.is_ok() {
+            self.push_free(batch.alloc);
+        }
+    }
+
+    fn track_submitted(&mut self, batch: ActiveBarrierBatch, fence_value: u64) {
+        self.in_flight
+            .push_back(InFlightBarrierBatch { batch, fence_value });
+    }
+
+    fn park(&mut self, batch: ActiveBarrierBatch) {
+        self.parked.push(batch);
+    }
+}
+
 pub struct Queue {
     raw: Direct3D12::ID3D12CommandQueue,
     temp_lists: Mutex<Vec<Option<Direct3D12::ID3D12CommandList>>>,
+    /// Rune: lazy pool for non-absorbable `CommandBufferInner::BarriersOnly` runs.
+    barrier_pool: Mutex<BarrierPool>,
     idle_fence: Direct3D12::ID3D12Fence,
     idle_event: Event,
     idle_fence_value: AtomicU64,
@@ -1184,12 +1435,15 @@ unsafe impl Sync for Queue {}
 struct Temp {
     marker: Vec<u16>,
     barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
+    /// Reusable debug label buffer staged in `begin_encoding` until lazy materialization.
+    label: String,
 }
 
 impl Temp {
     fn clear(&mut self) {
         self.marker.clear();
         self.barriers.clear();
+        self.label.clear();
     }
 }
 
@@ -1314,12 +1568,19 @@ pub struct CommandEncoder {
     intermediate_copy_bufs: Vec<Buffer>,
 
     null_rtv_handle: descriptor::Handle,
-    list: Option<Direct3D12::ID3D12GraphicsCommandList>,
-    list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    /// Rune: explicit encoding state machine delaying `ID3D12GraphicsCommandList::Reset`
+    /// until the first non-barrier GPU command.
+    encoding: command::EncodingState,
+    /// Rune: most recent materialized `CommandBuffer` list kept open after `end_encoding`
+    /// so `Queue::submit` can append trailing `BarriersOnly` lists into it with zero
+    /// extra `Reset()` calls. Closed before opening another list on `self.allocator`.
+    deferred_open: Option<Arc<Mutex<command::ListState>>>,
     free_lists: Vec<(
         Direct3D12::ID3D12GraphicsCommandList,
         Option<Direct3D12::ID3D12GraphicsCommandList2>,
     )>,
+    /// Rune: recycled `BarrierBatch` buffers to keep steady-state barrier deferral alloc-free.
+    free_barrier_batches: Vec<command::BarrierBatch>,
     /// Rune: optional debug label re-applied when `allocator` is recreated after cooldown.
     allocator_label: Option<String>,
     /// Rune: spike-cooldown state machine that recreates bloated `ID3D12CommandAllocator`s.
@@ -1349,10 +1610,25 @@ impl fmt::Debug for CommandEncoder {
 }
 
 #[derive(Debug)]
+enum CommandBufferInner {
+    /// No commands or non-noop barriers were recorded; zero `Reset()` cost.
+    Empty,
+    /// Only resource barriers were recorded; coalesced into a preceding open list or
+    /// flushed through `Queue::barrier_pool` at submit time.
+    BarriersOnly(command::BarrierBatch),
+    /// Materialized `ID3D12GraphicsCommandList`, possibly left open until submit or next list.
+    List(Arc<Mutex<command::ListState>>),
+}
+
+/// Single-use D3D12 command buffer returned by `CommandEncoder::end_encoding`.
+///
+/// `wgpu-core` consumes each command buffer once (`take_finished`) and keeps all referenced
+/// resources alive until GPU completion or `CommandEncoder::reset_all` / `Drop`. Deferred-open
+/// `List` buffers close on the next materialized encoding on the same encoder, on `Queue::submit`
+/// (absorbing any immediately-following `BarriersOnly` buffers), or on `reset_all` / `Drop`.
+#[derive(Debug)]
 pub struct CommandBuffer {
-    raw: Direct3D12::ID3D12GraphicsCommandList,
-    list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
-    marker: Option<(u32, u32)>,
+    inner: CommandBufferInner,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}
@@ -1395,6 +1671,13 @@ impl crate::BufferBinding<'_, Buffer> {
     }
 }
 
+/// Maximum one-shot sub-rectangles staged on a DX12 texture for partial-damage restore copies.
+const MAX_COPY_SUBRECTS: usize = 8;
+
+pub(super) fn empty_copy_subrects() -> Mutex<ArrayVec<[u32; 4], MAX_COPY_SUBRECTS>> {
+    Mutex::new(ArrayVec::new())
+}
+
 #[derive(Debug)]
 pub struct Texture {
     resource: Direct3D12::ID3D12Resource,
@@ -1409,6 +1692,9 @@ pub struct Texture {
     /// importers wrapping one plane of a multi-plane DXGI resource as a
     /// single-plane wgpu texture.
     plane_slice_override: Option<u32>,
+    /// Rune: one-shot `[x, y, width, height]` sub-rectangles restricting the next full-extent
+    /// `copy_texture_to_texture` targeting this texture. Empty copies the full requested region.
+    copy_subrects: Mutex<ArrayVec<[u32; 4], MAX_COPY_SUBRECTS>>,
 }
 
 impl Texture {
@@ -1454,6 +1740,28 @@ impl Texture {
 
     pub(super) fn plane_slice_override(&self) -> Option<u32> {
         self.plane_slice_override
+    }
+
+    /// Rune: restricts the next full-extent `copy_texture_to_texture` targeting this texture to
+    /// copy only `rects` (`[x, y, width, height]` each, at most `MAX_COPY_SUBRECTS`). Lets
+    /// `wgpu-core` treat a full-size copy into an acquired `FLIP_SEQUENTIAL` swap-chain back
+    /// buffer as `MemoryInitKind::ImplicitlyInitialized` (avoiding a full-buffer zero clear)
+    /// while D3D12 emits `CopyTextureRegion` only for the listed dirty rectangles.
+    ///
+    /// Returns `true` when `rects` were staged (`1..=MAX_COPY_SUBRECTS`); an empty or oversized
+    /// slice clears any staged override and returns `false` so the next copy fails closed to full.
+    pub fn set_next_copy_subrects(&self, rects: &[[u32; 4]]) -> bool {
+        let mut staged = self.copy_subrects.lock();
+        staged.clear();
+        if rects.is_empty() || rects.len() > MAX_COPY_SUBRECTS {
+            return false;
+        }
+        staged.extend(rects.iter().copied());
+        true
+    }
+
+    pub(super) fn take_copy_subrects(&self) -> ArrayVec<[u32; 4], MAX_COPY_SUBRECTS> {
+        mem::take(&mut *self.copy_subrects.lock())
     }
 }
 
@@ -1577,6 +1885,7 @@ enum DynamicBuffer {
 
 #[derive(Debug)]
 struct SamplerIndexBuffer {
+    key: Box<[sampler::SamplerIndex]>,
     buffer: Direct3D12::ID3D12Resource,
     allocation: suballocation::Allocation,
 }
@@ -1584,7 +1893,7 @@ struct SamplerIndexBuffer {
 #[derive(Debug)]
 pub struct BindGroup {
     handle_views: Option<descriptor::DualHandle>,
-    sampler_index_buffer: Option<SamplerIndexBuffer>,
+    sampler_index_buffer: Option<Arc<SamplerIndexBuffer>>,
     dynamic_buffers: Vec<DynamicBuffer>,
 }
 
@@ -1803,6 +2112,29 @@ fn map_surface_color_space(
     }
 }
 
+/// Rune: checks that `factory` can resolve `adapter_luid` via `EnumAdapterByLuid` before
+/// swap-chain creation, preventing a Windows 11 `dxgi.dll` null-pointer dereference at
+/// `CDXGIBaseAdapter::InternalGetAdapterDesc+0x0` (read of `0x2B4`) when `GetDeviceAdapter`
+/// ignores a `DXGI_ERROR_NOT_FOUND` result and leaves `m_pAdapter = NULL`.
+pub fn ensure_factory_has_adapter_luid(
+    factory: &Dxgi::IDXGIFactory4,
+    adapter_luid: Foundation::LUID,
+) -> Result<(), crate::SurfaceError> {
+    match unsafe { factory.EnumAdapterByLuid::<Dxgi::IDXGIAdapter>(adapter_luid) } {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            log::error!(
+                "DXGI factory lacks adapter LUID ({:#x}, {:#x}); refusing swap chain creation: {err}",
+                adapter_luid.HighPart,
+                adapter_luid.LowPart,
+            );
+            Err(crate::SurfaceError::Other(
+                "DXGI factory does not contain device adapter",
+            ))
+        }
+    }
+}
+
 /// Rune: computes DXGI swap-chain creation / resize flags for `present_mode`.
 ///
 /// Only enables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` when `PresentMode::Immediate` is requested
@@ -1898,10 +2230,18 @@ impl crate::Surface for Surface {
                     SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                     Flags: flags.0 as u32,
                 };
+                // Rune: Windows 11 dxgi.dll (`CDXGISwapChain::CDXGISwapChain` ->
+                // `CDXGIFactory::GetDeviceAdapter`) resolves `device.GetAdapterLuid()` with
+                // `EnumAdapterByLuid` and ignores failure, leaving `m_pAdapter = NULL`;
+                // `UpgradeSwapEffect` then calls `CDXGIBaseAdapter::InternalGetAdapterDesc(NULL)`
+                // (fatal 0xC0000005 reading 0x2B4). Fail cleanly before entering DXGI when the
+                // target factory cannot resolve the device's adapter LUID.
+                let adapter_luid = unsafe { device.raw.GetAdapterLuid() };
                 let swap_chain1 = match self.target {
                     SurfaceTarget::Visual(_)
                     | SurfaceTarget::VisualFromWndHandle { .. }
                     | SurfaceTarget::SwapChainPanel(_) => {
+                        ensure_factory_has_adapter_luid(&self.factory, adapter_luid)?;
                         profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                         unsafe {
                             self.factory.CreateSwapChainForComposition(
@@ -1915,19 +2255,24 @@ impl crate::Surface for Surface {
                         profiling::scope!(
                             "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                         );
+                        let factory_media = self
+                            .factory_media
+                            .as_ref()
+                            .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?;
+                        if let Ok(factory4) = factory_media.cast::<Dxgi::IDXGIFactory4>() {
+                            ensure_factory_has_adapter_luid(&factory4, adapter_luid)?;
+                        }
                         unsafe {
-                            self.factory_media
-                                .as_ref()
-                                .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?
-                                .CreateSwapChainForCompositionSurfaceHandle(
-                                    &device.present_queue,
-                                    Some(handle),
-                                    &desc,
-                                    None,
-                                )
+                            factory_media.CreateSwapChainForCompositionSurfaceHandle(
+                                &device.present_queue,
+                                Some(handle),
+                                &desc,
+                                None,
+                            )
                         }
                     }
                     SurfaceTarget::WndHandle(hwnd) => {
+                        ensure_factory_has_adapter_luid(&self.factory, adapter_luid)?;
                         profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                         unsafe {
                             self.factory.CreateSwapChainForHwnd(
@@ -2117,6 +2462,7 @@ impl crate::Surface for Surface {
                 sc.format.theoretical_memory_footprint(sc.size),
             ),
             plane_slice_override: None,
+            copy_subrects: empty_copy_subrects(),
         };
         Ok(crate::AcquiredSurfaceTexture {
             texture,
@@ -2199,34 +2545,164 @@ impl crate::Queue for Queue {
             }
         }
 
-        if !command_buffers.is_empty() && !self.drain.track_submitted(command_buffers) {
+        if self.drain.is_removed() {
             return Err(crate::DeviceError::Lost);
         }
 
-        // Rune: populate after wait/drain checks so early `DeviceError::Lost` returns never
-        // clone or retain `ID3D12CommandList` COM refs in `temp_lists`.
+        // Rune: skip `Empty` command buffers, append `BarriersOnly` buffers onto an
+        // immediately preceding still-open command list (`Transit` into `PendingWrites`,
+        // `Present` into the final pass), and coalesce any remaining consecutive
+        // `BarriersOnly` runs into a single command list from `self.barrier_pool`.
+        // Assumes single-use command buffers (as guaranteed by `wgpu-core::take_finished`)
+        // and preserves strict submission order and per-call `ResourceBarrier` boundaries.
         temp_lists.clear();
-        temp_lists.extend(
-            command_buffers
-                .iter()
-                .map(|cmd_buf| Some(cmd_buf.raw.clone().into())),
-        );
+        let mut temp_markers: Vec<(u32, u32)> = Vec::new();
+        let mut active_barrier: Option<ActiveBarrierBatch> = None;
+        let mut barrier_fence: Option<Direct3D12::ID3D12Fence> = None;
+        let mut barrier_device: Option<Direct3D12::ID3D12Device> = None;
+        let mut barrier_run: Vec<&command::BarrierBatch> = Vec::new();
 
-        {
+        let mut i = 0;
+        let build_result: Result<(), crate::DeviceError> = (|| {
+            while i < command_buffers.len() {
+                match &command_buffers[i].inner {
+                    CommandBufferInner::Empty => {
+                        i += 1;
+                    }
+                    CommandBufferInner::List(shared) => {
+                        let mut guard = shared.lock();
+                        if matches!(*guard, command::ListState::Open { .. }) {
+                            barrier_run.clear();
+                            let mut j = i + 1;
+                            while j < command_buffers.len() {
+                                match &command_buffers[j].inner {
+                                    CommandBufferInner::Empty => j += 1,
+                                    CommandBufferInner::BarriersOnly(batch) => {
+                                        barrier_run.push(batch);
+                                        j += 1;
+                                    }
+                                    CommandBufferInner::List(_) => break,
+                                }
+                            }
+                            let (raw, marker) =
+                                guard.append_barriers_and_close(&barrier_run, &self.drain)?;
+                            drop(guard);
+                            temp_lists.push(Some(raw.into()));
+                            if let Some(m) = marker {
+                                temp_markers.push(m);
+                            }
+                            i = j;
+                        } else {
+                            let (raw, marker) =
+                                guard.append_barriers_and_close(&[], &self.drain)?;
+                            drop(guard);
+                            temp_lists.push(Some(raw.into()));
+                            if let Some(m) = marker {
+                                temp_markers.push(m);
+                            }
+                            i += 1;
+                        }
+                    }
+                    CommandBufferInner::BarriersOnly(first) => {
+                        barrier_run.clear();
+                        barrier_run.push(first);
+                        let mut j = i + 1;
+                        while j < command_buffers.len() {
+                            match &command_buffers[j].inner {
+                                CommandBufferInner::Empty => j += 1,
+                                CommandBufferInner::BarriersOnly(batch) => {
+                                    barrier_run.push(batch);
+                                    j += 1;
+                                }
+                                CommandBufferInner::List(_) => break,
+                            }
+                        }
+                        if active_barrier.is_none() {
+                            let mut pool = self.barrier_pool.lock();
+                            let dev = pool.device.clone();
+                            let (acquired, fence) = pool.acquire(&self.drain)?;
+                            drop(pool);
+                            barrier_device = Some(dev);
+                            barrier_fence = Some(fence);
+                            active_barrier = Some(acquired);
+                        }
+                        let (raw, marker) = active_barrier.as_mut().unwrap().record_run(
+                            barrier_device.as_ref().unwrap(),
+                            &self.drain,
+                            &barrier_run,
+                        )?;
+                        temp_lists.push(Some(raw.into()));
+                        if let Some(m) = marker {
+                            temp_markers.push(m);
+                        }
+                        i = j;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_result {
+            clear_temp_lists(&mut temp_lists);
+            if matches!(err, crate::DeviceError::Lost) {
+                self.drain.mark_removed();
+            }
+            if let Some(batch) = active_barrier {
+                self.barrier_pool.lock().recycle_unsubmitted(batch, &self.drain);
+            }
+            return Err(err);
+        }
+
+        if !temp_lists.is_empty() && !self.drain.track_submitted_markers(&temp_markers) {
+            clear_temp_lists(&mut temp_lists);
+            if let Some(batch) = active_barrier {
+                self.barrier_pool.lock().park(batch);
+            }
+            return Err(crate::DeviceError::Lost);
+        }
+
+        if !temp_lists.is_empty() {
             profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
             // SAFETY: every entry in `temp_lists` is a live, closed `ID3D12CommandList` cloned
-            // from `command_buffers`, and `ExecuteCommandLists` reads the pointer array
-            // synchronously during the call.
+            // from `command_buffers` or `active_barrier`, and `ExecuteCommandLists` reads the
+            // pointer array synchronously during the call.
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
         }
 
         // Rune: `ExecuteCommandLists` reads the pointer array synchronously during the call;
-        // `command_buffers` holds a live `CommandBuffer::raw` reference across `submit()` (so
+        // `command_buffers` / `active_barrier` hold a live reference across `submit()` (so
         // dropping the `temp_lists` clones only steps refcount `>= 2 -> >= 1`, safe even on a
         // removed WARP device), and `wgpu-hal`'s lifetime contract keeps the lists and allocator
         // alive until GPU fence completion. Clearing here prevents pinning a recreated
         // `ID3D12CommandAllocator` across idle pauses.
         clear_temp_lists(&mut temp_lists);
+
+        // Signal `BarrierPool`'s private monotonic fence while `temp_lists` is held so
+        // retirement order is strictly FIFO and immune to external fence values (e.g. `0`).
+        if let Some(batch) = active_barrier {
+            let fence = barrier_fence.as_ref().unwrap();
+            let barrier_value = self.barrier_pool.lock().next_signal_value();
+            if let Some(value) = barrier_value {
+                match unsafe { self.raw.Signal(fence, value) }
+                    .into_device_result("Signal barrier pool fence")
+                {
+                    Ok(()) => {
+                        self.barrier_pool.lock().track_submitted(batch, value);
+                    }
+                    Err(err) => {
+                        if matches!(err, crate::DeviceError::Lost) {
+                            self.drain.mark_removed();
+                        }
+                        // Lists were already passed to `ExecuteCommandLists`; never reset without
+                        // confirmed GPU fence completion.
+                        self.barrier_pool.lock().park(batch);
+                        return Err(err);
+                    }
+                }
+            } else {
+                self.barrier_pool.lock().park(batch);
+            }
+        }
 
         if let Err(err) =
             unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }.into_device_result("Signal fence")
@@ -2352,6 +2828,7 @@ impl crate::Queue for Queue {
         if unsafe { self.idle_fence.GetCompletedValue() } == u64::MAX && self.device_removed() {
             return on_removed();
         }
+        self.barrier_pool.lock().retire_completed(&self.drain);
         Ok(())
     }
 }

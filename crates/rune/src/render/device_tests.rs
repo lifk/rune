@@ -2,40 +2,40 @@ use super::Gpu;
 
 #[test]
 fn default_instance_descriptor_hides_noncompliant_adapters() {
-    let desc = Gpu::instance_descriptor(wgpu::Backends::all(), false);
-    assert!(!desc.flags.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
-    assert!(!desc.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+    let desc = Gpu::instance_descriptor(rune_gpu::Backends::all(), false);
+    assert!(!desc.flags.contains(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
+    assert!(!desc.flags.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
     assert_eq!(
         desc.backend_options.dx12.presentation_system,
         Gpu::dx12_swapchain_kind(),
     );
     assert!(matches!(
         desc.backend_options.dx12.latency_waitable_object,
-        wgpu::Dx12UseFrameLatencyWaitableObject::DontWait,
+        rune_gpu::Dx12UseFrameLatencyWaitableObject::DontWait,
     ));
     assert_eq!(format!("{:?}", desc.backend_options.dx12.shader_compiler), format!("{:?}", Gpu::dx12_compiler()));
 }
 
 #[test]
 fn fallback_instance_descriptor_allows_noncompliant_adapters() {
-    let desc = Gpu::instance_descriptor(wgpu::Backends::all(), true);
-    assert!(desc.flags.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
-    assert!(!desc.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+    let desc = Gpu::instance_descriptor(rune_gpu::Backends::all(), true);
+    assert!(desc.flags.contains(rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
+    assert!(!desc.flags.contains(rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
 }
 
 #[test]
 fn default_backends_restricts_windows_to_dx12() {
-    let expected = if cfg!(target_os = "windows") { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
+    let expected = if cfg!(target_os = "windows") { rune_gpu::Backends::DX12 } else { rune_gpu::Backends::all() };
     assert_eq!(Gpu::default_backends(), expected);
     assert_eq!(Gpu::instance_descriptor(Gpu::default_backends(), false).backends, expected);
     #[cfg(target_os = "windows")]
-    assert!(Gpu::enumerate_adapters_serialized(&Gpu::wgpu_instance()).iter().all(|a| a.get_info().backend == wgpu::Backend::Dx12));
+    assert!(Gpu::enumerate_adapters_serialized(&Gpu::wgpu_instance()).iter().all(|a| a.get_info().backend == rune_gpu::Backend::Dx12));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapters() {
-    let mut gles_like = wgpu::Limits::default();
+    let mut gles_like = rune_gpu::Limits::default();
     #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
     {
         gles_like.max_uniform_buffer_binding_size = 16_384;
@@ -46,9 +46,9 @@ fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapter
         "an adapter whose only shortfall is a 16 KiB UBO limit (Android GLES) must request downlevel limits",
     );
 
-    let full = wgpu::Limits::default();
+    let full = rune_gpu::Limits::default();
     let desktop = Gpu::required_device_limits(&full, 128);
-    assert_eq!(desktop.max_uniform_buffer_binding_size, wgpu::Limits::default().max_uniform_buffer_binding_size);
+    assert_eq!(desktop.max_uniform_buffer_binding_size, rune_gpu::Limits::default().max_uniform_buffer_binding_size);
     assert_eq!(desktop.max_immediate_size, 128);
     assert!(desktop.max_non_sampler_bindings <= super::MAX_VIEWS);
 }
@@ -61,7 +61,7 @@ fn required_device_limits_uses_adapter_buffer_sizes_within_adapter_caps() {
 
     // 1 GiB / 4 GiB desktop adapters raise buffer size limits above wgpu's 256 / 128 MiB defaults.
     for (buf, storage) in [(GIB, GIB), (4 * GIB, 2 * GIB)] {
-        let mut adapter = wgpu::Limits::default();
+        let mut adapter = rune_gpu::Limits::default();
         #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
         {
             adapter.max_buffer_size = buf;
@@ -74,7 +74,7 @@ fn required_device_limits_uses_adapter_buffer_sizes_within_adapter_caps() {
     }
 
     // Downlevel adapters with smaller buffer caps never exceed what the adapter supports.
-    let mut downlevel = wgpu::Limits::downlevel_defaults();
+    let mut downlevel = rune_gpu::Limits::downlevel_defaults();
     downlevel.max_buffer_size = 128 * MIB;
     downlevel.max_storage_buffer_binding_size = 64 * MIB;
     let requested = Gpu::required_device_limits(&downlevel, 0);
@@ -88,19 +88,19 @@ fn web_required_limits_use_adapter_buffer_sizes_within_adapter_caps() {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    let mut webgpu = wgpu::Limits::default();
+    let mut webgpu = rune_gpu::Limits::default();
     #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
     {
         webgpu.max_buffer_size = GIB;
     }
     webgpu.max_storage_buffer_binding_size = 512 * MIB;
     let requested = Gpu::webgpu_required_limits(&webgpu);
-    assert_eq!(requested.max_buffer_size, GIB);
-    assert_eq!(requested.max_storage_buffer_binding_size, 512 * MIB);
+    assert_eq!(requested.max_buffer_size, 256 * MIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 256 * MIB);
     assert!(requested.check_limits(&webgpu));
 
     for buf in [128 * MIB, 2 * GIB] {
-        let mut webgl2 = wgpu::Limits::downlevel_webgl2_defaults();
+        let mut webgl2 = rune_gpu::Limits::downlevel_webgl2_defaults();
         webgl2.max_buffer_size = buf;
         webgl2.max_storage_buffer_binding_size = 0;
         let requested = Gpu::webgl2_required_limits(&webgl2);
@@ -125,22 +125,22 @@ fn headless_device_exposes_adapter_buffer_size_limits() {
 #[ignore]
 fn dx12_presentation_system_env_child() {
     let expected = match crate::env::var("RUNE_TEST_EXPECT_SWAPCHAIN").as_deref() {
-        Some("hwnd") => wgpu::Dx12SwapchainKind::DxgiFromHwnd,
-        Some("visual") => wgpu::Dx12SwapchainKind::DxgiFromVisual,
+        Some("hwnd") => rune_gpu::Dx12SwapchainKind::DxgiFromHwnd,
+        Some("visual") => rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
         other => panic!("unexpected RUNE_TEST_EXPECT_SWAPCHAIN: {other:?}"),
     };
     assert_eq!(Gpu::dx12_swapchain_kind(), expected);
-    let desc = Gpu::instance_descriptor(wgpu::Backends::DX12, false);
+    let desc = Gpu::instance_descriptor(rune_gpu::Backends::DX12, false);
     assert_eq!(desc.backend_options.dx12.presentation_system, expected);
     assert!(matches!(
         desc.backend_options.dx12.latency_waitable_object,
-        wgpu::Dx12UseFrameLatencyWaitableObject::DontWait,
+        rune_gpu::Dx12UseFrameLatencyWaitableObject::DontWait,
     ));
     assert_eq!(format!("{:?}", desc.backend_options.dx12.shader_compiler), format!("{:?}", Gpu::dx12_compiler()));
     #[cfg(target_os = "windows")]
     {
         let instance = Gpu::instance();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        let adapters = rune_core::task::block_on(instance.enumerate_adapters(rune_gpu::Backends::DX12));
         assert!(!adapters.is_empty(), "DX12 instance ({expected:?}) must enumerate adapters offscreen");
     }
 }
@@ -235,29 +235,29 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
+    let available = rune_core::task::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
-    let has_cpu = available.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
+    let mixed = available.iter().any(|a| a.get_info().device_type != rune_gpu::DeviceType::Cpu) && available.iter().any(|a| a.get_info().device_type == rune_gpu::DeviceType::Cpu);
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
     let res = Gpu::try_setup_on_with_fallback(
-        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        instance, (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| { surfaces_made += 1; Ok(()) },
         |_, _, _| None,
         |_| None,
         |gpu, _| {
             let info = gpu.adapter.get_info();
             tried.push((info.name.clone(), info.device_type));
-            if has_cpu && info.device_type != wgpu::DeviceType::Cpu {
+            if mixed && info.device_type != rune_gpu::DeviceType::Cpu {
                 return Err(SurfaceSetupError {
                     kind: Failure::SurfaceRefused,
                     message: format!("refused on {}", info.name),
                 });
             }
-            if !has_cpu && tried.len() == 1 {
+            if !mixed && tried.len() == 1 {
                 return Err(SurfaceSetupError {
                     kind: Failure::SurfaceRefused,
                     message: format!("refused on {}", info.name),
@@ -269,10 +269,10 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
     let (gpu, (), ()) = res.expect("fallback chain must reach a working adapter");
     assert!(tried.len() >= 2, "expected at least one fallback attempt, tried: {tried:?}");
     assert!(surfaces_made >= 1, "a fresh surface must be created after a refused configuration");
-    if has_cpu {
-        assert_eq!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    if mixed {
+        assert_eq!(gpu.adapter.get_info().device_type, rune_gpu::DeviceType::Cpu);
         // Hardware adapters must all have been tried before software (WARP).
-        let first_cpu = tried.iter().position(|(_, kind)| *kind == wgpu::DeviceType::Cpu).unwrap();
+        let first_cpu = tried.iter().position(|(_, kind)| *kind == rune_gpu::DeviceType::Cpu).unwrap();
         assert_eq!(first_cpu, tried.len() - 1, "software adapter must be tried last: {tried:?}");
     }
 }
@@ -290,7 +290,7 @@ fn happy_path_first_adapter_does_no_fallback_work() {
     let mut tried = 0usize;
     let mut extra_surfaces = 0usize;
     let res = Gpu::try_setup_on_with_fallback(
-        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        instance, (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| { extra_surfaces += 1; Ok(()) },
         |_, _, _| None,
         |_| None,
@@ -301,7 +301,7 @@ fn happy_path_first_adapter_does_no_fallback_work() {
     assert_eq!(tried, 1);
     assert_eq!(extra_surfaces, 0);
     if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_none() {
-        assert_eq!(Gpu::dx12_swapchain_kind(), wgpu::Dx12SwapchainKind::DxgiFromVisual);
+        assert_eq!(Gpu::dx12_swapchain_kind(), rune_gpu::Dx12SwapchainKind::DxgiFromVisual);
     }
 }
 
@@ -322,7 +322,7 @@ fn transient_and_pinned_failures_do_not_switch_real_adapters() {
         let mut tried = 0usize;
         let mut extra_surfaces = 0usize;
         let err = Gpu::try_setup_on_with_fallback(
-            Gpu::instance(), (), Some(policy), wgpu::Features::empty(), false,
+            Gpu::instance(), (), Some(policy), rune_gpu::Features::empty(), false,
             |_| { extra_surfaces += 1; Ok(()) },
             |_, _, _| None,
             |_| None,
@@ -351,7 +351,7 @@ fn exhausting_every_real_adapter_returns_first_error() {
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
     let err = Gpu::try_setup_on_with_fallback(
-        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        Gpu::instance(), (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| Ok(()), |_, _, _| None, |_| None,
         |gpu, _| {
             tried += 1;
@@ -368,7 +368,7 @@ fn exhausting_every_real_adapter_returns_first_error() {
     assert!(err.message.starts_with("refused #1 on "), "got: {}", err.message);
 
     // Mirror the error reaching AppHandle::window_error and App::try_run under Wine.
-    let hinted = append_wine_hwnd_hint(err.message.clone(), wgpu::Dx12SwapchainKind::DxgiFromVisual, true);
+    let hinted = append_wine_hwnd_hint(err.message.clone(), rune_gpu::Dx12SwapchainKind::DxgiFromVisual, true);
     assert!(hinted.contains("WGPU_DX12_PRESENTATION_SYSTEM=hwnd"), "got: {hinted}");
     let app = crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el()));
     let handle = app.handle();
@@ -385,7 +385,7 @@ fn exhausting_every_real_adapter_returns_first_error() {
 #[test]
 fn wine_hwnd_hint_only_appended_for_visual_under_wine() {
     use super::super::surface_setup::append_wine_hwnd_hint;
-    use wgpu::Dx12SwapchainKind::{DxgiFromHwnd, DxgiFromVisual};
+    use rune_gpu::Dx12SwapchainKind::{DxgiFromHwnd, DxgiFromVisual};
 
     let base = "the window's GPU surface refused its configuration: Invalid surface";
     let hinted = append_wine_hwnd_hint(base.into(), DxgiFromVisual, true);
@@ -412,29 +412,29 @@ fn software_fallback_picks_cpu_adapter_offscreen() {
     let (gpu, (), value) = Gpu::try_software_setup_on(
         instance,
         (),
-        wgpu::Features::empty(),
+        rune_gpu::Features::empty(),
         |_| None,
         |gpu, _| {
-            assert_eq!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+            assert_eq!(gpu.adapter.get_info().device_type, rune_gpu::DeviceType::Cpu);
             assert!(!gpu.is_lost());
             Ok(7u32)
         },
     )
     .expect("Windows DX12 must expose WARP for software fallback");
     assert_eq!(value, 7);
-    assert_eq!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    assert_eq!(gpu.adapter.get_info().device_type, rune_gpu::DeviceType::Cpu);
 }
 
 #[test]
 fn configure_error_classification_separates_oom_from_refusal() {
     use crate::window::{ConfigureErrorKind, classify_scope_error};
 
-    let mk_oom = || wgpu::Error::OutOfMemory { source: Box::new(std::io::Error::other("oom")) };
-    let mk_internal = || wgpu::Error::Internal {
+    let mk_oom = || rune_gpu::Error::OutOfMemory { source: Box::new(std::io::Error::other("oom")) };
+    let mk_internal = || rune_gpu::Error::Internal {
         source: Box::new(std::io::Error::other("swapchain")),
         description: "swapchain creation".into(),
     };
-    let mk_validation = || wgpu::Error::Validation {
+    let mk_validation = || rune_gpu::Error::Validation {
         source: Box::new(std::io::Error::other("Invalid surface")),
         description: "Invalid surface".into(),
     };
@@ -465,9 +465,9 @@ fn configure_error_classification_separates_oom_from_refusal() {
 fn with_error_scopes_captures_error_and_leaves_real_device_stack_clean() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let ((), errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
-        drop(gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        drop(gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("intentionally-invalid-scope-test"),
-            source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_ident; }".into()),
+            source: rune_gpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_ident; }".into()),
         }));
     });
     assert!(errors.validation.is_some(), "validation scope must capture invalid WGSL");
@@ -484,7 +484,7 @@ fn with_error_scopes_captures_error_and_leaves_real_device_stack_clean() {
 #[test]
 fn window_redirection_bitmap_omitted_on_plain_hwnd_swapchain() {
     use crate::window::spec::needs_no_redirection_bitmap;
-    use wgpu::Dx12SwapchainKind::{DxgiFromHwnd, DxgiFromVisual};
+    use rune_gpu::Dx12SwapchainKind::{DxgiFromHwnd, DxgiFromVisual};
 
     assert!(needs_no_redirection_bitmap(true, DxgiFromVisual));
     assert!(!needs_no_redirection_bitmap(true, DxgiFromHwnd));
@@ -503,24 +503,24 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
+    let available = rune_core::task::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
-    let has_cpu = available.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
+    let mixed = available.iter().any(|a| a.get_info().device_type != rune_gpu::DeviceType::Cpu) && available.iter().any(|a| a.get_info().device_type == rune_gpu::DeviceType::Cpu);
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
     let res = Gpu::try_setup_on_with_fallback(
-        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        instance, (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| { surfaces_made += 1; Ok(()) },
         |_, _, _| None,
         |_| None,
         |gpu, _| {
             let info = gpu.adapter.get_info();
             tried.push((info.name.clone(), info.device_type));
-            let refuse = if has_cpu {
-                info.device_type != wgpu::DeviceType::Cpu
+            let refuse = if mixed {
+                info.device_type != rune_gpu::DeviceType::Cpu
             } else {
                 tried.len() == 1
             };
@@ -534,9 +534,9 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
     assert_eq!(renderer.format(), OFFSCREEN_FORMAT);
     assert!(tried.len() >= 2, "expected at least one fallback attempt, tried: {tried:?}");
     assert!(surfaces_made >= 1, "a fresh surface must be created after a shader rejection");
-    if has_cpu {
-        assert_eq!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
-        let first_cpu = tried.iter().position(|(_, kind)| *kind == wgpu::DeviceType::Cpu).unwrap();
+    if mixed {
+        assert_eq!(gpu.adapter.get_info().device_type, rune_gpu::DeviceType::Cpu);
+        let first_cpu = tried.iter().position(|(_, kind)| *kind == rune_gpu::DeviceType::Cpu).unwrap();
         assert_eq!(first_cpu, tried.len() - 1, "software adapter must be tried last: {tried:?}");
     }
 }
@@ -553,7 +553,7 @@ fn pinned_adapter_rejected_shader_is_not_replaced() {
     let mut tried = 0usize;
     let mut extra_surfaces = 0usize;
     let err = Gpu::try_setup_on_with_fallback(
-        Gpu::instance(), (), Some(Policy::Pinned), wgpu::Features::empty(), false,
+        Gpu::instance(), (), Some(Policy::Pinned), rune_gpu::Features::empty(), false,
         |_| { extra_surfaces += 1; Ok(()) },
         |_, _, _| None,
         |_| None,
@@ -585,7 +585,7 @@ fn exhausting_every_adapter_on_rejected_shader_reaches_window_error_and_try_run(
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
     let err = Gpu::try_setup_on_with_fallback(
-        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        Gpu::instance(), (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| Ok(()), |_, _, _| None, |_| None,
         |gpu, _| {
             tried += 1;
@@ -622,17 +622,18 @@ fn headless_run_rejected_shader_child() {
     use super::super::shader_check;
     let _turn = crate::tooling::headless_run::test_turn();
     let path = crate::env::var("RUNE_TEST_HEADLESS_SNAP").expect("snap path env");
-    shader_check::with_uber_shaders_refused(true, || {
-        crate::tooling::run_windows_with_args(
-            crate::RunOptions::default(),
-            ["--snap".into(), path],
-            |_| [crate::WindowSpec::from_app("main", crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el())))],
-        )
+    crate::tooling::with_process_exit_allowed(|| {
+        shader_check::with_uber_shaders_refused(true, || {
+            crate::tooling::run_windows_with_args(
+                crate::RunOptions::default(),
+                ["--snap".into(), path],
+                |_| [crate::WindowSpec::from_app("main", crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el())))],
+            )
+        });
     });
 }
 
-/// Fallible headless entry points (`App::try_run`, `try_run_windows_with_args`) return `Err`
-/// instead of ending the test process when GPU/shader setup fails.
+/// Fallible headless entry points return `Err` instead of exiting when GPU/shader setup fails.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn try_run_headless_returns_error_instead_of_exiting_process() {
@@ -658,8 +659,7 @@ fn try_run_headless_returns_error_instead_of_exiting_process() {
     assert!(!snap.exists(), "failed headless run must not write a snap image");
 }
 
-/// A headless run whose every adapter rejects the last-resort shader exits non-zero with the
-/// shader error on stderr instead of writing a blank image or panicking.
+/// Headless runs exit non-zero (die = 2) with stderr error when every adapter rejects shaders.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn headless_run_exits_nonzero_when_every_adapter_rejects_classic_shader() {
@@ -693,9 +693,7 @@ fn headless_run_exits_nonzero_when_every_adapter_rejects_classic_shader() {
     assert!(!snap.exists(), "failed headless run must not write a snap image");
 }
 
-/// Simulates a Linux direct-driver instance whose single driver cannot serve a surface: when
-/// `pick_first_adapter` finds no usable adapter on the restricted instance, the fallback chain
-/// widens once to the unlimited instance, recreates the surface, and succeeds.
+/// Linux direct-driver pick failure widens once to the unlimited instance and succeeds.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
@@ -703,15 +701,15 @@ fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
     use super::super::surface_setup::InstanceFallback;
 
     if !Gpu::test_adapter_available() { return; }
-    let mut empty_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    empty_desc.backends = wgpu::Backends::empty();
-    let restricted = wgpu::Instance::new(empty_desc);
+    let mut empty_desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    empty_desc.backends = rune_gpu::Backends::empty();
+    let restricted = rune_gpu::Instance::new(empty_desc);
     let unlimited = Gpu::instance();
 
     let mut widen_calls = 0usize;
     let mut surfaces_made = 0usize;
     let res = Gpu::try_setup_on_with_fallback(
-        restricted, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        restricted, (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| { surfaces_made += 1; Ok(()) },
         |_, allow_widen, _| allow_widen.then(|| { widen_calls += 1; InstanceFallback::Widen(unlimited.clone()) }),
         |_| None,
@@ -738,7 +736,7 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
     let mut widen_calls = 0usize;
     let mut surfaces_made = 0usize;
     let err = Gpu::try_setup_on_with_fallback(
-        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        Gpu::instance(), (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| { surfaces_made += 1; Ok(()) },
         |_, allow_widen, reason| allow_widen.then(|| {
             assert!(reason.starts_with("refused #1"), "got reason={reason}");
@@ -760,7 +758,7 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
     // 2. Happy path, OOM, DeviceLost, and Pinned never widen.
     let mut happy_widens = 0usize;
     let ok = Gpu::try_setup_on_with_fallback(
-        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        Gpu::instance(), (), Some(Policy::Automatic), rune_gpu::Features::empty(), false,
         |_| Ok(()),
         |_, allow_widen, _| allow_widen.then(|| { happy_widens += 1; InstanceFallback::Widen(Gpu::instance()) }),
         |_| None,
@@ -776,7 +774,7 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
     ] {
         let mut stop_widens = 0usize;
         let err = Gpu::try_setup_on_with_fallback(
-            Gpu::instance(), (), Some(policy), wgpu::Features::empty(), false,
+            Gpu::instance(), (), Some(policy), rune_gpu::Features::empty(), false,
             |_| Ok(()),
             |_, allow_widen, _| allow_widen.then(|| { stop_widens += 1; InstanceFallback::Widen(Gpu::instance()) }),
             |_| None,
@@ -796,7 +794,7 @@ fn gpu_memory_policy_defaults_to_memory_usage_and_maps_to_wgpu_hints() {
     const MIB: u64 = 1024 * 1024;
 
     let assert_manual = |policy: GpuMemoryPolicy, expected: std::ops::Range<u64>| match to_wgpu_hints(&policy) {
-        wgpu::MemoryHints::Manual { suballocated_device_memory_block_size } => {
+        rune_gpu::MemoryHints::Manual { suballocated_device_memory_block_size } => {
             assert_eq!(suballocated_device_memory_block_size, expected);
         }
         other => panic!("expected Manual({expected:?}), got {other:?}"),
@@ -804,7 +802,7 @@ fn gpu_memory_policy_defaults_to_memory_usage_and_maps_to_wgpu_hints() {
 
     assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
     assert_manual(GpuMemoryPolicy::default(), crate::gpu::memory::MEMORY_USAGE_BLOCK_SIZE);
-    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
+    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), rune_gpu::MemoryHints::Performance));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }, (4 * MIB)..(8 * MIB));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) }, (4 * MIB)..(4 * MIB));
     assert_manual(GpuMemoryPolicy::Manual { block_size: 0..0 }, 1..1);
@@ -848,22 +846,22 @@ fn apply_gpu_memory_policy_chooses_before_invalidating_and_skips_when_unchanged(
 /// the device block size, clamped to 4 MiB..=256 MiB).
 #[cfg(not(target_arch = "wasm32"))]
 fn expected_memory_block_matches(
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: rune_gpu::Backend,
+    device_type: rune_gpu::DeviceType,
     device_block: u64,
     host_block: u64,
     actual: u64,
 ) -> bool {
     actual == device_block
-        || (backend == wgpu::Backend::Vulkan
-            && device_type != wgpu::DeviceType::DiscreteGpu
+        || (backend == rune_gpu::Backend::Vulkan
+            && device_type != rune_gpu::DeviceType::DiscreteGpu
             && actual == host_block)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn expected_memory_block_matches_allows_host_block_only_on_non_discrete_vulkan() {
-    use wgpu::{Backend, DeviceType};
+    use rune_gpu::{Backend, DeviceType};
     const MIB: u64 = 1024 * 1024;
     for (backend, kind) in [
         (Backend::Dx12, DeviceType::DiscreteGpu),
@@ -897,12 +895,12 @@ fn gpu_memory_policy_child() {
     let (expected_device, expected_host) = match mode.as_str() {
         "default" => (4 * MIB, 4 * MIB),
         "manual-setter" => {
-            crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+            crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
             (4 * MIB, 4 * MIB)
         }
         "manual-app" => {
             let _app = crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el()))
-                .gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+                .gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
             (4 * MIB, 4 * MIB)
         }
         "performance" => {
@@ -914,14 +912,14 @@ fn gpu_memory_policy_child() {
             {
                 let _prewarm = crate::render::lock_prewarm_for_test();
                 let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-                let renderer = super::super::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+                let renderer = super::super::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
                 // Setting the active policy again leaves the parked device alone.
                 crate::set_gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
                 let (gpu, renderer) = super::super::prewarm::take().expect("unchanged policy keeps parked GPU");
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
                 // Changing the policy discards the parked device so it is never silently reused.
-                crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+                crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
                 assert!(super::super::prewarm::take().is_none(), "changed policy must discard parked GPU");
             }
             return;
@@ -930,14 +928,14 @@ fn gpu_memory_policy_child() {
     };
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    let small = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let small = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("memory-policy-small"),
         size: 64 * 1024,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let info = gpu.adapter.get_info();
-    if matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
+    if matches!(info.backend, rune_gpu::Backend::Dx12 | rune_gpu::Backend::Vulkan)
         && let Some(report) = gpu.device.generate_allocator_report()
         && let Some(max_block) = report.blocks.iter().map(|b| b.size).max()
     {
@@ -952,10 +950,10 @@ fn gpu_memory_policy_child() {
     // Resources larger than a Manual block range still succeed via dedicated allocations.
     if mode.starts_with("manual-") {
         let (large, errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
-            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("memory-policy-large"),
                 size: 10 * MIB,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         });
@@ -969,7 +967,7 @@ fn gpu_memory_policy_child() {
 
 /// Verifies startup `GpuMemoryPolicy` end-to-end in isolated child processes so parallel tests
 /// never race on the process-wide policy or parked warm-up slot: default stays `MemoryUsage`,
-/// `set_gpu_memory_policy` and `App::gpu_memory_policy` apply `Manual` (4..8 MiB, with larger
+/// `set_gpu_memory_policy` and `App::gpu_memory_policy` apply `Manual` (4..4 MiB, with larger
 /// dedicated resources still succeeding) and `Performance` to created devices, and changing the
 /// policy discards a parked warm-up device.
 #[cfg(not(target_arch = "wasm32"))]

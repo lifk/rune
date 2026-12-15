@@ -11,15 +11,36 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(def.max_alloc(), MAX_ALLOC);
     assert_eq!(def.stream_animations_over(), None);
     assert!(!def.first_frame_only());
+    assert!(def.mips());
+    assert!(!def.gpu_only());
     assert!(def.is_default());
 
     let first_only = ImageLimits::new().with_first_frame_only(true);
     assert!(first_only.first_frame_only());
     assert!(!first_only.is_default());
     assert!(first_only.for_source_decode().first_frame_only());
+    assert!(first_only.for_probe().first_frame_only());
     assert!(first_only.for_web_scaled_preflight().first_frame_only());
     assert_eq!(first_only.with_first_frame_only(false), def);
     assert!(first_only.with_first_frame_only(false).is_default());
+
+    let no_mips = ImageLimits::new().with_mips(false);
+    assert!(!no_mips.mips());
+    assert!(!no_mips.is_default());
+    assert!(!no_mips.for_source_decode().mips());
+    assert!(!no_mips.for_probe().mips());
+    assert!(!no_mips.for_web_scaled_preflight().mips());
+    assert_eq!(no_mips.with_mips(true), def);
+    assert!(no_mips.with_mips(true).is_default());
+
+    let gpu_only = ImageLimits::new().with_gpu_only(true);
+    assert!(gpu_only.gpu_only());
+    assert!(!gpu_only.is_default());
+    assert!(gpu_only.for_source_decode().gpu_only());
+    assert!(gpu_only.for_probe().gpu_only());
+    assert!(gpu_only.for_web_scaled_preflight().gpu_only());
+    assert_eq!(gpu_only.with_gpu_only(false), def);
+    assert!(gpu_only.with_gpu_only(false).is_default());
 
     let stream_zero = ImageLimits::new().with_stream_animations_over(0);
     assert_eq!(stream_zero.stream_animations_over(), Some(0));
@@ -46,7 +67,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(ImageLimits::new().with_max_alloc(4).rav1d_frame_size_limit(), Some(1));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_cache_load_with_limits_enforces_budgets_and_isolates_cache_keys() {
     let mut png_bytes = Vec::new();
@@ -129,7 +150,7 @@ fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
     assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod first_frame_tests {
     use std::io::Cursor;
     use std::sync::Arc;
@@ -328,15 +349,23 @@ mod first_frame_tests {
         let anim_gif = cache.load(gif.clone());
         assert_eq!(anim_gif.wait(), Ok([16, 8]));
         assert!(anim_gif.is_animated());
+        // Frame 0 has transparent pixels (alpha < 255), so mip 0 + straight-alpha mip 1 are built
+        // eagerly (512 + 128 = 640 B); frames 1 and 2 are opaque so they keep mip 0 only (512 B
+        // each) while sub-mips stay lazy until sampled.
+        let gif_opaque = 16 * 8 * 4;
+        let gif_initial = gif_opaque + 8 * 4 * 4;
+        assert_eq!(anim_gif.decoded_bytes(), gif_initial + gif_opaque * 2);
         let gif_mip_sum: usize = (0..anim_gif.mip_count())
             .map(|l| anim_gif.with_mip(l, |_, _, b| b.len()).unwrap())
             .sum();
-        assert_eq!(anim_gif.decoded_bytes(), gif_mip_sum * 3);
+        assert_eq!(anim_gif.decoded_bytes(), gif_mip_sum + gif_opaque * 2);
 
         let still_gif = cache.load_with_limits(gif.clone(), first_only);
         assert_ne!(still_gif.id(), anim_gif.id());
         assert_eq!(still_gif.wait(), Ok([16, 8]));
         assert!(!still_gif.is_animated());
+        assert_eq!(still_gif.decoded_bytes(), gif_initial);
+        assert_eq!(still_gif.with_mip(2, |w, h, _| (w, h)), Some((4, 2)));
         assert_eq!(still_gif.decoded_bytes(), gif_mip_sum);
         let (gw, gh, rgba) = still_gif.to_rgba().unwrap();
         assert_eq!((gw, gh), (16, 8));
@@ -354,7 +383,7 @@ mod first_frame_tests {
         assert!(keyed_anim.is_animated());
         assert_eq!(keyed_still.wait(), Ok([16, 8]));
         assert!(!keyed_still.is_animated());
-        assert_eq!(keyed_still.decoded_bytes(), gif_mip_sum);
+        assert_eq!(keyed_still.decoded_bytes(), gif_initial);
 
         // Precedence over stream_animations_over on unscaled and scaled loads.
         let streamed_unscaled = cache.load_with_limits(gif.clone(), ImageLimits::new().with_stream_animations_over(0));
@@ -364,7 +393,7 @@ mod first_frame_tests {
         assert!(streamed_unscaled.is_animated());
         assert_eq!(overridden_unscaled.wait(), Ok([16, 8]));
         assert!(!overridden_unscaled.is_animated());
-        assert_eq!(overridden_unscaled.decoded_bytes(), gif_mip_sum);
+        assert_eq!(overridden_unscaled.decoded_bytes(), gif_initial);
 
         let streamed_scaled = cache.load_scaled_with_limits(
             gif.clone(),

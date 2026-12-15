@@ -1,8 +1,9 @@
 //! Wayland registry state, protocol dispatchers, and queue drain helpers for `SharedGlobals`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use rune_core::fx::FxHashMap;
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
@@ -10,6 +11,9 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
@@ -26,6 +30,8 @@ use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buff
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
@@ -77,6 +83,14 @@ pub(super) fn release_pointer_gestures(conn: &Connection, pg: ZwpPointerGestures
     }
 }
 
+pub(super) fn release_kde_appmenu_manager(conn: &Connection, mgr: OrgKdeKwinAppmenuManager) {
+    if mgr.version() >= 2 {
+        mgr.release();
+    } else {
+        conn.backend().destroy_object(&mgr.id()).ok();
+    }
+}
+
 /// User data tag on `WlOutput` proxies bound by `SharedGlobals` so any `LayerSurface` can
 /// identify an output's registry global name from `wl_surface.enter` / `wl_surface.leave`
 /// without locking `SharedGlobals` or colliding with winit's own `WlOutput` proxies.
@@ -84,14 +98,15 @@ pub(in crate::platform::layer_shell) struct OutputGlobal(pub(in crate::platform:
 
 #[derive(Default)]
 pub(super) struct GlobalsState {
-    pub(super) outputs: HashMap<u32, WlOutput>,
+    pub(super) outputs: FxHashMap<u32, WlOutput>,
     /// Current `wl_output.mode` refresh rate in millihertz per bound `wl_output` global name.
-    pub(super) output_refresh_mhz: HashMap<u32, u32>,
+    pub(super) output_refresh_mhz: FxHashMap<u32, u32>,
     pub(super) released_outputs: Arc<ReleasedOutputs>,
     /// Set once a surface created with no explicit output asks to follow `wl_surface.enter` /
     /// `wl_surface.leave`, so hot-plugged `wl_output` globals are bound automatically.
     pub(super) bind_all_outputs: bool,
     pub(super) shell: Option<(u32, ZwlrLayerShellV1)>,
+    pub(super) subcompositor: Option<(u32, WlSubcompositor)>,
     pub(super) cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
     pub(super) pointer_gestures: Option<(u32, ZwpPointerGesturesV1)>,
     pub(super) fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
@@ -109,6 +124,7 @@ pub(super) struct GlobalsState {
     pub(super) ext_blur: Option<(u32, ExtBackgroundEffectManagerV1)>,
     pub(super) ext_blur_capable: bool,
     pub(super) kde_blur: Option<(u32, OrgKdeKwinBlurManager)>,
+    pub(super) kde_appmenu: Option<(u32, OrgKdeKwinAppmenuManager)>,
     pub(super) blur_capability_gen: u64,
 }
 
@@ -148,6 +164,9 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 }
                 if let Some(shell) = take_bound(&mut state.shell, name) {
                     destroy_shell(conn, shell);
+                }
+                if let Some(sub) = take_bound(&mut state.subcompositor, name) {
+                    sub.destroy();
                 }
                 if let Some(shapes) = take_bound(&mut state.cursor_shapes, name) {
                     shapes.destroy();
@@ -196,6 +215,9 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     conn.backend().destroy_object(&kde.id()).ok();
                     state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
                 }
+                if let Some(mgr) = take_bound(&mut state.kde_appmenu, name) {
+                    release_kde_appmenu_manager(conn, mgr);
+                }
             }
             _ => {}
         }
@@ -208,6 +230,18 @@ impl Dispatch<WlCompositor, ()> for GlobalsState {
 
 impl Dispatch<WlRegion, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WlRegion, _: <WlRegion as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSurface, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSurface, _: <WlSurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSubcompositor, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSubcompositor, _: <WlSubcompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSubsurface, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSubsurface, _: <WlSubsurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {
@@ -299,6 +333,14 @@ impl Dispatch<OrgKdeKwinBlurManager, ()> for GlobalsState {
 
 impl Dispatch<OrgKdeKwinBlur, ()> for GlobalsState {
     fn event(_: &mut Self, _: &OrgKdeKwinBlur, _: <OrgKdeKwinBlur as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<OrgKdeKwinAppmenuManager, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &OrgKdeKwinAppmenuManager, _: <OrgKdeKwinAppmenuManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<OrgKdeKwinAppmenu, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &OrgKdeKwinAppmenu, _: <OrgKdeKwinAppmenu as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlOutput, OutputGlobal> for GlobalsState {

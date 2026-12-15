@@ -31,6 +31,10 @@ impl<'a> States<'a> {
     pub(crate) fn reborrow(&mut self) -> States<'_> {
         States { app: &mut *self.app, extra: self.extra.as_deref_mut() }
     }
+
+    pub(crate) fn as_ref(&self) -> StatesRef<'_> {
+        StatesRef { app: &*self.app, extra: self.extra.as_deref() }
+    }
 }
 
 /// [`States`] for reads (index-built rows, drag-out items).
@@ -92,6 +96,7 @@ impl<'a> StateAccess<'a> {
     /// Takes `self` by value so the returned borrow keeps the full `'a` lifetime. Call
     /// [`Self::reborrow`] first when accessing state more than once inside the same handler.
     #[inline]
+    #[track_caller]
     pub fn downcast<S: 'static>(self) -> &'a mut S {
         downcast::<S>(self.inner)
     }
@@ -101,6 +106,14 @@ impl<'a> StateAccess<'a> {
     #[inline]
     pub fn reborrow(&mut self) -> StateAccess<'_> {
         StateAccess { inner: self.inner.reborrow() }
+    }
+
+    /// Returns a read-only [`StateRef`] view of the active state slots for a shorter lifetime so
+    /// mutable handlers can invoke read-only callbacks (such as row-ID resolvers) without
+    /// duplicating them.
+    #[inline]
+    pub fn as_state_ref(&self) -> StateRef<'_> {
+        StateRef { inner: self.inner.as_ref() }
     }
 }
 
@@ -146,6 +159,7 @@ impl<'a> StateRef<'a> {
     /// Downcasts to `&'a S`, panicking with the standard handler-state mismatch message if no
     /// reachable state slot holds an `S`.
     #[inline]
+    #[track_caller]
     pub fn downcast<S: 'static>(self) -> &'a S {
         downcast_ref::<S>(self.inner)
     }
@@ -159,15 +173,17 @@ impl fmt::Debug for StateRef<'_> {
 
 const STATE_MISMATCH: &str = "handler registered for a different state type than the app's";
 
+#[track_caller]
 pub(crate) fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
     s.cast::<S>().expect(STATE_MISMATCH)
 }
 
+#[track_caller]
 pub(crate) fn downcast_ref<'a, S: 'static>(s: StatesRef<'a>) -> &'a S {
     s.cast::<S>().expect(STATE_MISMATCH)
 }
 
 /// Pins an edit-access closure's signature, so Rust ties the returned borrow to the states.
-pub(crate) fn edit_fn<F: for<'a> Fn(States<'a>) -> &'a mut crate::edit::TextEdit>(f: F) -> F {
+pub(crate) fn edit_fn<F: for<'a> Fn(States<'a>) -> Option<&'a mut crate::edit::TextEdit>>(f: F) -> F {
     f
 }

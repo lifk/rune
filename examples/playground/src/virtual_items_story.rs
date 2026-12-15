@@ -54,7 +54,7 @@ impl CanvasItems {
         let r0 = (top / CELL_H).floor().max(0.0) as usize;
         let r1 = ((bottom / CELL_H).ceil().max(0.0) as usize).min(GRID_ROWS);
 
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(r1.saturating_sub(r0) * c1.saturating_sub(c0));
         for r in r0..r1 {
             for c in c0..c1 {
                 next.push(r * GRID_COLS + c);
@@ -65,7 +65,7 @@ impl CanvasItems {
             let count = next.len();
             *self.visible.borrow_mut() = next;
             self.ver.set(self.ver.get() + 1);
-            let budget = self.budget.get().map_or("all".to_owned(), |n| format!("{n}/frame"));
+            let budget = self.budget.get().map_or_else(|| "all".to_owned(), |n| format!("{n}/frame"));
             self.stats.set(format!(
                 "2,500 nodes · {count} in window · budget {budget} · cam ({:.0}, {:.0}) @ {:.0}%",
                 -self.cam_x.get(),
@@ -168,7 +168,7 @@ impl VirtualItemsDemo {
 
 pub(crate) fn story() -> Story<VirtualItemsDemo> {
     Story::new("Lists/Virtual items canvas", VirtualItemsDemo::default, view)
-        .trigger('j', "Pan +300,+160", |s, tx| {
+        .trigger('p', "Pan +300,+160", |s, tx| {
             tx.live_only();
             let (x, y) = (s.items.cam_x.get() - 300.0, s.items.cam_y.get() - 160.0);
             s.pan_to(x, y);
@@ -204,7 +204,7 @@ fn view(s: &VirtualItemsDemo, cx: &mut Cx<VirtualItemsDemo>) -> El {
             .focusable(true)
             .role("button")
             .label(label)
-            .on_press_tx(move |s: &mut VirtualItemsDemo, tx: &mut Tx| f(s, tx))
+            .on_press(move |s: &mut VirtualItemsDemo, tx: &mut Tx| f(s, tx))
             .child(text(label).font(type_::LABEL).color(t.text))
     };
 

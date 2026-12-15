@@ -8,28 +8,36 @@
 //! `present_ms`, with `present_dt_ms` from the previous presented frame. Other platforms
 //! have no reliable source and write neither.
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::collections::VecDeque;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::fmt::Write as _;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use crate::machine::Effects;
 use crate::time::Instant;
 
 /// A drawable's sequence number and when it reached the screen, or `None` when the system
 /// skipped it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) type Presented = (u64, Option<Instant>);
 
 /// Where present times come from. Implementations are filled from another thread.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) trait Source: Send + Sync {
     fn take(&self, out: &mut Vec<Presented>);
 }
 
 /// A frame whose present time hasn't arrived after this many later frames is written
 /// without one. Presentation runs two or three frames behind submission.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 const WAIT_FRAMES: u32 = 32;
 
 /// Trace lines held until their frame's present time is known, so each frame's line carries
 /// it. Lines stay in submission order.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) struct Presents {
     source: Arc<dyn Source>,
     start: Instant,
@@ -38,6 +46,7 @@ pub(crate) struct Presents {
     scratch: Vec<Presented>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 struct Pending {
     /// The line without its closing brace.
     line: String,
@@ -49,6 +58,7 @@ struct Pending {
 }
 
 /// Where a queued frame stands with its present time.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Present {
     /// The frame presented no drawable the source tracks.
@@ -61,6 +71,7 @@ enum Present {
     Skipped { seq: u64 },
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Present {
     fn new(seq: Option<u64>) -> Present {
         seq.map_or(Present::NoDrawable, |seq| Present::Waiting { seq })
@@ -75,6 +86,7 @@ impl Present {
 }
 
 /// Whether the next written line's present starts an interval.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cadence {
     /// The last written frame didn't reach the screen, or none was written.
@@ -85,6 +97,7 @@ enum Cadence {
 
 /// A line leaves the queue: its frame's present, and whether it was drawn right after the frame
 /// before.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug)]
 struct Written {
     present: Present,
@@ -92,6 +105,7 @@ struct Written {
 }
 
 /// What a written line carries.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     /// `present_ms`, and `present_dt_ms` when the frame before was presented back to back.
@@ -101,6 +115,7 @@ enum Field {
 }
 
 /// An interval spans only frames drawn back to back that both reached the screen.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
     let last = match *cadence {
         Cadence::After(last) if event.continuous => Some(last),
@@ -123,6 +138,7 @@ fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
 }
 
 /// Milliseconds from `start`, rounded like the trace's `t`, negative before it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     let ms = match at.checked_duration_since(start) {
         Some(d) => d.as_secs_f64() * 1000.0,
@@ -131,10 +147,12 @@ pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     r3(ms)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Presents {
     pub(crate) fn new(source: Arc<dyn Source>, start: Instant) -> Self {
         Self { source, start, pending: VecDeque::new(), cadence: Cadence::Broken, scratch: Vec::new() }
@@ -199,7 +217,8 @@ impl Presents {
     }
 }
 
-/// Percentiles of a sample, nearest rank.
+/// Percentiles of a sample, nearest rank, selected in O(n) without a full sort.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spread {
     pub p50: f64,
@@ -207,16 +226,20 @@ pub(crate) struct Spread {
     pub max: f64,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Spread {
     fn of(mut values: Vec<f64>) -> Option<Spread> {
-        if values.is_empty() { return None; }
-        values.sort_by(f64::total_cmp);
-        let rank = |p: f64| values[((p * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1];
-        Some(Spread { p50: rank(0.5), p95: rank(0.95), max: values[values.len() - 1] })
+        let n = values.len();
+        if n == 0 { return None; }
+        let rank = |p: f64| ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
+        let (k50, (low, &mut p95, high)) = (rank(0.5), values.select_nth_unstable_by(rank(0.95), f64::total_cmp));
+        let p50 = if k50 < low.len() { *low.select_nth_unstable_by(k50, f64::total_cmp).1 } else { p95 };
+        Some(Spread { p50, p95, max: high.iter().copied().max_by(f64::total_cmp).unwrap_or(p95) })
     }
 }
 
 /// Present cadence over a trace.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Summary {
     pub hz: f64,
@@ -235,8 +258,10 @@ pub(crate) struct Summary {
     pub lag: Option<Spread>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) const BUNCHED_MS: f64 = 2.0;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Summary {
     /// Summarizes a trace's text. `None` for traces without present times, including every
     /// trace written before they existed.
@@ -270,16 +295,32 @@ impl Summary {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let spread = |s: Option<Spread>| s.map_or("none".into(), |s| format!("p50 {:.2} p95 {:.2} max {:.2} ms", s.p50, s.p95, s.max));
-        write!(f, "present: {} frames, {} presented, {} skipped at {:.0} Hz; interval {}; {} bunched (<{} ms), {} missed (>{:.2} ms); lag {}",
-            self.frames, self.presented, self.skipped, self.hz, spread(self.interval), self.bunched, BUNCHED_MS,
-            self.missed, 1.5 * 1000.0 / self.hz, spread(self.lag))
+        struct OptSpread(Option<Spread>);
+        impl std::fmt::Display for OptSpread {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(s) => write!(f, "p50 {:.2} p95 {:.2} max {:.2} ms", s.p50, s.p95, s.max),
+                    None => f.write_str("none"),
+                }
+            }
+        }
+        write!(
+            f,
+            "present: {} frames, {} presented, {} skipped at {:.0} Hz; interval {}; {} bunched (<{} ms), {} missed (>{:.2} ms); lag {}",
+            self.frames, self.presented, self.skipped, self.hz, OptSpread(self.interval), self.bunched, BUNCHED_MS,
+            self.missed, 1.5 * 1000.0 / self.hz, OptSpread(self.lag),
+        )
     }
 }
 
 /// How long a finished trace waits for its last frames' present times.
+#[cfg_attr(
+    not(any(target_os = "windows", feature = "json", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
 pub(crate) const SETTLE: Duration = Duration::from_millis(150);
 
 /// The instant of host time `media` (`CACurrentMediaTime` seconds), given both clocks now.
@@ -318,7 +359,7 @@ pub(crate) fn metal_drawable_outcome(presented_at: Option<Instant>) -> crate::Pr
 
 /// Converts a raw Metal `MTLDrawable.presentedTime` directly into [`crate::PresentedOutcome`]:
 /// positive timestamps become `Presented(Some(at))`, whereas `0.0` (skipped) becomes `Discarded`.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn metal_presented_outcome(
     now: Instant,
     media_now: f64,
@@ -330,236 +371,7 @@ pub(crate) fn metal_presented_outcome(
 /// Pure-Rust Metal drawable completion log shared by macOS (`metal::Log`) and host-runnable unit
 /// tests (clock-injected instead of calling `CACurrentMediaTime` directly).
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
-pub(crate) mod metal_log {
-    #[cfg(target_os = "macos")]
-    use super::Presented;
-    use super::{instant_at, metal_presented_instant};
-    use crate::time::Instant;
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-    use crate::platform::present_drain::{PACING_RING_CAP, PacingRing};
-
-    /// Bounded completion buffer and wake flag for `App::on_frame_presented` and
-    /// `Tx::after_presented`, synchronized under one mutex so turning the watch off once drained
-    /// never races a Metal presented handler.
-    #[derive(Default)]
-    struct CallbackBuffer {
-        entries: VecDeque<(u64, f64)>,
-        watch: bool,
-    }
-
-    /// Drawables acquired and presented on a hooked layer.
-    pub(crate) struct Log {
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-        next: AtomicU64,
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-        acquired: AtomicU64,
-        /// `(seq, presentedTime)`: host seconds, 0 for a skipped drawable. Kept only while tracing.
-        presented: Mutex<Vec<(u64, f64)>>,
-        traced: bool,
-        /// `(seq, presentedTime)` for `App::on_frame_presented` and `Tx::after_presented`,
-        /// independent of tracing and shadow.
-        callback_presented: Mutex<CallbackBuffer>,
-        /// True when `App::on_frame_presented` is permanently registered on this log.
-        callbacks_permanent: bool,
-        /// True while completions should be buffered into `callback_presented` (either
-        /// permanently for `App::on_frame_presented`, or temporarily for `Tx::after_presented`).
-        callbacks: AtomicBool,
-        /// The newest drawable that reached the screen (`presentedTime > 0.0`).
-        on_screen: AtomicU64,
-        /// The newest drawable Metal reported skipped (`presentedTime == 0.0`).
-        skipped: AtomicU64,
-        /// Wake the main run loop when a drawable reaches the screen (`Shadow`).
-        watch: AtomicBool,
-        /// Wake the main run loop when a drawable is reported skipped during launch
-        /// (`LaunchDisplay`).
-        watch_skip: AtomicBool,
-        /// Recent `(seq, presentedTime)` completions for display-link queue draining.
-        pacing: Mutex<PacingRing>,
-    }
-
-    impl Default for Log {
-        fn default() -> Self { Self::new(true, false) }
-    }
-
-    impl Log {
-        /// A log recording for `--trace` (`traced`), `App::on_frame_presented` (`callbacks`),
-        /// `Tx::after_presented` (toggled via [`set_after_presented_active`]), launch display
-        /// tracking (`on_screen` / `skipped` / `frame.first.on_display`), and/or transparent
-        /// shadow resampling (`on_screen` / `watch`).
-        pub(crate) fn new(traced: bool, callbacks: bool) -> Self {
-            Log {
-                next: AtomicU64::new(0),
-                acquired: AtomicU64::new(0),
-                presented: Mutex::new(Vec::new()),
-                traced,
-                callback_presented: Mutex::new(CallbackBuffer::default()),
-                callbacks_permanent: callbacks,
-                callbacks: AtomicBool::new(callbacks),
-                on_screen: AtomicU64::new(0),
-                skipped: AtomicU64::new(0),
-                watch: AtomicBool::new(false),
-                watch_skip: AtomicBool::new(false),
-                pacing: Mutex::new(PacingRing::default()),
-            }
-        }
-
-        /// A log that tracks displayed/skipped drawables and `frame.first.on_display` without
-        /// tracing or a permanent `App::on_frame_presented` hook.
-        pub(crate) fn untraced() -> Self { Self::new(false, false) }
-
-        /// Allocates and stores the next acquired drawable sequence number.
-        #[cfg(target_os = "macos")]
-        pub(super) fn claim_drawable(&self) -> u64 {
-            let seq = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-            self.acquired.store(seq, Ordering::Release);
-            seq
-        }
-
-        /// Records one completed drawable `(seq, presentedTime)` using `clock` for host-time
-        /// conversion, returning whether the main run loop should be woken (`wake_main`).
-        pub(crate) fn record_presented_with(
-            &self,
-            seq: u64,
-            at: f64,
-            clock: impl FnOnce() -> (Instant, f64),
-        ) -> bool {
-            if self.traced { crate::sync::lock_unpoisoned(&self.presented).push((seq, at)); }
-            crate::sync::lock_unpoisoned(&self.pacing).push(seq, at);
-            let mut wake = false;
-            if self.callbacks.load(Ordering::Acquire) {
-                let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
-                if buf.entries.len() >= crate::frame::presented::MAX_PENDING {
-                    buf.entries.pop_front();
-                }
-                buf.entries.push_back((seq, at));
-                wake |= buf.watch;
-            }
-            if at.is_finite() && at > 0.0 {
-                crate::marks::on_display(|| {
-                    let (now, media_now) = clock();
-                    instant_at(now, media_now, at)
-                });
-                self.on_screen.fetch_max(seq, Ordering::AcqRel);
-                wake |= self.watch.load(Ordering::Acquire);
-            } else {
-                self.skipped.fetch_max(seq, Ordering::AcqRel);
-                wake |= self.watch_skip.load(Ordering::Acquire);
-            }
-            wake
-        }
-
-        /// Drains traced completions into `out` using `clock`.
-        #[cfg(target_os = "macos")]
-        pub(super) fn take_with(
-            &self,
-            out: &mut Vec<Presented>,
-            clock: impl FnOnce() -> (Instant, f64),
-        ) {
-            let mut presented = crate::sync::lock_unpoisoned(&self.presented);
-            if presented.is_empty() { return; }
-            let (now, media_now) = clock();
-            out.extend(
-                presented
-                    .drain(..)
-                    .map(|(seq, at)| (seq, metal_presented_instant(now, media_now, at))),
-            );
-        }
-
-        /// Drains callback completions into `out` and updates `watch`.
-        pub(crate) fn poll_and_watch_with(
-            &self,
-            out: &mut Vec<(u64, Option<Instant>)>,
-            watch: bool,
-            clock: impl FnOnce() -> (Instant, f64),
-        ) {
-            let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
-            buf.watch = watch;
-            if buf.entries.is_empty() { return; }
-            let (now, media_now) = clock();
-            out.extend(
-                buf.entries
-                    .drain(..)
-                    .map(|(seq, at)| (seq, metal_presented_instant(now, media_now, at))),
-            );
-        }
-
-        /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue
-        /// draining without heap allocation or run-loop wakes.
-        pub(crate) fn poll_pacing_with(
-            &self,
-            mut on_entry: impl FnMut(u64, Option<Instant>),
-            clock: impl FnOnce() -> (Instant, f64),
-        ) {
-            let mut raw = [(0u64, 0.0f64); PACING_RING_CAP];
-            let count = crate::sync::lock_unpoisoned(&self.pacing).drain_into(&mut raw);
-            if count == 0 { return; }
-            let (now, media_now) = clock();
-            for &(seq, at) in &raw[..count] {
-                on_entry(seq, metal_presented_instant(now, media_now, at));
-            }
-        }
-
-        /// Discards unconsumed display-link pacing completions (e.g. after surface replacement).
-        pub(crate) fn clear_pacing(&self) {
-            crate::sync::lock_unpoisoned(&self.pacing).clear();
-        }
-
-        /// Updates the callback watch flag directly.
-        #[cfg(target_os = "macos")]
-        pub(crate) fn set_callback_watch(&self, watch: bool) {
-            crate::sync::lock_unpoisoned(&self.callback_presented).watch = watch;
-        }
-
-        /// Enables or disables temporary callback buffering for one-shot `Tx::after_presented`
-        /// waits when no permanent `App::on_frame_presented` hook is registered.
-        pub(crate) fn set_after_presented_active(&self, active: bool) {
-            if self.callbacks_permanent {
-                return;
-            }
-            let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
-            if active {
-                buf.watch = true;
-                self.callbacks.store(true, Ordering::Release);
-            } else {
-                self.callbacks.store(false, Ordering::Release);
-                buf.watch = false;
-                buf.entries.clear();
-            }
-        }
-
-        /// The drawable the last `nextDrawable` returned, once.
-        #[cfg(target_os = "macos")]
-        pub(crate) fn acquired(&self) -> Option<u64> {
-            Some(self.acquired.swap(0, Ordering::AcqRel)).filter(|seq| *seq != 0)
-        }
-
-        /// The drawable the last `nextDrawable` returned (0 before the first).
-        #[cfg(target_os = "macos")]
-        pub(crate) fn last_acquired(&self) -> u64 { self.next.load(Ordering::Acquire) }
-
-        /// The newest drawable Metal reported on screen (0 before the first).
-        pub(crate) fn on_screen(&self) -> u64 { self.on_screen.load(Ordering::Acquire) }
-
-        /// The newest drawable Metal reported skipped (`presentedTime == 0.0`, 0 before the first).
-        pub(crate) fn skipped(&self) -> u64 { self.skipped.load(Ordering::Acquire) }
-
-        /// While on, each drawable that reaches the screen wakes the main run loop (`Shadow`).
-        #[cfg(target_os = "macos")]
-        pub(crate) fn watch(&self, on: bool) { self.watch.store(on, Ordering::Release); }
-
-        /// While on, a skipped drawable (`presentedTime == 0.0`) wakes the main run loop so
-        /// launch recovery can react without waiting for another event.
-        pub(crate) fn watch_skip(&self, on: bool) { self.watch_skip.store(on, Ordering::Release); }
-
-        #[cfg(test)]
-        pub(crate) fn callback_watching(&self) -> bool {
-            crate::sync::lock_unpoisoned(&self.callback_presented).watch
-        }
-    }
-}
+pub(crate) mod metal_log;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -573,8 +385,10 @@ pub(crate) mod metal {
     //! (`frame.first.on_display` and launch recovery), and it gets its class back when the hook
     //! drops.
 
+    #[cfg(test)]
     pub(crate) use super::instant_at;
     pub(crate) use super::metal_log::Log;
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     use super::{Presented, Source};
     use objc2_metal::MTLDrawable;
     use objc2::rc::Retained;
@@ -623,6 +437,7 @@ pub(crate) mod metal {
         }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     impl Source for Log {
         fn take(&self, out: &mut Vec<Presented>) {
             self.take_with(out, media_clock);
@@ -713,7 +528,7 @@ pub(crate) mod metal {
 
     impl LayerHook {
         /// `None` when the surface isn't a plain CAMetalLayer on Metal.
-        pub(crate) fn attach(surface: &wgpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
+        pub(crate) fn attach(surface: &rune_gpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
             // SAFETY: the layer is only retained and has its class swapped for a subclass of its
             // class without state; wgpu keeps using it as a CAMetalLayer.
             // Under wgpu's lock until the class is swapped, so wgpu doesn't use the layer in between.

@@ -13,10 +13,10 @@ use super::stream::{
 use super::worker::{self, CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
 use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
-use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
+use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain_eager};
 
-fn solid_mips(rgba: [u8; 4]) -> Arc<Vec<Mip>> {
-    Arc::new(mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips)
+fn solid_mips(rgba: [u8; 4]) -> Arc<[Mip]> {
+    Arc::from(mip_chain_eager(4, 4, &rgba.repeat(16)).unwrap())
 }
 
 fn make_test_stream(frames: usize) -> Arc<StreamMotion> {
@@ -197,7 +197,7 @@ impl FrameCursor for MockCursor {
         }
     }
 
-    fn finish_raw(&self, _stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError> {
+    fn finish_raw(&self, _stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
         self.finished_mips.fetch_add(1, Ordering::SeqCst);
         Ok(solid_mips([(raw * 17) as u8, 100, 200, 255]))
     }
@@ -766,7 +766,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     let read_top_left = |atlas: &ImageAtlas, placed: crate::pixels::Placed| -> [u8; 4] {
         let page = &atlas.pages[placed.page];
         let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-        page.data[off..off + 4].try_into().unwrap()
+        page.data()[off..off + 4].try_into().unwrap()
     };
 
     // t = 0.0 -> frame 0 (red), prefetches frame 1.
@@ -845,11 +845,13 @@ fn atlas_end_frame_rest_and_clear_trim_streamed_animations() {
     let _ = atlas.place_at(img_big.pixels(), [1100.0, 16.0], Some(0.0)).unwrap();
     atlas.end_frame();
 
-    // Frame 1: draw only small -> page 1 (big) is untouched, so end_frame evicts & trims big.
+    // Draw only small until page 1 (big) expires past UNSHOWN_GRACE_FRAMES -> end_frame evicts & trims big.
     let gen_big_before = stream_big.test_slot().0;
-    let _ = atlas.place_at(img_small.pixels(), [32.0, 16.0], Some(0.05)).unwrap();
-    atlas.end_frame();
-    assert_eq!(stream_big.test_slot().0, gen_big_before + 1, "end_frame must trim evicted animation");
+    for _ in 0..crate::atlas::UNSHOWN_GRACE_FRAMES {
+        let _ = atlas.place_at(img_small.pixels(), [32.0, 16.0], Some(0.05)).unwrap();
+        atlas.end_frame();
+    }
+    assert_eq!(stream_big.test_slot().0, gen_big_before + 1, "end_frame must trim evicted animation after grace");
     assert_eq!((stream_big.test_slot().3, stream_big.test_slot().4), (None, None));
 
     // Frame 2: draw nothing -> small stays cached on page 0 until rest().
@@ -883,7 +885,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let _sub = img.pixels().source.subscribe(&wake);
 
     // Seed frame 1 (green) deterministically into the stream's `next` slot.
-    let green_mips = Arc::new(mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips);
+    let green_mips = Arc::from(mip_chain_eager(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap());
     let _ = stream.test_step(SlotEvent::Request { target: 1, wake: false });
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     let _ = stream.finish(0, FinishOutcome::Frame { index: 1, mips: green_mips, reached_target: true });
@@ -900,7 +902,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     atlas.drain_page_uploads(placed.page, false, |_, _, w, h, bytes| {
         uploaded_pending.push((w, h, bytes[..4].to_vec()));
     });
-    assert_eq!(uploaded_pending, vec![(16, 16, vec![0, 255, 0, 255])], "pending write must hold its own Arc<Vec<Mip>> snapshot");
+    assert_eq!(uploaded_pending, vec![(16, 16, vec![0, 255, 0, 255])], "pending write must hold its own Arc<[Mip]> snapshot");
 
     // Force full reconstruction (texture resize / wake / device loss) while stream is trimmed:
     // must fall back to frame 0 (red) and wake pixels.source for a redraw!

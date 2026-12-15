@@ -14,6 +14,11 @@ use std::sync::Arc;
 use super::link_menu::{ContextMenuTarget, ImageMenuTarget, build_context_menu};
 use super::*;
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+mod file_name;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) use file_name::*;
+
 /// Maximum source file size copied by `Save Image As…` (256 MiB, matching `rune-image`'s
 /// `MAX_ALLOC`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,6 +95,7 @@ impl ImageMenu {
     /// [`Self::save_bytes`] or [`Self::save_path`] to offer **Save Image As…** on native targets,
     /// and [`Self::address`] to offer **Copy Image Address**.
     pub fn new(image: &crate::Image) -> Self {
+        crate::runtime::hooks::register_selection();
         Self {
             image: image.clone(),
             save: None,
@@ -175,154 +181,9 @@ impl crate::El {
     /// # }
     /// ```
     pub fn image_menu(mut self, menu: ImageMenu) -> Self {
+        crate::runtime::hooks::register_selection();
         self.vis.cold.image_menu = Some(Rc::new(menu));
         self
-    }
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-const KNOWN_IMAGE_EXTS: [&str; 12] = [
-    "png", "jpg", "jpeg", "webp", "gif", "avif", "jxl", "svg", "svgz", "bmp", "ico", "icns",
-];
-
-/// Sanitizes a single filename component: drops directory prefixes, strips path separators,
-/// control characters and `..`, and trims spaces/dots.
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn sanitize_file_name(raw: &str) -> Option<String> {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let cleaned: String = base
-        .chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() || trimmed.contains("..") {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-fn known_ext_of(name: &str) -> Option<&'static str> {
-    let (_, ext) = name.rsplit_once('.')?;
-    let lower = ext.to_ascii_lowercase();
-    KNOWN_IMAGE_EXTS.iter().copied().find(|&k| k == lower)
-}
-
-/// Infers an image extension from magic bytes (falling back to `"png"`).
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn infer_image_ext(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return "png";
-    }
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return "jpg";
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "webp";
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return "gif";
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let head = &bytes[8..bytes.len().min(32)];
-        if head.windows(4).any(|w| w == b"avif" || w == b"avis") {
-            return "avif";
-        }
-    }
-    if bytes.starts_with(&[0xFF, 0x0A])
-        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
-    {
-        return "jxl";
-    }
-    if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
-        return "svgz";
-    }
-    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
-        return "bmp";
-    }
-    if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0x00] {
-        return "ico";
-    }
-    if bytes.len() >= 4 && &bytes[..4] == b"icns" {
-        return "icns";
-    }
-    let prefix = &bytes[..bytes.len().min(1024)];
-    if let Ok(text) = std::str::from_utf8(prefix) {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg") {
-            return "svg";
-        }
-        if trimmed.len() >= 5
-            && trimmed[..5].eq_ignore_ascii_case("<?xml")
-            && text.to_ascii_lowercase().contains("<svg")
-        {
-            return "svg";
-        }
-    }
-    "png"
-}
-
-/// Suggested filename and extension for **Save Image As…**:
-/// sanitized `file_name` -> `save_path.file_name()` -> sanitized last URL segment with a known
-/// image extension -> `"image.<ext>"` inferred from magic bytes.
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn suggested_file_name(
-    file_name: Option<&str>,
-    save: Option<&SaveSource>,
-    address: Option<&str>,
-) -> (String, &'static str) {
-    let magic_ext = match save {
-        Some(SaveSource::Bytes(b)) => Some(infer_image_ext(b)),
-        _ => None,
-    };
-    let path_name = match save {
-        Some(SaveSource::Path(p)) => p.file_name().and_then(|n| n.to_str()).and_then(sanitize_file_name),
-        _ => None,
-    };
-    let url_name = address.and_then(|url| {
-        let without_q = url.split(['?', '#']).next()?;
-        let seg = without_q.rsplit('/').next()?;
-        let clean = sanitize_file_name(seg)?;
-        known_ext_of(&clean).map(|_| clean)
-    });
-    if let Some(name) = file_name.and_then(sanitize_file_name) {
-        let ext = known_ext_of(&name)
-            .or_else(|| path_name.as_deref().and_then(known_ext_of))
-            .or_else(|| url_name.as_deref().and_then(known_ext_of))
-            .or(magic_ext)
-            .unwrap_or("png");
-        return (name, ext);
-    }
-    if let Some(name) = path_name {
-        let ext = known_ext_of(&name)
-            .or_else(|| url_name.as_deref().and_then(known_ext_of))
-            .or(magic_ext)
-            .unwrap_or("png");
-        return (name, ext);
-    }
-    if let Some(name) = url_name {
-        let ext = known_ext_of(&name).unwrap_or("png");
-        return (name, ext);
-    }
-    let ext = magic_ext.unwrap_or("png");
-    (format!("image.{ext}"), ext)
-}
-
-#[cfg(any(not(target_arch = "wasm32"), test))]
-pub(crate) fn save_filter(ext: &'static str) -> (&'static str, &'static [&'static str]) {
-    match ext {
-        "png" => ("PNG Image", &["png"]),
-        "jpg" | "jpeg" => ("JPEG Image", &["jpg", "jpeg"]),
-        "webp" => ("WebP Image", &["webp"]),
-        "gif" => ("GIF Image", &["gif"]),
-        "avif" => ("AVIF Image", &["avif"]),
-        "jxl" => ("JPEG XL Image", &["jxl"]),
-        "svg" => ("SVG Image", &["svg"]),
-        "svgz" => ("Compressed SVG Image", &["svgz"]),
-        "bmp" => ("BMP Image", &["bmp"]),
-        "ico" => ("Icon", &["ico"]),
-        "icns" => ("Apple Icon", &["icns"]),
-        _ => ("Image", &["png"]),
     }
 }
 
@@ -428,7 +289,7 @@ impl RuntimeCore {
     /// Nearest allowed link enclosing node `i` (an `El::href` on `i` or an ancestor with a valid
     /// openable URL), for linked images: `(url, on_press)`.
     fn enclosing_href_link(&self, i: usize) -> Option<(String, Option<crate::el::PressFn>)> {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
             .find_map(|j| {
                 let n = &self.tree.nodes[j];
@@ -442,7 +303,7 @@ impl RuntimeCore {
     /// Opens the opt-in image context menu for node `path` at `(x, y)`, composing with any
     /// enclosing link (in browser order: link items, separator, image items) and selectable text.
     /// Returns `false` when node `path` has an explicit `on_secondary_press` or no `image_menu`.
-    pub(in crate::runtime) fn open_image_menu_at(
+    pub(in crate::runtime) fn open_image_menu_at_impl(
         &mut self,
         app: &dyn ViewDriver,
         path: &str,
@@ -480,21 +341,28 @@ impl RuntimeCore {
             (source, name, ext)
         });
         log_event!(self, "image menu {path}");
-        self.host.popups.push_back(crate::popup_menu::Request {
+        let copy_text = text.clone();
+        let link_url = link.as_ref().map(|(url, _)| url.clone());
+        let outcome = self.queue_selection_menu(
+            app,
+            Some(i),
             menu,
-            anchor: crate::PopupAnchor::Point(x, y),
-            on_pick: Box::new(move |states, picked, tx| match picked {
-                Some("open-link") => {
+            (x, y),
+            link_url,
+            true,
+            copy_text,
+            move |states, picked, tx| match picked {
+                "open-link" => {
                     if let Some((_, Some(press))) = link {
                         press(states, tx);
                     }
                 }
-                Some("copy-link") => {
+                "copy-link" => {
                     if let Some((url, _)) = link {
                         tx.copy(url);
                     }
                 }
-                Some("copy-image") => {
+                "copy-image" => {
                     tx.copy_image_any(&image, |res, tx| {
                         if let Err(err) = res && !matches!(err, crate::CopyImageError::Superseded) {
                             eprintln!("rune: copy image: {err}");
@@ -502,13 +370,13 @@ impl RuntimeCore {
                         }
                     });
                 }
-                Some("copy-image-address") => {
+                "copy-image-address" => {
                     if let Some(url) = address {
                         tx.copy(url);
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                Some("save-image-as") => {
+                "save-image-as" => {
                     if let Some((source, name, ext)) = save_info {
                         let (filter_name, exts) = save_filter(ext);
                         let options = crate::FileDialogOptions {
@@ -526,17 +394,15 @@ impl RuntimeCore {
                         });
                     }
                 }
-                Some("copy") => {
+                "copy" => {
                     if let Some(text) = text {
                         tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}
-            }),
-            field: None,
-            text_menu: false,
-        });
-        true
+            },
+        );
+        !matches!(outcome, menu::SelectionMenuOutcome::Empty)
     }
 }
 

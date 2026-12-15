@@ -39,7 +39,7 @@ impl DxgiDragSwapChain {
         drag: &DragDevice,
         hwnd: HWND,
         size: (u32, u32),
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
     ) -> Result<Self, String> {
         let format = swap_chain_format(wgpu_format);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -61,7 +61,7 @@ impl DxgiDragSwapChain {
                 .d3d11
                 .factory2
                 .CreateSwapChainForHwnd(&drag.d3d11.device, hwnd, &desc, None, None)
-                .map_err(|e| format!("CreateSwapChainForHwnd(DISCARD): {e}"))?;
+                .map_err(|e| com_err("CreateSwapChainForHwnd(DISCARD)", e))?;
             drag.d3d11.factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER).ok();
             sc
         };
@@ -71,7 +71,7 @@ impl DxgiDragSwapChain {
     fn ensure_size(
         &mut self,
         size: (u32, u32),
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
     ) -> Result<(), String> {
         let format = swap_chain_format(wgpu_format);
         if self.size == size && self.format == format {
@@ -81,7 +81,7 @@ impl DxgiDragSwapChain {
         unsafe {
             self.swap_chain
                 .ResizeBuffers(1, size.0, size.1, format, DXGI_SWAP_CHAIN_FLAG(0))
-                .map_err(|e| format!("drag swap chain ResizeBuffers: {e}"))?;
+                .map_err(|e| com_err("drag swap chain ResizeBuffers", e))?;
         }
         self.size = size;
         self.format = format;
@@ -112,11 +112,11 @@ impl DxgiDragSwapChain {
             drag.d3d11
                 .context
                 .Wait(&drag.ready.d3d11, ready_value)
-                .map_err(|e| format!("D3D11 context Wait: {e}"))?;
+                .map_err(|e| com_err("D3D11 context Wait", e))?;
             let back_buffer: ID3D11Texture2D = self
                 .swap_chain
                 .GetBuffer(0)
-                .map_err(|e| format!("drag swap chain GetBuffer(0): {e}"))?;
+                .map_err(|e| com_err("drag swap chain GetBuffer(0)", e))?;
             drag.d3d11.context.CopySubresourceRegion(
                 &back_buffer,
                 0,
@@ -131,11 +131,11 @@ impl DxgiDragSwapChain {
             drag.d3d11
                 .context
                 .Signal(&drag.release.d3d11, release_value)
-                .map_err(|e| format!("D3D11 context Signal: {e}"))?;
+                .map_err(|e| com_err("D3D11 context Signal", e))?;
             self.swap_chain
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
-                .map_err(|e| format!("drag swap chain Present: {e}"))?;
+                .map_err(|e| com_err("drag swap chain Present", e))?;
         }
         let present_done = if wait_for_present { Some(drag.signal_post_present()?) } else { None };
         Ok((release_value, present_done))
@@ -146,14 +146,21 @@ impl DxgiDragSwapChain {
 /// copies raw bytes from either the UNORM or SRGB shared texture in the same typeless family
 /// without re-encoding.
 fn swap_chain_format(
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => {
             DXGI_FORMAT_R8G8B8A8_UNORM
         }
         _ => DXGI_FORMAT_B8G8R8A8_UNORM,
     }
+}
+
+/// `what` failed with `e`, as one message; outlined off the per-frame drag present path.
+#[cold]
+#[inline(never)]
+fn com_err(what: &str, e: windows::core::Error) -> String {
+    format!("{what}: {e}")
 }
 
 /// Live Win32 seam borrowing the window's HWND, DirectComposition `Handover`, and drag swap

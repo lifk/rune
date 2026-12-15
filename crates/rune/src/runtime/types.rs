@@ -1,9 +1,20 @@
 //! Retained node, inherited paint state, scroll, growth stack and frame stats types.
 use super::*;
 
+mod accessors;
+mod flags;
+mod node_cold;
+mod node_pack;
+mod tables;
 mod tree_state;
 
+pub(crate) use flags::{NodeFlags, NodeLayoutFlags};
+pub(crate) use node_cold::{NodeCold, NodeRare};
+pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
+pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
+pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,331 +40,59 @@ pub(in crate::runtime) struct LivePlaceholder {
     pub(in crate::runtime) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Cached unwrapped `(scale_bits, text_epoch, width, height)` in logical points for `!spec.wrap`.
     pub(in crate::runtime) single_line_size: Option<(u32, u64, f32, f32)>,
-}
-
-/// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
-/// specs, kept behind `Cold<NodeCold>` so common nodes stay under four hundred bytes.
-#[derive(Clone)]
-pub(crate) struct NodeCold {
-    pub trace_name: Option<&'static str>,
-    pub trace_namespace: Option<(&'static str, &'static str)>,
-    pub(super) ride_bottom: Option<f32>,
-    pub label: Option<std::borrow::Cow<'static, str>>,
-    pub(super) live: Vec<crate::live::Bound>,
-    /// The run a cell measures and draws from (see `El::advance_in`).
-    pub(super) run_layout: Option<Rc<crate::text::RunLayout>>,
-    /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
-    pub(super) tabular_layout: Option<Rc<crate::text::TabularGlyphs>>,
-    pub(super) live_text_seen: Option<u128>,
-    /// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
-    /// re-measures keep the reserved placeholder size.
-    pub(super) live_placeholder: Option<Box<LivePlaceholder>>,
-    pub(super) looping: Option<Box<rune_motion::LoopSpec>>,
-    pub(super) loop_times: Option<u32>,
-    pub(super) frame_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) opacity_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) lead: Option<(Spring, Spring)>,
-    pub(super) transition: Option<Box<Transition>>,
-    pub(super) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
-    pub(super) enter_in_instant: bool,
-    /// `El::matched` id, with the element's own (not inherited) layout spring.
-    pub(super) matched: Option<(Rc<str>, Option<Spring>)>,
-    pub(super) matched_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) above: Option<crate::el::Anchor>,
-    pub(super) above_boundary: Option<String>,
-    pub(super) span_y_of: Option<Rc<str>>,
-    pub(super) resolved_anchor: Option<(crate::Side, crate::Align)>,
-    pub(crate) scroll: Option<ScrollSpec>,
-    pub(super) scroll_axes: crate::el::ScrollAxes,
-    pub(super) scroll_edges: crate::el::ScrollEdges,
-    /// `El::wheel_scrolls`: the viewport a wheel over this node scrolls, in place of what it
-    /// starts on.
-    pub(super) wheel_scrolls: Option<Box<str>>,
-    /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
-    pub(super) sticky: Option<Box<crate::el::Sticky>>,
-    pub(super) growth: Option<Box<GrowthSpec>>,
-    pub(super) glide: Option<crate::growth::FoldGlide>,
-    pub(crate) a11y: crate::el::A11y,
-    /// The image ratio this picture's layout took, when it sizes one side from its pixels.
-    pub(super) pixel_aspect: Option<f32>,
-    /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
-    pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
-    pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    /// `El::help`.
-    pub(crate) help: Option<String>,
-    /// Per-keycap icons for `El::help_keys`.
-    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
-    /// `El::help_when_truncated`.
-    pub(crate) help_cut: bool,
-    /// `El::help_side`.
-    pub(super) help_side: Option<crate::Side>,
-    /// `El::help_delay`.
-    pub(super) help_delay: Option<f64>,
-    /// `El::help_anchor`.
-    pub(super) help_anchor: Option<String>,
-    /// `El::help_open`.
-    pub(super) help_open: bool,
-    /// `El::data`.
-    pub(super) data: Vec<crate::el::data::ElData>,
-    /// `El::trailing_space_on_double_click`.
-    pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
-    #[cfg(debug_assertions)]
-    pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
-}
-
-impl crate::cold::Empty for NodeCold {
-    const EMPTY: &'static Self = &NodeCold {
-        trace_name: None,
-        trace_namespace: None,
-        ride_bottom: None,
-        label: None,
-        live: Vec::new(),
-        run_layout: None,
-        tabular_layout: None,
-        live_text_seen: None,
-        live_placeholder: None,
-        looping: None,
-        loop_times: None,
-        frame_motion: None,
-        opacity_motion: None,
-        lead: None,
-        transition: None,
-        transition_motion: None,
-        enter_in_instant: false,
-        matched: None,
-        matched_motion: None,
-        above: None, above_boundary: None, span_y_of: None, resolved_anchor: None,
-        scroll: None,
-        scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, drag_auto_scroll: None },
-        wheel_scrolls: None,
-        sticky: None,
-        growth: None,
-        glide: None,
-        a11y: crate::el::A11y::EMPTY,
-        pixel_aspect: None,
-        aspect_fit: None,
-        material: None,
-        help: None,
-        help_icons: Vec::new(),
-        help_cut: false,
-        help_side: None,
-        help_delay: None,
-        help_anchor: None,
-        help_open: false,
-        data: Vec::new(),
-        trailing_space_on_double_click: None,
-        #[cfg(debug_assertions)]
-        scroll_source: None,
-    };
+    /// Cached first-line baseline offset from the layout top edge in logical points matching
+    /// `single_line_size`.
+    pub(in crate::runtime) single_line_baseline: Option<f32>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Node {
     pub id: NodeId,
-    pub path: String,
-    pub key: Option<String>,
-    pub role: &'static str,
-    pub parent: Option<usize>,
-    pub(super) taffy: SlotId,
-    pub text: Option<crate::cold::SharedBox<TextSpec>>,
-    pub text_layout: Option<crate::text::TextLayout>,
-    /// Where `text_layout` cut the text for `El::truncate` and its kin.
-    pub(crate) elided: Option<Elision>,
-    pub(crate) input: Option<Box<InputSpec>>,
-    pub(crate) focus: crate::cold::Cold<crate::el::FocusSpec>,
+    pub path: NodePath,
+    pub key: NodeKey,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
-    pub(super) cold: crate::cold::Cold<NodeCold>,
+    /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
+    pub(super) cold: NodeColdSlot,
     pub vis: Visual,
-    pub(crate) vis_flags: crate::el::VisualFlags,
-    /// The hover curves of the nearest `El::hover_motion_within` at or above it (or above its
-    /// anchor). Kept here, not in `vis`, so inheriting them doesn't copy every node's visuals.
-    pub(super) hover_within: Option<Rc<(Anim, Anim)>>,
     /// Layout target in root space: x0, y0, x1, y1 in points.
     pub target: [f32; 4],
     /// Layout target in parent space.
     pub local: MRect,
-    /// Padding plus border (left, top, right, bottom): text draws inside it.
-    pub(crate) inset: [f32; 4],
-    pub(super) motion: Spring,
-    /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
-    pub(super) static_scale: f32,
-    /// `El::time_scale`: this element's own factor; the scene multiplies ancestors' in.
-    pub(super) time_scale: f32,
-    /// Where it sits relative to a growth row, which carries its contents' motion.
-    pub(super) in_row: RowLayout,
-    pub(super) width_leads: bool,
-    /// Inside an `El::instant_changes` element, or one itself.
-    pub(super) instant_changes: bool,
-    /// `El::animated_changes` set directly on this element: stops an ancestor's `instant_changes`.
-    pub(super) animated_changes: bool,
-    /// Inside an `El::instant_entrances` element, or one itself: it mounts whole.
-    pub(super) instant_entrances: bool,
-    pub(super) streaming: bool,
-    pub(super) whole: bool,
-    /// Inside an `El::inert` subtree (this element or an ancestor).
-    pub(crate) inert: bool,
-    /// Inside an `El::selection_enabled(false)` subtree no `true` reopens: its texts don't select.
-    pub(crate) selection_off: bool,
-    /// The direction it lays out in (`El::dir`, its own or inherited): right to left, its
-    /// children's x mirror inside it and its inset's sides swap.
-    pub(crate) flow: crate::el::Flow,
-    /// Whether an explicit direction governs this subtree's paragraphs.
-    pub(crate) directed: bool,
-    /// Where it sits in its parent (`El::unmirrored`).
-    pub(crate) pin: crate::el::Pin,
-    /// `P_SCALE` has a track: paint reads the sprung factor.
-    pub(super) scale_track: bool,
-    /// `P_GROUP_REST` fades a dropped `El::group_opacity` to full: paint reads it until it lands.
-    pub(super) group_fade: bool,
-    pub(super) virtual_mount: bool,
-    /// Built from `El::virtualize` or `El::virtual_rows`.
-    pub(super) virtual_list: bool,
-    /// Built from `El::virtual_items`.
-    pub(super) virtual_items: bool,
-    /// `El::selection_group`.
-    pub(super) selection_group: bool,
-    pub(super) window_drag: crate::el::WindowDrag,
-    pub(super) ime_cursor: bool,
-    /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
-    pub(super) ime_option_as_alt: crate::OptionAsAlt,
-    /// `El::ime_purpose`.
-    pub(super) ime_purpose: crate::ImePurpose,
-    /// Participates in its parent's normal flow (`position != Absolute && display != None`).
-    pub(super) in_flow: bool,
-    /// Exiting in-flow child whose main-axis slot is collapsing analytically (`hold_layout`).
-    pub(super) collapsing: bool,
-    /// Placeholder left in `self.nodes` after `try_reuse_memo` moves a node into the new pass.
-    pub(super) moved_stub: bool,
-    /// The [`crate::text::TextSystem::text_epoch`] that built `text_layout` (and `tabular_layout`).
-    /// Retained layouts from an older epoch are re-shaped on relayout/reuse and repaint in `PaintKeep`.
-    pub(super) text_epoch: u64,
+    pub(super) taffy: SlotId,
     /// A new one each time it's built from its element; a node a region keeps keeps it
     /// (`paint_keep`).
     pub(super) epoch: u32,
+    /// Bit-packed booleans and tiny enums (`NodeFlags`).
+    pub(super) flags: NodeFlags,
+    /// Compact 4-byte optional parent index into `TreeState::nodes`.
+    pub(super) parent_idx: ParentIdx,
+    /// Compact 1-byte accessible role tag (`RoleTag::CUSTOM` reads `NodeCold::custom_role`).
+    pub(super) role_tag: crate::el::RoleTag,
+    pub(crate) vis_flags: crate::el::VisualFlags,
+    /// Per-tree table index for inherited `El::hover_motion_within` (`0` = none, `255` =
+    /// `NodeRare::hover_within_overflow`).
+    pub(super) hover_within_idx: u8,
+    /// Per-tree table index for inherited layout spring (`0` = `tok::motion::DEFAULT`, `1` =
+    /// `Spring::NONE`, `255` = `NodeRare::motion_overflow`).
+    pub(super) motion_idx: u8,
+    /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
+    /// `NodeRare::inset_overflow`).
+    pub(super) inset_idx: u8,
+    /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
+    pub(super) layout_flags: NodeLayoutFlags,
 }
+
+// Keep `Node` packed at 136 bytes on 64-bit (down from 144 B via thin 8 B `NodePath`, saving
+// 8 B per node across both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero
+// extra heap boxes on keyed container nodes; text nodes and cold/memo roots share one `NodeExtra` box).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Node>() == 136);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
     #[inline(always)]
     fn deref(&self) -> &NodeCold {
         &self.cold
-    }
-}
-
-impl Node {
-    #[inline]
-    pub(super) fn cold_mut(&mut self) -> &mut NodeCold {
-        &mut self.cold
-    }
-
-    /// Whether a live `Rect` binding (`El::live_rect`) owns this node's scene frame.
-    #[inline]
-    pub(super) fn has_live_rect(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.live.iter().any(|b| b.property == crate::live::Property::Rect))
-    }
-
-    #[inline]
-    pub(super) fn clear_run_layout(&mut self) {
-        if self.cold.get().is_some_and(|c| c.run_layout.is_some()) {
-            self.cold_mut().run_layout = None;
-        }
-    }
-
-    #[inline]
-    pub(super) fn clear_tabular_layout(&mut self) {
-        if self.cold.get().is_some_and(|c| c.tabular_layout.is_some()) {
-            self.cold_mut().tabular_layout = None;
-        }
-    }
-
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
-    pub(super) fn moved_stub(old: &Self) -> Self {
-        Node {
-            id: old.id,
-            path: String::new(),
-            key: None,
-            role: "group",
-            parent: old.parent,
-            taffy: old.taffy,
-            text: None,
-            text_layout: None,
-            elided: None,
-            input: None,
-            focus: Default::default(),
-            handlers: Default::default(),
-            cold: Default::default(),
-            vis: Visual::default(),
-            vis_flags: crate::el::VisualFlags::default(),
-            hover_within: None,
-            target: old.target,
-            local: old.local,
-            inset: old.inset,
-            motion: old.motion,
-            static_scale: 1.0,
-            time_scale: 1.0,
-            in_row: RowLayout::Free,
-            width_leads: false,
-            instant_changes: old.instant_changes,
-            animated_changes: old.animated_changes,
-            instant_entrances: old.instant_entrances,
-            streaming: false,
-            whole: false,
-            inert: false,
-            selection_off: old.selection_off,
-            flow: old.flow,
-            directed: old.directed,
-            pin: old.pin,
-            scale_track: old.scale_track,
-            group_fade: old.group_fade,
-            virtual_mount: false,
-            virtual_list: false,
-            virtual_items: false,
-            selection_group: false,
-            window_drag: crate::el::WindowDrag::None,
-            ime_cursor: false,
-            ime_option_as_alt: crate::OptionAsAlt::None,
-            ime_purpose: crate::ImePurpose::Normal,
-            in_flow: old.in_flow,
-            collapsing: false,
-            moved_stub: true,
-            text_epoch: 0,
-            epoch: 0,
-        }
-    }
-
-    /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
-    /// `El::hover_motion_within` pair, else a theme/token default (`El::token_hover_motion`).
-    #[inline]
-    pub(super) fn hover_motion(&self) -> Option<(Anim, Anim)> {
-        if self.vis.hover_motion_default {
-            self.hover_within.as_deref().or(self.vis.hover_motion.as_deref()).copied()
-        } else {
-            self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_moved_stub(&self) -> bool {
-        self.moved_stub
-    }
-
-    /// Whether its text is a secret: marked secure, redacted, or a secure field.
-    pub(crate) fn is_secure(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.a11y.secure)
-            || self.text.as_ref().is_some_and(|t| t.redacted)
-            || self.input.as_ref().is_some_and(|i| i.edit.is_secure())
-    }
-    /// Whether a press, hover or drag can go to this node itself.
-    pub(super) fn has_primary_handler(&self) -> bool {
-        self.handlers.get().is_some_and(crate::el::Handlers::has_primary)
-    }
-    /// Whether `selector` names this node, as `Cx::layout` reads it: its key, its full path, or
-    /// a key path such as `msg-42/body` (see `flight::selects`).
-    pub(crate) fn named(&self, selector: &str) -> bool {
-        self.path == selector || crate::flight::selects(selector, &self.path, self.key.as_deref())
     }
 }
 
@@ -375,11 +114,30 @@ impl AnimSource {
     pub const ICON_ANIM: u16 = 2048;
     pub const SHADER_CLOCK: u16 = 4096;
     pub const CARET_PULSE: u16 = 8192;
-    pub const NAMES: [&'static str; 14] =
-        ["tracks", "growth", "scroll", "reveal", "loop", "scale-settle", "video", "text-flight", "live", "virtual-fill", "text-fill", "icon-anim", "shader-clock", "caret-pulse"];
+    pub const NAMES: [&'static str; 14] = [
+        "tracks",
+        "growth",
+        "scroll",
+        "reveal",
+        "loop",
+        "scale-settle",
+        "video",
+        "text-flight",
+        "live",
+        "virtual-fill",
+        "text-fill",
+        "icon-anim",
+        "shader-clock",
+        "caret-pulse",
+    ];
 
     pub fn names(bits: u16) -> Vec<&'static str> {
-        Self::NAMES.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, n)| *n).collect()
+        Self::NAMES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bits & (1 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect()
     }
 }
 
@@ -396,6 +154,8 @@ pub(super) enum GlideTo {
     /// The end a growth stack shrinks to under a reader who scrolled up (`ease_to_shrunk_end`),
     /// retargeted as its rows move.
     ShrunkEnd(f64),
+    /// Analytic fling/release settle glide onto a CSS Scroll Snap target (`runtime/scroll/snap.rs`).
+    Snap(f64),
 }
 
 impl GlideTo {
@@ -403,7 +163,10 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) => Some(to),
+            GlideTo::Offset(to)
+            | GlideTo::OffsetDetached(to)
+            | GlideTo::ShrunkEnd(to)
+            | GlideTo::Snap(to) => Some(to),
         }
     }
 }
@@ -418,6 +181,8 @@ pub(crate) struct ScrollState {
     pub(super) at_bottom: Option<bool>,
     /// State last sent to `El::on_far_from_bottom`.
     pub(super) far_from_bottom: Option<bool>,
+    /// State last sent to `El::on_near_top`.
+    pub(super) near_top: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
     /// Content shrank out from under a reader who had scrolled up, clamping them to its new
@@ -432,11 +197,15 @@ pub(crate) struct ScrollState {
     pub(super) snap_phase: SnapPhase,
     /// Room freed under a pinned growth stack, held under its last row (see `step_slack`).
     pub(super) slack: scroll_bottom::Slack,
+    /// Presented scroll end during a pinned fold through zero overflow.
+    pub(super) fold_range: Option<scroll_bottom::FoldRange>,
     /// The horizontal axis of `El::scroll_x` and `El::scroll_xy`; all zero on a vertical one.
     pub(crate) x: AxisScroll,
     /// What `El::on_scroll_offset` has been told, and which handler heard it
     /// (`runtime/scroll/watch.rs`).
     pub(super) watch: super::scroll_watch::Watch,
+    /// Declarative scroll-chrome delivery state (`runtime/scroll/watch.rs`).
+    pub(super) chrome_watch: super::scroll_watch::ChromeWatch,
     /// The spring `Tx::scroll_to_with` gave the running glide, on both axes; `GLIDE` when none.
     pub(super) spring: Option<rune_motion::Spring>,
     /// An app's instant scroll (`Tx::scroll_to_instant` and the like) landed less than
@@ -444,6 +213,58 @@ pub(crate) struct ScrollState {
     /// for it to pass while the app steps its own glide frame by frame
     /// (`runtime/input/hover.rs`).
     pub(super) nudge: scroll_nudge::Nudge,
+    /// A hand scroll (wheel, trackpad pan, notch ease, fling coast, or snap settling one) moved
+    /// this viewport less than `scroll_nudge::HAND_HOLD` ago: leaves land as content scrolls off
+    /// a still pointer, while entries wait for the scroll to pause (`runtime/input/hover.rs`).
+    pub(super) hand: scroll_nudge::Nudge,
+    /// One-shot per-key disarm state for `El::stick_bottom_stop_at` (`runtime/scroll/stop.rs`).
+    pub(super) stop: super::scroll::stop::StopState,
+    /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
+    pub(super) snap: super::scroll::snap::SnapState,
+    /// Direct/user or explicit scroll (`ScrollState::moved`) ran since the last scroll step;
+    /// promoted into `user_scrolling` by `step_scroll` independently of scroll observers.
+    pub(super) user_direct: bool,
+    /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
+    /// cleared on every `step_scroll` independently of scroll observers.
+    pub(super) user_scrolling: bool,
+    /// Net keep/anchor/fold-hold vertical scroll shift (points) committed during the current frame.
+    pub(crate) frame_keep_y: f64,
+    /// Whether any hand, wheel, glide, momentum, or touch scroll moved this viewport on the frame.
+    pub(crate) frame_scroll_motion: bool,
+    /// Whether an in-flight `Tx::fling` momentum or elastic edge return owns `[x, y]` with
+    /// touch-parity `TOUCH_END_COAST_VEL` stop cutoff and rubber-band rebound
+    /// (`runtime/scroll/fling.rs`).
+    pub(super) coast_elastic: [bool; 2],
+    /// Per-axis constant deceleration (`pt/s²`) for an in-flight `Tx::fling_with` linear coast
+    /// (`0.0` = touch-parity exponential `SCROLL_DECAY`, `> 0.0` = constant linear deceleration
+    /// until exact rest `v == 0.0`).
+    pub(super) coast_decel: [f32; 2],
+    /// Whether an in-flight `Tx::fling_with` coast (or its pending same-frame post-coast snap
+    /// settle) on `[x, y]` keeps gliding under reduced motion.
+    pub(super) coast_keep_reduced: [bool; 2],
+    /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
+    /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
+    pub(super) fling_snap: [bool; 2],
+    /// Last committed layout overflow (points, negative while content fits), updated at the end of
+    /// commit layout/scroll sync so `apply_growth_stack` knows pre-commit spare/available room.
+    pub(super) prev_layout_overflow: Option<f64>,
+    /// Drawn vertical scroll offset (points) painted for this viewport on the current frame.
+    pub(super) paint_drawn_y: f64,
+    /// Exact unquantized vertical scroll offset (points) painted for this viewport on this frame.
+    pub(super) paint_exact_y: f64,
+    /// Tree node index of this viewport during the current paint walk (`None` when concealed/unpainted).
+    pub(super) paint_scroll_idx: Option<usize>,
+}
+
+impl ScrollState {
+    /// Clears all per-axis `Tx::fling` / `Tx::fling_with` runtime flags on `axis` (`0 = x`, `1 = y`).
+    #[inline]
+    pub(in crate::runtime) fn clear_fling_axis(&mut self, axis: usize) {
+        self.coast_elastic[axis] = false;
+        self.coast_decel[axis] = 0.0;
+        self.coast_keep_reduced[axis] = false;
+        self.fling_snap[axis] = false;
+    }
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -456,7 +277,12 @@ pub(super) enum XMotion {
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
     /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
-    Glide { v: f32, aim: f64, direct: bool },
+    Glide {
+        v: f32,
+        aim: f64,
+        direct: bool,
+        snap: bool,
+    },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
     Wheel(scroll_wheel::WheelEase),
 }
@@ -476,18 +302,41 @@ impl AxisScroll {
     /// How far left the content draws, in points: `offset`, or less it in a right-to-left
     /// viewport.
     pub(in crate::runtime) fn shift(&self) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => self.offset, crate::el::Flow::Rtl => -self.offset }
+        match self.flow {
+            crate::el::Flow::Ltr => self.offset,
+            crate::el::Flow::Rtl => -self.offset,
+        }
     }
 
     /// `delta` points of physical movement (positive moving content right) as a change of
     /// `offset`.
     pub(crate) fn toward(&self, delta: f64) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => -delta, crate::el::Flow::Rtl => delta }
+        match self.flow {
+            crate::el::Flow::Ltr => -delta,
+            crate::el::Flow::Rtl => delta,
+        }
+    }
+
+    /// Current target offset: in-flight glide aim or wheel-ease target, else `offset`.
+    pub(in crate::runtime) fn target(&self) -> f64 {
+        let hi = if self.max.is_finite() && self.max > 0.0 {
+            self.max
+        } else {
+            0.0
+        };
+        match self.motion {
+            XMotion::Glide { aim, .. } => aim.clamp(0.0, hi),
+            XMotion::Wheel(curve) => curve.target().clamp(0.0, hi),
+            XMotion::Rest | XMotion::Momentum(_) => self.offset,
+        }
     }
 
     /// Its momentum (points a second), 0 unless coasting.
     pub(super) fn coast(&self) -> f32 {
-        match self.motion { XMotion::Momentum(v) => v, _ => 0.0 }
+        match self.motion {
+            XMotion::Momentum(v) => v,
+            _ => 0.0,
+        }
     }
 
     /// A glide or a wheel's ease moves it on its own.
@@ -497,7 +346,71 @@ impl AxisScroll {
 
     /// Coasting at `v` from here; at 0 a coast stops, and a glide or a wheel's ease runs on.
     pub(super) fn set_coast(&mut self, v: f32) {
-        if v != 0.0 { self.motion = XMotion::Momentum(v); } else if matches!(self.motion, XMotion::Momentum(_)) { self.motion = XMotion::Rest; }
+        if v != 0.0 {
+            self.motion = XMotion::Momentum(v);
+        } else if matches!(self.motion, XMotion::Momentum(_)) {
+            self.motion = XMotion::Rest;
+        }
+    }
+}
+
+/// Per-row vertical margins owned by a growth [`Stack`], interpolated linearly from
+/// `(start_top, start_bottom)` at `start_h` to `(top, bottom)` at `scale_ref_h` while opening,
+/// resurrecting, or closing (`scale_ref_h == 0.0` = full margins held steady).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct RowMargin {
+    pub(super) top: f32,
+    pub(super) bottom: f32,
+    pub(super) start_top: f32,
+    pub(super) start_bottom: f32,
+    pub(super) start_h: f32,
+    /// Reference height for opening/resurrecting/closing margin scaling (`0.0` = full margins).
+    pub(super) scale_ref_h: f32,
+}
+
+impl RowMargin {
+    #[inline]
+    pub(in crate::runtime) fn settled(top: f32, bottom: f32) -> Self {
+        Self { top, bottom, start_top: 0.0, start_bottom: 0.0, start_h: 0.0, scale_ref_h: 0.0 }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scaling(
+        top: f32,
+        bottom: f32,
+        start_top: f32,
+        start_bottom: f32,
+        start_h: f32,
+        scale_ref_h: f32,
+    ) -> Self {
+        Self { top, bottom, start_top, start_bottom, start_h, scale_ref_h }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scale(self, h: f32) -> f32 {
+        let span = self.scale_ref_h - self.start_h;
+        if self.scale_ref_h > 1e-4 && span > 1e-4 {
+            ((h - self.start_h) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn effective(self, h: f32) -> (f32, f32) {
+        let k = self.scale(h);
+        (
+            self.start_top + (self.top - self.start_top) * k,
+            self.start_bottom + (self.bottom - self.start_bottom) * k,
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn settle(&mut self) {
+        self.start_top = 0.0;
+        self.start_bottom = 0.0;
+        self.start_h = 0.0;
+        self.scale_ref_h = 0.0;
     }
 }
 
@@ -509,6 +422,11 @@ pub(super) struct Stack {
     pub(super) closing: HashMap<NodeId, f64>,
     /// Last known target top (container-relative) per row, for rows that left.
     pub(super) tops: HashMap<NodeId, f32>,
+    /// Per-row vertical margins; empty (zero allocation) for stacks whose rows have zero margin.
+    pub(super) margins: HashMap<NodeId, RowMargin>,
+    /// Per-row signed height deficit (`layout_h - presented_h`, points) delegated to descendant
+    /// growth stacks; empty (zero allocation) for flat stacks.
+    pub(super) nested_deficits: HashMap<NodeId, f64>,
     pub(super) pad_top: f32,
     pub(super) pad_bottom: f32,
     pub(super) gap: f32,
@@ -532,6 +450,136 @@ pub(super) struct Stack {
     pub(super) slides: content_slide::ContentSlides,
     /// Fold rows opening or shutting together as one block.
     pub(super) runs: Vec<growth_runs::GrowthRun>,
+    /// Last committed Taffy vertical slot extent per live row (`layout_h + mt + mb`), for causal
+    /// pinned-growth delta accounting across commits.
+    pub(super) layout_slots: HashMap<NodeId, f64>,
+    /// Stack row gap at the previous commit, for gap delta accounting when rows enter `closing`.
+    pub(super) prev_gap: f32,
+    /// Causal pinned-growth phase (points) folded from rows that retired ahead of `order[0]`.
+    pub(super) pinned_lead: f64,
+    /// Causal pinned-growth scroll-absorbed phase (points) accumulated strictly after each row.
+    pub(super) pinned_after: HashMap<NodeId, f64>,
+    /// Effective display scale `pinned_lead` / `pinned_after` were accumulated at; scale change resets them.
+    pub(super) pinned_scale: f32,
+    /// Exiting rows whose growth height collapsed to zero while their presence fade still runs.
+    pub(super) shut_exits: Vec<NodeId>,
+}
+
+impl Stack {
+    /// Folds a retiring row's `pinned_after` shift into its immediate surviving predecessor in
+    /// `order`, or into `pinned_lead` if none precedes it.
+    #[inline]
+    pub(in crate::runtime) fn fold_retired_pinned_after(
+        pinned_after: &mut HashMap<NodeId, f64>,
+        pinned_lead: &mut f64,
+        old: NodeId,
+        prev_surviving: Option<NodeId>,
+    ) {
+        if let Some(v) = pinned_after.remove(&old)
+            && v != 0.0
+        {
+            match prev_surviving {
+                Some(prev) => {
+                    let entry = pinned_after.entry(prev).or_insert(0.0);
+                    *entry += v;
+                    if entry.abs() < 1e-9 {
+                        pinned_after.remove(&prev);
+                    }
+                }
+                None => {
+                    *pinned_lead += v;
+                    if pinned_lead.abs() < 1e-9 {
+                        *pinned_lead = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether row `id` currently has an active or deferred target taller than its height.
+    #[inline]
+    pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
+        g.target > g.h + 1.0 / 128.0
+            || self
+                .pending_heights
+                .get(id)
+                .is_some_and(|&h| h > g.h + 1.0 / 128.0)
+    }
+
+    /// Effective `(top, bottom)` vertical margins for row `id` at presented height `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin(&self, id: &NodeId, h: f32) -> (f32, f32) {
+        if self.margins.is_empty() {
+            return (0.0, 0.0);
+        }
+        self.margins.get(id).map_or((0.0, 0.0), |m| m.effective(h))
+    }
+
+    /// Whether row `id`'s effective vertical margins still differ from its settled margins.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_unsettled(&self, id: &NodeId, h: f32) -> bool {
+        if self.margins.is_empty() {
+            return false;
+        }
+        self.margins.get(id).is_some_and(|m| {
+            let (mt, mb) = m.effective(h);
+            (mt - m.top).abs() > 1e-4 || (mb - m.bottom).abs() > 1e-4
+        })
+    }
+
+    /// Signed difference `(effective_top + effective_bottom) - (top + bottom)` for row `id` at `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_delta(&self, id: &NodeId, h: f32) -> f32 {
+        if self.margins.is_empty() {
+            return 0.0;
+        }
+        self.margins.get(id).map_or(0.0, |m| {
+            let (mt, mb) = m.effective(h);
+            (mt + mb) - (m.top + m.bottom)
+        })
+    }
+
+    /// Container-relative presented top edge of `target_id` along `order` (points), including
+    /// `pad_top`, inter-row `gap`, preceding rows' heights and margins, and `target_id`'s own
+    /// effective top margin. Returns `None` when `target_id` is not in `order`.
+    #[inline]
+    pub(in crate::runtime) fn presented_row_top(
+        &self,
+        order: &[NodeId],
+        grows: &HashMap<NodeId, GrowTrack>,
+        target_id: NodeId,
+    ) -> Option<f64> {
+        let mut y = f64::from(self.pad_top);
+        let mut first_row = true;
+        for id in order {
+            let Some(g) = grows.get(id) else {
+                if *id == target_id {
+                    if !first_row {
+                        y += f64::from(self.gap);
+                    }
+                    let (mt, _) = self.row_margin(id, 0.0);
+                    return Some(y + f64::from(mt));
+                }
+                continue;
+            };
+            if !first_row {
+                y += f64::from(self.gap);
+            }
+            first_row = false;
+            let (mt, mb) = self.row_margin(id, g.h);
+            y += f64::from(mt);
+            if *id == target_id {
+                return Some(y);
+            }
+            let nested = if self.nested_deficits.is_empty() {
+                0.0
+            } else {
+                self.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            y += (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
+        }
+        None
+    }
 }
 
 /// A growth stack whose width changed: its rows measure at the new width at once, but their
@@ -552,7 +600,10 @@ impl WidthHold {
 
     /// The width changed at `now`.
     pub(super) fn rewrap(now: f64) -> WidthHold {
-        WidthHold::Rewrap { until: now + Self::HOLD, shrink_from: now + Self::SHRINK }
+        WidthHold::Rewrap {
+            until: now + Self::HOLD,
+            shrink_from: now + Self::SHRINK,
+        }
     }
 
     /// Whether a height set at `at` waits for the width to settle.
@@ -575,6 +626,9 @@ pub enum TitlebarAction {
     DoubleClick,
 }
 
+/// Runtime frame statistics. The `remount_blocked_*` counters and
+/// `remount_cross_boundary_reasons` count bounded-remount admission attempts, including
+/// attempts whose measurement later settles layout reads or rebuilds the view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     /// View commits run since the runtime started (always equals `rebuilds + relayouts + remounts`).
@@ -593,8 +647,72 @@ pub struct FrameStats {
     /// `virtual_items` windows without running `view`.
     pub remounts: u64,
     pub layout_nodes: usize,
+    /// Total live layout nodes (`nodes.len()`) in the most recent committed measurement pass.
+    pub layout_total_nodes: usize,
+    /// Taffy cache-miss solver evaluations summed across all actual solver passes in the most
+    /// recent commit (multi-pass solves, trailing/inline solves, retries, and fallbacks included).
+    pub layout_solver_visits: usize,
+    /// Nodes placed from Taffy `BoxLayout` geometry summed across all placement passes in the
+    /// most recent commit (excluding untouched exterior span carries).
+    pub layout_placed_nodes: usize,
+    /// Text-bearing nodes visited by the post-placement text-layout sweep summed across all
+    /// passes in the most recent commit (excluding untouched exterior kept text spans).
+    pub layout_text_visited_nodes: usize,
+    /// Canonical layout commit kind of the most recent committed measurement pass (`"rebuild"`,
+    /// `"relayout"`, `"remount_full"`, `"remount_bounded"`, or `"retained"`).
+    pub layout_commit_kind: Option<&'static str>,
+    /// Cumulative `CommitKind::Remount` commits solved strictly inside an eligible fixed-scrollport
+    /// `LayoutBoundary` without dirtying or solving exterior ancestors.
+    pub bounded_remounts: u64,
+    /// Remounts blocked from `LayoutBoundary` due to `!= 1` virtual-rows plan, `virtual_items`,
+    /// or sibling/nested virtual containers.
+    pub remount_blocked_multi_or_items: u64,
+    /// Remounts blocked from `LayoutBoundary` due to content-sizing windows, unsupported layout
+    /// engines, or font/image/scale epoch drift.
+    pub remount_blocked_sizing_or_epoch: u64,
+    /// Remounts blocked from `LayoutBoundary` due to a horizontal list, root scrollport, X-axis
+    /// scrolling, unclipped overflow, or non-zero scrollbar gutter.
+    pub remount_blocked_scrollport: u64,
+    /// Remounts blocked from `LayoutBoundary` due to non-invariant scrollport border-box style,
+    /// flex grow/shrink, baseline propagation, or intrinsic/grid ancestor coupling.
+    pub remount_blocked_boundary_style: u64,
+    /// Remounts blocked from `LayoutBoundary` due to sticky/pinned headers, escaping out-of-flow
+    /// descendants, anchored overlays, portals, `span_y_of`, `aspect_fit`, or trailing inline boxes.
+    pub remount_blocked_interior_hazard: u64,
+    /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
+    /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
+    pub remount_blocked_cross_boundary: u64,
+    /// Breakdown of `remount_blocked_cross_boundary`; each rejected attempt counts once.
+    pub remount_cross_boundary_reasons: CrossBoundaryCounts,
+    /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
+    /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.
+    pub remount_blocked_post_check: u64,
     pub glyphs: usize,
     pub shaped: u32,
+}
+
+impl FrameStats {
+    /// Total `CommitKind::Remount` commits that fell back to a full-root solve across all
+    /// `LayoutBoundary` blocker categories.
+    #[inline]
+    pub const fn remount_boundary_blocked_total(&self) -> u64 {
+        self.remount_blocked_multi_or_items
+            + self.remount_blocked_sizing_or_epoch
+            + self.remount_blocked_scrollport
+            + self.remount_blocked_boundary_style
+            + self.remount_blocked_interior_hazard
+            + self.remount_blocked_cross_boundary
+            + self.remount_blocked_post_check
+    }
+
+    #[inline]
+    pub(crate) fn reset_layout_pass(&mut self) {
+        self.layout_total_nodes = 0;
+        self.layout_solver_visits = 0;
+        self.layout_placed_nodes = 0;
+        self.layout_text_visited_nodes = 0;
+        self.layout_commit_kind = None;
+    }
 }
 #[cfg(test)]
 #[path = "width_hold_tests.rs"]

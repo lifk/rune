@@ -32,17 +32,24 @@ pub(super) struct KeyIndex {
 struct NodesId {
     commit: u64,
     len: usize,
-    at: *const Node,
+    at: std::ptr::NonNull<Node>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<NodesId>>() == 24);
 
 impl NodesId {
     fn of(nodes: &[Node], commit: u64) -> Self {
-        NodesId { commit, len: nodes.len(), at: nodes.as_ptr() }
+        NodesId {
+            commit,
+            len: nodes.len(),
+            at: std::ptr::NonNull::from(nodes).cast::<Node>(),
+        }
     }
 }
 
 fn hash(key: &str) -> u64 {
-    rustc_hash::FxBuildHasher.hash_one(key)
+    rune_core::fx::FxBuildHasher.hash_one(key)
 }
 
 /// `selector` and each tail of it after a `/`: the keys a node or highlight it picks can have.
@@ -75,6 +82,14 @@ impl KeyIndex {
         (self.built == Some(NodesId::of(nodes, commit))).then_some(self)
     }
 
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<(u64, u32)>()
+            + self.next_key.capacity() * size_of::<u32>()
+            + self.marks.capacity() * size_of::<(u64, u32)>()
+            + self.mark_chain.capacity() * size_of::<(u32, u32)>()
+    }
+
     pub(super) fn rest(&mut self) {
         self.built = None;
         self.seen = None;
@@ -102,10 +117,10 @@ impl KeyIndex {
         self.marks.clear();
         self.mark_chain.clear();
         for (i, n) in nodes.iter().enumerate().rev() {
-            if let Some(key) = &n.key {
+            if let Some(key) = n.key.as_deref() {
                 self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
             }
-            let Some(text) = n.text.as_ref() else { continue };
+            let Some(text) = n.text() else { continue };
             for key in text.cold.highlights.iter().filter_map(|h| h.key.as_deref()) {
                 let first = self.marks.entry(hash(key)).or_insert(NONE);
                 if *first != NONE && self.mark_chain[*first as usize].0 == i as u32 { continue; }
@@ -175,7 +190,7 @@ impl KeyIndex {
 pub(super) fn node_in_scope(nodes: &[Node], i: usize, scope: Option<&str>) -> bool {
     match scope {
         None => true,
-        Some(scope) => nodes[i].parent.is_some_and(|p| super::in_scope(&nodes[p].path, Some(scope))),
+        Some(scope) => nodes[i].parent().is_some_and(|p| super::in_scope(&nodes[p].path, Some(scope))),
     }
 }
 

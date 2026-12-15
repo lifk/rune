@@ -7,6 +7,8 @@
 //!
 //! - `type_start`, `type_mid`, `type_end`: one typed character (an IME commit) and the frame it
 //!   commits, keystroke after keystroke at the same place;
+//! - `type_flat`: same mid-document typing after flattening newlines to spaces (one long
+//!   paragraph exercising multi-span segmented ASCII shaping);
 //! - `enter_mid`, `backspace_mid`: Return, and Backspace of a character just typed, in the
 //!   middle (Return types a newline through the field's `on_submit`, as an editor's must:
 //!   without one it goes to the default button);
@@ -32,6 +34,8 @@
 //! phases are thread CPU and overlap: commit includes view, layout and apply, layout includes
 //! text (shaping). `shaped` counts layouts shaped that frame and `glyphs` glyph quads painted.
 //! `--gpu` adds `encode_ms`: renderer prepare, draw and submit on a headless GPU.
+
+use std::fmt::Write as _;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::text::TextSystem;
@@ -88,40 +92,51 @@ fn note(bytes: usize) -> String {
     let words = |next: &mut dyn FnMut(usize) -> usize, n: usize| {
         (0..n).map(|_| WORDS[next(WORDS.len())]).collect::<Vec<_>>().join(" ")
     };
-    let mut out = String::new();
+    const INDENTS: [&str; 3] = ["", "    ", "        "];
+    let mut out = String::with_capacity(bytes + 1024);
     let mut section = 0;
     while out.len() < bytes {
         section += 1;
-        out += &format!("# Section {section}: {}\n\n", words(&mut next, 3));
+        write!(out, "# Section {section}: {}\n\n", words(&mut next, 3)).ok();
         for sub in 0..3 {
-            out += &format!("## {} {sub}\n\n", words(&mut next, 2));
+            write!(out, "## {} {sub}\n\n", words(&mut next, 2)).ok();
             for _ in 0..2 {
                 let n = 25 + next(60);
-                out += &words(&mut next, n);
-                out += ".\n\n";
+                out.push_str(&words(&mut next, n));
+                out.push_str(".\n\n");
             }
             for i in 0..4 + next(5) {
                 let n = 4 + next(10);
-                if sub % 2 == 0 { out += &format!("- {}\n", words(&mut next, n)); } else { out += &format!("{}. {}\n", i + 1, words(&mut next, n)); }
-                if next(4) == 0 { let n = 3 + next(5); out += &format!("  - {}\n", words(&mut next, n)); }
+                if sub % 2 == 0 {
+                    writeln!(out, "- {}", words(&mut next, n)).ok();
+                } else {
+                    writeln!(out, "{}. {}", i + 1, words(&mut next, n)).ok();
+                }
+                if next(4) == 0 {
+                    let n = 3 + next(5);
+                    writeln!(out, "  - {}", words(&mut next, n)).ok();
+                }
             }
-            out += "\n";
+            out.push('\n');
             match next(3) {
                 0 => {
-                    out += "```rust\n";
+                    out.push_str("```rust\n");
                     for i in 0..5 + next(6) {
-                        let (indent, name, call) = ("    ".repeat(next(3)), WORDS[next(WORDS.len())], WORDS[next(WORDS.len())]);
-                        out += &format!("{indent}let {name}_{i} = {call}(\"{}\");\n", words(&mut next, 2));
+                        let (indent, name, call) = (INDENTS[next(3)], WORDS[next(WORDS.len())], WORDS[next(WORDS.len())]);
+                        writeln!(out, "{indent}let {name}_{i} = {call}(\"{}\");", words(&mut next, 2)).ok();
                     }
-                    out += "```\n\n";
+                    out.push_str("```\n\n");
                 }
                 1 => {
                     let n = 12 + next(20);
-                    out += &format!("> {}\n\n", words(&mut next, n));
+                    write!(out, "> {}\n\n", words(&mut next, n)).ok();
                 }
                 _ => {
-                    for _ in 0..3 { let n = 3 + next(6); out += &format!("- [ ] {}\n", words(&mut next, n)); }
-                    out += "\n";
+                    for _ in 0..3 {
+                        let n = 3 + next(6);
+                        writeln!(out, "- [ ] {}", words(&mut next, n)).ok();
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -151,7 +166,7 @@ impl Draw {
         self.renderer.draw(&mut encoder, &self.out.view, rt.clear_color());
         self.renderer.submit(&self.gpu.queue, encoder);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
-        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        self.gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
         ms
     }
 }
@@ -244,7 +259,7 @@ fn report(size: usize, case: &str, rows: &[Vec<f64>]) {
     if rows.is_empty() { return; }
     for (m, name) in METRICS.iter().enumerate() {
         let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-        v.sort_by(f64::total_cmp);
+        v.sort_unstable_by(f64::total_cmp);
         let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
         println!("METRIC size={size}k case={case} metric={name} median={:.4} p95={p95:.4} max={:.4} n={}",
             v[v.len() / 2], v[v.len() - 1], v.len());
@@ -258,7 +273,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let samples: usize = value("--samples").map_or(60, |s| s.parse().expect("--samples N"));
-    let sizes: Vec<usize> = value("--sizes").map_or(vec![5, 50, 200], |s| s.split(',').map(|n| n.parse().expect("--sizes 5,50")).collect());
+    let sizes: Vec<usize> = value("--sizes").map_or_else(|| vec![5, 50, 200], |s| s.split(',').map(|n| n.parse().expect("--sizes 5,50")).collect());
     let only = value("--only");
     let run = |case: &str| only.as_deref().is_none_or(|o| o.split(',').any(|o| o == case));
     if cfg!(debug_assertions) { eprintln!("long_note: debug build; time a --profile perf build"); }
@@ -302,6 +317,20 @@ fn main() {
             }).collect();
             assert!(caret_in_view(&rt).is_some(), "{case}: caret in view after typing");
             report(kb, case, &rows);
+        }
+
+        if run("type_flat") {
+            let flat = text.replace('\n', " ");
+            let flat_mid = flat[..flat.len() / 2].rfind(' ').unwrap_or(0) + 1;
+            let mut rt = runtime(&flat, flat_mid);
+            for _ in 0..3 { rt.ime(Ime::Commit("w".into())); rt.frame(1.0 / 120.0); }
+            settle(&mut rt, &mut d);
+            let rows: Vec<_> = (0..samples).map(|i| {
+                let ch = ["a", "b", "c", " "][i % 4];
+                timed(&mut rt, &mut d, |rt| rt.ime(Ime::Commit(ch.into())))
+            }).collect();
+            assert!(caret_in_view(&rt).is_some(), "type_flat: caret in view after typing");
+            report(kb, "type_flat", &rows);
         }
 
         for case in ["enter_mid", "backspace_mid"] {

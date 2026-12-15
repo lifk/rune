@@ -27,14 +27,14 @@ impl Tx {
     /// wait until the next frame.
     ///
     /// ```
-    /// use rune::{Color, Cx, El, Env, Runtime, col, el};
+    /// use rune::{Color, Cx, El, Env, Runtime, Tx, col, el};
     ///
     /// #[derive(Default)]
     /// struct State { rows: Vec<u32>, from: Option<[f32; 4]> }
     ///
     /// fn view(s: &State, _: &mut Cx<State>) -> El {
     ///     col().children(s.rows.iter().map(|&n| {
-    ///         el().key(format!("row-{n}")).size(100.0, 20.0).fill(Color::WHITE).on_press_tx(move |s: &mut State, tx| {
+    ///         el().key(format!("row-{n}")).size(100.0, 20.0).fill(Color::WHITE).on_press(move |s: &mut State, tx: &mut Tx| {
     ///             s.rows.retain(|&r| r != n);
     ///             tx.read_layout(format!("row-{n}"), |s: &mut State, rect, _| s.from = rect);
     ///         })
@@ -98,6 +98,38 @@ impl Tx {
         self.cold_mut().pick_reads.push(PickRead::Presented { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
     }
 
+    /// Read the trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme
+    /// that has started to appear inside the mounted, non-exiting, non-secure text or container
+    /// named `key` (a key or key path): [`Runtime::reveal_caret`](crate::Runtime::reveal_caret)
+    /// from a handler.
+    ///
+    /// Runs `f` after this handler, before its view commit, like [`Tx::read_layout`]. `f`
+    /// receives `None` when `key` is missing, exiting, secure, or contains no laid-out text.
+    /// Queries queued by `f` itself wait until the next frame.
+    pub fn read_reveal_caret<S: 'static>(
+        &mut self,
+        key: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<[f32; 4]>, &mut Tx) + 'static,
+    ) {
+        let f: LayoutReadFn = Box::new(move |s, rect, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, rect, tx); }
+        });
+        self.cold_mut().pick_reads.push(PickRead::RevealCaret { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    /// [`Self::read_reveal_caret`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can query reveal caret geometry without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_reveal_caret_erased(
+        &mut self,
+        key: impl Into<String>,
+        f: impl FnOnce(StateAccess<'_>, Option<[f32; 4]>, &mut Tx) + 'static,
+    ) {
+        let f: LayoutReadFn = Box::new(move |s, rect, tx| f(StateAccess::new(s), rect, tx));
+        self.cold_mut().pick_reads.push(PickRead::RevealCaret { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
+    }
+
     /// Read the post-layout geometry of keyed [`TextHighlight`](crate::TextHighlight) ranges
     /// mounted inside the vertical scroll viewport named `viewport`, in one batched pass after
     /// this frame's commit, layout, and scroll pass finish.
@@ -154,6 +186,19 @@ impl Tx {
         f: impl FnOnce(&mut S, HighlightLayoutBatch, &mut Tx) + 'static,
     ) {
         self.read_highlights_after_layout_with(HighlightLayoutQuery::new(viewport, keys), f);
+    }
+
+    /// [`Self::read_highlights_after_layout`] delivering the active state via [`StateAccess`] so
+    /// non-generic handlers can inspect post-layout highlight batches without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_highlights_after_layout_erased<K: Into<String>>(
+        &mut self,
+        viewport: impl Into<String>,
+        keys: impl IntoIterator<Item = K>,
+        f: impl FnOnce(StateAccess<'_>, HighlightLayoutBatch, &mut Tx) + 'static,
+    ) {
+        self.read_highlights_after_layout_with_erased(HighlightLayoutQuery::new(viewport, keys), f);
     }
 
     /// [`Self::read_highlights_after_layout`] using a [`HighlightLayoutQuery`], allowing an

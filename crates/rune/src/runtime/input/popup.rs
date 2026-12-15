@@ -46,6 +46,15 @@ impl Popups {
     /// The first is showing.
     pub(crate) fn is_open(&self) -> bool { matches!(self, Popups::Showing { .. }) }
 
+    /// Drops the front pop-up if it is a text menu (`text_menu == true`), whether queued or open.
+    pub(crate) fn dismiss_front_text_menu(&mut self) -> bool {
+        if !self.front().is_some_and(|r| r.text_menu) {
+            return false;
+        }
+        let _ = self.answer_first();
+        true
+    }
+
     /// The host opens the first: it shows from now until it's answered.
     fn open_first(&mut self) -> Option<&Request> {
         if let Popups::Queued(queue) = self {
@@ -104,6 +113,16 @@ impl RuntimeCore {
         self.host.text_menus && self.host.popups.front().is_some_and(|r| r.text_menu)
     }
 
+    /// Dismisses the front text menu (queued or open) without invoking a pick, used when a touch
+    /// hold transitions into selection dragging or a web selection handle grab begins.
+    pub(crate) fn dismiss_front_text_menu(&mut self) -> bool {
+        if !self.host.popups.dismiss_front_text_menu() {
+            return false;
+        }
+        self.clear_popup_fallback();
+        true
+    }
+
     /// Takes the next queued text menu for a host with `host.text_menus`, marking it open.
     /// Returns `None` when no text menu is waiting or one is already open.
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
@@ -125,7 +144,7 @@ impl RuntimeCore {
             self.cancel_popups(app);
             return;
         }
-        self.host.popup_fallback = popup_fallback::PopupFallbackState::Idle;
+        self.clear_popup_fallback();
         for _ in 0..64 {
             if self.front_is_text_menu() || self.host.popups.is_empty() {
                 return;
@@ -156,6 +175,7 @@ impl RuntimeCore {
             if !item.enabled { return Err(PopupMenuError::Disabled(id.into())); }
         }
         let Some(request) = self.host.popups.answer_first() else { return Err(PopupMenuError::NotOpen) };
+        self.clear_popup_fallback();
         match picked {
             Some(id) => self.trace_event(format_args!("popup-menu:pick:{id}")),
             None => self.trace_event("popup-menu:cancel"),
@@ -247,7 +267,7 @@ impl RuntimeCore {
     /// Answers every waiting menu with `None`, as its window goes away. A callback that asks
     /// for another menu is answered too, up to a bound against one that always asks again.
     pub(crate) fn cancel_popups(&mut self, app: &mut dyn AppDriver) {
-        self.host.popup_fallback = popup_fallback::PopupFallbackState::Idle;
+        self.clear_popup_fallback();
         for _ in 0..64 {
             if self.host.popups.front_is_offscreen() {
                 if !self.refuse_one_offscreen_popup(app) { return; }
@@ -270,9 +290,10 @@ impl RuntimeCore {
     /// Drawn rect of the element a menu anchors to, matched as [`Runtime::find`] matches.
     pub(crate) fn anchor_rect(&self, key: &str) -> Option<[f32; 4]> {
         let i = self.live_named(None, key)?;
-        self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)
+        self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0).map(|r| self.offset_xywh_for_presented(i, r))
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn popup_json(&self) -> Option<serde_json::Value> {
         let request = self.host.popups.front()?;
         let mut v = request.menu.to_json();

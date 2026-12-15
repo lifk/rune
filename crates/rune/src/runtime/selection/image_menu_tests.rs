@@ -292,7 +292,7 @@ fn runtime_image_menu_copy_save_address_linked_and_overrides() {
     rt.frame(0.0);
     let copied = clip.content().unwrap().image().cloned().expect("copied PNG");
     assert_eq!(copied.size(), (4, 3));
-    assert_eq!(crate::image::png_rgba8(copied.png()).unwrap().into_raw(), rgba);
+    assert_eq!(::image::load_from_memory_with_format(copied.png(), ::image::ImageFormat::Png).unwrap().into_rgba8().into_raw(), rgba);
     assert!(!rt.frame(1.0 / 60.0), "idle after copy-image");
 
     // 2. Copy Image Address writes the validated URL to clipboard.
@@ -340,7 +340,7 @@ fn runtime_image_menu_copy_save_address_linked_and_overrides() {
     let tree = rt.accessibility_tree();
     assert!(
         tree.nodes.iter().any(|(_, n)| {
-            n.live() == Some(accesskit::Live::Assertive)
+            n.live() == Some(rune_a11y::Live::Assertive)
                 && n.label().is_some_and(|v| v.contains("Couldn't copy image"))
         }),
         "copy image failure must be announced rather than silent",
@@ -465,10 +465,10 @@ fn broken_image_disabled_inert_keyboard_touch_accesskit_and_labels() {
     // 4. AccessKit advertises ShowContextMenu and dispatches it.
     let tree = rt.accessibility_tree();
     let node = tree.nodes.iter().find(|(_, n)| n.label() == Some("Photo")).expect("Photo a11y node");
-    assert!(node.1.supports_action(accesskit::Action::ShowContextMenu));
-    let req = accesskit::ActionRequest {
-        action: accesskit::Action::ShowContextMenu,
-        target_tree: accesskit::TreeId::ROOT,
+    assert!(node.1.supports_action(rune_a11y::Action::ShowContextMenu));
+    let req = rune_a11y::ActionRequest {
+        action: rune_a11y::Action::ShowContextMenu,
+        target_tree: rune_a11y::TreeId::ROOT,
         target_node: node.0,
         data: None,
     };
@@ -630,5 +630,5 @@ fn save_path_active_descendant_64mp_limit_and_linux_popup_fallback() {
     fb.frame(0.0);
     let copied = clip.content().unwrap().image().cloned().expect("copied PNG via fallback");
     assert_eq!(copied.size(), (4, 3));
-    assert_eq!(crate::image::png_rgba8(copied.png()).unwrap().into_raw(), rgba);
+    assert_eq!(::image::load_from_memory_with_format(copied.png(), ::image::ImageFormat::Png).unwrap().into_rgba8().into_raw(), rgba);
 }

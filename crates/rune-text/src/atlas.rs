@@ -6,55 +6,59 @@ pub(crate) mod fill;
 pub mod fill_bench;
 pub(crate) mod glyph_cache;
 pub(crate) mod glyph_emit;
+pub(crate) mod path_emit;
 pub mod mask_cache;
-mod trim;
+mod shelf;
+mod sparse;
+#[cfg(test)]
+mod evict_gen_tests;
 #[cfg(test)]
 mod tests;
+mod trim;
 
 use super::*;
 use fill::Residency;
+use shelf::Shelf;
+pub use sparse::AtlasBacking;
+use sparse::{SparsePage, clamp_rows, mark_dirty, union_rows};
 
 pub const ATLAS_SIZE: u32 = 2048;
 /// Initial CPU backing rows allocated on a glyph atlas page's first mask (2048 × 128 = 256 KiB);
 /// grows in power-of-two row steps up to [`ATLAS_SIZE`] (4 MiB) as shelves fill.
 pub(crate) const ATLAS_CPU_START_ROWS: u32 = 128;
-
-fn ensure_rows(data: &mut Vec<u8>, need_rows: u32) {
-    let rows = need_rows.clamp(ATLAS_CPU_START_ROWS, ATLAS_SIZE).next_power_of_two().min(ATLAS_SIZE);
-    let bytes = rows as usize * ATLAS_SIZE as usize;
-    if data.len() < bytes {
-        data.resize(bytes, 0);
-    }
-}
+pub(crate) use trim::ATLAS_GAUGE;
+pub use trim::AtlasCpuResidency;
 
 /// Looked up for every glyph of every frame, so hashed with Fx rather than SipHash.
 pub(super) type GlyphMap<V> = HashMap<GlyphKey, V, std::hash::BuildHasherDefault<rune_motion::Fx>>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// 32-byte packed glyph atlas key (`4 × u64` FxHash): `font`, `coords`, `size|dilation`,
+/// and `meta` (`glyph:24 | index:16 | subpx:6 | subpy:2 | apple:8 | skew:6 | bold:1 | color:1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct GlyphKey {
     pub(super) font: u64,
-    pub(super) index: u32,
-    pub(super) glyph: u32,
-    pub(super) size: u32,
     pub(super) coords: u64,
-    /// The x phase in sixtieths of a pixel (`coretext_match::PHASES`).
-    pub(super) subpx: u8,
-    /// How far down the mask is drawn, in quarters of a pixel (`glyph_emit::GLIDE_PHASES`).
-    pub(super) subpy: u8,
-    /// The dilation radius in device px, as f32 bits.
+    pub(super) size: u32,
     pub(super) dilation: u32,
-    /// The CoreGraphics pipeline's stages (`macos::smoothing::Smoothing::key`).
-    pub(super) apple: u8,
-    /// Synthetic oblique, in degrees (0 for none).
-    pub(super) skew: u8,
-    /// Synthetic bold (`synthetic_bold`).
-    pub(super) bold: bool,
+    meta: u64,
+}
+const _: () = assert!(size_of::<GlyphKey>() == 32);
+impl std::hash::Hash for GlyphKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Hash rotated `meta` first so `subpx`/`subpy`/`apple`/`skew`/`bold`/`color` mix through
+        // 3 subsequent `Fx` rounds into the low bucket bits as well as top SwissTable tag bits.
+        state.write_u64(self.meta.rotate_left(32));
+        state.write_u64(self.font);
+        state.write_u64(self.coords);
+        state.write_u64(u64::from(self.size) | (u64::from(self.dilation) << 32));
+    }
 }
 
-/// Key for a static monochrome icon mask in the glyph atlas.
+/// Key for a monochrome icon mask in the glyph atlas (static pointer or monotonic dynamic id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct IconKey {
-    pub(super) icon: usize,
+    pub(super) icon: IconCacheKey,
     /// Packed canvas side, 64th-px shortfall, and mirrored facing bit.
     pub(super) size: u32,
     /// Quantized `El::icon_stroke_scale` (`icon::stroke_scale::quantize`).
@@ -63,22 +67,66 @@ pub(super) struct IconKey {
 
 #[derive(Clone, Copy)]
 pub(super) struct AtlasGlyph {
-    pub(super) page: u16,
-    pub(super) x: u32,
-    pub(super) y: u32,
+    pub(super) x: u16,
+    pub(super) y: u16,
     /// Texels wide: three a pixel for a subpixel mask (`lcd`).
-    pub(super) w: u32,
-    pub(super) h: u32,
-    pub(super) left: i32,
-    pub(super) top: i32,
+    pub(super) w: u16,
+    pub(super) h: u16,
+    pub(super) left: i16,
+    pub(super) top: i16,
+    pub(super) page: u8,
     /// A subpixel mask: three coverages a pixel, red to blue.
     pub(super) lcd: bool,
 }
 
-/// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
+// Keeping `lcd: bool` separate preserves its niche so `Option<AtlasGlyph>` (`Atlas::icons`) stays
+// 14 B and `Residency` stays 44 B; `GlyphCache` packs masks into 12 B inside 32 B `Glyph`s.
+const _: () = assert!(size_of::<AtlasGlyph>() == 14);
+const _: () = assert!(size_of::<Option<AtlasGlyph>>() == 14);
+const _: () = assert!(size_of::<Residency>() == 44);
+
+impl AtlasGlyph {
+    #[inline]
+    pub(super) fn new(page: usize, x: u32, y: u32, w: u32, h: u32, left: i32, top: i32, lcd: bool) -> Self {
+        debug_assert!(
+            page <= usize::from(u8::MAX) && x <= ATLAS_SIZE && y <= ATLAS_SIZE && w <= ATLAS_SIZE && h <= ATLAS_SIZE
+        );
+        let clamp = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        Self {
+            x: x as u16,
+            y: y as u16,
+            w: w as u16,
+            h: h as u16,
+            left: clamp(left),
+            top: clamp(top),
+            page: page as u8,
+            lcd,
+        }
+    }
+
+    #[inline]
+    pub(super) fn texels(self) -> u32 {
+        u32::from(self.w) * u32::from(self.h)
+    }
+}
+
+/// Steady-state shelf pages for grayscale atlases (page 0 + one secondary page).
 pub(super) const MAX_STEADY_PAGES: usize = 2;
+/// Steady-state shelf pages for desktop LCD atlases (3× subpixel mask width: keeps active UI
+/// chrome warm on two surviving pages while recycling the coldest third page).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MAX_STEADY_PAGES_LCD: usize = 3;
+/// Steady-state shelf pages for `wasm32` LCD atlases (keeps browser VRAM bounded).
+#[cfg(target_arch = "wasm32")]
+pub(super) const MAX_STEADY_PAGES_LCD: usize = MAX_STEADY_PAGES;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
-pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_OVERFLOW_PAGES: usize = 8;
+/// Hard ceiling on total glyph atlas pages on `wasm32` (4 pages = 16 MiB max R8Unorm).
+#[doc(hidden)]
+#[cfg(target_arch = "wasm32")]
+pub const MAX_OVERFLOW_PAGES: usize = 4;
 /// Blank entries (spaces) a page eviction keeps: they sit on no page, so an eviction leaves them
 /// until there are more than this, then drops them all.
 pub(super) const MAX_BLANKS: usize = 2048;
@@ -86,102 +134,41 @@ pub(super) const MAX_BLANKS: usize = 2048;
 /// no page too, so an eviction leaves them until there are more than this, then drops them all.
 pub(super) const MAX_EMPTY_ICONS: usize = 1024;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const COLOR_GLYPH_BUDGET: usize = 8 * 1024 * 1024;
-
-/// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago
-/// and has not been asked for anything since.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Use {
-    /// Untouched in both the last frame and this one.
-    #[default]
-    Idle,
-    /// Touched in the last frame, not yet in this one.
-    LastFrame,
-    /// Touched in this frame.
-    ThisFrame,
-}
-
-struct Shelf {
-    x: u32,
-    y: u32,
-    h: u32,
-    used: Use,
-    full: bool,
-    evicted: bool,
-    age: u64,
-    live_texels: u32,
-}
-
-impl Shelf {
-    fn new(age: u64) -> Self {
-        Shelf { x: 1, y: 1, h: 0, used: Use::Idle, full: false, evicted: false, age, live_texels: 0 }
-    }
-
-    fn reset(&mut self, age: u64) {
-        *self = Self::new(age);
-    }
-
-    fn non_empty(&self) -> bool {
-        self.x > 1 || self.y > 1 || self.h > 0
-    }
-
-    /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
-    fn used_rows(&self) -> Option<(u32, u32)> {
-        self.non_empty().then(|| (0, (self.y + self.h + 1).min(ATLAS_SIZE)))
-    }
-
-    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if self.x + w + 1 > ATLAS_SIZE {
-            self.y += self.h + 1;
-            self.x = 1;
-            self.h = 0;
-        }
-        if self.y + h + 1 > ATLAS_SIZE {
-            self.full = true;
-            return None;
-        }
-        let pos = (self.x, self.y);
-        self.x += w + 1;
-        self.h = self.h.max(h);
-        Some(pos)
-    }
-
-    fn touch(&mut self, texels: u32) {
-        self.used = Use::ThisFrame;
-        self.live_texels = self.live_texels.saturating_add(texels);
-    }
-
-    fn end_frame(&mut self) {
-        self.used = match self.used {
-            Use::ThisFrame => Use::LastFrame,
-            Use::Idle | Use::LastFrame => Use::Idle,
-        };
-        self.live_texels = 0;
-    }
-}
+/// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) on `wasm32` (3 MiB).
+#[cfg(target_arch = "wasm32")]
+pub(super) const COLOR_GLYPH_BUDGET: usize = 3 * 1024 * 1024;
+/// Idle byte floor for `TextSystem::rest()` eviction of unshown RGBA colour glyphs.
+pub(super) const COLOR_GLYPH_IDLE_BUDGET: usize = 1024 * 1024;
 
 pub struct AtlasPage {
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
-    /// The columns and rows changed since the last upload, `(x0, y0, x1, y1)`, for the writes
-    /// this atlas made itself. `None` when `dirty` was set from outside, which uploads the full
-    /// width of its rows.
+    /// Tracked dirty rect `(x0, y0, x1, y1)` for writes made by this atlas (`None` when widened).
     dirty_rect: Option<(u32, u32, u32, u32)>,
     shelf: Shelf,
+    sparse: SparsePage,
     /// Monotonic eviction generation for this page, so reusable animated slots detect resets.
     pub(super) epoch: u64,
+    /// Monotonic per-page content revision bumped on every mask write/fill reservation.
+    pub(super) content_rev: u64,
+    /// Latest `content_rev` whose pending uploads and GPU fills were all drained from this page.
+    pub(super) drained_rev: u64,
 }
 
 impl AtlasPage {
     pub(super) fn new(age: u64, epoch: u64) -> Self {
         AtlasPage {
-            // Grown lazily in power-of-two row steps from `ATLAS_CPU_START_ROWS` in `Atlas::alloc`.
             data: Vec::new(),
             dirty: None,
             dirty_rect: None,
             shelf: Shelf::new(age),
+            sparse: SparsePage::default(),
             epoch,
+            content_rev: 0,
+            drained_rev: 0,
         }
     }
 }
@@ -212,7 +199,9 @@ pub struct GlyphQuad {
 
 impl GlyphQuad {
     /// Alpha atlas page. Placements remain valid until the next frame begins.
-    pub fn atlas_page(&self) -> usize { self.uv[1] as usize / ATLAS_SIZE as usize }
+    pub fn atlas_page(&self) -> usize {
+        self.uv[1] as usize / ATLAS_SIZE as usize
+    }
 
     /// Pixel origin within [`Self::atlas_page`], without the packed page index.
     pub fn atlas_uv(&self) -> [f32; 2] {
@@ -246,38 +235,50 @@ impl ColorGlyph {
 }
 
 pub struct Atlas {
-    /// The first page's CPU copy: empty until its first mask (`alloc`), then grows in
-    /// power-of-two row steps from 2048×128 (256 KiB) up to 2048×2048 (4 MiB).
+    /// Page 0's flat CPU shadow (empty until a CPU mask in `AtlasBacking::Cpu`; released to
+    /// 0 B in `AtlasBacking::Gpu`).
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
-    /// The columns and rows changed since the last upload, `(x0, y0, x1, y1)`, for the writes
-    /// this atlas made itself. `None` when `dirty` was set from outside, which uploads the full
-    /// width of its rows.
+    /// Tracked dirty rect `(x0, y0, x1, y1)` for writes made by this atlas (`None` when widened).
     dirty_rect: Option<(u32, u32, u32, u32)>,
     /// `(node_id, signature)` of `El::cache` targets currently resident in the GPU renderer.
     #[doc(hidden)]
     pub resident_caches: HashMap<u64, u64>,
+    #[doc(hidden)]
+    pub resident_cache_tiles: HashMap<u64, (u64, u32, [u32; 2], Vec<u64>)>,
     /// Secondary and overflow shelf pages (`page >= 1` lives at `pages[page - 1]`).
     #[doc(hidden)]
     pub pages: Vec<AtlasPage>,
     pub(crate) resets: u64,
     pub(crate) rasterized: u64,
+    missed: u64,
+    missed_this_frame: bool,
     shelf: Shelf,
+    backing: AtlasBacking,
+    sparse: SparsePage,
     page0_gen: u64,
-    /// Monotonic atlas-wide page generation counter so popped and recreated overflow pages never
-    /// collide with stale reusable slot handles (`SlotEntry`).
-    next_page_gen: u64,
+    page0_rev: u64,
+    page0_drained_rev: u64,
     /// Monotonic counter incremented each time the renderer consumes dirty atlas rows
     /// (`rows_uploaded`), so double-buffered animated slots detect missed drawables per slot
     /// without horizontal shelf aliasing.
     pub(super) upload_gen: u64,
     pub(super) clock: u64,
+    /// Portion of `clock` bumps caused solely by single-page eviction or overflow-page creation;
+    /// `clock.wrapping_sub(page_clock)` advances only on global/non-page invalidations.
+    pub(super) page_clock: u64,
     pub(super) map: GlyphMap<Residency>,
-    /// False only when no entry in `map` is filled from an outline (`Residency::Pending` or
-    /// `Filled`), so a CPU row upload has nothing to refill (`rows_uploaded`). Set by
+    /// False only when no entry in `map` is GPU-only (`Residency::Pending`, `Filled`, or
+    /// `GpuMask`), so a CPU row upload has nothing to refill or evict (`rows_uploaded`). Set by
     /// `reserve`, the one way an entry becomes one; cleared when a scan finds none.
     pub(super) outline_fills: bool,
+    /// CoreGraphics pipeline that rasterized CG-hinted GPU masks in `map`, or `Mixed` if more
+    /// than one pipeline contributed before the atlas cleared.
+    pub(super) cg_hint_pipeline: fill::CgHintPipeline,
+    /// Per-page count of GPU-only entries (`Residency::Pending`, `Filled`, or `GpuMask`) in
+    /// `map`, maintained in O(1) so `rows_uploaded` and `has_gpu_masks_on_page` skip clean pages.
+    pub(super) gpu_only_counts: [u32; MAX_OVERFLOW_PAGES],
     /// Text draws subpixel masks this frame: the renderer blends by channel
     /// (`FontSmoothing::lcd`).
     #[doc(hidden)]
@@ -289,9 +290,12 @@ pub struct Atlas {
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     pub(super) fills: Vec<Vec<GlyphKey>>,
     pub(super) icons: HashMap<IconKey, Option<AtlasGlyph>>,
+    /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
+    pub(super) outline_epoch: fill::OutlineEpochState,
     /// Glyph outlines drawn straight on the GPU, uploaded with the pages.
     #[doc(hidden)]
     pub outlines: super::outline::OutlineStore,
+    pub(super) gauge: procwatch::Lease,
 }
 
 impl Atlas {
@@ -300,7 +304,8 @@ impl Atlas {
     pub fn invalidate(&mut self) {
         self.resend_rows();
         self.resident_caches.clear();
-        self.outlines.invalidate();
+        self.resident_cache_tiles.clear();
+        self.invalidate_outlines();
     }
 
     /// Marks the rows the shelves have placed glyphs in, and any explicit rows still pending, for
@@ -318,25 +323,54 @@ impl Atlas {
     /// other pages keep what they uploaded.
     #[doc(hidden)]
     pub fn resend_page(&mut self, page: usize) {
+        let raw_external = if page == 0 {
+            !self.data.is_empty()
+                && self.dirty.is_some_and(|(y0, y1)| {
+                    !self.shelf.non_empty()
+                        || (self.dirty_rect.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (y0, y1)).is_none()
+                            && !self.sparse.resent_by_atlas)
+                })
+        } else {
+            self.pages.get(page - 1).is_some_and(|p| {
+                !p.data.is_empty()
+                    && p.dirty.is_some_and(|(y0, y1)| {
+                        !p.shelf.non_empty()
+                            || (p.dirty_rect.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (y0, y1)).is_none()
+                                && !p.sparse.resent_by_atlas)
+                    })
+            })
+        };
+        if raw_external {
+            if page == 0 {
+                self.sparse.external_data = true;
+            } else if let Some(p) = self.pages.get_mut(page - 1) {
+                p.sparse.external_data = true;
+            }
+            self.bump_page_rev(page);
+        }
+        let gpu = self.backing == AtlasBacking::Gpu;
         if page == 0 {
             self.dirty = union_rows(self.dirty, self.shelf.used_rows());
             self.dirty_rect = None;
+            self.sparse.resent_by_atlas = true;
+            if self.dirty.is_some() && (gpu || self.sparse.has_masks()) {
+                self.sparse.full_resend = true;
+            }
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = union_rows(p.dirty, p.shelf.used_rows());
             p.dirty_rect = None;
+            p.sparse.resent_by_atlas = true;
+            if p.dirty.is_some() && (gpu || p.sparse.has_masks()) {
+                p.sparse.full_resend = true;
+            }
         }
     }
 
-    /// Marks every placed row dirty at full width, and keeps the rows a caller already marked:
-    /// a renderer's first upload of a texture that holds nothing (an atlas a CPU painter filled
-    /// keeps its masks' texels outside the rectangles this atlas tracked for its own writes).
+    /// Marks every placed row dirty at full width while preserving pending explicit rows.
     #[doc(hidden)]
     pub fn widen_dirty_rows(&mut self) {
-        self.dirty = union_rows(self.dirty, self.shelf.used_rows());
-        self.dirty_rect = None;
-        for page in &mut self.pages {
-            page.dirty = union_rows(page.dirty, page.shelf.used_rows());
-            page.dirty_rect = None;
+        for page in 0..self.page_count() {
+            self.resend_page(page);
         }
     }
 
@@ -346,13 +380,11 @@ impl Atlas {
     /// widened outside the atlas.
     #[doc(hidden)]
     pub fn mark_dirty_rect(&mut self, page: usize, rect: (u32, u32, u32, u32)) {
-        let (x0, y0, x1, y1) = (
-            rect.0.min(ATLAS_SIZE),
-            rect.1.min(ATLAS_SIZE),
-            rect.2.min(ATLAS_SIZE),
-            rect.3.min(ATLAS_SIZE),
-        );
-        if x1 <= x0 || y1 <= y0 { return; }
+        let (x0, y0, x1, y1) =
+            (rect.0.min(ATLAS_SIZE), rect.1.min(ATLAS_SIZE), rect.2.min(ATLAS_SIZE), rect.3.min(ATLAS_SIZE));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         let (dirty, dirty_rect) = if page == 0 {
             (&mut self.dirty, &mut self.dirty_rect)
         } else {
@@ -360,6 +392,7 @@ impl Atlas {
             (&mut p.dirty, &mut p.dirty_rect)
         };
         mark_dirty(dirty, dirty_rect, (x0, y0, x1, y1));
+        self.bump_page_rev(page);
     }
 
     /// Page `page`'s changed rectangle since the last upload, `(x0, y0, x1, y1)`, consuming it.
@@ -368,20 +401,34 @@ impl Atlas {
     /// known.
     #[doc(hidden)]
     pub fn take_dirty_rect(&mut self, page: usize) -> Option<(u32, u32, u32, u32)> {
-        let (dirty, dirty_rect, shelf) = if page == 0 {
-            (&mut self.dirty, &mut self.dirty_rect, &mut self.shelf)
+        if self.page_data(page).is_some_and(|d| !d.is_empty()) {
+            self.merge_sparse_into_cpu_page(page);
+        }
+        let (data_non_empty, dirty, dirty_rect, shelf, sparse) = if page == 0 {
+            (!self.data.is_empty(), &mut self.dirty, &mut self.dirty_rect, &mut self.shelf, &mut self.sparse)
         } else {
             let p = self.pages.get_mut(page - 1)?;
-            (&mut p.dirty, &mut p.dirty_rect, &mut p.shelf)
+            (!p.data.is_empty(), &mut p.dirty, &mut p.dirty_rect, &mut p.shelf, &mut p.sparse)
         };
         let (raw_y0, raw_y1) = dirty.take()?;
         let tracked = dirty_rect.take();
+        let resent = std::mem::take(&mut sparse.resent_by_atlas);
+        sparse.full_resend = false;
         if tracked.is_none() && !shelf.non_empty() {
             shelf.evicted = false;
         }
+        let matched = tracked.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (raw_y0, raw_y1));
+        let external = data_non_empty && (!shelf.non_empty() || (matched.is_none() && !resent));
+        if external {
+            sparse.external_data = true;
+        }
         let (y0, y1) = clamp_rows(Some((raw_y0, raw_y1)))?;
-        Some(match tracked {
-            Some((x0, ry0, x1, ry1)) if (ry0, ry1) == (raw_y0, raw_y1) && x0 < x1 => (x0, y0, x1, y1),
+        if external {
+            self.bump_page_rev(page);
+        }
+        self.maybe_mark_page_drained(page);
+        Some(match matched {
+            Some((x0, _, x1, _)) if x0 < x1 => (x0, y0, x1, y1),
             _ => (0, y0, ATLAS_SIZE, y1),
         })
     }
@@ -415,14 +462,52 @@ impl Atlas {
         self.resets
     }
 
+    /// Global invalidation counter that excludes single-page evictions and overflow-page additions
+    /// (which are tracked per-page via [`Self::page_epoch`] / [`Self::page_gens`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn global_clock(&self) -> u64 {
+        self.clock.wrapping_sub(self.page_clock)
+    }
+
+    /// Snapshot of all per-page eviction generations (`0` for absent pages).
+    #[doc(hidden)]
+    #[inline]
+    pub fn page_gens(&self) -> [u64; MAX_OVERFLOW_PAGES] {
+        std::array::from_fn(|p| self.page_gen(p as u16))
+    }
+
+    /// Steady-state shelf page budget for the current smoothing mode.
+    #[doc(hidden)]
+    #[inline]
+    pub fn steady_pages(&self) -> usize {
+        if self.lcd { MAX_STEADY_PAGES_LCD } else { MAX_STEADY_PAGES }
+    }
+
     /// Number of glyphs and icons placed into the atlas since creation.
     pub fn rasterized(&self) -> u64 {
         self.rasterized
     }
 
+    /// Number of capacity-overflow glyph/icon placements (`Unplaced`) since creation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn missed(&self) -> u64 {
+        self.missed
+    }
+
+    /// Whether any glyph/icon placement overflowed (`Unplaced`) in the current frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn missed_this_frame(&self) -> bool {
+        self.missed_this_frame
+    }
+
     /// Rasterized glyph entries, for tests that bound the atlas.
     #[doc(hidden)]
-    pub fn glyph_entries(&self) -> usize { self.map.len() }
+    pub fn glyph_entries(&self) -> usize {
+        self.map.len()
+    }
 
     #[doc(hidden)]
     pub fn new() -> Self {
@@ -437,254 +522,71 @@ impl Atlas {
             dirty: None,
             dirty_rect: None,
             resident_caches: HashMap::new(),
+            resident_cache_tiles: HashMap::new(),
             pages: Vec::new(),
             resets: 0,
             rasterized: 0,
+            missed: 0,
+            missed_this_frame: false,
             shelf: Shelf::new(1),
-            page0_gen: 1,
-            next_page_gen: 2,
+            backing: AtlasBacking::Cpu,
+            sparse: SparsePage::default(),
+            page0_gen: shelf::next_page_gen(),
+            page0_rev: 0,
+            page0_drained_rev: 0,
             upload_gen: 0,
             clock: 1,
+            page_clock: 0,
             map: GlyphMap::default(),
             outline_fills: false,
+            cg_hint_pipeline: fill::CgHintPipeline::None,
+            gpu_only_counts: [0; MAX_OVERFLOW_PAGES],
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
             icons: HashMap::new(),
+            outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),
+            gauge: procwatch::Lease::empty(&ATLAS_GAUGE),
         }
-    }
-
-    fn shelf(&self, page: usize) -> &Shelf {
-        if page == 0 { &self.shelf } else { &self.pages[page - 1].shelf }
-    }
-
-    fn shelf_mut(&mut self, page: usize) -> &mut Shelf {
-        if page == 0 { &mut self.shelf } else { &mut self.pages[page - 1].shelf }
-    }
-
-    pub(super) fn touch(&mut self, page: u16, texels: u32) {
-        if page == 0 {
-            self.shelf.touch(texels);
-        } else if let Some(p) = self.pages.get_mut(page as usize - 1) {
-            p.shelf.touch(texels);
-        }
-    }
-
-    fn alloc_page_gen(&mut self) -> u64 {
-        let id = self.next_page_gen;
-        self.next_page_gen = self.next_page_gen.wrapping_add(1).max(1);
-        id
-    }
-
-    pub(super) fn evict_page(&mut self, page: usize) {
-        let p16 = page as u16;
-        let (mut blanks, mut outline_fills) = (0, false);
-        self.map.retain(|_, v| {
-            let keep = v.mask().is_none_or(|g| g.page != p16);
-            if keep {
-                blanks += matches!(v, Residency::Blank) as usize;
-                outline_fills |= v.outline_filled();
-            }
-            keep
-        });
-        if blanks > MAX_BLANKS {
-            self.map.retain(|_, v| !matches!(v, Residency::Blank));
-        }
-        self.outline_fills = outline_fills;
-        if let Some(queue) = self.fills.get_mut(page) { queue.clear(); }
-        let mut empty_icons = 0;
-        self.icons.retain(|_, v| {
-            let keep = v.is_none_or(|g| g.page != p16);
-            if keep && v.is_none() { empty_icons += 1; }
-            keep
-        });
-        if empty_icons > MAX_EMPTY_ICONS {
-            self.icons.retain(|_, v| v.is_some());
-        }
-        self.clock += 1;
-        self.resets += 1;
-        let age = self.clock;
-        let next_gen = self.alloc_page_gen();
-        if page == 0 {
-            self.dirty = None;
-            self.dirty_rect = None;
-            self.shelf.reset(age);
-            self.shelf.evicted = true;
-            self.page0_gen = next_gen;
-        } else if let Some(p) = self.pages.get_mut(page - 1) {
-            p.dirty = None;
-            p.dirty_rect = None;
-            p.shelf.reset(age);
-            p.shelf.evicted = true;
-            p.epoch = next_gen;
-        }
-    }
-
-    /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
-    /// leaving one empty page with a fresh generation so no earlier placement or reusable slot
-    /// matches again. Keeps the renderer's outline support and row limit, and the font smoothing
-    /// flags.
-    pub(crate) fn release_masks(&mut self) {
-        self.data = Vec::new();
-        self.dirty = None;
-        self.dirty_rect = None;
-        self.resident_caches = HashMap::new();
-        self.pages = Vec::new();
-        self.clock += 1;
-        self.resets += 1;
-        self.shelf.reset(self.clock);
-        self.page0_gen = self.alloc_page_gen();
-        self.map = GlyphMap::default();
-        self.outline_fills = false;
-        self.fills = Vec::new();
-        self.icons = HashMap::new();
-        self.outlines.release();
-    }
-
-    pub(super) fn page_gen(&self, page: u16) -> u64 {
-        if page == 0 {
-            self.page0_gen
-        } else {
-            self.pages.get(page as usize - 1).map_or(0, |p| p.epoch)
-        }
-    }
-
-    pub(crate) fn begin_frame(&mut self, pinned_mask: u32) {
-        // A text flight's glyphs keep their outline records until it lands.
-        if self.outlines.begin_frame(pinned_mask != 0) {
-            self.forget_outline_masks();
-        }
-        let total = self.page_count();
-        let total_live: u64 = (0..total).map(|p| self.shelf(p).live_texels as u64).sum();
-        let half_page = (ATLAS_SIZE * ATLAS_SIZE / 2) as u64;
-        let needed = ((total_live / half_page) as usize + MAX_STEADY_PAGES)
-            .clamp(MAX_STEADY_PAGES, MAX_OVERFLOW_PAGES);
-        let full_count = (0..total).filter(|&p| self.shelf(p).full).count();
-        if full_count >= needed || total > needed {
-            let keep = needed.min(total);
-            if let Some(oldest) = (0..keep)
-                .filter(|&p| self.shelf(p).full && (pinned_mask & (1u32 << p.min(31))) == 0)
-                .min_by_key(|&p| self.shelf(p).age)
-            {
-                self.evict_page(oldest);
-            }
-            for p in keep..total {
-                if (pinned_mask & (1u32 << p.min(31))) == 0 && self.shelf(p).non_empty() {
-                    self.evict_page(p);
-                }
-            }
-            while self.page_count() > needed {
-                let last = self.page_count() - 1;
-                if (pinned_mask & (1u32 << last.min(31))) != 0 || self.shelf(last).non_empty() {
-                    break;
-                }
-                self.pages.pop();
-            }
-        }
-        for p in 0..self.page_count() {
-            self.shelf_mut(p).end_frame();
-            if (pinned_mask & (1u32 << p.min(31))) != 0 {
-                self.touch(p as u16, 0);
-            }
-        }
-    }
-
-    /// Room for a `w`x`h` mask: its page and place. Each page's CPU copy starts at
-    /// `ATLAS_CPU_START_ROWS` (256 KiB) on its first mask and doubles in row steps up to
-    /// `ATLAS_SIZE` (4 MiB) as shelves fill, so a small overlay or a measure-only text system
-    /// never allocates 4 MiB eagerly.
-    pub(super) fn alloc(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
-        let (page, ax, ay) = self.place(w, h)?;
-        let need_rows = (ay + h + 1).min(ATLAS_SIZE);
-        let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
-        ensure_rows(data, need_rows);
-        Some((page, ax, ay))
-    }
-
-    fn place(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
-        if w == 0 || h == 0 || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
-            return None;
-        }
-        let total = self.page_count();
-        for p in 0..total {
-            if !self.shelf(p).full && let Some((x, y)) = self.shelf_mut(p).alloc(w, h) {
-                return Some((p, x, y));
-            }
-        }
-        // Try shelf tails on full pages for small glyphs before opening or resetting a page.
-        for p in 0..total {
-            if let Some((x, y)) = self.shelf_mut(p).alloc(w, h) {
-                return Some((p, x, y));
-            }
-        }
-        // Recycle an idle page (untouched in both the last frame and this frame so far).
-        if let Some(p) = (0..total)
-            .filter(|&p| {
-                let s = self.shelf(p);
-                s.used == Use::Idle && s.non_empty()
-            })
-            .min_by_key(|&p| self.shelf(p).age)
-        {
-            self.evict_page(p);
-            let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
-            return Some((p, x, y));
-        }
-        // Once we have the steady-state page pair, recycle the oldest page not touched this frame.
-        if total >= MAX_STEADY_PAGES
-            && let Some(p) = (0..total)
-                .filter(|&p| {
-                    let s = self.shelf(p);
-                    s.used != Use::ThisFrame && s.non_empty()
-                })
-                .min_by_key(|&p| self.shelf(p).age)
-        {
-            self.evict_page(p);
-            let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
-            return Some((p, x, y));
-        }
-        if total < MAX_OVERFLOW_PAGES {
-            self.clock += 1;
-            let epoch = self.alloc_page_gen();
-            let mut page = AtlasPage::new(self.clock, epoch);
-            let (x, y) = page.shelf.alloc(w, h).unwrap();
-            self.pages.push(page);
-            return Some((self.pages.len(), x, y));
-        }
-        // Every page is referenced by this frame (or pinned by a text flight). Never
-        // overwrite emitted quads to satisfy a later request. Failure is not cached,
-        // so the request can succeed after a subsequent frame frees capacity.
-        None
     }
 
     pub(super) fn put(&mut self, w: u32, h: u32, src: &[u8], left: i32, top: i32) -> Option<AtlasGlyph> {
         let (page, ax, ay) = self.alloc(w, h)?;
-        let (data, dirty, dirty_rect) = if page == 0 {
-            (&mut self.data, &mut self.dirty, &mut self.dirty_rect)
+        let gpu = self.backing == AtlasBacking::Gpu;
+        let (data, dirty, dirty_rect, sparse) = if page == 0 {
+            (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)
         } else {
             let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty, &mut p.dirty_rect)
+            (&mut p.data, &mut p.dirty, &mut p.dirty_rect, &mut p.sparse)
         };
-        // Zero the 1px border around `[ax..ax+w, ay..ay+h]` so bilinear filtering never samples
-        // stale texels from a previous generation without zeroing the whole 4 MB page on reset.
-        let x0 = (ax - 1) as usize;
-        let x1 = (ax + w + 1) as usize;
-        let top_row = (ay - 1) as usize * ATLAS_SIZE as usize;
-        data[top_row + x0..top_row + x1].fill(0);
-        for row in 0..h {
-            let s = &src[(row * w) as usize..((row + 1) * w) as usize];
-            let line = (ay + row) as usize * ATLAS_SIZE as usize;
-            data[line + x0] = 0;
-            data[line + ax as usize..line + (ax + w) as usize].copy_from_slice(s);
-            data[line + (ax + w) as usize] = 0;
-        }
-        let bot_row = (ay + h) as usize * ATLAS_SIZE as usize;
-        data[bot_row + x0..bot_row + x1].fill(0);
         let (y0, y1) = (ay - 1, ay + h + 1);
-        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+        if gpu && !sparse.external_data && data.is_empty() {
+            sparse.push(ax, ay, w, h, false, src);
+            *dirty = union_rows(*dirty, Some((y0, y1)));
+            self.sync_gauge();
+        } else {
+            // Zero the 1px border around `[ax..ax+w, ay..ay+h]` without zeroing the full page.
+            let x0 = (ax - 1) as usize;
+            let x1 = (ax + w + 1) as usize;
+            let top_row = (ay - 1) as usize * ATLAS_SIZE as usize;
+            data[top_row + x0..top_row + x1].fill(0);
+            for row in 0..h {
+                let s = &src[(row * w) as usize..((row + 1) * w) as usize];
+                let line = (ay + row) as usize * ATLAS_SIZE as usize;
+                data[line + x0] = 0;
+                data[line + ax as usize..line + (ax + w) as usize].copy_from_slice(s);
+                data[line + (ax + w) as usize] = 0;
+            }
+            let bot_row = (ay + h) as usize * ATLAS_SIZE as usize;
+            data[bot_row + x0..bot_row + x1].fill(0);
+            sparse.record_cpu_slot(ax, ay, w, h, false);
+            mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+            self.sync_gauge();
+        }
+        self.bump_page_rev(page);
         self.rasterized += 1;
-        self.touch(page as u16, w * h);
-        Some(AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: false })
+        Some(AtlasGlyph::new(page, ax, ay, w, h, left, top, false))
     }
 
     /// Borrow of this atlas restricted to in-place icon slot updates (`loop_step`).
@@ -699,9 +601,19 @@ impl Atlas {
         let side = px + 2;
         let (page, ax, ay) = self.alloc(side, side)?;
         let epoch = self.page_gen(page as u16);
-        let slot = AtlasGlyph { page: page as u16, x: ax, y: ay, w: side, h: side, left: 0, top: 0, lcd: false };
+        let slot = AtlasGlyph::new(page, ax, ay, side, side, 0, 0, false);
+        let record_cpu = !(self.backing == AtlasBacking::Gpu
+            && !self.sparse(page).is_some_and(|s| s.external_data)
+            && self.page_data(page).is_none_or(<[u8]>::is_empty));
+        if record_cpu {
+            if page == 0 {
+                self.sparse.record_cpu_slot(ax, ay, px, px, true);
+            } else {
+                self.pages[page - 1].sparse.record_cpu_slot(ax, ay, px, px, true);
+            }
+            self.sync_gauge();
+        }
         self.write_bordered_pixels(slot, px, cov);
-        self.touch(slot.page, side * side);
         self.rasterized += 1;
         Some((slot, epoch))
     }
@@ -709,71 +621,64 @@ impl Atlas {
     /// Rewrites an existing `(px + 2) × (px + 2)` bordered icon slot in place if its page has not
     /// been evicted since allocation. Marks only the slot's row band dirty on the glyph atlas.
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if slot.w != px + 2 || slot.h != px + 2 || self.page_gen(slot.page) != page_gen {
+        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.page_gen(u16::from(slot.page)) != page_gen
+        {
             return false;
         }
         self.write_bordered_pixels(slot, px, cov);
-        self.touch(slot.page, slot.w * slot.h);
+        self.touch_mask(slot);
         true
     }
 
-    fn write_bordered_pixels(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
-        let (page, ax, ay, side) = (slot.page as usize, slot.x, slot.y, px + 2);
-        let (data, dirty, dirty_rect) = if page == 0 {
-            (&mut self.data, &mut self.dirty, &mut self.dirty_rect)
-        } else {
-            let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty, &mut p.dirty_rect)
-        };
-        let x0 = (ax - 1) as usize;
-        let x1 = (ax + side + 1) as usize;
-        // Zero outer gutter rows and top/bottom 1px transparent apron rows.
-        for gy in [ay - 1, ay, ay + px + 1, ay + side] {
-            let row_start = gy as usize * ATLAS_SIZE as usize;
-            data[row_start + x0..row_start + x1].fill(0);
-        }
-        for row in 0..px {
-            let src = &cov[(row * px) as usize..((row + 1) * px) as usize];
-            let line = (ay + 1 + row) as usize * ATLAS_SIZE as usize;
-            data[line + x0] = 0;
-            data[line + ax as usize] = 0;
-            data[line + (ax + 1) as usize..line + (ax + 1 + px) as usize].copy_from_slice(src);
-            data[line + (ax + 1 + px) as usize] = 0;
-            data[line + (ax + side) as usize] = 0;
-        }
-        let (y0, y1) = (ay - 1, ay + side + 1);
-        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+    pub(super) fn write_bordered_pixels(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
+        self.write_bordered_pixels_inner(slot, px, cov);
     }
 }
 
-/// Marks the rows `[y0, y1)` dirty, and unions the written rectangle into `rect` unless
-/// `dirty` was already set without a matching rectangle (a resend or an external caller editing
-/// `dirty` directly), in which case `rect` stays `None` so the upload remains full-width.
-fn mark_dirty(dirty: &mut Option<(u32, u32)>, rect: &mut Option<(u32, u32, u32, u32)>, (x0, y0, x1, y1): (u32, u32, u32, u32)) {
-    let prev = *dirty;
-    let d = dirty.get_or_insert((y0, y1));
-    *d = (d.0.min(y0), d.1.max(y1));
-    *rect = match (prev, *rect) {
-        (None, _) => Some((x0, y0, x1, y1)),
-        (Some((py0, py1)), Some((a, b, c, d))) if (b, d) == (py0, py1) => {
-            Some((a.min(x0), b.min(y0), c.max(x1), d.max(y1)))
-        }
-        (Some(_), _) => None,
-    };
-}
+impl TextSystem {
+    /// Like [`Self::emit_key`], excluding single-page atlas evictions and overflow-page additions
+    /// so callers tracking per-page generations (`PaintKeep`) invalidate only subtrees on evicted
+    /// pages instead of turning caching off window-wide.
+    #[doc(hidden)]
+    pub fn emit_key_global(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rune_motion::Fx::default();
+        (
+            self.atlas.global_clock(),
+            self.color_epoch,
+            self.shaped_epoch,
+            self.smoothing,
+            self.apple.pipeline(),
+            self.atlas.lcd,
+            self.subpixel_order(),
+            self.outline_gliding,
+        )
+            .hash(&mut h);
+        self.glide.map(f32::to_bits).hash(&mut h);
+        self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
+        h.finish()
+    }
 
-/// Clamps a dirty row band `[y0, y1)` to `0..=ATLAS_SIZE`, dropping empty or inverted bands.
-fn clamp_rows(rows: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let (y0, y1) = rows?;
-    let (y0, y1) = (y0.min(ATLAS_SIZE), y1.min(ATLAS_SIZE));
-    (y1 > y0).then_some((y0, y1))
-}
-
-/// The rows either band covers, clamped to `0..=ATLAS_SIZE` with empty or inverted bands dropped.
-fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    match (clamp_rows(a), clamp_rows(b)) {
-        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-        (a, b) => a.or(b),
+    /// Like [`Self::emit_key_global`], omitting `color_epoch` for pure alpha-mask caches
+    /// (`TextQuads`) that never store colour glyphs (`q.color != 0`) and validate per-page
+    /// generations separately.
+    #[doc(hidden)]
+    pub fn emit_key_alpha_atlas(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rune_motion::Fx::default();
+        (
+            self.atlas.global_clock(),
+            self.shaped_epoch,
+            self.smoothing,
+            self.apple.pipeline(),
+            self.atlas.lcd,
+            self.subpixel_order(),
+            self.outline_gliding,
+        )
+            .hash(&mut h);
+        self.glide.map(f32::to_bits).hash(&mut h);
+        self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
+        h.finish()
     }
 }
 
@@ -786,13 +691,14 @@ impl InPlaceAtlas<'_> {
     pub(super) fn page_gen(&self, page: u16) -> u64 {
         self.0.page_gen(page)
     }
-
     pub(super) fn upload_gen(&self) -> u64 {
         self.0.upload_gen
     }
-
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if slot.w != px + 2 || slot.h != px + 2 || self.0.page_gen(slot.page) != page_gen {
+        if u32::from(slot.w) != px + 2
+            || u32::from(slot.h) != px + 2
+            || self.0.page_gen(u16::from(slot.page)) != page_gen
+        {
             return false;
         }
         self.0.write_bordered_pixels(slot, px, cov);

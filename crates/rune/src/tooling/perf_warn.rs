@@ -12,6 +12,7 @@ pub(crate) mod budget;
 mod commits;
 mod idle;
 pub(crate) mod launch;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) mod runq;
 
 #[cfg(debug_assertions)]
@@ -33,7 +34,7 @@ pub(crate) struct Watch {
 #[cfg(debug_assertions)]
 use crate::time::Instant;
 #[cfg(debug_assertions)]
-use std::{collections::HashSet, sync::{Mutex, OnceLock}};
+use std::sync::{Mutex, OnceLock};
 
 /// Blocked wall time (ms; time waiting for a core doesn't count) a callback may take before it warns, and how many times its CPU time
 /// that wall time must also be. A callback that computes for 50 ms is slow but not blocked.
@@ -86,7 +87,8 @@ fn warn_once(site: String, message: impl FnOnce() -> String) {
 
 #[cfg(debug_assertions)]
 fn warn_once_dyn(site: String, message: &mut dyn FnMut() -> String) {
-    static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    // Keys are labels built here from the app's own node paths and call sites, never external input.
+    static WARNED: Mutex<Option<rune_core::fx::FxHashSet<String>>> = Mutex::new(None);
     #[cfg(test)]
     let site = format!("{:?} {site}", std::thread::current().id());
     if !enabled() || !WARNED.lock().unwrap().get_or_insert_default().insert(site) { return }
@@ -311,6 +313,19 @@ pub(crate) fn live_text_ignored(site: Option<&std::panic::Location>, reason: &st
     });
 }
 
+/// `.wrap()`, `.set_wrap()`, or `.wrap_anywhere()`, called at `site`, was ignored because the
+/// element has no text (text wrapping is separate from flex-container child wrapping).
+#[cfg(debug_assertions)]
+pub(crate) fn text_wrap_ignored(method: &str, site: &std::panic::Location) {
+    warn_once(format!("text_wrap {method} {site}"), || {
+        format!(
+            "`{method}` at {site} was ignored because this element has no text: `{method}` wraps \
+             text inside `text(..)`, `rich(..)`, or `text_input(..)`; to wrap flex children onto \
+             new lines, use `.flex_wrap()` / `.set_flex_wrap()`"
+        )
+    });
+}
+
 #[cfg(debug_assertions)]
 enum Stamp {
     Real(Instant, crate::frame::profile::ThreadCpuMark, Option<u64>),
@@ -463,7 +478,14 @@ pub(crate) fn timed<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 /// one list share it.
 #[cfg(debug_assertions)]
 pub(crate) fn handler_site(name: &str, path: &str) -> String {
-    format!("{name} {}", path.chars().filter(|c| !c.is_ascii_digit()).collect::<String>())
+    // One exact-capacity buffer: the digit-free runs of `path` are copied as slices.
+    let mut site = String::with_capacity(name.len() + 1 + path.len());
+    site.push_str(name);
+    site.push(' ');
+    for run in path.split(|c: char| c.is_ascii_digit()) {
+        site.push_str(run);
+    }
+    site
 }
 
 /// Warns once in debug builds when a turn hits its follow-up round cap (`MAX_POLL_ROUNDS`)
@@ -483,5 +505,7 @@ pub(crate) fn poll_round_cap(_rounds: usize) {}
 
 #[cfg(all(test, debug_assertions))]
 mod commits_tests;
+#[cfg(all(test, debug_assertions))]
+mod launch_tests;
 #[cfg(all(test, debug_assertions))]
 mod tests;

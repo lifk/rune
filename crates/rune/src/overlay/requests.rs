@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use crate::el::Tx;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::time::Instant;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::OverlayCore;
 
 pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
@@ -16,17 +16,20 @@ pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
 pub(super) type AfterHidden<T> = Box<dyn FnOnce(&mut T, &mut Tx) + Send>;
 
 /// One-shot callback queued through `OverlayHandle::after_presented`.
-pub(super) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send>;
+pub(crate) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send>;
+
+/// One-shot callback queued through `OverlayHandle::after_committed`.
+pub(crate) type AfterCommitted<T> = Box<dyn FnOnce(&mut T, super::CommittedOutcome, &mut Tx) + Send>;
 
 /// Takes the answer to `OverlayHandle::activation_token`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
 
 /// Pending handle callbacks (`OverlayHandle::update`, `after_hidden`, `activation_token`), plus
 /// whether the overlay is still open to receive them. Once `Closed` (when the overlay closes,
 /// terminates, or drops, or on a disconnected web handle), late callers receive `f` back to drop
 /// or answer outside the mutex.
-pub(super) enum Queue<F> {
+pub(crate) enum Queue<F> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Open(Vec<F>),
     Closed,
@@ -50,8 +53,7 @@ impl<F> Queue<F> {
     }
 
     /// Takes every queued item while keeping the queue in its current state.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn take(&mut self) -> Vec<F> {
+    pub(crate) fn take(&mut self) -> Vec<F> {
         match self {
             Self::Open(pending) => std::mem::take(pending),
             Self::Closed => Vec::new(),
@@ -59,14 +61,14 @@ impl<F> Queue<F> {
     }
 
     /// Transitions to `Closed` and returns every previously queued item.
-    pub(super) fn close(&mut self) -> Vec<F> {
+    pub(crate) fn close(&mut self) -> Vec<F> {
         match std::mem::replace(self, Self::Closed) {
             Self::Open(pending) => pending,
             Self::Closed => Vec::new(),
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn is_empty(&self) -> bool {
         match self {
             Self::Open(pending) => pending.is_empty(),
@@ -87,12 +89,13 @@ impl<F> Queue<F> {
 pub(super) type UpdateQueue<T> = Queue<Update<T>>;
 pub(super) type AfterHiddenQueue<T> = Queue<AfterHidden<T>>;
 pub(super) type AfterPresentedQueue<T> = Queue<AfterPresented<T>>;
-#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type AfterCommittedQueue<T> = Queue<AfterCommitted<T>>;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) type TokenQueue = Queue<TokenReply>;
 
 /// `OverlayHandle::request_keys` or `release_keys`; the latest of the two in a turn wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyRequest {
+pub(crate) enum KeyRequest {
     Take,
     Release,
 }
@@ -146,14 +149,14 @@ struct InFlightToken {
 /// Owned subsystem state for in-flight non-blocking `OverlayHandle::activation_token` requests
 /// inside [`OverlayCore`]. Independent of `LayerSurface` so hiding the overlay or releasing
 /// exclusive keyboard focus in the same turn never blocks or cancels committed token replies.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(in crate::overlay) struct ActivationTokens {
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     in_flight: Vec<InFlightToken>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl ActivationTokens {
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     fn push(&mut self, source: TokenSource, reply: TokenReply, now: Instant) {
@@ -244,16 +247,17 @@ impl ActivationTokens {
 /// A show or a hide, fading the window's alpha over its duration (zero: at once; see
 /// `OverlayHandle::fade_in` and `fade_out` for where windows fade).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Visibility {
+pub(crate) enum Visibility {
     Show(Duration),
     Hide(Duration),
 }
 
 #[derive(Default)]
-pub(super) struct Requests {
+pub(crate) struct Requests {
     pub input: Option<crate::OverlayInput>,
     pub follow_pointer: Option<bool>,
     pub placement: Option<Option<crate::OverlayPlacement>>,
+    pub pointer_edge: Option<crate::PointerEdgePolicy>,
     pub display: Option<crate::DisplayTarget>,
     /// `request_keys` or `release_keys`: the latest wins.
     pub keys: Option<KeyRequest>,
@@ -266,7 +270,7 @@ pub(super) struct Requests {
     pub align: Option<(crate::Align, f32)>,
     pub size: Option<(f32, f32)>,
     /// The content's new size, for an overlay that fits its content and is on screen.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub fit_size: Option<(f32, f32)>,
     pub macos_level: Option<isize>,
     pub window_backdrop: Option<crate::WindowBackdrop>,
@@ -274,6 +278,7 @@ pub(super) struct Requests {
     pub xwayland_input: Option<bool>,
     pub inhibit_idle: Option<bool>,
     pub inhibit_shortcuts: Option<bool>,
+    pub suspend_during_file_dialog: Option<bool>,
     pub outside: Option<Option<crate::OutsideArea>>,
     pub wayland_layer: Option<crate::WaylandLayer>,
     pub exclusive_zone: Option<crate::ExclusiveZone>,
@@ -281,11 +286,30 @@ pub(super) struct Requests {
     pub span_insets: Option<Option<(f32, f32)>>,
     /// `OverlayHandle::activation_token` replies, started before this turn's show, hide, or
     /// `release_keys`, while the surface may still have the keys.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub tokens: TokenQueue,
     /// The `setup` waker fired.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub woken: bool,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+impl Requests {
+    pub(super) fn has_pending(&self) -> bool {
+        self.input.is_some() || self.follow_pointer.is_some() || self.placement.is_some()
+            || self.pointer_edge.is_some() || self.display.is_some() || self.keys.is_some()
+            || self.refollow
+            || self.visibility.is_some() || self.edge.is_some() || self.margin.is_some()
+            || self.align.is_some() || self.size.is_some() || self.fit_size.is_some()
+            || self.macos_level.is_some() || self.window_backdrop.is_some()
+            || self.exclude_from_capture.is_some() || self.xwayland_input.is_some()
+            || self.inhibit_idle.is_some() || self.inhibit_shortcuts.is_some()
+            || self.suspend_during_file_dialog.is_some()
+            || self.outside.is_some() || self.wayland_layer.is_some()
+            || self.exclusive_zone.is_some() || self.span_edge.is_some()
+            || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken
+    }
 }
 
 #[cfg(test)]
@@ -294,7 +318,7 @@ impl Requests {
     pub fn visible(&self) -> Option<bool> { self.visibility.map(|v| matches!(v, Visibility::Show(_))) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl OverlayCore {
     /// Starts every activation-token request in `pending` on the live surface while shown
     /// (non-blocking on Wayland layer-shell) or answers it immediately with `None` otherwise.

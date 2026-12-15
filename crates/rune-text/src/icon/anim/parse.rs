@@ -3,7 +3,7 @@
 //! Enforces hard caps BEFORE allocating on every untrusted input dimension (body length, nesting
 //! depth, element count, shape count, opacity-layer count, animation track count, path bytes &
 //! commands, polyline points, keyframes, transform ops, clock ranges, and coordinate bounds).
-//! Shared cap numbers match OpenCode Desktop's SVG sanitizer (`opencode-plugin-runtime::svg`).
+//! Shared cap numbers are sourced directly from `rune_image::SvgLimits`.
 
 use zeno::{Cap, Fill, Join, Transform};
 
@@ -18,30 +18,30 @@ pub(super) use scan::rotate_transform;
 use scan::{Tok, XmlScanner, find_attr, parse_bounded_numbers, parse_dim, parse_finite, parse_opacity_opt, parse_transform_bounded};
 use track::parse_track;
 
-/// Shared defence-in-depth caps (matching `opencode-plugin-runtime::svg`).
-pub const MAX_SVG_BYTES: usize = 32 * 1024;
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_ELEMENTS: usize = 128;
-pub const MAX_SHAPES: usize = 64;
-pub const MAX_LAYERS: usize = 8;
-pub const MAX_ANIMATIONS: usize = 16;
-pub const MAX_PATH_BYTES: usize = 16 * 1024;
-pub const MAX_PATH_COMMANDS: usize = 1024;
-pub const MAX_POINTS_NUMBERS: usize = 1024;
-pub const MAX_KEYFRAMES: usize = 64;
-pub const MAX_TRANSFORM_OPS: usize = 8;
-pub const MIN_VIEW_DIM: f32 = 1.0;
-pub const MAX_VIEW_DIM: f32 = 4096.0;
-pub const MIN_DUR_SECS: f32 = 0.016;
-pub const MAX_CLOCK_SECS: f32 = 3600.0;
-pub const MAX_REPEAT_COUNT: f32 = 10_000.0;
-pub const MAX_COORD: f32 = 4096.0;
-pub const MAX_STROKE_WIDTH: f32 = 256.0;
-pub const MAX_SCALE: f32 = 64.0;
-pub const MAX_SKEW_DEG: f32 = 85.0;
-pub const MIN_SPLINE_Y: f32 = -4.0;
-pub const MAX_SPLINE_Y: f32 = 5.0;
-const MAX_ATTRS_PER_TAG: usize = 32;
+/// Shared defence-in-depth caps sourced directly from `rune_image::SvgLimits`.
+pub const MAX_SVG_BYTES: usize = rune_image::SvgLimits::MAX_SVG_BYTES;
+pub const MAX_DEPTH: usize = rune_image::SvgLimits::MAX_DEPTH;
+pub const MAX_ELEMENTS: usize = rune_image::SvgLimits::MAX_ELEMENTS;
+pub const MAX_SHAPES: usize = rune_image::SvgLimits::MAX_SHAPES;
+pub const MAX_LAYERS: usize = rune_image::SvgLimits::MAX_LAYERS;
+pub const MAX_ANIMATIONS: usize = rune_image::SvgLimits::MAX_ANIMATIONS;
+pub const MAX_PATH_BYTES: usize = rune_image::SvgLimits::MAX_PATH_BYTES;
+pub const MAX_PATH_COMMANDS: usize = rune_image::SvgLimits::MAX_PATH_COMMANDS;
+pub const MAX_POINTS_NUMBERS: usize = rune_image::SvgLimits::MAX_POINTS_NUMBERS;
+pub const MAX_KEYFRAMES: usize = rune_image::SvgLimits::MAX_KEYFRAMES;
+pub const MAX_TRANSFORM_OPS: usize = rune_image::SvgLimits::MAX_TRANSFORM_OPS;
+pub const MIN_VIEW_DIM: f32 = rune_image::SvgLimits::MIN_VIEW_DIM;
+pub const MAX_VIEW_DIM: f32 = rune_image::SvgLimits::MAX_VIEW_DIM;
+pub const MIN_DUR_SECS: f32 = rune_image::SvgLimits::MIN_DUR_SECS;
+pub const MAX_CLOCK_SECS: f32 = rune_image::SvgLimits::MAX_CLOCK_SECS;
+pub const MAX_REPEAT_COUNT: f32 = rune_image::SvgLimits::MAX_REPEAT_COUNT;
+pub const MAX_COORD: f32 = rune_image::SvgLimits::MAX_COORD;
+pub const MAX_STROKE_WIDTH: f32 = rune_image::SvgLimits::MAX_STROKE_WIDTH;
+pub const MAX_SCALE: f32 = rune_image::SvgLimits::MAX_SCALE;
+pub const MAX_SKEW_DEG: f32 = rune_image::SvgLimits::MAX_SKEW_DEG;
+pub const MIN_SPLINE_Y: f32 = rune_image::SvgLimits::MIN_SPLINE_Y;
+pub const MAX_SPLINE_Y: f32 = rune_image::SvgLimits::MAX_SPLINE_Y;
+const MAX_ATTRS_PER_TAG: usize = rune_image::SvgLimits::MAX_ATTRS_PER_TAG;
 
 const NON_RENDERING: [&str; 15] = [
     "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker",
@@ -103,8 +103,8 @@ impl KeyVal {
 
 #[derive(Clone, Debug)]
 pub(super) enum TrackValues {
-    Scalar(Vec<KeyVal>),
-    Dash(Vec<DashArray>),
+    Scalar(Box<[KeyVal]>),
+    Dash(Box<[DashArray]>),
 }
 
 impl TrackValues {
@@ -131,9 +131,9 @@ pub(super) struct Track {
     pub(super) calc_mode: CalcMode,
     pub(super) values: TrackValues,
     /// Normalized `[0, 1]` keyTimes, always `values.len()` entries when `values.len() >= 2`.
-    pub(super) key_times: Vec<f32>,
+    pub(super) key_times: Box<[f32]>,
     /// Spline control points `(x1, y1, x2, y2)`, always `values.len() - 1` entries when `Spline`.
-    pub(super) key_splines: Vec<[f32; 4]>,
+    pub(super) key_splines: Box<[[f32; 4]]>,
 }
 
 /// Inherited paint state carried on `<g>` scopes (and resolved onto shapes).
@@ -185,7 +185,7 @@ pub(super) enum BaseGeom {
     Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
     Rect { x: f32, y: f32, w: f32, h: f32, rx: Option<f32>, ry: Option<f32> },
     Line { x1: f32, y1: f32, x2: f32, y2: f32 },
-    Path(Vec<convex::El>),
+    Path(Box<[convex::El]>),
 }
 
 #[derive(Clone)]
@@ -215,12 +215,18 @@ pub(super) enum Op {
 #[derive(Clone)]
 pub(crate) struct CompiledAnim {
     pub(super) view_box: [f32; 4],
-    pub(super) ops: Vec<Op>,
-    pub(super) tracks: Vec<Track>,
-    pub(super) node_count: usize,
+    pub(super) ops: Box<[Op]>,
+    pub(super) tracks: Box<[Track]>,
+    pub(super) node_count: u16,
     /// True when at least one track repeats indefinitely (`repeatCount="indefinite"`).
     pub(super) has_indefinite: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CompiledAnim>() <= 56);
+    assert!(std::mem::size_of::<Track>() <= 88);
+};
 
 /// Fast byte-level pre-check before touching the XML compiler.
 #[inline]
@@ -406,7 +412,13 @@ fn compile_inner(body: &str, view: f32) -> Option<CompileOutcome> {
         return Some(CompileOutcome::StaticOnly);
     }
     let has_indefinite = tracks.iter().any(|t| !t.is_set && t.repeat.is_none());
-    Some(CompileOutcome::Animated(CompiledAnim { view_box, ops, tracks, node_count: next_node_id as usize, has_indefinite }))
+    Some(CompileOutcome::Animated(CompiledAnim {
+        view_box,
+        ops: ops.into_boxed_slice(),
+        tracks: tracks.into_boxed_slice(),
+        node_count: next_node_id,
+        has_indefinite,
+    }))
 }
 
 struct StackEntry<'a> {
@@ -466,7 +478,7 @@ fn parse_geom(tag: &str, attrs: &[(&str, &str)]) -> Option<BaseGeom> {
                     return None;
                 }
             }
-            Some(BaseGeom::Path(parsed))
+            Some(BaseGeom::Path(parsed.into_boxed_slice()))
         }
         "polyline" | "polygon" => {
             let raw = find_attr(attrs, "points")?;
@@ -485,7 +497,7 @@ fn parse_geom(tag: &str, attrs: &[(&str, &str)]) -> Option<BaseGeom> {
             if tag == "polygon" {
                 els.push(convex::El::Close);
             }
-            Some(BaseGeom::Path(els))
+            Some(BaseGeom::Path(els.into_boxed_slice()))
         }
         _ => None,
     }

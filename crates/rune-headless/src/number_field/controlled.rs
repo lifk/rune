@@ -1,0 +1,91 @@
+//! Lazy-sync controlled value helpers for [`super::NumberField`].
+
+use std::rc::Rc;
+
+use super::NumberFieldState;
+use super::codec::{NumberFieldCodec, project_f64};
+use super::draft::DraftState;
+use super::handles::NumberFieldLens;
+use super::spec::{NumberFieldSpec, normalize_zero};
+
+/// Canonical external value or text supplied via [`super::NumberField::controlled_value`] or
+/// [`super::NumberField::controlled_text`].
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Controlled {
+    Value(Option<f64>),
+    Text(Option<String>),
+}
+
+/// Synchronizes `state` from `controlled` when the field is unfocused and not scrubbing, so
+/// active editing drafts (while focused) and active or pending scrub gestures are never overwritten.
+pub(super) fn sync_if_idle(
+    state: &mut NumberFieldState,
+    controlled: &Controlled,
+    spec: NumberFieldSpec,
+    codec: Option<&dyn NumberFieldCodec>,
+) {
+    if state.is_focused() || state.is_scrubbing() {
+        return;
+    }
+    let finite = |val: &Option<f64>| val.filter(|v| v.is_finite()).map(normalize_zero);
+    match (codec, controlled) {
+        (None, Controlled::Value(val)) => {
+            let norm = finite(val);
+            let text = norm.map(|v| spec.format(v)).unwrap_or_default();
+            if !in_sync(state, &text, norm.map(|_| text.as_str()), norm) {
+                state.set_value_formatted(norm, text);
+            }
+        }
+        (None, Controlled::Text(text)) => commit_text(state, text.as_deref(), |t| {
+            t.and_then(|t| spec.effective_number_raw(t, None))
+        }),
+        (Some(c), Controlled::Text(t)) => commit_text(state, t.as_deref(), |t| project_f64(c, t)),
+        (Some(c), Controlled::Value(val)) => {
+            let canonical = finite(val).map(|v| c.from_f64(v).unwrap_or_else(|| spec.format(v)));
+            commit_text(state, canonical.as_deref(), |t| project_f64(c, t));
+        }
+    }
+}
+
+/// Whether `s` shows `text`, has committed `committed` and holds `value`, with no pending draft.
+fn in_sync(s: &NumberFieldState, text: &str, committed: Option<&str>, value: Option<f64>) -> bool {
+    s.edit.text == text
+        && s.committed_text.as_deref() == committed
+        && s.value == value
+        && matches!(s.draft, DraftState::Synced)
+}
+
+/// Commits non-empty `text` (else none) with the value `parse` gives it unless `state` has both.
+fn commit_text(
+    state: &mut NumberFieldState,
+    text: Option<&str>,
+    parse: impl FnOnce(Option<&str>) -> Option<f64>,
+) {
+    let canonical = text.filter(|t| !t.is_empty());
+    let value = parse(canonical);
+    if !in_sync(state, canonical.unwrap_or(""), canonical, value) {
+        state.set_committed_text(canonical, value);
+    }
+}
+
+/// Wraps `lens` so accessing an unfocused, non-scrubbing [`NumberFieldState`] lazily syncs it
+/// from `controlled` first. Returns `lens.clone()` unchanged when uncontrolled.
+pub(super) fn synced_lens(
+    lens: &NumberFieldLens,
+    controlled: Option<&Controlled>,
+    spec: NumberFieldSpec,
+    codec: Option<&Rc<dyn NumberFieldCodec>>,
+) -> NumberFieldLens {
+    let Some(ctrl) = controlled.cloned() else {
+        return lens.clone();
+    };
+    let fallible = lens.is_fallible();
+    let lens = lens.clone();
+    let codec = codec.cloned();
+    NumberFieldLens::from_erased_opt(move |s| {
+        let nf = lens.try_call(s)?;
+        sync_if_idle(nf, &ctrl, spec, codec.as_deref());
+        Some(nf)
+    })
+    .with_fallible(fallible)
+}

@@ -1,17 +1,45 @@
 //! Per-glyph outline strokes and drop-shadow masks, rasterized into the alpha atlas via
-//! `tiny-skia-path`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
+//! `path_stroke`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
 //! Gaussian blur for soft shadows.
+
+use std::cell::{RefCell, RefMut};
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use zeno::{Cap, Join, Transform};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;
 use crate::atlas::glyph_emit::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
 use crate::icon::aaa::{self, Rule};
+use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
 use crate::{ATLAS_SIZE, GlyphKey, GlyphQuad, Rasterized, TextSystem};
+
+struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
+
+impl Drop for StrokerScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_scratch();
+        self.0.shrink_scratch(4096);
+    }
+}
+
+thread_local! {
+    static EFFECT_STROKER: RefCell<PathStroker> = RefCell::new(PathStroker::new());
+}
+
+/// Releases this thread's glyph-effect stroker scratch buffers on idle rest.
+pub(crate) fn shrink_idle_scratch() {
+    EFFECT_STROKER
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = PathStroker::new();
+            }
+        })
+        .ok();
+}
 
 /// Glyph key tag for a stroked outline mask (`GlyphEffect::Stroke`).
 /// Disjoint from CoreGraphics (`0x00..=0x07`), Windfoil (`0x40..`), and DirectWrite (`0x80..`).
@@ -41,9 +69,7 @@ pub enum GlyphEffect {
 impl GlyphEffect {
     pub(crate) fn key_bits(self) -> (u8, u32) {
         match self {
-            GlyphEffect::Stroke { width_px } => {
-                (STROKE_KEY, u32::from(quantize_px(width_px)) << 16)
-            }
+            GlyphEffect::Stroke { width_px } => (STROKE_KEY, u32::from(quantize_px(width_px)) << 16),
             GlyphEffect::Shadow { stroke_px, blur_px } => {
                 let s = u32::from(quantize_px(stroke_px));
                 let b = u32::from(quantize_px(blur_px));
@@ -57,23 +83,21 @@ impl GlyphEffect {
 /// hits the same atlas cache entry.
 #[inline]
 fn quantize_px(px: f32) -> u16 {
-    if !px.is_finite() || px <= 0.0 {
-        0
-    } else {
-        (px * 16.0).round().clamp(1.0, 65535.0) as u16
-    }
+    if !px.is_finite() || px <= 0.0 { 0 } else { (px * 16.0).round().clamp(1.0, 65535.0) as u16 }
 }
 
 struct SkiaPen {
     lean: f32,
     phase_x: f32,
     shift_y: f32,
-    pb: tiny_skia_path::PathBuilder,
+    pb: PathBuilder,
     any: bool,
 }
 
 impl SkiaPen {
-    fn map(&self, x: f32, y: f32) -> (f32, f32) { (x + y * self.lean + self.phase_x, -y + self.shift_y) }
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        (x + y * self.lean + self.phase_x, -y + self.shift_y)
+    }
 }
 
 impl OutlinePen for SkiaPen {
@@ -106,7 +130,7 @@ impl OutlinePen for SkiaPen {
     }
 }
 
-/// Builds a Y-down `tiny_skia_path::Path` for `glyph` at `ppem` device px, shifted by
+/// Builds a Y-down `PathBuf` for `glyph` at `ppem` device px, shifted by
 /// `(phase_x, shift_y)` and leaned by `skew` degrees.
 #[allow(clippy::too_many_arguments)]
 fn glyph_path(
@@ -117,11 +141,11 @@ fn glyph_path(
     phase_x: f32,
     shift_y: f32,
     skew: u8,
-) -> Option<tiny_skia_path::Path> {
+) -> Option<PathBuf> {
     let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
     let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
-    let mut pen = SkiaPen { lean, phase_x, shift_y, pb: tiny_skia_path::PathBuilder::new(), any: false };
+    let mut pen = SkiaPen { lean, phase_x, shift_y, pb: PathBuilder::new(), any: false };
     g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
     if !pen.any {
         return None;
@@ -129,23 +153,31 @@ fn glyph_path(
     pen.pb.finish()
 }
 
-fn stroke_path(path: &tiny_skia_path::Path, stroke_width: f32) -> Option<tiny_skia_path::Path> {
+fn stroke_path(path: &PathBuf, stroke_width: f32) -> Option<PathBuf> {
     if !stroke_width.is_finite() || stroke_width <= 0.0 {
         return None;
     }
-    let stroke = tiny_skia_path::Stroke {
+    let stroke = Stroke {
         width: stroke_width,
         miter_limit: 4.0,
-        line_cap: tiny_skia_path::LineCap::Round,
-        line_join: tiny_skia_path::LineJoin::Round,
-        dash: None,
+        cap: Cap::Round,
+        join: Join::Round,
     };
-    path.stroke(&stroke, 1.0)
+    let mut out = PathBuf::new();
+    let ok = EFFECT_STROKER.with(|cell| {
+        if let Ok(stroker) = cell.try_borrow_mut() {
+            let mut guard = StrokerScratchGuard(stroker);
+            guard.0.stroke_into(path, &stroke, 1.0, &mut out)
+        } else {
+            PathStroker::new().stroke_into(path, &stroke, 1.0, &mut out)
+        }
+    });
+    ok.then_some(out)
 }
 
 /// Tight integer bounding box `(x0, y0, w, h)` with a 1-px AA margin around `path`, or `None`
 /// when empty or larger than `MAX_EFFECT_DIM`.
-fn mask_bounds(path: &tiny_skia_path::Path) -> Option<(i32, i32, u32, u32)> {
+fn mask_bounds(path: &PathBuf) -> Option<(i32, i32, u32, u32)> {
     let b = path.bounds();
     let (l, t, r, btm) = (b.left(), b.top(), b.right(), b.bottom());
     if !(l.is_finite() && t.is_finite() && r.is_finite() && btm.is_finite()) {
@@ -164,9 +196,12 @@ fn mask_bounds(path: &tiny_skia_path::Path) -> Option<(i32, i32, u32, u32)> {
 }
 
 /// Rasterizes `path` into a tight `w × h` alpha mask with placement `(left = x0, top = -y0)`.
-fn rasterize_path(path: &tiny_skia_path::Path) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
+fn rasterize_path(path: &PathBuf) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
     let (x0, y0, w, h) = mask_bounds(path)?;
-    let shifted = path.clone().transform(tiny_skia_path::Transform::from_translate(-x0 as f32, -y0 as f32))?;
+    let mut shifted = path.clone();
+    if !shifted.transform_in_place(Transform::translation(-x0 as f32, -y0 as f32)) {
+        return None;
+    }
     let mut out = vec![0u8; (w as usize) * (h as usize)];
     aaa::fill(&shifted, Rule::NonZero, w as usize, h as usize, &mut out);
     if !out.iter().any(|&v| v != 0) {
@@ -178,8 +213,8 @@ fn rasterize_path(path: &tiny_skia_path::Path) -> Option<(Vec<u8>, u32, u32, i32
 /// Rasterizes the pixel-wise union (`max`) of `primary` and `extra` into `primary`'s bounds
 /// (assuming `primary` bounds cover or union with `extra`).
 fn rasterize_union(
-    fill_path: &tiny_skia_path::Path,
-    stroked_path: &tiny_skia_path::Path,
+    fill_path: &PathBuf,
+    stroked_path: &PathBuf,
 ) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
     let fb = fill_path.bounds();
     let sb = stroked_path.bounds();
@@ -199,9 +234,15 @@ fn rasterize_union(
     if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
         return None;
     }
-    let tx = tiny_skia_path::Transform::from_translate(-x0 as f32, -y0 as f32);
-    let fill_shifted = fill_path.clone().transform(tx)?;
-    let stroke_shifted = stroked_path.clone().transform(tx)?;
+    let tx = Transform::translation(-x0 as f32, -y0 as f32);
+    let mut fill_shifted = fill_path.clone();
+    if !fill_shifted.transform_in_place(tx) {
+        return None;
+    }
+    let mut stroke_shifted = stroked_path.clone();
+    if !stroke_shifted.transform_in_place(tx) {
+        return None;
+    }
     let len = (w as usize) * (h as usize);
     let mut out = vec![0u8; len];
     let mut tmp = vec![0u8; len];
@@ -219,6 +260,7 @@ fn rasterize_union(
 /// Separable 1D Gaussian blur of a `w × h` alpha mask by standard deviation `sigma` (device px),
 /// expanding the mask by `radius = ceil(3 * sigma)` on every side. Returns `(data, bw, bh, rad)`.
 pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u32, u32, u32)> {
+    const MAX_RADIUS: usize = (MAX_SIGMA_PX as usize) * 3;
     let sigma = sigma.min(MAX_SIGMA_PX);
     if !sigma.is_finite() || sigma <= 0.0 || w == 0 || h == 0 {
         return None;
@@ -229,41 +271,49 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
     if bw > MAX_EFFECT_DIM || bh > MAX_EFFECT_DIM || bw + 2 > ATLAS_SIZE || bh + 2 > ATLAS_SIZE {
         return None;
     }
+    let (wu, hu, bwu, bhu) = (w as usize, h as usize, bw as usize, bh as usize);
+    let src = src.get(..wu * hu)?;
     let r = rad as usize;
+    if r > MAX_RADIUS {
+        return None;
+    }
     let inv_two_s2 = -0.5 / (sigma * sigma);
-    let mut kernel = Vec::with_capacity(r + 1);
+    let mut kernel_buf = [0.0f32; MAX_RADIUS + 1];
+    let kernel = &mut kernel_buf[..=r];
     let mut sum = 1.0f32;
-    kernel.push(1.0f32);
-    for i in 1..=r {
-        let g = ((i * i) as f32 * inv_two_s2).exp();
-        kernel.push(g);
+    kernel[0] = 1.0f32;
+    for (i, slot) in kernel[1..].iter_mut().enumerate() {
+        let step = i + 1;
+        let g = ((step * step) as f32 * inv_two_s2).exp();
+        *slot = g;
         sum += 2.0 * g;
     }
     let inv_sum = 1.0 / sum;
-    for k in &mut kernel {
+    for k in kernel.iter_mut() {
         *k *= inv_sum;
     }
+    let k_slice = &*kernel;
+    let k_zero = k_slice[0];
 
-    let (wu, hu, bwu, bhu) = (w as usize, h as usize, bw as usize, bh as usize);
     // Horizontal pass: `src` (wu × hu) -> `tmp` (bwu × hu), offset by `r` in x.
     let mut tmp = vec![0.0f32; bwu * hu];
-    for y in 0..hu {
-        let srow = &src[y * wu..(y + 1) * wu];
-        let drow = &mut tmp[y * bwu..(y + 1) * bwu];
+    for (srow, drow) in src.chunks_exact(wu).zip(tmp.chunks_exact_mut(bwu)) {
         for (bx, dst) in drow.iter_mut().enumerate() {
             // `bx` corresponds to source x `sx = bx as isize - r as isize`.
             let sx = bx as isize - r as isize;
-            let mut acc = if sx >= 0 && (sx as usize) < wu {
-                srow[sx as usize] as f32 * kernel[0]
+            let mut acc = if sx >= 0
+                && let Some(&center) = srow.get(sx as usize)
+            {
+                center as f32 * k_zero
             } else {
                 0.0
             };
-            let lo = (sx - r as isize).max(0) as usize;
-            let hi = (sx + r as isize + 1).min(wu as isize).max(0) as usize;
+            let lo = (sx - r as isize).clamp(0, wu as isize) as usize;
+            let hi = (sx + r as isize + 1).clamp(lo as isize, wu as isize) as usize;
             for (x, &v) in srow[lo..hi].iter().enumerate() {
                 let d = (lo + x) as isize - sx;
                 if d != 0 {
-                    acc += v as f32 * kernel[d.unsigned_abs()];
+                    acc += v as f32 * k_slice[d.unsigned_abs().min(r)];
                 }
             }
             *dst = acc;
@@ -272,19 +322,19 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
 
     // Vertical pass: `tmp` (bwu × hu) -> `dst` (bwu × bhu), offset by `r` in y.
     let mut dst = vec![0u8; bwu * bhu];
-    for by in 0..bhu {
+    let mut accum = vec![0.0f32; bwu];
+    for (by, out_row) in dst.chunks_exact_mut(bwu).enumerate() {
         let sy = by as isize - r as isize;
-        let lo = (sy - r as isize).max(0) as usize;
-        let hi = (sy + r as isize + 1).min(hu as isize).max(0) as usize;
-        let out_row = &mut dst[by * bwu..(by + 1) * bwu];
+        let lo = (sy - r as isize).clamp(0, hu as isize) as usize;
+        let hi = (sy + r as isize + 1).clamp(lo as isize, hu as isize) as usize;
         if lo >= hi {
             continue;
         }
-        // Accumulate into row buffer once per source row for cache-friendly sequential access.
-        let mut accum = vec![0.0f32; bwu];
-        for y in lo..hi {
-            let k = kernel[(y as isize - sy).unsigned_abs()];
-            let srow = &tmp[y * bwu..(y + 1) * bwu];
+        // Reuse one row accumulator across all output rows for sequential cache-friendly SIMD FMA.
+        accum.fill(0.0);
+        for (offset, srow) in tmp[lo * bwu..hi * bwu].chunks_exact(bwu).enumerate() {
+            let d = ((lo + offset) as isize - sy).unsigned_abs();
+            let k = k_slice[d.min(r)];
             for (a, &v) in accum.iter_mut().zip(srow) {
                 *a += v * k;
             }
@@ -310,7 +360,8 @@ fn bitmap_or_color_alpha(
         .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, font_data, font, glyph, ppem))
     {
         let (w, h) = (at.width, at.height);
-        if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4 {
+        if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4
+        {
             let alpha: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
             if alpha.iter().any(|&v| v != 0) {
                 return Some((alpha, w, h, at.left, at.top));
@@ -319,7 +370,13 @@ fn bitmap_or_color_alpha(
     }
     let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem)?;
     let (w, h) = (at.width, at.height);
-    if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM || alpha.len() != (w as usize) * (h as usize) || !alpha.iter().any(|&v| v != 0) {
+    if w == 0
+        || h == 0
+        || w > MAX_EFFECT_DIM
+        || h > MAX_EFFECT_DIM
+        || alpha.len() != (w as usize) * (h as usize)
+        || !alpha.iter().any(|&v| v != 0)
+    {
         return None;
     }
     Some((alpha, w, h, at.left, at.top))
@@ -349,22 +406,22 @@ impl TextSystem {
             let skia = self.direct_write() || self.smoothing.look().is_some();
             place(at, font_size, self.glide, skia)
         };
-        let key = GlyphKey {
-            font: font.data.id(),
-            index: font.index,
+        let key = GlyphKey::new(
+            font.data.id(),
+            font.index,
             glyph,
-            size: font_size.to_bits(),
-            coords: face.coords_key,
+            font_size.to_bits(),
+            face.coords_key,
             subpx,
             subpy,
             dilation,
-            apple: apple_tag,
+            apple_tag,
             skew,
-            bold: face.bold,
-        };
+            face.bold,
+        );
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
                 return Placed::Atlas(a, [subpx, subpy]);
             }
@@ -373,10 +430,7 @@ impl TextSystem {
         let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
             return Placed::Other;
         };
-        let (phase_x, shift_y) = (
-            subpx as f32 / coretext_match::PHASES,
-            subpy as f32 / GLIDE_PHASES as f32,
-        );
+        let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
         let raster = match effect {
             GlyphEffect::Stroke { width_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
@@ -398,7 +452,9 @@ impl TextSystem {
                             rasterize_path(&p)
                         }
                     })
-                    .or_else(|| bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size));
+                    .or_else(|| {
+                        bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size)
+                    });
                 base.and_then(|(data, w, h, left, top)| {
                     let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
                     if sigma > 0.05 {
@@ -435,7 +491,7 @@ impl TextSystem {
     }
 
     /// Effect mask fallback for browser-drawn `platform_face` glyphs on `wasm32`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_platform_effect_glyph(
         &mut self,
@@ -459,25 +515,25 @@ impl TextSystem {
         } else {
             let quarters = (at[0] * 4.0).round();
             let fx = (quarters / 4.0).floor();
-            (fx, (quarters - fx * 4.0) as u8)
+            (fx, ((quarters - fx * 4.0) as u8).min(3))
         };
         let fy = at[1].round();
-        let key = GlyphKey {
-            font: face.font.data.id(),
-            index: face.font.index,
-            glyph,
-            size: size.to_bits(),
-            coords: 0,
-            subpx: phase,
-            subpy: 0,
+        let key = GlyphKey::new(
+            face.font.data.id(),
+            face.font.index,
+            glyph & GlyphKey::MAX_GLYPH,
+            size.to_bits(),
+            u64::from(glyph >> 24),
+            phase,
+            0,
             dilation,
-            apple: apple_tag,
-            skew: 0,
-            bold: false,
-        };
+            apple_tag,
+            0,
+            false,
+        );
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
@@ -486,11 +542,8 @@ impl TextSystem {
             self.atlas.map.insert(key, Residency::Blank);
             return Placed::Other;
         };
-        let alpha = if image.color {
-            image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect()
-        } else {
-            image.data
-        };
+        let alpha =
+            if image.color { image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect() } else { image.data };
         let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
         let mask = if sigma > 0.05 {
             blur_alpha(&alpha, image.w, image.h, sigma)
@@ -512,3 +565,79 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "effects_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod blur_parity_tests {
+    use super::*;
+
+    fn blur_alpha_ref(src: &[u8], w: u32, h: u32, sigma: f32) -> (Vec<u8>, u32, u32, u32) {
+        let sigma = sigma.min(MAX_SIGMA_PX);
+        let rad = (3.0 * sigma).ceil().max(1.0) as u32;
+        let (bw, bh) = (w + rad * 2, h + rad * 2);
+        let r = rad as usize;
+        let inv_two_s2 = -0.5 / (sigma * sigma);
+        let mut kernel = vec![1.0f32];
+        let mut sum = 1.0f32;
+        for i in 1..=r {
+            let g = ((i * i) as f32 * inv_two_s2).exp();
+            kernel.push(g);
+            sum += 2.0 * g;
+        }
+        let inv_sum = 1.0 / sum;
+        for k in &mut kernel {
+            *k *= inv_sum;
+        }
+        let (wu, hu, bwu, bhu) = (w as usize, h as usize, bw as usize, bh as usize);
+        let mut tmp = vec![0.0f32; bwu * hu];
+        for y in 0..hu {
+            let srow = &src[y * wu..(y + 1) * wu];
+            let drow = &mut tmp[y * bwu..(y + 1) * bwu];
+            for (bx, dst) in drow.iter_mut().enumerate() {
+                let sx = bx as isize - r as isize;
+                let mut acc = if sx >= 0 && (sx as usize) < wu { srow[sx as usize] as f32 * kernel[0] } else { 0.0 };
+                let lo = (sx - r as isize).max(0) as usize;
+                let hi = (sx + r as isize + 1).min(wu as isize).max(0) as usize;
+                for (x, &v) in srow[lo..hi].iter().enumerate() {
+                    let d = (lo + x) as isize - sx;
+                    if d != 0 {
+                        acc += v as f32 * kernel[d.unsigned_abs()];
+                    }
+                }
+                *dst = acc;
+            }
+        }
+        let mut dst = vec![0u8; bwu * bhu];
+        for by in 0..bhu {
+            let sy = by as isize - r as isize;
+            let lo = (sy - r as isize).max(0) as usize;
+            let hi = (sy + r as isize + 1).min(hu as isize).max(0) as usize;
+            let out_row = &mut dst[by * bwu..(by + 1) * bwu];
+            if lo >= hi {
+                continue;
+            }
+            let mut accum = vec![0.0f32; bwu];
+            for y in lo..hi {
+                let k = kernel[(y as isize - sy).unsigned_abs()];
+                let srow = &tmp[y * bwu..(y + 1) * bwu];
+                for (a, &v) in accum.iter_mut().zip(srow) {
+                    *a += v * k;
+                }
+            }
+            for (o, &v) in out_row.iter_mut().zip(&accum) {
+                *o = (v.clamp(0.0, 255.0) + 0.5) as u8;
+            }
+        }
+        (dst, bw, bh, rad)
+    }
+
+    #[test]
+    fn blur_alpha_hoisted_accum_matches_reference_bit_for_bit() {
+        for (w, h, sigma) in [(5u32, 3u32, 0.25f32), (7, 11, 1.75), (9, 4, 6.5)] {
+            let src: Vec<u8> = (0..(w * h) as usize).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+            let got = blur_alpha(&src, w, h, sigma).expect("valid blur");
+            let expected = blur_alpha_ref(&src, w, h, sigma);
+            assert_eq!(got, expected);
+        }
+        assert!(blur_alpha(&[255u8; 3], 2, 2, 1.0).is_none());
+    }
+}

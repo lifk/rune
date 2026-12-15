@@ -4,15 +4,26 @@
 //! `<clipPath>` definitions and `clip-path="url(#...)"` on groups and shapes). What
 //! `defs`, `clipPath`, `mask` and the like hold doesn't paint directly.
 
-pub(crate) mod aaa;
+pub(crate) use rune_svg::aaa;
 pub(crate) mod anim;
-mod area;
+pub(crate) mod area;
 mod clip;
 pub(crate) mod color;
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg"))))]
+mod color_canvas;
 mod convex;
 mod dash;
+pub(crate) mod dynamic;
 pub(crate) mod stroke_scale;
 mod view_box;
+
+pub use dynamic::{
+    DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey,
+    IconSource, OwnedIcon,
+};
+pub use rune_image::{
+    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,6 +59,24 @@ impl Icon {
     /// non-positive, or exceeds the viewBox dimension cap.
     pub fn view_box(&self) -> Option<[f32; 4]> {
         view_box::resolve(self.body, self.view)
+    }
+
+    /// Validates an untrusted restricted icon SVG through [`admit_icon_svg`] and returns an
+    /// owned, refcounted [`OwnedIcon`] backed by `Arc<str>` (zero `Box::leak`).
+    pub fn from_restricted_svg(
+        name: impl Into<std::sync::Arc<str>>,
+        raw_svg: &str,
+    ) -> Result<OwnedIcon, SvgDiagnostic> {
+        OwnedIcon::from_restricted_svg(name, raw_svg)
+    }
+
+    /// Like [`Self::from_restricted_svg`], enforcing caller-supplied [`SvgLimits`].
+    pub fn from_restricted_svg_with_limits(
+        name: impl Into<std::sync::Arc<str>>,
+        raw_svg: &str,
+        limits: &SvgLimits,
+    ) -> Result<OwnedIcon, SvgDiagnostic> {
+        OwnedIcon::from_restricted_svg_with_limits(name, raw_svg, limits)
     }
 }
 
@@ -219,7 +248,7 @@ pub enum Facing {
 /// `icon` drawn `size` device pixels across (its viewBox's scale) on a `px` × `px` canvas,
 /// `px` the size rounded up, so an icon at a fractional size keeps its exact scale and its canvas
 /// lands 1:1 on the device grid, as Chromium paints an SVG at its scale from a snapped origin.
-pub(super) fn rasterize_icon(icon: &Icon, (px, size): (u32, f32), facing: Facing, stroke_scale: f32, atlas: &mut Atlas) -> Rasterized {
+pub(super) fn rasterize_icon(icon: dynamic::IconData<'_>, (px, size): (u32, f32), facing: Facing, stroke_scale: f32, atlas: &mut Atlas) -> Rasterized {
     if px == 0 {
         return Rasterized::Empty;
     }
@@ -260,14 +289,24 @@ const MAX_ICON_PX: u32 = 8192;
 
 /// `icon`'s coverage at `px` × `px` device pixels, row-major, as the glyph atlas stores it.
 pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
-    icon_coverage_at(icon, px, px as f32, Point::new(0.0, 0.0), 1.0)
+    icon_coverage_at(dynamic::IconData::from_icon(icon), px, px as f32, Point::new(0.0, 0.0), 1.0)
+}
+
+/// `icon`'s coverage at `px` × `px` device pixels for either a static or dynamic [`IconSource`].
+pub fn icon_coverage_source(icon: &IconSource, px: u32) -> Vec<u8> {
+    let (data, _) = icon.resolved();
+    icon_coverage_at(data, px, px as f32, Point::new(0.0, 0.0), 1.0)
+}
+
+pub(crate) fn icon_coverage_data(icon: dynamic::IconData<'_>, px: u32, stroke_scale: f32) -> Vec<u8> {
+    icon_coverage_at(icon, px, px as f32, Point::new(0.0, 0.0), stroke_scale)
 }
 
 /// [`icon_coverage`] with every stroked element's `stroke-width` multiplied by `stroke_scale`
 /// (sanitized and quantized identically to `El::icon_stroke_scale`).
 pub fn icon_coverage_scaled(icon: &Icon, px: u32, stroke_scale: f32) -> Vec<u8> {
     let (_, scale) = stroke_scale::quantize(stroke_scale);
-    icon_coverage_at(icon, px, px as f32, Point::new(0.0, 0.0), scale)
+    icon_coverage_at(dynamic::IconData::from_icon(icon), px, px as f32, Point::new(0.0, 0.0), scale)
 }
 
 /// [`icon_coverage`] as Chromium covers it drawn with its top-left at `origin` device pixels:
@@ -275,7 +314,7 @@ pub fn icon_coverage_scaled(icon: &Icon, px: u32, stroke_scale: f32) -> Vec<u8> 
 /// that compare with Chromium's pixels; Rune draws every icon at 0.
 #[doc(hidden)]
 pub fn icon_coverage_placed(icon: &Icon, px: u32, origin: [f32; 2]) -> Vec<u8> {
-    icon_coverage_at(icon, px, px as f32, Point::new(origin[0], origin[1]), 1.0)
+    icon_coverage_at(dynamic::IconData::from_icon(icon), px, px as f32, Point::new(origin[0], origin[1]), 1.0)
 }
 
 /// Hard finiteness and magnitude bound on a composed device-space transform so nested scales or
@@ -362,7 +401,7 @@ fn pop_layer(layers: &mut Vec<Layer>, acc: &mut [u8]) {
 /// the exact `t = 0` resting frame via [`anim::AnimatedIcons::render_rest_coverage`]; if an
 /// animated icon fails hostile-input compilation it returns empty coverage rather than falling
 /// back to the static parser.
-fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale: f32) -> Vec<u8> {
+fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Point, stroke_scale: f32) -> Vec<u8> {
     if px == 0 || px > MAX_ICON_PX || icon.body.len() > 256 * 1024 {
         return Vec::new();
     }
@@ -387,11 +426,7 @@ fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale
     let mut scopes: Vec<Scope> = Vec::new();
     let mut elements = 0usize;
     let mut rest = icon.body;
-    while let Some(raw) = clip::next_tag(&mut rest) {
-        let el = raw.trim();
-        if el.is_empty() || el.starts_with("<!") || el.starts_with("<?") {
-            continue;
-        }
+    while let Some(el) = clip::next_tag(&mut rest) {
         if el.starts_with("</") {
             if scopes.pop().is_some_and(|sc| sc.layer) {
                 pop_layer(&mut layers, &mut acc);
@@ -525,9 +560,9 @@ fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale
 }
 
 /// Elements whose contents are referenced, not drawn where they stand.
-const NON_RENDERING: [&str; 12] = [
+const NON_RENDERING: [&str; 15] = [
     "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker", "filter", "title",
-    "desc", "style",
+    "desc", "metadata", "style", "script", "foreignObject",
 ];
 
 /// Coverage `top` at `alpha` over `acc`, as overlapping ink adds up.
@@ -593,22 +628,23 @@ pub(super) fn then(a: Transform, b: Transform) -> Transform {
 
 /// The numbers in a transform's arguments or a `points` list, which commas, spaces or a sign
 /// separate.
+///
+/// Each number is a contiguous slice of `s` (separators never join one), so it parses in place
+/// without an owned scratch `String`.
 fn numbers(s: &str) -> Vec<f32> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0;
     let mut prev = ' ';
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
+        let sep = c == ',' || c.is_whitespace();
         let starts = (c == '-' || c == '+') && !matches!(prev, 'e' | 'E');
-        if c == ',' || c.is_whitespace() || (starts && !cur.is_empty()) {
-            out.extend(cur.parse::<f32>().ok());
-            cur.clear();
-        }
-        if !(c == ',' || c.is_whitespace()) {
-            cur.push(c);
+        if sep || (starts && start < i) {
+            out.extend(s[start..i].parse::<f32>().ok());
+            start = if sep { i + c.len_utf8() } else { i };
         }
         prev = c;
     }
-    out.extend(cur.parse::<f32>().ok());
+    out.extend(s[start..].parse::<f32>().ok());
     out
 }
 

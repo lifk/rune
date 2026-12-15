@@ -7,11 +7,11 @@
 //! [`Player`](super::Player) or image generator.
 
 use super::MediaSource;
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "android", test))]
 use super::Meta;
 use rune_image::ColorGamut;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "android")))]
 pub(super) const UNSUPPORTED: &str = "media probing isn't supported on this platform yet";
 
 /// Container metadata returned by [`MediaInfo::probe`] (and [`probe_media`]) without creating a
@@ -77,7 +77,7 @@ impl MediaInfo {
         probe_with_headers(&source, &[])
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "android", test))]
     pub(super) fn from_meta(meta: Meta, gamut: ColorGamut) -> Self {
         Self {
             duration: normalize_duration(meta.duration),
@@ -104,27 +104,31 @@ pub fn probe_media(source: impl Into<MediaSource>) -> Result<MediaInfo, String> 
 }
 
 pub(super) fn probe_with_headers(source: &MediaSource, headers: &[(String, String)]) -> Result<MediaInfo, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
     {
         super::macos::probe_info(source, headers)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "windows-media"))]
     {
         super::windows::probe_info(source, headers)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        super::android::probe_info(source, headers)
+    }
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "android")))]
     {
         let _ = (source, headers);
         Err(UNSUPPORTED.into())
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "android", test))]
 fn normalize_duration(seconds: f64) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "android", test))]
 fn normalize_frame_duration(seconds: Option<f64>) -> Option<f64> {
     seconds.filter(|s| s.is_finite() && *s > 0.0)
 }
@@ -134,7 +138,7 @@ fn normalize_frame_duration(seconds: Option<f64>) -> Option<f64> {
 /// Rec.2020 (`9`), SMPTE RP 431-2 / DCI-P3 (`11`), and SMPTE EG 432-1 / Display P3 (`12`) map to
 /// [`ColorGamut::DisplayP3`]; all other values (including BT.709 `1` and unspecified `2`) map to
 /// [`ColorGamut::Srgb`].
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), test))]
 pub(super) fn gamut_from_cicp_primaries(code: i32) -> ColorGamut {
     match code {
         9 | 11 | 12 => ColorGamut::DisplayP3,

@@ -68,6 +68,76 @@ impl ScrollGlide {
     }
 }
 
+/// Options for [`Tx::fling_with`].
+///
+/// Fields are private so options can be added without breaking callers.
+/// `ScrollFling::default()` (and [`ScrollFling::new`]) matches [`Tx::fling`]: touch-parity
+/// exponential decay with the touch stop cutoff. [`ScrollFling::deceleration`] instead brakes at a
+/// constant deceleration in logical points per second squared (`pt/s²`) until exact rest
+/// (`v == 0`).
+///
+/// By default, reduced motion skips fling momentum and lands any active CSS Scroll Snap target
+/// immediately. Call [`ScrollFling::keep_under_reduced_motion`] with `true` to keep the fling
+/// gliding when reduced motion is active; explicit [`Tx::instant`], [`Tx::settle`], and settled
+/// frames still land immediately. Apps that want to honor OS Reduce Motion while bypassing
+/// [`Cx::reduced_motion`](crate::Cx::reduced_motion) can pass `!cx.system_reduced_motion()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollFling {
+    deceleration: Option<f32>,
+    keep_under_reduced_motion: bool,
+}
+
+impl Default for ScrollFling {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollFling {
+    /// Default fling options: touch-parity exponential decay (matching [`Tx::fling`]).
+    pub const fn new() -> Self {
+        Self {
+            deceleration: None,
+            keep_under_reduced_motion: false,
+        }
+    }
+
+    /// Constant linear deceleration in logical points per second squared (`pt/s²`), braking to
+    /// exact rest (`v == 0`) over `|v| / a` seconds across `v² / (2a)` points (decomposed
+    /// radially along the 2D velocity vector on `scroll_xy` viewports).
+    ///
+    /// Non-positive or non-finite values fall back cleanly to zero travel at rest (while still
+    /// letting an already-overscrolled viewport rebound).
+    pub const fn deceleration(pt_per_s2: f32) -> Self {
+        Self {
+            deceleration: Some(pt_per_s2),
+            keep_under_reduced_motion: false,
+        }
+    }
+
+    /// Keeps this fling's momentum glide (along with elastic edge rebound and CSS Scroll Snap
+    /// glide) running even when reduced motion is active.
+    ///
+    /// Defaults to `false`. Explicit [`Tx::instant`], [`Tx::settle`], and settled frames still
+    /// land immediately even when `on` is `true`. Apps that want to respect OS Reduce Motion
+    /// while bypassing [`Cx::reduced_motion`](crate::Cx::reduced_motion) can pass
+    /// `!cx.system_reduced_motion()`.
+    #[inline]
+    #[must_use]
+    pub const fn keep_under_reduced_motion(mut self, on: bool) -> Self {
+        self.keep_under_reduced_motion = on;
+        self
+    }
+
+    pub(crate) const fn constant_deceleration(self) -> Option<f32> {
+        self.deceleration
+    }
+
+    pub(crate) const fn keeps_under_reduced_motion(self) -> bool {
+        self.keep_under_reduced_motion
+    }
+}
+
 impl Tx {
     /// Let newly inserted and resizing rows at the visible end of this virtual growth stack
     /// grow through a linear feather on their usual springs. For a live arrival, not a page
@@ -196,13 +266,28 @@ impl Tx {
     /// shows its content from `x` points in, clamped to its ends: 0 is the start, as a carousel's
     /// "back to the first" does. Instant; any momentum stops. See [`El::scroll_x`].
     pub fn scroll_to_x(&mut self, key: impl Into<String>, x: f32) {
+        self.scroll_to_x_f64(key, f64::from(x));
+    }
+    /// Like [`Self::scroll_to_x`], taking a wide `f64` offset to preserve 1-pt precision past
+    /// `2^24` points.
+    pub fn scroll_to_x_f64(&mut self, key: impl Into<String>, x: f64) {
         self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(x), None));
     }
     /// Move the vertical scroll viewport keyed `key` (or the nearest one containing it) so it
     /// shows its content from `y` points down, clamped to its ends. Instant; any momentum or
     /// glide stops, and a `stick_bottom` viewport that lands on its end follows it again.
     pub fn scroll_to_y(&mut self, key: impl Into<String>, y: f32) {
+        self.scroll_to_y_f64(key, f64::from(y));
+    }
+    /// Like [`Self::scroll_to_y`], taking a wide `f64` offset to preserve 1-pt precision past
+    /// `2^24` points.
+    pub fn scroll_to_y_f64(&mut self, key: impl Into<String>, y: f64) {
         self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, None, Some(y)));
+    }
+    /// Instant relative scroll in wide `f64` points on one or both axes (`None` leaves that axis
+    /// untouched), accumulating from each axis's current target.
+    pub(crate) fn scroll_by_f64(&mut self, key: impl Into<String>, dx: Option<f64>, dy: Option<f64>) {
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::by(key, dx, dy));
     }
     /// Glide the scroll viewport keyed `key` (or the nearest one containing it) to show its
     /// content from (`x`, `y`) points in, on the spring [`Tx::scroll_to_bottom`] uses, as a
@@ -212,7 +297,7 @@ impl Tx {
     /// another request takes over mid-glide, a request keeping its speed. Reduced motion, and a
     /// settled frame, jump. [`Tx::scroll_to_with`] picks the spring.
     pub fn scroll_to(&mut self, key: impl Into<String>, x: f32, y: f32) {
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(x), Some(y)).glide(crate::tok::motion::GLIDE));
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y))).glide(crate::tok::motion::GLIDE));
     }
     /// [`Tx::scroll_to`] on `spring` instead of the default glide. A request that arrives
     /// mid-glide keeps the glide's speed, so a selection moved by key repeat, each press asking
@@ -226,7 +311,7 @@ impl Tx {
     /// tx.scroll_to_with("board", 0.0, row_top, rune::Spring::new(0.18, 0.0));
     /// ```
     pub fn scroll_to_with(&mut self, key: impl Into<String>, x: f32, y: f32, spring: crate::Spring) {
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(x), Some(y)).glide(spring));
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y))).glide(spring));
     }
     /// Like [`Self::scroll_to_with`], but treats the glide as hand-driven input (matching a mouse
     /// wheel notch): reports [`crate::ScrollSource::Direct`] in [`El::on_scroll_offset`],
@@ -240,7 +325,7 @@ impl Tx {
     /// tx.scroll_to_with_hand("board", 0.0, target, rune::WheelCurve::FAST_START_SPRING);
     /// ```
     pub fn scroll_to_with_hand(&mut self, key: impl Into<String>, x: f32, y: f32, spring: crate::Spring) {
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(x), Some(y)).glide(spring).source(crate::ScrollSource::Direct).by_hand());
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y))).glide(spring).source(crate::ScrollSource::Direct).by_hand());
     }
     /// Glide the scroll viewport keyed `key` (or the nearest one containing it) to show its
     /// content from (`x`, `y`) points in, configured by `options` ([`ScrollGlide`]).
@@ -265,7 +350,7 @@ impl Tx {
     /// );
     /// ```
     pub fn scroll_to_glide(&mut self, key: impl Into<String>, x: f32, y: f32, options: ScrollGlide) {
-        let mut req = crate::runtime::ScrollRequest::to(key, Some(x), Some(y))
+        let mut req = crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y)))
             .glide(options.spring)
             .pre_jump(options.pre_jump);
         if options.hand {
@@ -302,11 +387,16 @@ impl Tx {
     /// hover under a still pointer then holds while the content moves and resolves once the
     /// frame after the last step, as it does for a glide.
     pub fn scroll_to_instant(&mut self, key: impl Into<String>, x: f32, y: f32) {
+        self.scroll_to_instant_f64(key, f64::from(x), f64::from(y));
+    }
+    /// Like [`Self::scroll_to_instant`], taking wide `f64` offsets to preserve precision past
+    /// `2^24` points.
+    pub fn scroll_to_instant_f64(&mut self, key: impl Into<String>, x: f64, y: f64) {
         self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(x), Some(y)));
     }
     #[doc(hidden)]
     pub fn scroll_bar_to(&mut self, key: impl Into<String>, x: f32, y: f32) {
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(x), Some(y)).source(crate::ScrollSource::Direct));
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y))).source(crate::ScrollSource::Direct));
     }
     /// Move the vertical scroll viewport around the element or [`crate::TextHighlight`] keyed
     /// `key` so its top sits `at` points below the viewport's top, clamped to the content's ends:
@@ -319,7 +409,13 @@ impl Tx {
     /// `"row/mark"` lands element or highlight `mark` anywhere inside the element keyed `row`,
     /// including a virtual row that isn't mounted yet: one request, one jump.
     pub fn scroll_key_to(&mut self, key: impl Into<String>, at: f32) {
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(key, at, crate::runtime::ScrollAnchor::Top));
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(key, f64::from(at), crate::runtime::ScrollKeyAnchor::Top));
+    }
+    /// Restores a captured [`crate::ScrollAnchor`] in wide `f64` precision, placing `anchor.key`
+    /// so the viewport starts `anchor.local_offset` points into the row.
+    pub fn scroll_to_anchor(&mut self, anchor: crate::ScrollAnchor) {
+        let at = anchor.viewport_relative_start();
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(anchor.key, at, crate::runtime::ScrollKeyAnchor::Top));
     }
     /// Move the vertical scroll viewport around the element or [`crate::TextHighlight`] keyed
     /// `key` so its vertical midpoint sits `center_y` points below the viewport's top, snapped to
@@ -328,7 +424,7 @@ impl Tx {
     /// font-metric box (`[baseline - ascent, baseline + descent]`, matching Blink's
     /// `Range::getBoundingClientRect()`). Instant; any momentum or glide stops.
     pub fn scroll_key_center_at(&mut self, key: impl Into<String>, center_y: f32) {
-        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(key, center_y, crate::runtime::ScrollAnchor::CenterSnapped));
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(key, f64::from(center_y), crate::runtime::ScrollKeyAnchor::CenterSnapped));
     }
     /// Stop any running glide, momentum or wheel ease on both axes of the scroll viewport keyed
     /// `key` (or the nearest one containing it), holding it at its current offset, and drop any
@@ -343,6 +439,49 @@ impl Tx {
     /// ```
     pub fn stop_scroll(&mut self, key: impl Into<String>) {
         self.cold_mut().scroll_stops.push(key.into());
+    }
+    /// Release the scroll viewport keyed `key` (or the nearest one containing it) into the
+    /// runtime's decaying momentum with `velocity` in logical pointer/content points per second
+    /// (`+x` moves content right, `+y` moves content down), matching [`crate::Drag::velocity`].
+    ///
+    /// Axes the viewport does not scroll are ignored; non-finite components normalize to `0.0`
+    /// and finite components clamp to `±8000.0` pt/s. Horizontal velocity respects [`El::dir`]
+    /// flow (LTR/RTL). Respects [`El::overscroll_behavior`] (elastic overscroll and spring
+    /// rebound unless [`crate::OverscrollBehavior::None`]) and CSS Scroll Snap targets; a new
+    /// mouse press or [`Tx::stop_scroll`] halts the coast. Under [`Tx::instant`], [`Tx::settle`],
+    /// reduced motion, or a settled frame, momentum is skipped and any active CSS Scroll Snap
+    /// target lands at rest (use [`Tx::fling_with`] with
+    /// [`ScrollFling::keep_under_reduced_motion`] to opt into keeping the glide under reduced
+    /// motion).
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// // Release a mouse-dragged viewport into decaying momentum on drag end:
+    /// tx.fling("list", [0.0, -900.0]);
+    /// ```
+    pub fn fling(&mut self, key: impl Into<String>, velocity: [f32; 2]) {
+        self.fling_with(key, velocity, ScrollFling::new());
+    }
+    /// Like [`Tx::fling`], configured with `options` ([`ScrollFling`]).
+    ///
+    /// Pass [`ScrollFling::new`] for the default touch-parity exponential decay, or
+    /// [`ScrollFling::deceleration`] for constant linear deceleration in logical points per second
+    /// squared (`pt/s²`). On 2D [`El::scroll_xy`] viewports, constant deceleration is decomposed
+    /// radially along the 2D velocity vector so diagonal flings travel in a straight line and stop
+    /// simultaneously; CSS Scroll Snap projects the exact `v² / (2a)` landing distance.
+    ///
+    /// Chain [`ScrollFling::keep_under_reduced_motion`] with `true` to keep the glide running
+    /// under reduced motion (explicit [`Tx::instant`], [`Tx::settle`], and settled frames still
+    /// land immediately; pass `!cx.system_reduced_motion()` to honor OS Reduce Motion while
+    /// bypassing [`Cx::reduced_motion`](crate::Cx::reduced_motion)).
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// // Brake at a constant 1500 pt/s² to exact rest:
+    /// tx.fling_with("list", [0.0, -600.0], rune::ScrollFling::deceleration(1500.0));
+    /// ```
+    pub fn fling_with(&mut self, key: impl Into<String>, velocity: [f32; 2], options: ScrollFling) {
+        self.cold_mut().scroll_flings.push((key.into(), velocity, options));
     }
     /// Release `stick_bottom` bottom-following on the vertical scroll viewport keyed `key` (or
     /// the nearest one containing it) without changing its current scroll offset. Also halts any
@@ -379,5 +518,54 @@ impl Tx {
     /// same handler, or subsequent wheel input, wins.
     pub fn keep_on_screen(&mut self, key: impl Into<String>) {
         self.cold_mut().keep_on_screen.push(key.into());
+    }
+    /// Routes the current [`El::on_wheel`] event to the scroll viewport keyed `key` (or the
+    /// nearest scrollable ancestor containing it) using Rune's native wheel smoothing, notch
+    /// gliding, clamping, and scroll chaining, and transfers wheel gesture ownership (including
+    /// follow-up `Moved` / `Ended` deltas and trackpad momentum continuation) to that viewport.
+    ///
+    /// `key` is resolved with the same nearest-scope lookup as [`El::wheel_scrolls`]: inside the
+    /// handling element first, then walking up its ancestors, so sibling panes that key their
+    /// viewports alike route to their own viewport. When the nearest-scope match is missing,
+    /// exiting, or blocked by a modal, the wheel event is dropped as a quiet no-op without
+    /// scrolling what sits under the pointer or bubbling to outer handlers.
+    ///
+    /// The handler's `bool` return value still controls whether its state mutations request a
+    /// view commit (`true` to commit, or `true` with [`Tx::live_only`] to skip rebuilding the
+    /// view; `false` when only forwarding the scroll). Calling this alongside
+    /// [`Tx::release_wheel_owner`] in the same handler keeps the last call. No-op outside
+    /// [`El::on_wheel`] and for handler-only touchscreen pans (`WheelEvent::touch == true`).
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// tx.forward_wheel_to("transcript");
+    /// ```
+    pub fn forward_wheel_to(&mut self, key: impl Into<String>) {
+        self.cold_mut().wheel_route =
+            Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+    }
+    /// Releases [`El::on_wheel`] gesture ownership for the current wheel event and re-dispatches
+    /// it against the live `on_wheel` and scroll hit chain currently under the pointer
+    /// (respecting raised overlays, active modals, and [`El::wheel_passes_below`]), skipping
+    /// handlers already visited for this event.
+    ///
+    /// Unlike plainly returning `false` from an owning handler—which bubbles only up the owning
+    /// element's ancestors—this lets an owning rail or side panel hand off mid-gesture (including
+    /// during phased trackpad `Moved` or momentum continuation) once the pointer drifts onto a
+    /// sibling scroll viewport or covering popover. Whichever handler or scroll viewport handles
+    /// the re-dispatched event owns the remainder of the gesture.
+    ///
+    /// The handler's `bool` return value still controls whether its own state mutations request a
+    /// view commit (`false` when only releasing ownership). Calling this alongside
+    /// [`Tx::forward_wheel_to`] in the same handler keeps the last call. For handler-only
+    /// touchscreen pans (`WheelEvent::touch == true`), drops the handler's lock without scrolling
+    /// viewports. No-op outside [`El::on_wheel`].
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// tx.release_wheel_owner();
+    /// ```
+    pub fn release_wheel_owner(&mut self) {
+        self.cold_mut().wheel_route = Some(crate::input::canvas_input::WheelRoute::Release);
     }
 }

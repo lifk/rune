@@ -3,7 +3,7 @@
 //! reported to tools with its role.
 
 use rune::runtime::ElementInfo;
-use rune::{Color, Cursor, Cx, El, Env, Key, KeyEvent, Link, LinkPaint, Mark, MarkRange, Mods, Runtime, Span, TextEdit, TextStyle, col, rich, text_input};
+use rune::{Color, Cursor, Cx, El, Env, Key, KeyEvent, Link, LinkPaint, Mark, MarkRange, Mods, Runtime, Span, TextEdit, TextStyle, Tx, col, rich, text_input};
 use crate::support::{centre, click, drag, find, tick, wait};
 
 const TEXT: &str = "Hi @kit see docs and notes.md ok";
@@ -331,6 +331,9 @@ fn text_input_link_click_opens_and_shows_pointer_cursor() {
     assert_ne!(rt.state.edit.anchor, rt.state.edit.focus, "shift-click selects");
     assert_eq!(rt.state.opened.len(), 2, "shift-click must not open the link");
 
+    // Collapse the Shift-click selection before checking non-handled link hover cursor, so
+    // selection-drag hover (`Cursor::Default` over selected text) does not mask `Cursor::Text`.
+    rt.state.edit.set_selection(0, 0);
     // Without on_link, hovering the link stays Cursor::Text.
     rt.state.handle_links = false;
     rt.invalidate();
@@ -429,7 +432,7 @@ fn tx_focus_targets_rich_text_links_by_id_and_text_key() {
         let mut root = col().size(400.0, 300.0).gap(10.0)
             .child(
                 row().key("go").role("button").label("Go").focusable(true).size(100.0, 30.0)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if s.use_return {
                             tx.return_focus(s.target, s.ring);
                         } else {

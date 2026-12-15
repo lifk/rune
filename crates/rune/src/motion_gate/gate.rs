@@ -1,7 +1,9 @@
 //! Running an app's cells and reporting their findings against its allowlist.
 
+use std::fmt::Write as _;
+
 use super::check::{Finding, RULES, Recording, check, dump};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
 use super::check::sheet;
 
 /// A finding that is the design: `(kind, element contains, cell contains, why)`, the first three
@@ -74,8 +76,8 @@ fn rows(allow: &[Allow]) -> Vec<AllowRow> {
 /// the cell they name.
 pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
     let jobs: Vec<(usize, (String, Job))> = cells.into_iter().filter(|c| c.0.contains(filter)).enumerate().collect();
+    let out = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let jobs = std::sync::Mutex::new(jobs);
-    let out = std::sync::Mutex::new(Vec::new());
     let one = |name: String, job: Job| {
         let rec = job();
         evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
@@ -105,13 +107,42 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
         });
     }
     let mut cells = out.into_inner().unwrap();
-    cells.sort_by_key(|c| c.0);
+    // Each index comes from `enumerate` once, so the unstable sort yields the same order.
+    cells.sort_unstable_by_key(|c| c.0);
     cells.into_iter().map(|c| c.1).collect()
 }
 
-/// Writes the evidence `MOTION_GATE_DUMP` and `MOTION_GATE_SHEET` ask for when their cell part
-/// is `cell` or empty, beside `out`.
+/// Writes the evidence `MOTION_GATE_DUMP`, `MOTION_GATE_SHEET`, and `MOTION_GATE_REC` ask for
+/// when their cell part is `cell` or empty (plus automatic `.rec.json` export alongside headless
+/// `RUNE_MOTION_GATE` runs unless `MOTION_GATE_REC=0`), beside `out`.
 pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let rec_env = rune_core::env::var("MOTION_GATE_REC");
+        let disabled = rec_env.as_deref() == Some("0");
+        let requested = match rec_env.as_deref() {
+            Some("0") => false,
+            Some(spec) => spec.is_empty() || spec == "1" || spec == "*" || spec == cell,
+            None => cell.is_empty() && out.is_some(),
+        };
+        if !disabled && requested {
+            let base = out.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join("motion-gate").display().to_string()
+            });
+            let path = if rec_env.as_deref() == Some("*") && !cell.is_empty() {
+                let clean: String = cell
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                format!("{base}.{clean}.rec.json")
+            } else {
+                format!("{base}.rec.json")
+            };
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = std::io::BufWriter::new(file);
+            rec.write_json(&mut writer).unwrap();
+        }
+    }
     if let Some(spec) = rune_core::env::var("MOTION_GATE_DUMP") {
         let mut p = spec.split('|');
         if let (Some(c), Some(path)) = (p.next(), p.next())
@@ -121,19 +152,19 @@ pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
             let to = p.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
             let text = dump(rec, path, from, to);
             match &out {
-                Some(out) => std::fs::write(format!("{out}.dump"), text).unwrap(),
+                Some(out) => std::fs::write([out.as_str(), ".dump"].concat(), text).unwrap(),
                 None => eprint!("{text}"),
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
     if let Some(spec) = rune_core::env::var("MOTION_GATE_SHEET") {
         let mut p = spec.split('|');
         if let (Some(c), Some(Ok(at))) = (p.next(), p.next().map(str::parse))
             && (c.is_empty() || c == cell)
         {
             let out = out.unwrap_or_else(|| std::env::temp_dir().join("motion-gate").display().to_string());
-            sheet(rec, at, p.next().unwrap_or("")).save(format!("{out}.sheet.png")).unwrap();
+            sheet(rec, at, p.next().unwrap_or("")).save([out.as_str(), ".sheet.png"].concat()).unwrap();
         }
     }
 }
@@ -171,7 +202,7 @@ fn report_with(cells: &[Cell], rows: &[AllowRow], list_allowed: bool, whole: boo
     for c in cells {
         if c.skipped {
             failing += 1;
-            text += &format!("SKIP {} (its setup didn't apply)\n", c.name);
+            writeln!(text, "SKIP {} (its setup didn't apply)", c.name).ok();
         }
         for f in &c.findings {
             let row = rows.iter().position(|r| r.matches(f, &c.name));
@@ -183,14 +214,17 @@ fn report_with(cells: &[Cell], rows: &[AllowRow], list_allowed: bool, whole: boo
                 (Some(i), None) => {
                     allowed_n += 1;
                     if list_allowed {
-                        text += &format!("allowed  {}  in {}  ({})\n", f, c.name, rows[i].why);
+                        writeln!(text, "allowed  {}  in {}  ({})", f, c.name, rows[i].why).ok();
                     }
                 }
                 _ => {
                     failing += 1;
                     failed_kinds.push(f.kind);
-                    let past = over.map_or(String::new(), |m| format!("  (past its allow row's max of {m})"));
-                    text += &format!("{}  in {}{past}\n", f, c.name);
+                    write!(text, "{}  in {}", f, c.name).ok();
+                    if let Some(m) = over {
+                        write!(text, "  (past its allow row's max of {m})").ok();
+                    }
+                    text.push('\n');
                 }
             }
         }
@@ -198,16 +232,16 @@ fn report_with(cells: &[Cell], rows: &[AllowRow], list_allowed: bool, whole: boo
     let ran = |r: &AllowRow| cells.iter().any(|c| !c.skipped && r.in_cell(&c.name));
     let unused: Vec<&AllowRow> = rows.iter().zip(&used).filter(|(r, n)| whole && **n == 0 && ran(r)).map(|(r, _)| r).collect();
     for r in &unused {
-        text += &format!("unused allow row (\"{}\", \"{}\", \"{}\"): {}\n", r.kind, r.element, r.cell, r.why);
+        writeln!(text, "unused allow row (\"{}\", \"{}\", \"{}\"): {}", r.kind, r.element, r.cell, r.why).ok();
     }
     let frames: usize = cells.iter().map(|c| c.frames).sum();
     let summary = format!("motion gate: {} cells, {frames} frames, {failing} findings ({allowed_n} allowed, {} unused allow rows) in {secs:.1} s\n", cells.len(), unused.len());
-    failed_kinds.sort();
+    failed_kinds.sort_unstable();
     failed_kinds.dedup();
     for r in RULES.iter().filter(|r| failed_kinds.contains(&r.kind)) {
-        text += &format!("  {}: {} ({})\n", r.kind, r.means, r.threshold);
+        writeln!(text, "  {}: {} ({})", r.kind, r.means, r.threshold).ok();
     }
-    Report { text: summary.clone() + &text, summary, failing, allowed: allowed_n, unused: unused.len() }
+    Report { text: [summary.as_str(), text.as_str()].concat(), summary, failing, allowed: allowed_n, unused: unused.len() }
 }
 
 /// The gate as a test: runs the cells `MOTION_GATE` keeps, writes the report to

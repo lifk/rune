@@ -98,7 +98,7 @@ pub(super) fn candidate_score(origin: [f32; 4], cand: [f32; 4], dir: FocusDir) -
 /// Whether `j` lies strictly inside `ancestor`'s subtree in `nodes`.
 #[inline]
 fn is_descendant(nodes: &[Node], j: usize, ancestor: usize) -> bool {
-    let mut p = nodes[j].parent;
+    let mut p = nodes[j].parent();
     while let Some(cur) = p {
         if cur == ancestor {
             return true;
@@ -106,7 +106,7 @@ fn is_descendant(nodes: &[Node], j: usize, ancestor: usize) -> bool {
         if cur < ancestor {
             return false;
         }
-        p = nodes[cur].parent;
+        p = nodes[cur].parent();
     }
     false
 }
@@ -119,11 +119,25 @@ impl RuntimeCore {
         if self.tree.built && self.paint.drawn.len() == self.tree.nodes.len() {
             let d = self.paint.drawn[i];
             if d[2] > 0.0 && d[3] > 0.0 {
-                return Some([d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+                return Some(self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]));
+            }
+            if !self.paint.seen().get(i).copied().unwrap_or(true)
+                && self.paint.inh_scratch.get(i).is_some_and(|inh| inh.anchor_hidden())
+            {
+                return None;
             }
         }
         let t = self.target_box_in_window(i);
-        (t[2] > t[0] && t[3] > t[1]).then_some(t)
+        if !(t[2] > t[0] && t[3] > t[1]) {
+            return None;
+        }
+        let [sx, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+        Some([
+            (f64::from(t[0]) + sx) as f32,
+            (f64::from(t[1]) + sy) as f32,
+            (f64::from(t[2]) + sx) as f32,
+            (f64::from(t[3]) + sy) as f32,
+        ])
     }
 
     /// Best reachable focusable descendant of `scope` in `dir` from `origin`.
@@ -131,7 +145,7 @@ impl RuntimeCore {
         let origin_box = self.directional_box(origin)?;
         let nodes = &self.tree.nodes;
         let mut best: Option<(usize, (f32, f32))> = None;
-        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(scope)) {
+        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(scope)) {
             if j == origin || !self.can_focus(j) {
                 continue;
             }
@@ -158,7 +172,7 @@ impl RuntimeCore {
     fn directional_enter(&self, container: usize, dir: FocusDir) -> Option<usize> {
         let nodes = &self.tree.nodes;
         let iter = (container + 1..nodes.len())
-            .take_while(|&j| nodes[j].parent >= Some(container))
+            .take_while(|&j| nodes[j].parent() >= Some(container))
             .filter(|&j| self.can_focus(j) && self.directional_box(j).is_some());
         if dir.is_forward() {
             iter.into_iter().next()
@@ -180,7 +194,7 @@ impl RuntimeCore {
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
         let mut target = None;
-        let mut anc = self.tree.nodes[focused].parent;
+        let mut anc = self.tree.nodes[focused].parent();
         while let Some(scope) = anc {
             if !self.allowed(scope)
                 || self.subtree_exiting(scope)
@@ -197,14 +211,75 @@ impl RuntimeCore {
             if self.is_active_modal(scope) {
                 break;
             }
-            anc = self.tree.nodes[scope].parent;
+            anc = self.tree.nodes[scope].parent();
         }
         if target.is_none() && self.tree.nodes[focused].focus.directional {
             target = self.directional_enter(focused, dir);
         }
         let Some(target) = target else { return false };
-        self.focus_and_reveal(app, target, tx);
-        self.edit.enter_links(&self.tree.nodes[target], !dir.is_forward());
+        self.focus_and_reveal_links(app, target, !dir.is_forward(), tx);
+        true
+    }
+
+    /// Enters a reachable `El::directional_focus` scope when nothing currently has focus and an
+    /// unmodified arrow key arrives (such as a cold-launch D-pad press on Android TV).
+    ///
+    /// Respects active modal traps, `El::inert`, disabled/hidden/zero-size nodes, and
+    /// `layer_scope`. Prefers an `El::autofocus` descendant inside a directional scope when
+    /// present; otherwise focuses the first reachable focusable descendant on `Down`/`Right` and
+    /// the last on `Up`/`Left`.
+    pub(super) fn directional_focus_enter_unfocused(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        layer_scope: Option<usize>,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
+        let trap_modal = self.modal_tab_scope();
+        let nodes = &self.tree.nodes;
+        let in_directional_scope = |j: usize| -> bool {
+            let mut anc = nodes[j].parent();
+            while let Some(scope) = anc {
+                if !self.allowed(scope)
+                    || self.subtree_exiting(scope)
+                    || layer_scope.is_some_and(|l| !self.node_inside_layer(scope, l))
+                {
+                    return false;
+                }
+                if nodes[scope].focus.directional {
+                    return true;
+                }
+                if self.is_active_modal(scope) {
+                    return false;
+                }
+                anc = nodes[scope].parent();
+            }
+            false
+        };
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        let mut autofocus: Option<usize> = None;
+        for j in 0..nodes.len() {
+            if !self.can_focus(j)
+                || trap_modal.is_some_and(|m| !self.modal_own_member(m, j))
+                || layer_scope.is_some_and(|l| !self.node_inside_layer(j, l))
+                || self.directional_box(j).is_none()
+                || !in_directional_scope(j)
+            {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(j);
+            }
+            last = Some(j);
+            if autofocus.is_none() && nodes[j].focus.autofocus {
+                autofocus = Some(j);
+            }
+        }
+        let target = autofocus.or(if dir.is_forward() { first } else { last });
+        let Some(target) = target else { return false };
+        self.focus_and_reveal_links(app, target, !dir.is_forward(), tx);
         true
     }
 }

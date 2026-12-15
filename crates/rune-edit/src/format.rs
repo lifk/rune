@@ -81,7 +81,13 @@ impl TextEdit {
     /// The mark a rich field's `⌘B`, `⌘I` or `⌘U` toggles, if this field takes that chord.
     #[doc(hidden)]
     pub fn format_chord(&self, ev: &KeyEvent) -> Option<Mark> {
-        let c = ev.edit_command()?;
+        self.format_chord_on(ev, KeyPlatform::current())
+    }
+
+    /// [`Self::format_chord`] evaluated under `platform`'s conventions.
+    #[doc(hidden)]
+    pub fn format_chord_on(&self, ev: &KeyEvent, platform: KeyPlatform) -> Option<Mark> {
+        let c = ev.edit_command_on(platform)?;
         if ev.mods.shift || !self.rich || self.secure {
             return None;
         }
@@ -105,6 +111,6 @@ impl TextEdit {
     /// No marks, pending style or non-paragraph blocks: draws exactly as plain text.
     #[doc(hidden)]
     pub fn is_plain(&self) -> bool {
-        self.marks.is_empty() && self.typing == Typing::Inherited && self.blocks.iter().all(|&b| b == Block::Paragraph)
+        self.marks.is_empty() && self.typing == Typing::Inherited && self.blocks.is_empty()
     }
 }

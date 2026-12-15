@@ -10,7 +10,7 @@
 //! conversion. Coordinates are device pixels, y up. The mixed f32/f64 arithmetic is
 //! CoreGraphics' own and changes branch decisions, so keep it as written.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -18,7 +18,7 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use zeno::{Command, Format, Mask, Origin, Placement};
 
-use crate::{Atlas, Rasterized, Span};
+use crate::{Atlas, ColorSpan, Rasterized, Span};
 use rune_core::color::Color;
 
 #[path = "flatten.rs"]
@@ -27,7 +27,7 @@ mod flatten;
 mod hint;
 
 pub(crate) use flatten::flatten;
-pub(crate) use hint::{HintMetrics, autohint, truetype_metrics};
+pub(crate) use hint::{HintMetrics, autohint, eligible as hint_eligible, truetype_metrics};
 
 /// Which stages of CoreGraphics' glyph pipeline run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,7 +126,7 @@ impl Default for Smoothing {
         Smoothing {
             pipeline: PipelineState::from_mode(crate::FontSmoothing::default(), true),
             inks: Vec::new(),
-            metrics: HashMap::new(),
+            metrics: HashMap::default(),
         }
     }
 }
@@ -193,6 +193,14 @@ impl Smoothing {
         self.inks.extend(spans.iter().map(|s| s.color.map_or(base, color_bucket)));
     }
 
+    /// Like [`Self::set_inks`], reading compact 24-byte [`ColorSpan`]s directly.
+    pub(crate) fn set_color_inks(&mut self, element: Color, spans: &[ColorSpan]) {
+        let base = color_bucket(element);
+        self.inks.clear();
+        self.inks.push(base);
+        self.inks.extend(spans.iter().map(|s| color_bucket(s.color)));
+    }
+
     /// Each `Ink`'s luminance bucket, as [`Self::set_inks`] last chose them.
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
 
@@ -201,6 +209,13 @@ impl Smoothing {
         if self.inks.capacity() > cap {
             self.inks.shrink_to(cap);
         }
+    }
+
+    /// Frees per-ink luminance buckets and cached per-face autohint metrics while preserving
+    /// the resolved smoothing pipeline (`TextSystem::release_hidden`).
+    pub(crate) fn release(&mut self) {
+        self.inks = Vec::new();
+        self.metrics = HashMap::default();
     }
 
     /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
@@ -212,6 +227,23 @@ impl Smoothing {
         radius_for_bucket(ppem as f64, bucket)
     }
 
+    fn face_metrics(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16]) -> Option<HintMetrics> {
+        let at_cap = self.metrics.len() >= MAX_FACES;
+        match self.metrics.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let m = truetype_metrics(font, coords);
+                if !at_cap {
+                    *vac.insert(m)
+                } else {
+                    self.metrics.clear();
+                    self.metrics.insert(key, m);
+                    m
+                }
+            }
+        }
+    }
+
     /// The y autohint `mask` applies to an upright glyph of face `key` at `ppem` dilated by
     /// `radius`, for a glyph drawn from its outline instead.
     pub(crate) fn hint(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
@@ -219,10 +251,18 @@ impl Smoothing {
         if !pipeline.hint || !hint::eligible(ppem) {
             return None;
         }
-        if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&key) {
-            self.metrics.clear();
+        let metrics = self.face_metrics(font, key, coords)?;
+        autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
+    }
+
+    /// Read-only counterpart to [`Self::hint`] for on-demand `Residency::GpuMask` reconstruction
+    /// from `&TextSystem` (`copy_glyph_mask` / `reconstruct_gpu_mask`), evaluating with the exact
+    /// `pipeline` that originally rasterized the mask.
+    pub(crate) fn hint_readonly(&self, pipeline: ApplePipeline, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
+        if !pipeline.hint || !hint::eligible(ppem) {
+            return None;
         }
-        let metrics = (*self.metrics.entry(key).or_insert_with(|| truetype_metrics(font, coords)))?;
+        let metrics = self.metrics.get(&key).copied().unwrap_or_else(|| truetype_metrics(font, coords))?;
         autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
     }
 
@@ -247,10 +287,7 @@ impl Smoothing {
         };
         // The autohinter needs an axis-aligned em matrix, which an oblique isn't.
         let metrics = if pipeline.hint && job.skew == 0 && hint::eligible(job.ppem as f64) {
-            if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&job.key) {
-                self.metrics.clear();
-            }
-            *self.metrics.entry(job.key).or_insert_with(|| truetype_metrics(job.font, job.coords))
+            self.face_metrics(job.font, job.key, job.coords)
         } else {
             None
         };
@@ -385,7 +422,7 @@ fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
         vec![q / a, (p[1][1] - p[0][1]) / q]
     };
     ts.retain(|t| t.is_finite() && *t >= 1e-10 && *t <= 0.9999999999);
-    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.sort_unstable_by(f64::total_cmp);
     ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     ts
 }
@@ -393,8 +430,9 @@ fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
 fn monotonic_parts(p: [Point; 4], axis: usize) -> Vec<[Point; 4]> {
     let mut prev = 0.0;
     let mut rem = p;
-    let mut out = vec![];
-    for t in roots(p, axis) {
+    let roots = roots(p, axis);
+    let mut out = Vec::with_capacity(roots.len() + 1);
+    for t in roots {
         let (a, b) = split(rem, (t - prev) / (1.0 - prev));
         out.push(a);
         rem = b;

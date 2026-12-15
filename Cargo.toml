@@ -2,20 +2,32 @@
 resolver = "3"
 members = [
     "crates/rune",
+    "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
+    "crates/rune-embed",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
+    "crates/rune-paint",
+    "crates/rune-present",
+    "crates/rune-preview",
+    "crates/rune-render",
+    "crates/rune-speech",
     "crates/rune-spell",
+    "crates/rune-split-macro",
+    "crates/rune-svg",
     "crates/rune-text",
+    "crates/rune-transfer",
+    "crates/rune-update",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-i18n",
     "crates/rune-staging",
     "crates/rune-headless",
+    "crates/rune-kit-core",
     "crates/rune-kit",
     "crates/rune-highlights",
     "crates/rune-fx",
@@ -30,6 +42,7 @@ members = [
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
     "crates/rune-taffy",
+    "crates/rune-window",
     "themes/opencode",
     "examples/android-gallery",
     "examples/android-hello",
@@ -39,7 +52,9 @@ members = [
     "examples/launch-floor",
     "examples/web-hello",
     "examples/web-showcase",
+    "examples/web-split",
     "examples/fetch",
+    "examples/react-port",
     "www/app",
     "examples/todo",
     "examples/settings",
@@ -60,6 +75,7 @@ members = [
     "examples/drag-out",
     "examples/sketch",
     "examples/drop-files",
+    "examples/electron-port",
     "examples/rich-clipboard",
     "examples/matched",
     "examples/launcher",
@@ -71,6 +87,8 @@ members = [
     "examples/motion-bento/chaos",
     "examples/site-scenes",
     "examples/psychoscript-panel",
+    "examples/perf-bench",
+    "examples/shelf-bench",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
 # Excludes examples/*, www/app, rune-psychoscript (optional pure-Rust JS scripting crate), rune-notify/rune-mac
@@ -79,18 +97,26 @@ members = [
 # `--workspace` to check everything.
 default-members = [
     "crates/rune",
+    "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
+    "crates/rune-paint",
+    "crates/rune-present",
+    "crates/rune-preview",
+    "crates/rune-render",
     "crates/rune-spell",
+    "crates/rune-svg",
     "crates/rune-text",
+    "crates/rune-transfer",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
     "crates/rune-headless",
+    "crates/rune-kit-core",
     "crates/rune-kit",
     "crates/rune-highlights",
     "crates/rune-fx",
@@ -102,25 +128,35 @@ default-members = [
     "crates/rune-perf",
     "crates/rune-perf-monitor",
     "crates/rune-taffy",
+    "crates/rune-window",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
-# wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (a `wgpu::Adapter` for the
-# one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), FXC loaded on
-# the first compile rather than with the instance (Rune's uber shader is precompiled), partial presents
+# wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
+# one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
+# the first compile rather than with the instance without latching failed loads (Rune's uber shader is precompiled), dynamic DXC absolute-path loading with DLL-dir/app-dir/System32 dependency resolution and non-panicking IDxcVersionInfo::GetVersion 1.0 fallback, partial presents
 # (`Surface::set_present_rects`: `Present1` dirty rectangles on a sequential flip-model swap chain, reusing
-# `SwapChain::dirty` across frames, for `render::damaged`), Windows system DLLs (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`,
+# `SwapChain::dirty` across frames, plus `Surface::buffer_count` and `Texture::set_next_copy_subrects`
+# for ring-age sub-rect `CopyTextureRegion` restores in `render::damaged`), Windows system DLLs (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`,
 # `opengl32.dll`) loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`, a removed D3D12 device's work left
 # pending rather than read as finished (`Device::reached`; Rune sees the removal through
 # `rune_gpu::health::removed`), and GPU-written drain markers (`WriteBufferImmediate`) on software
 # adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`, WARP) so releasing a removed WARP device or unconfiguring
 # its surface waits until queued command lists finish executing instead of freeing resources under
 # its worker threads (`DrainTracker`; hardware adapters pay zero marker cost, while skipping
-# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, DX12 `ID3D12CommandAllocator` spike-cooldown recreation in `CommandEncoder::reset_all` (recreating the allocator after 32 consecutive cooled-down resets once every spiked dimension drops below threshold so drivers release peak slabs, falling back to `Reset()` on transient error and preserving removed-device safety), DX12 `Queue::submit` immediate `temp_lists` clearing right after `ExecuteCommandLists` (with 64-slot 4x/2x hysteresis shrink so cloned `ID3D12CommandList` COM refs do not pin recreated allocators across idle pauses), Vulkan command pool trimming in `CommandEncoder::reset_all` (allocating one command buffer at a time and destroying/recreating the `TRANSIENT` pool when a submission uses fewer buffers or discards any so drivers like NVIDIA release peak host memory, falling back to freeing unused buffers and `vkTrimCommandPool` via `VK_KHR_maintenance1` or core Vulkan 1.1, gfx-rs/wgpu#10880), Metal MSL version capping to 3.1 on non-`Metal3` GPUs with monotonic runtime downgrade down to 2.3 in `load_shader` on compiler version rejection, and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
+# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, DX12 `ID3D12CommandAllocator` spike-cooldown recreation in `CommandEncoder::reset_all` (recreating the allocator after 16 consecutive cooled-down resets once every spiked dimension drops below threshold so drivers release peak slabs, falling back to `Reset()` on transient error and preserving removed-device safety), DX12 `Queue::submit` immediate `temp_lists` clearing right after `ExecuteCommandLists` (with 64-slot 4x/2x hysteresis shrink so cloned `ID3D12CommandList` COM refs do not pin recreated allocators across idle pauses), Vulkan command pool trimming in `CommandEncoder::reset_all` (allocating one command buffer at a time and destroying/recreating the `TRANSIENT` pool when a submission uses fewer buffers or discards any so drivers like NVIDIA release peak host memory, falling back to freeing unused buffers and `vkTrimCommandPool` via `VK_KHR_maintenance1` or core Vulkan 1.1, gfx-rs/wgpu#10880), Metal MSL version capping to 3.1 on non-`Metal3` GPUs with monotonic runtime downgrade down to 2.3 in `load_shader` on compiler version rejection, GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`), WebGL2 transparent canvas support (explicit `{ alpha: true, premultipliedAlpha: true }` context options, `PreMultiplied` composite alpha capability on `webgl`, and `SCISSOR_TEST`/`color_mask` reset before present), GLES software-adapter (`llvmpipe`/`softpipe`/`swrast`/`DeviceType::Cpu`) and native `GlFenceBehavior::AutoFinish` `glFinish()`-on-submit draining (`Workarounds::FINISH_ON_SUBMIT`) before EGL/WGL context unbind, and Vulkan `Device::capture_shader_ir` (allowing callers to release `ShaderModule::Intermediate` Naga IR after pipeline compilation while keeping compiled `vk::Pipeline`s valid). Re-made by
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
+# wgpu as published plus `vendor/wgpu.patch`: on Apple targets (`target_vendor = "apple"`),
+# `wgpu-core`, `wgpu-hal`, and `smallvec` are optional and activated only by `metal`, `angle`,
+# `vulkan-portability`, or `noop`, so `custom`-only Apple native-Metal builds (`metal-backend`
+# without `wgpu-metal-fallback`) collapse `Dispatch*` to `Custom(...)` and omit `wgpu-core`,
+# `wgpu-hal`, `wgpu-naga-bridge`, and `naga` from the dependency graph while keeping non-Apple
+# native, WebGPU-only wasm32, WebGL, and Apple `wgpu-metal-fallback` builds unchanged. Apps that
+# build Rune patch it too.
+wgpu = { path = "vendor/wgpu" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 # naga as published plus `vendor/naga.patch`: `back::pipeline_constants::process_function` remaps
 # `Statement::Emit` ranges from the per-expression index spans newly appended to
@@ -135,24 +171,11 @@ naga = { path = "vendor/naga" }
 # and nine shell DLLs, before every window's first frame), a window given a position is made there, so it is
 # born at that display's scale instead of crossing to it and being resized, and Windows system DLLs
 # (`uxtheme.dll`, `user32.dll`, `shcore.dll`, `ntdll.dll`) load via `LoadLibraryExA` with
-# `LOAD_LIBRARY_SEARCH_SYSTEM32`; and
-# `WindowExtWayland::content_corner_radius` tells an app the radius its content leaves its bottom
-# corners to while a client-side frame rounds the window (see `vendor/sctk-adwaita`); and on a Wayland
-# compositor without the decoration protocol the client-side frame's two system reads start with
-# the event loop (`sctk_adwaita::read_system_config_early`). Re-made by
-# `scripts/vendor-winit.sh <version>` when winit is bumped; apps that build Rune patch it too.
+# `LOAD_LIBRARY_SEARCH_SYSTEM32`; plus Wayland `xdg-toplevel-icon-v1`, `wayland_wm_state`,
+# `xdg_surface` / `wayland_window_geometry`, pointer gestures/warp, X11 XSync/IME/DND, and macOS
+# IME/swipe/fullscreen fixes. Re-made by `scripts/vendor-winit.sh <version>` when winit is bumped;
+# apps that build Rune patch it too.
 winit = { path = "vendor/winit" }
-# sctk-adwaita as published plus `vendor/sctk-adwaita.patch`: the visible one-point border a
-# Wayland client-side frame draws follows the window's rounded bottom corners, as the headerbar it
-# draws above them rounds the top two, instead of drawing a square L over the shadow's rounded
-# cut-out; and `AdwaitaFrame::content_corner_radius` says what radius the content's own bottom
-# corners take, for the app to clear outside (`window/surface/corners.rs`); and
-# `read_system_config_early` starts the first frame's system reads (colour scheme and button
-# layout via `dbus-send`, plus the `ab_glyph` titlebar font via `gsettings` and `fc-match` when
-# enabled) on threads of their own instead of in the window's first configure. Re-made by
-# `scripts/vendor-sctk-adwaita.sh <version>` when sctk-adwaita is bumped; apps that build Rune
-# patch it too.
-sctk-adwaita = { path = "vendor/sctk-adwaita" }
 # parley_engine as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 for a paragraph's
 # trailing whitespace and isolates (BidiTest.txt 770,241 of 770,241; 644,283 without it), and
 # shaping that stops redoing work from the same inputs: an analyzer keeps the ICU segmenters it
@@ -160,53 +183,6 @@ sctk-adwaita = { path = "vendor/sctk-adwaita" }
 # a text's shaping, layouts identical). Re-made by `scripts/vendor-parley-engine.sh <version>` when parley is bumped; apps that build
 # Rune patch it too.
 parley_engine = { path = "vendor/parley_engine" }
-# accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks reach
-# UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and NVDA's
-# heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its text
-# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item roles
-# read their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled
-# items in a flat tree report their own level's set size without leaking container sizes onto
-# containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
-# `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
-# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
-# UIA's GridItem and Grid patterns (a merged cell's span). Re-made by
-# `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
-# patch it too.
-accesskit_windows = { path = "vendor/accesskit_windows" }
-# accesskit_atspi_common as published plus `vendor/accesskit_atspi_common.patch`: item roles read
-# their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled items in
-# a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
-# containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
-# and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
-# interface; and a table cell with its row and column has the TableCell interface's place, span
-# and table (`accesskit_unix` serves it). Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
-# bumped; apps that build Rune patch it too.
-accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
-# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
-# reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
-# published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
-# AccessKit is bumped; apps that build Rune patch it with accesskit_atspi_common (that one lists the
-# TableCell interface this one serves: without it, Linux readers are told of an interface nobody answers).
-accesskit_unix = { path = "vendor/accesskit_unix" }
-# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
-# AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
-# knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach
-# NSAccessibility as AppKit's `AXScrollArea` (`NSAccessibilityScrollAreaRole`, matching WebKit and
-# Chromium) instead of `AXUnknown`; `aria_current` reaches VoiceOver as WebKit/Chromium's
-# `AXARIACurrent` attribute; custom accessibility actions reach VoiceOver's Actions rotor as
-# `NSAccessibilityCustomAction` via `accessibilityCustomActions`; and the accessibility
-# children, focused element and hit test leave the adapter alone off the main thread, which AppKit
-# calls them on while the process queries itself, so they answer from the superclass instead of
-# racing or panicking on the main thread's borrow; on the main thread those three methods also
-# include native AppKit subviews (merging `[super accessibilityChildren]`, delegating
-# `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
-# `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
-# views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
-# limit keeps its line, string and selection ranges, answered from its value when a reader asks;
-# and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
-# a merged cell. Re-made by
-# `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
-accesskit_macos = { path = "vendor/accesskit_macos" }
 
 [workspace.package]
 edition = "2024"
@@ -216,13 +192,16 @@ license = "MIT"
 # Internal workspace crates.
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
+rune-a11y = { path = "crates/rune-a11y" }
 rune-core = { path = "crates/rune-core", default-features = false }
-rune-edit = { path = "crates/rune-edit" }
+rune-edit = { path = "crates/rune-edit", default-features = false }
+rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
-rune-gpu = { path = "crates/rune-gpu", default-features = false }
+rune-gpu = { path = "crates/rune-gpu", default-features = false, features = ["wgpu-webgpu"] }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
+rune-kit-core = { path = "crates/rune-kit-core", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-knobs = { path = "crates/rune-knobs" }
 rune-light = { path = "crates/rune-light" }
@@ -232,24 +211,37 @@ rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
+rune-paint = { path = "crates/rune-paint" }
 rune-perf = { path = "crates/rune-perf" }
+rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
+rune-preview = { path = "crates/rune-preview" }
 rune-ref = { path = "crates/rune-ref" }
+rune-register = { path = "crates/rune-register" }
+rune-render = { path = "crates/rune-render", default-features = false }
+rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
+rune-split-macro = { path = "crates/rune-split-macro" }
 rune-staging = { path = "crates/rune-staging" }
+rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
+rune-transfer = { path = "crates/rune-transfer", default-features = false }
+rune-update = { path = "crates/rune-update", default-features = false }
+rune-window = { path = "crates/rune-window", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
-blake3 = "1"
 block2 = "0.6"
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
+harfrust = { version = "0.12", default-features = false, features = ["std"] }
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
-libc = "0.2"
+libc = "0.2.190"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 moxcms = "0.8"
 objc2 = "0.6"
@@ -262,13 +254,12 @@ objc2-metal = { version = "0.3", default-features = false }
 parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
-pollster = "1"
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "9586ffb408eb21b8a6181c5296aa4acb6b5ec8f7", default-features = false }
-resvg = { version = "0.50", default-features = false }
-rustc-hash = "2"
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
+raw-window-handle = "0.6"
+resvg = { package = "rune-resvg", path = "vendor/resvg", default-features = false }
 serde = "1"
 serde_json = "1"
-skrifa = "0.44"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 taffy = { version = "0.15", default-features = false }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"
@@ -289,23 +280,94 @@ zeroize = "1.8"
 # line tables keep backtraces and file:line in panics at a fraction of that.
 [profile.dev]
 debug = "line-tables-only"
+codegen-units = 32
 
 [profile.dev.package."*"]
 debug = false
+codegen-units = 16
 
-# Tests inherit dev (line tables, debug assertions, overflow checks) but compile optimised,
-# dependencies included: exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised.
+# Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
+# included, as exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised), and drop
+# debuginfo with 16 codegen units (matching CI's CARGO_PROFILE_TEST_DEBUG=0 / STRIP=debuginfo
+# overrides) to keep rustc/rust-lld memory and target disk usage lower on large test binaries.
 # opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
 # at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
 [profile.test]
 opt-level = 2
+debug = 0
+strip = "debuginfo"
+codegen-units = 16
 
 [profile.test.package."*"]
 opt-level = 2
 
+# Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
+# remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
+# -O2 codegen when filtering a few tests.
+[profile.test-quick]
+inherits = "test"
+debug = 0
+strip = "debuginfo"
+
+[profile.test-quick.package.rune]
+opt-level = 0
+
 [profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+opt-level = 2
+
+# Parallelize LLVM backend codegen on critical-path workspace and dependency crates while keeping
+# `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
+# stripping and binary size without serializing the tail onto one core.
+[profile.release.package.rune]
 codegen-units = 16
-incremental = true
+
+[profile.release.package.rune-text]
+codegen-units = 8
+
+[profile.release.package.rune-render]
+codegen-units = 8
+
+[profile.release.package.rune-image]
+codegen-units = 8
+
+[profile.release.package.rune-core]
+codegen-units = 8
+
+[profile.release.package.rune-gpu]
+codegen-units = 8
+
+[profile.release.package.winit]
+codegen-units = 8
+
+[profile.release.package.wgpu]
+codegen-units = 8
+
+[profile.release.package.naga]
+codegen-units = 8
+
+[profile.release.package.wgpu-core]
+codegen-units = 8
+
+[profile.release.package.wgpu-hal]
+codegen-units = 8
+
+[profile.release.package.rune-present]
+codegen-units = 4
+
+[profile.release.package.harfrust]
+codegen-units = 4
+
+[profile.release.package.skrifa]
+codegen-units = 4
+
+[profile.release.package.read-fonts]
+codegen-units = 4
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
@@ -320,19 +382,41 @@ opt-level = "z"
 [profile.release.package.wasmparser]
 opt-level = "z"
 
-# Benchmarks and perf numbers. Same codegen as release, without incremental, which can move
-# frame timings. The runtime bench scripts refuse binaries built with any other profile.
+# Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
+# layout, and glyph/path rasterization stay fast while the workspace builds at -Os
+# (and so `[profile.perf]`, which inherits `release`, keeps all four crates at `opt-level = 3`).
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.rune-svg]
+opt-level = 3
+[profile.release.package.zeno]
+opt-level = 3
+
+# Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
+# pinned flags for comparable timings. The runtime bench scripts refuse binaries built with any other profile.
 [profile.perf]
 inherits = "release"
 opt-level = 3
 codegen-units = 16
 lto = false
 debug = false
+strip = "none"
 incremental = false
 
+[profile.perf.package.rune-text]
+codegen-units = 16
+
+[profile.perf.package.rune-render]
+codegen-units = 16
+
 # `cargo bench` inherits release; scripts/check-reference-instructions.sh compares its instruction
-# counts across revisions.
+# counts across revisions (Gungraun/Callgrind needs symbols).
 [profile.bench]
+strip = "none"
 incremental = false
 
 [profile.rune-hot]
@@ -360,9 +444,28 @@ await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
-expect_used = "warn"
+expect_used = "allow" # explicit .expect(...) documents checked invariants across examples, benches, and helpers
 let_underscore_must_use = "deny"
 todo = "warn"
 undocumented_unsafe_blocks = "deny"
-unwrap_used = "warn"
+unwrap_used = "allow" # noisy restriction lint across examples, benches, test helpers, and validated internal invariants
 # shared-lints end
+assertions_on_constants = "allow" # tests use compile-time invariant checks and `assert!(false, ...)`
+chunks_exact_to_as_chunks = "allow" # pixel and buffer loops use `chunks_exact(N)` consistently for fixed and runtime strides
+cloned_ref_to_slice_refs = "allow" # single-element `&[v.clone()]` slice literals read more directly in tests
+collapsible_if = "allow" # nested `if` / `if let` blocks are often split intentionally for readability
+collapsible_match = "allow" # explicit `if` inside `match` arms avoids overly dense match guards
+enum_variant_names = "allow" # shared prefixes/postfixes clarify domain enum variants
+field_reassign_with_default = "allow" # mutating selected fields on `Default::default()` is clearer in builders and tests
+large_enum_variant = "allow" # scene, command, and CLI enums intentionally keep variants unboxed for locality
+len_zero = "allow" # explicit `len() > 0` / `len() >= 1` is clearer in numeric assertions and tests
+manual_is_multiple_of = "allow" # `x % n == 0` is idiomatic and immediately clear
+manual_range_contains = "allow" # explicit `lo <= x && x <= hi` bounds read more directly in math and layout code
+needless_borrows_for_generic_args = "allow" # `&expr` for `impl Into` / `AsRef` generic args is benign style noise
+needless_range_loop = "allow" # parallel-index loops over geometry and frame buffers are clearer by index
+ptr_arg = "allow" # internal helpers sometimes take `&mut Vec<T>` or `&String` directly
+result_large_err = "allow" # pairs with `large_enum_variant` for rich internal error payloads
+single_range_in_vec_init = "allow" # intentional single-range `[a..b]` / `vec![a..b]` fixtures in text and diff tests
+too_many_arguments = "allow" # graphics, shader, and layout helpers pass many geometric and style parameters
+type_complexity = "allow" # UI callbacks, animation tracks, and Lottie parsers use nested generic types
+wrong_self_convention = "allow" # internal `to_*` / `from_*` / `into_*` helpers intentionally borrow `self`

@@ -7,6 +7,8 @@
 //! origin, and fractional scale, falling back to winit's values when `zxdg_output_manager_v1` is
 //! unavailable.
 
+use rune_core::fx::FxHashMap;
+
 /// Rotation/reflection advertised by `wl_output.geometry`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OutputTransform {
@@ -126,7 +128,7 @@ pub(crate) fn resolve(raw: Option<&RawOutput>, fallback: ResolvedOutput) -> Reso
 #[derive(Default)]
 pub(crate) struct OutputTracker {
     has_xdg_manager: bool,
-    entries: std::collections::HashMap<u32, TrackedRaw>,
+    entries: FxHashMap<u32, TrackedRaw>,
 }
 
 #[cfg_attr(
@@ -148,7 +150,7 @@ struct TrackedRaw {
 )]
 impl OutputTracker {
     pub(crate) fn new(has_xdg_manager: bool) -> Self {
-        Self { has_xdg_manager, entries: std::collections::HashMap::new() }
+        Self { has_xdg_manager, entries: FxHashMap::default() }
     }
 
     pub(crate) fn set_has_xdg_manager(&mut self, has_xdg_manager: bool) {
@@ -261,7 +263,7 @@ impl TrackedRaw {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wayland {
-    use std::collections::HashMap;
+    use super::FxHashMap;
 
     use raw_window_handle::RawDisplayHandle;
     use wayland_backend::client::Backend;
@@ -280,7 +282,7 @@ mod wayland {
 
     #[derive(Default)]
     struct State {
-        outputs: HashMap<u32, RawOutput>,
+        outputs: FxHashMap<u32, RawOutput>,
     }
 
     impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -380,23 +382,23 @@ mod wayland {
     /// (`NativeDisplayId::Wayland`). Returns an empty map off Wayland or when
     /// `zxdg_output_manager_v1` is unavailable so callers keep winit's values.
     #[allow(unsafe_code)]
-    pub(crate) fn query(display: RawDisplayHandle) -> HashMap<u32, RawOutput> {
+    pub(crate) fn query(display: RawDisplayHandle) -> FxHashMap<u32, RawOutput> {
         let RawDisplayHandle::Wayland(display) = display else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         // SAFETY: winit owns this `wl_display` for the life of the event loop, which outlives
         // this synchronous query; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
         let Ok((globals, mut queue)) = registry_queue_init::<State>(&conn) else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         let qh = queue.handle();
         let Ok(manager) = globals.bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ()) else {
             destroy_globals(&conn, globals);
             let _ = drain_queue(&mut queue, &mut State::default());
             queue.flush().ok();
-            return HashMap::new();
+            return FxHashMap::default();
         };
 
         let wl_outputs: Vec<(u32, WlOutput)> = globals.contents().with_list(|list| {
@@ -442,7 +444,7 @@ mod wayland {
         let _ = drain_queue(&mut queue, &mut state);
         queue.flush().ok();
 
-        if ok { state.outputs } else { HashMap::new() }
+        if ok { state.outputs } else { FxHashMap::default() }
     }
 
     struct OutputProxies {
@@ -453,7 +455,7 @@ mod wayland {
     #[derive(Default)]
     struct WatchState {
         manager: Option<(u32, ZxdgOutputManagerV1)>,
-        outputs: HashMap<u32, OutputProxies>,
+        outputs: FxHashMap<u32, OutputProxies>,
         tracker: OutputTracker,
         needs_flush: bool,
     }
@@ -609,10 +611,12 @@ mod wayland {
     /// position changes on a private `EventQueue`; driven from `Windows::about_to_wait` while
     /// `window::wayland_wake` enables winit's wake-on-read flag.
     pub(crate) struct OutputWatch {
+        liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
         conn: Connection,
         globals: Option<GlobalList>,
         queue: EventQueue<WatchState>,
         state: WatchState,
+        dead: bool,
     }
 
     impl OutputWatch {
@@ -621,6 +625,8 @@ mod wayland {
             let RawDisplayHandle::Wayland(display) = display else {
                 return None;
             };
+            let liveness =
+                crate::platform::wayland::teardown::display_liveness(display.display.as_ptr() as usize);
             // SAFETY: winit owns this `wl_display` for the life of the event loop, and
             // `DisplayWatch::shutdown` drops `OutputWatch` strictly before teardown closes it.
             let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -641,7 +647,7 @@ mod wayland {
             let mut state = WatchState {
                 tracker: OutputTracker::new(manager.is_some()),
                 manager,
-                outputs: HashMap::new(),
+                outputs: FxHashMap::default(),
                 needs_flush: false,
             };
 
@@ -656,28 +662,47 @@ mod wayland {
             }
 
             if !state.outputs.is_empty() && queue.roundtrip(&mut state).is_err() {
-                let watch = Self { conn, globals: Some(globals), queue, state };
+                let watch = Self { liveness, conn, globals: Some(globals), queue, state, dead: false };
                 drop(watch);
                 return None;
             }
             state.tracker.finish_initial_roundtrip();
             state.needs_flush = false;
-            Some(Self { conn, globals: Some(globals), queue, state })
+            Some(Self { liveness, conn, globals: Some(globals), queue, state, dead: false })
+        }
+
+        fn is_dead(&self) -> bool {
+            self.dead
+                || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
         }
 
         /// Dispatches queued Wayland events non-blockingly and flushes any newly bound or
         /// released output proxies back to the compositor.
         pub(crate) fn dispatch_pending(&mut self) {
-            let _ = drain_queue(&mut self.queue, &mut self.state);
+            if self.is_dead() {
+                self.dead = true;
+                return;
+            }
+            if !drain_queue(&mut self.queue, &mut self.state)
+                || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+            {
+                self.dead = true;
+                return;
+            }
             if self.state.needs_flush {
                 self.state.needs_flush = false;
-                self.queue.flush().ok();
+                if self.queue.flush().is_err()
+                    && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+                {
+                    self.dead = true;
+                }
             }
         }
 
         /// Syscall-free check whether libwayland already has unread events queued for this watch.
         pub(crate) fn has_pending_events(&self) -> bool {
-            self.queue.prepare_read().is_none()
+            !self.is_dead() && self.queue.prepare_read().is_none()
         }
 
         /// Latest committed `RawOutput` for registry global `name`, or `None` if the output is
@@ -689,7 +714,8 @@ mod wayland {
 
     impl Drop for OutputWatch {
         fn drop(&mut self) {
-            if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            if self.is_dead() {
+                self.dead = true;
                 crate::platform::wayland::forget_foreign_connection(&self.conn);
                 return;
             }

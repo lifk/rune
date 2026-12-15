@@ -99,51 +99,104 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
         if icon.images().any(|bytes| decode(bytes).is_none()) {
             return Err("set_app_icon_choice: the bytes aren't an image AppKit reads".into());
         }
-        {
+        let prev = {
             let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
             let asked = current.as_ref().map_or(0, |(n, _)| n + 1);
-            *current = Some((asked, icon));
-        }
+            current.replace((asked, icon))
+        };
+        drop(prev);
         if LAUNCHED.load(Ordering::SeqCst) { crate::platform::main_queue::on_main(apply); }
     }
     #[cfg(target_os = "windows")]
     {
-        let bytes = match icon {
+        match icon {
             AppIcon::Bundle => {
                 let resource = *RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
-                *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = resource.map(WindowsIcon::Resource);
+                let prev = std::mem::replace(
+                    &mut *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()),
+                    resource.map(WindowsIcon::Resource),
+                );
+                drop(prev);
                 return Ok(());
             }
-            AppIcon::Image(bytes) => bytes,
-            AppIcon::Pair { light, dark } => {
-                image::load_from_memory(&dark).map_err(|e| format!("set_app_icon_choice: {e}"))?;
-                light
+            #[cfg(feature = "png")]
+            AppIcon::Image(bytes) => {
+                let (w, h, rgba) = decode_icon_rgba(&bytes)?;
+                let (small, big) = resize::resize_icon_pair(w, h, &rgba, SMALL, BIG);
+                let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
+                drop(prev);
             }
-        };
-        let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
-        let (w, h) = image.dimensions();
-        let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
-        *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Pixels { small, big });
+            #[cfg(feature = "png")]
+            AppIcon::Pair { light, dark } => {
+                decode_icon_rgba(&dark)?;
+                let (w, h, rgba) = decode_icon_rgba(&light)?;
+                let (small, big) = resize::resize_icon_pair(w, h, &rgba, SMALL, BIG);
+                let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
+                drop(prev);
+            }
+            #[cfg(not(feature = "png"))]
+            AppIcon::Image(_) | AppIcon::Pair { .. } => {
+                return Err("set_app_icon_choice: decoding icon images needs rune's `png` feature".into());
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        let bytes = match icon {
+        match icon {
             AppIcon::Bundle => {
-                *LINUX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(prev);
                 return Ok(());
             }
-            AppIcon::Image(bytes) => bytes,
-            AppIcon::Pair { light, dark } => {
-                image::load_from_memory(&dark).map_err(|e| format!("set_app_icon_choice: {e}"))?;
-                light
+            #[cfg(feature = "png")]
+            AppIcon::Image(bytes) => {
+                let (w, h, rgba) = decode_icon_rgba(&bytes)?;
+                let pixels = linux_pixels(w, h, &rgba);
+                let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
+                drop(prev);
             }
-        };
-        let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
-        *LINUX.lock().unwrap_or_else(|e| e.into_inner()) = Some(linux_pixels(&image));
+            #[cfg(feature = "png")]
+            AppIcon::Pair { light, dark } => {
+                decode_icon_rgba(&dark)?;
+                let (w, h, rgba) = decode_icon_rgba(&light)?;
+                let pixels = linux_pixels(w, h, &rgba);
+                let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
+                drop(prev);
+            }
+            #[cfg(not(feature = "png"))]
+            AppIcon::Image(_) | AppIcon::Pair { .. } => {
+                return Err("set_app_icon_choice: decoding icon images needs rune's `png` feature".into());
+            }
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = icon;
+    #[allow(unreachable_code)]
     Ok(())
+}
+
+/// Decodes app-icon bytes into straight-alpha sRGB RGBA8 directly through `rune_image` (PNG via
+/// `png_rgba8` at native dimensions; other enabled raster formats such as JPEG via
+/// `raster_rgba_cover` at 256×256).
+#[cfg(all(feature = "png", any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+fn decode_icon_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let img = crate::image::png_rgba8(bytes).map_err(|e| icon_err(&e))?;
+        let (w, h) = img.dimensions();
+        Ok((w, h, img.into_raw()))
+    } else {
+        let rgba = crate::image::raster_rgba_cover(bytes, 256, crate::image::ImageLimits::new())
+            .map_err(|e| icon_err(&e))?;
+        Ok((256, 256, rgba))
+    }
+}
+
+/// `set_app_icon_choice`'s decode error, built off the hot path only when the bytes don't decode.
+#[cfg(all(feature = "png", any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cold]
+#[inline(never)]
+fn icon_err(e: &dyn std::fmt::Display) -> String {
+    format!("set_app_icon_choice: {e}")
 }
 
 /// Windows: the app's icon from the executable's own icon resource `id` (the one Explorer shows),
@@ -153,15 +206,18 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn set_app_icon_resource(id: u16) {
     *RESOURCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-    *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Resource(id));
+    let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Resource(id));
+    drop(prev);
 }
 
 /// Windows: where each new window's `HICON`s come from. The small one draws in the title bar and
 /// the taskbar's small mode; the big one on the taskbar and in Alt+Tab, where Windows scales it to
 /// the display's DPI.
 #[cfg(target_os = "windows")]
+#[derive(Clone)]
 enum WindowsIcon {
     /// Pixels at the two sizes, from `set_app_icon`.
+    #[cfg_attr(not(feature = "png"), allow(dead_code))]
     Pixels { small: Vec<u8>, big: Vec<u8> },
     /// The executable's icon resource, from `set_app_icon_resource`.
     Resource(u16),
@@ -175,6 +231,7 @@ static RESOURCE: Mutex<Option<u16>> = Mutex::new(None);
 #[cfg(target_os = "windows")]
 const SMALL: u32 = 32;
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(feature = "png"), allow(dead_code))]
 const BIG: u32 = 256;
 /// The big icon taken from the exe's resources: the largest size an icon resource keeps as a
 /// bitmap. Its 256 px image is a PNG, which `LoadImageW` decodes through WIC (`WindowsCodecs.dll`
@@ -188,12 +245,12 @@ const BIG_RESOURCE: u32 = 128;
 pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
     use winit::window::Icon;
-    let icon = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (small, big) = match icon.as_ref() {
+    let icon = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (small, big) = match icon {
         None => return attrs,
-        Some(WindowsIcon::Pixels { small, big }) => (Icon::from_rgba(small.clone(), SMALL, SMALL).ok(), Icon::from_rgba(big.clone(), BIG, BIG).ok()),
+        Some(WindowsIcon::Pixels { small, big }) => (Icon::from_rgba(small, SMALL, SMALL).ok(), Icon::from_rgba(big, BIG, BIG).ok()),
         Some(WindowsIcon::Resource(id)) => {
-            let at = |px: u32| Icon::from_resource(*id, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
+            let at = |px: u32| Icon::from_resource(id, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
             (at(SMALL), at(BIG_RESOURCE))
         }
     };
@@ -207,20 +264,19 @@ static LINUX: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 const LINUX_SIZE: u32 = 256;
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-fn linux_pixels(image: &image::RgbaImage) -> Vec<u8> {
-    let (w, h) = image.dimensions();
-    resize::resize_icon_rgba(w, h, image.as_raw(), LINUX_SIZE, LINUX_SIZE)
+#[cfg(all(feature = "png", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn linux_pixels(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    resize::resize_icon_rgba(w, h, rgba, LINUX_SIZE, LINUX_SIZE)
 }
 
 /// Linux: `attrs` with the app's icon, once `set_app_icon` has one. winit sends it as
 /// `xdg-toplevel-icon-v1` on Wayland (before the window's first commit) and `_NET_WM_ICON` on X11.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-    let icon = LINUX.lock().unwrap_or_else(|e| e.into_inner());
-    match icon.as_ref() {
+    let icon = LINUX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match icon {
         None => attrs,
-        Some(rgba) => attrs.with_window_icon(winit::window::Icon::from_rgba(rgba.clone(), LINUX_SIZE, LINUX_SIZE).ok()),
+        Some(rgba) => attrs.with_window_icon(winit::window::Icon::from_rgba(rgba, LINUX_SIZE, LINUX_SIZE).ok()),
     }
 }
 
@@ -271,7 +327,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::apply;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
+#[cfg(any(feature = "png", test))]
 pub(crate) mod resize;
 
 #[cfg(test)]

@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::{
-    DirectDriverInput, DirectDriverPlan, FallbackReason, MAX_MANIFEST_BYTES, MAX_MANIFEST_FILES,
-    OVERRIDE_ENV_VARS, ParsedManifest, decide, direct_adapters_match, has_debug_or_validation,
-    has_override_env, icd_prefixes, icd_search_dirs, parse_manifest_json, resolve_library_path,
-    scan_candidate_libraries, select_direct_or_default_instance,
+    DirectDriverInput, DirectDriverPlan, DisplaySession, FallbackReason, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_FILES, OVERRIDE_ENV_VARS, ParsedManifest, decide, direct_adapters_match,
+    dri3_reply_rdev, has_debug_or_validation, has_override_env, icd_prefixes, icd_search_dirs,
+    parse_manifest_json, resolve_display_device, resolve_library_path, scan_candidate_libraries,
+    select_direct_or_default_instance, select_display_session,
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -111,13 +112,13 @@ fn decide_table_covers_every_fallback_condition_and_direct_happy_path() {
 
 #[test]
 fn debug_and_validation_flags_trigger_bypass() {
-    assert!(!has_debug_or_validation(wgpu::InstanceFlags::empty()));
+    assert!(!has_debug_or_validation(rune_gpu::InstanceFlags::empty()));
     assert!(!has_debug_or_validation(
-        wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
+        rune_gpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
     ));
-    assert!(has_debug_or_validation(wgpu::InstanceFlags::DEBUG));
-    assert!(has_debug_or_validation(wgpu::InstanceFlags::VALIDATION));
-    assert!(has_debug_or_validation(wgpu::InstanceFlags::GPU_BASED_VALIDATION));
+    assert!(has_debug_or_validation(rune_gpu::InstanceFlags::DEBUG));
+    assert!(has_debug_or_validation(rune_gpu::InstanceFlags::VALIDATION));
+    assert!(has_debug_or_validation(rune_gpu::InstanceFlags::GPU_BASED_VALIDATION));
 }
 
 #[test]
@@ -346,6 +347,111 @@ fn manifest_parsing_resolves_paths_and_filters_arch() {
         ParsedManifest::Invalid
     );
 }
+#[test]
+fn manifest_parsing_handles_escapes_nested_fields_and_strict_rfc8259_errors() {
+    let dir = Path::new("/usr/share/vulkan/icd.d");
+
+    // Escaped slashes, unicode escapes, surrogate pair, and sibling nested structures.
+    let complex = br#"{
+        "file_format_version": "1.0.1",
+        "meta": {"nested": [1, -2.5e+3, true, false, null, {"a": "\u0041\uD83D\uDE80"}]},
+        "ICD": {
+            "api_version": "1.3.290",
+            "extra": [{"k": "v"}],
+            "library_path": "\/usr\/lib64\/libvulkan_\u0069ntel.so",
+            "library_arch": "64",
+            "is_portability_driver": false
+        }
+    }"#;
+    assert_eq!(
+        parse_manifest_json(complex, dir, "64"),
+        ParsedManifest::Library(PathBuf::from("/usr/lib64/libvulkan_intel.so"))
+    );
+
+    // Wrong field types -> Invalid.
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so","is_portability_driver":"true"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so","library_arch":64}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(br#"{"ICD":{"library_path":123}}"#, dir, "64"),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(br#"{"ICD":["not","an","object"]}"#, dir, "64"),
+        ParsedManifest::Invalid
+    );
+
+    // Trailing garbage, trailing comma, unescaped control char, leading zero, lone surrogate -> Invalid.
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so"}} trailing"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/liba.so",}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            b"{\"ICD\":{\"library_path\":\"/usr/lib64/lib\na.so\"}}",
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"bad": 01, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"ICD":{"library_path":"/usr/lib64/\uD800.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"overflow": 1e400, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"overflow": -1e400, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+}
 
 #[test]
 fn scan_discovers_priority_ordered_libraries_and_ignores_other_vendors() {
@@ -458,20 +564,20 @@ fn scan_bails_out_on_oversized_malformed_or_too_many_matching_manifests() {
 
 #[test]
 fn direct_adapters_match_checks_pci_and_non_pci_socs() {
-    let mk = |name: &str, kind: wgpu::DeviceType, pci: &str| wgpu::AdapterInfo {
+    let mk = |name: &str, kind: rune_gpu::DeviceType, pci: &str| rune_gpu::AdapterInfo {
         name: name.into(),
         device_pci_bus_id: pci.into(),
-        ..wgpu::AdapterInfo::new(kind, wgpu::Backend::Vulkan)
+        ..rune_gpu::AdapterInfo::new(kind, rune_gpu::Backend::Vulkan)
     };
-    let intel = mk("Intel UHD 630", wgpu::DeviceType::IntegratedGpu, "0000:00:02.0");
-    let nvidia = mk("NVIDIA GTX 1050 Ti", wgpu::DeviceType::DiscreteGpu, "0000:01:00.0");
-    let asahi = mk("Apple M2 (Honeykrisp)", wgpu::DeviceType::IntegratedGpu, "");
-    let llvmpipe = mk("llvmpipe", wgpu::DeviceType::Cpu, "");
+    let intel = mk("Intel UHD 630", rune_gpu::DeviceType::IntegratedGpu, "0000:00:02.0");
+    let nvidia = mk("NVIDIA GTX 1050 Ti", rune_gpu::DeviceType::DiscreteGpu, "0000:01:00.0");
+    let asahi = mk("Apple M2 (Honeykrisp)", rune_gpu::DeviceType::IntegratedGpu, "");
+    let llvmpipe = mk("llvmpipe", rune_gpu::DeviceType::Cpu, "");
 
     assert!(direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&intel)));
     assert!(direct_adapters_match(
         Some("0000:0A:00.0"),
-        &[mk("AMD", wgpu::DeviceType::IntegratedGpu, "0000:0a:00.0")]
+        &[mk("AMD", rune_gpu::DeviceType::IntegratedGpu, "0000:0a:00.0")]
     ));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), &[nvidia]));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&llvmpipe)));
@@ -587,4 +693,208 @@ fn direct_driver_libraries_outlive_instance_and_child_objects_without_gpu() {
             "dlclose(libvulkan.so.1)",
         ]
     );
+}
+
+#[test]
+fn select_display_session_matches_winit_wayland_then_x11_priority() {
+    let env_of = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    };
+
+    assert_eq!(select_display_session(env_of(&[])), DisplaySession::None);
+    assert_eq!(
+        select_display_session(env_of(&[("WAYLAND_DISPLAY", ""), ("DISPLAY", "")])),
+        DisplaySession::None
+    );
+    assert_eq!(
+        select_display_session(env_of(&[("WAYLAND_DISPLAY", "wayland-0")])),
+        DisplaySession::Wayland
+    );
+    assert_eq!(
+        select_display_session(env_of(&[("WAYLAND_SOCKET", "3")])),
+        DisplaySession::Wayland
+    );
+    assert_eq!(
+        select_display_session(env_of(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ])),
+        DisplaySession::Wayland,
+        "Wayland takes precedence over XWayland DISPLAY"
+    );
+    assert_eq!(
+        select_display_session(env_of(&[
+            ("WAYLAND_SOCKET", "7"),
+            ("DISPLAY", ":0"),
+        ])),
+        DisplaySession::Wayland
+    );
+    assert_eq!(
+        select_display_session(env_of(&[("DISPLAY", ":0")])),
+        DisplaySession::X11
+    );
+    assert_eq!(
+        select_display_session(env_of(&[
+            ("WAYLAND_DISPLAY", ""),
+            ("DISPLAY", ":1"),
+        ])),
+        DisplaySession::X11,
+        "explicit empty WAYLAND_DISPLAY= selects X11 just like winit"
+    );
+}
+
+#[test]
+fn resolve_display_device_dispatches_per_session_without_spawning_xwayland() {
+    // Wayland hit: never calls X11 probe.
+    let mut wayland_calls = 0usize;
+    let mut x11_calls = 0usize;
+    let dev = resolve_display_device(
+        DisplaySession::Wayland,
+        || {
+            wayland_calls += 1;
+            Some("i915")
+        },
+        || {
+            x11_calls += 1;
+            Some("v3d")
+        },
+    );
+    assert_eq!((dev, wayland_calls, x11_calls), (Some("i915"), 1, 0));
+
+    // Wayland miss (e.g. compositor lacks dmabuf v4): still never calls X11 probe so on-demand
+    // XWayland is not woken up.
+    let mut x11_calls = 0usize;
+    let dev = resolve_display_device(
+        DisplaySession::Wayland,
+        || None::<&str>,
+        || {
+            x11_calls += 1;
+            Some("i915")
+        },
+    );
+    assert_eq!((dev, x11_calls), (None, 0));
+
+    // X11 hit: returns the DRI3 driver without touching Wayland.
+    let mut wayland_calls = 0usize;
+    let mut x11_calls = 0usize;
+    let dev = resolve_display_device(
+        DisplaySession::X11,
+        || {
+            wayland_calls += 1;
+            Some("i915")
+        },
+        || {
+            x11_calls += 1;
+            Some("v3d")
+        },
+    );
+    assert_eq!((dev, wayland_calls, x11_calls), (Some("v3d"), 0, 1));
+
+    // X11 DRI3 query failure (Xvfb, remote X11, NVIDIA proprietary Xorg): returns None gracefully.
+    let dev = resolve_display_device(
+        DisplaySession::X11,
+        || unreachable!("Wayland probe must not run on X11"),
+        || None::<&str>,
+    );
+    assert_eq!(dev, None);
+
+    // Headless: neither probe is invoked.
+    let dev = resolve_display_device(
+        DisplaySession::None,
+        || unreachable!("Wayland probe must not run headless"),
+        || unreachable!("X11 probe must not run headless"),
+    );
+    assert_eq!(dev, None::<&str>);
+}
+
+#[test]
+fn dri3_reply_rdev_validates_version_nfd_and_char_device() {
+    let render_d128 = (226u64 << 8) | 128;
+    assert_eq!(dri3_reply_rdev(1, 1, true, render_d128), Some(render_d128));
+    assert_eq!(dri3_reply_rdev(2, 1, true, render_d128), Some(render_d128));
+    assert_eq!(dri3_reply_rdev(0, 1, true, render_d128), None, "DRI3 < 1.0 rejected");
+    assert_eq!(dri3_reply_rdev(1, 0, true, render_d128), None, "missing fd rejected");
+    assert_eq!(dri3_reply_rdev(1, 2, true, render_d128), None, "unexpected extra fds rejected");
+    assert_eq!(dri3_reply_rdev(1, 1, false, render_d128), None, "non-char-device fd rejected");
+}
+
+#[test]
+fn x11_v3d_filters_to_broadcom_icd_respects_overrides_and_falls_back_on_dri3_failure() {
+    let root = TempDirGuard(temp_dir("x11-rpi5-v3d"));
+    let icd_dir = root.0.join("icd.d");
+    std::fs::create_dir_all(&icd_dir).unwrap();
+
+    // Mirror a Debian 13 Raspberry Pi 5 /usr/share/vulkan/icd.d directory with multiple ICDs
+    // including lavapipe, freedreno, radeon, and broadcom.
+    std::fs::write(
+        icd_dir.join("broadcom_icd.aarch64.json"),
+        r#"{"ICD":{"library_path":"/usr/lib/aarch64-linux-gnu/libvulkan_broadcom.so","library_arch":"64"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        icd_dir.join("lvp_icd.aarch64.json"),
+        r#"{"ICD":{"library_path":"/usr/lib/aarch64-linux-gnu/libvulkan_lvp.so","library_arch":"64"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        icd_dir.join("radeon_icd.aarch64.json"),
+        r#"{"ICD":{"library_path":"/usr/lib/aarch64-linux-gnu/libvulkan_radeon.so","library_arch":"64"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        icd_dir.join("freedreno_icd.aarch64.json"),
+        r#"{"ICD":{"library_path":"/usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so","library_arch":"64"}}"#,
+    )
+    .unwrap();
+
+    let (libs, stats) =
+        scan_candidate_libraries("v3d", &[icd_dir], "64").expect("v3d manifest scan succeeds");
+    assert_eq!(
+        libs,
+        vec![PathBuf::from("/usr/lib/aarch64-linux-gnu/libvulkan_broadcom.so")]
+    );
+    assert_eq!(stats.manifests_read, 1, "unrelated ICD manifests are never opened");
+
+    let base = DirectDriverInput {
+        vulkan_backend: true,
+        debug_or_validation: false,
+        previously_failed: false,
+        env_override: false,
+        app_power_preference: false,
+        hal_hook_available: true,
+        loader_extension_supported: true,
+        compositor_driver: Some("v3d"),
+        candidate_libraries: &libs,
+    };
+    assert_eq!(decide(&base), DirectDriverPlan::Direct(&libs));
+
+    // Explicit VK_DRIVER_FILES / VK_ICD_FILENAMES bypass direct driver loading on X11 too.
+    for var in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
+        let env_override = has_override_env(|name| {
+            (name == var).then(|| OsString::from("/custom/icd.json"))
+        });
+        assert!(env_override, "{var} must trigger env_override");
+        assert_eq!(
+            decide(&DirectDriverInput { env_override, ..base.clone() }),
+            DirectDriverPlan::Default(FallbackReason::EnvOverride)
+        );
+    }
+
+    // When X11 DRI3 query fails (returns None), decide falls back to UnknownDriver -> unlimited.
+    assert_eq!(
+        decide(&DirectDriverInput { compositor_driver: None, candidate_libraries: &[], ..base }),
+        DirectDriverPlan::Default(FallbackReason::UnknownDriver)
+    );
+
+    // Non-PCI SoC adapter acceptance (V3D has an empty PCI bus ID).
+    let v3d_adapter = rune_gpu::AdapterInfo {
+        name: "V3D 7.1.7.0".into(),
+        device_pci_bus_id: String::new(),
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::IntegratedGpu, rune_gpu::Backend::Vulkan)
+    };
+    assert!(direct_adapters_match(None, &[v3d_adapter]));
 }

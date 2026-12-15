@@ -8,7 +8,9 @@
 
 mod bounds;
 mod decode;
+mod gain;
 mod player;
+mod rate;
 mod trim;
 
 pub use bounds::AudioLoopBounds;
@@ -163,7 +165,7 @@ impl AudioClip {
     /// Decodes an audio asset from memory with automatic container priming/padding trimming
     /// ([`AudioTrim::Auto`]).
     ///
-    /// Always supports uncompressed WAV. With the default `audio-decode` feature, also supports
+    /// Always supports uncompressed WAV. With the opt-in `audio-decode` feature, also supports
     /// MP3, AAC/M4A/MP4, Ogg Vorbis, Ogg Opus, WebM/Matroska (Vorbis and Opus), FLAC, and AIFF.
     /// With only `ogg-audio` enabled, also supports Ogg and WebM/Matroska (Vorbis and Opus).
     pub fn decode(bytes: Vec<u8>) -> Result<Self, AudioClipError> {
@@ -187,27 +189,33 @@ impl AudioClip {
     /// Returns [`AudioClipError::Unsupported`] on `wasm32` where local filesystem access is
     /// unavailable; use [`decode`](Self::decode) or [`decode_with_hint`](Self::decode_with_hint)
     /// on the web.
+    #[inline]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, AudioClipError> {
-        Self::from_file_with_trim(path, AudioTrim::Auto)
+        Self::from_file_inner(path.as_ref(), AudioTrim::Auto)
     }
 
     /// Reads and decodes a local audio file with an explicit [`AudioTrim`] mode.
+    #[inline]
     pub fn from_file_with_trim(
         path: impl AsRef<Path>,
         trim: AudioTrim,
     ) -> Result<Self, AudioClipError> {
-        #[cfg(target_arch = "wasm32")]
+        Self::from_file_inner(path.as_ref(), trim)
+    }
+
+    /// Non-generic body shared by every `impl AsRef<Path>` instantiation of
+    /// [`from_file_with_trim`](Self::from_file_with_trim).
+    fn from_file_inner(path: &Path, trim: AudioTrim) -> Result<Self, AudioClipError> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            let _ = (path.as_ref(), trim);
+            let _ = (path, trim);
             Err(AudioClipError::Unsupported(
                 "reading local audio files isn't supported on wasm32; use AudioClip::decode".into(),
             ))
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            let path = path.as_ref();
-            let bytes = std::fs::read(path)
-                .map_err(|e| AudioClipError::Io(format!("{}: {e}", path.display())))?;
+            let bytes = std::fs::read(path).map_err(|e| clip_io_err_cold(path, &e))?;
             let ext = path.extension().and_then(|e| e.to_str());
             Self::decode_with_hint(bytes, ext, trim)
         }
@@ -295,10 +303,7 @@ impl AudioClip {
     pub fn slice(&self, range: Range<u64>) -> Result<Self, AudioClipError> {
         let total = self.total_frames();
         if range.start >= range.end || range.end > total {
-            return Err(AudioClipError::InvalidRange(format!(
-                "slice {}..{} must satisfy start < end <= {total}",
-                range.start, range.end
-            )));
+            return Err(slice_range_err_cold(&range, total));
         }
         let ch = usize::from(self.inner.channels);
         let start = (range.start as usize) * ch;
@@ -312,6 +317,22 @@ impl AudioClip {
             self.inner.trimmed_trailing_frames.saturating_add(total - range.end),
         ))
     }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cold]
+#[inline(never)]
+fn clip_io_err_cold(path: &Path, err: &std::io::Error) -> AudioClipError {
+    AudioClipError::Io(format!("{}: {err}", path.display()))
+}
+
+#[cold]
+#[inline(never)]
+fn slice_range_err_cold(range: &Range<u64>, total: u64) -> AudioClipError {
+    AudioClipError::InvalidRange(format!(
+        "slice {}..{} must satisfy start < end <= {total}",
+        range.start, range.end
+    ))
 }
 
 pub(crate) fn validate_format(

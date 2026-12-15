@@ -2,6 +2,7 @@
 //! and what a new stage leaves behind.
 
 use super::*;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use crate::playground::{FILTER, Moved, Nav, Region, Request};
 
 impl RuntimeCore {
@@ -17,6 +18,15 @@ impl RuntimeCore {
         self.tree.find_app_root();
     }
 
+    /// Whether node `i` or an ancestor has a key `is` takes.
+    #[inline]
+    pub(super) fn under(&self, i: usize, is: impl Fn(&str) -> bool) -> bool {
+        self.tree.under(i, is)
+    }
+}
+
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+impl RuntimeCore {
     /// Moves a Tx's playground requests to the runtime, for the next commit to apply before its
     /// view.
     pub(super) fn latch_playground(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
@@ -27,6 +37,41 @@ impl RuntimeCore {
         let Some(playground) = app.playground_mut() else { return };
         playground.request(requests);
         self.commit.dirty = true;
+    }
+
+    /// Clears focus and ephemeral popups while the previous stage is still alive, restores
+    /// `time_scale` to the app baseline, resets the playground without invoking `keep`, and
+    /// queues `story`/`variant` for the next headless `--plan` shot's frame 0 commit.
+    pub(crate) fn prepare_plan_shot(
+        &mut self,
+        app: &mut dyn AppDriver,
+        story: &str,
+        variant: Option<&str>,
+    ) -> Result<(), String> {
+        let was_open = match app.playground() {
+            Some(p) => {
+                p.check_story(story, variant)?;
+                p.is_open()
+            }
+            None => return Err("--plan requires an enabled App::playground".into()),
+        };
+        if self.kbd.focus.path().is_some() {
+            self.set_focus(app, None, false);
+        }
+        self.finish_pressing_for_stage(app);
+        self.cancel_popups(app);
+        self.cancel_file_dialogs(app);
+        self.cancel_shares(app);
+        self.cancel_user_presence(app);
+        if let Some(p) = app.playground_mut() {
+            if was_open {
+                self.time_scale = p.app_time_scale();
+                p.reset_story_time_scale();
+            }
+            p.reset_for_plan_shot(story, variant)?;
+        }
+        self.commit.dirty = true;
+        Ok(())
     }
 
     /// Applies queued playground requests. Focus leaves the old stage first, while the states
@@ -40,6 +85,7 @@ impl RuntimeCore {
         if !has_pending { return; }
         let keep = replays_only && self.focused_index().is_some_and(|i| self.tree.under(i, |k| k == "playground-side"));
         if swaps && !keep && self.kbd.focus.path().is_some() { self.set_focus(app, None, false); }
+        if swaps { self.finish_pressing_for_stage(app); }
         let clock = self.clock;
         if !app.playground_apply(clock) { return; }
         self.commit.clear_memo();
@@ -61,16 +107,15 @@ impl RuntimeCore {
         self.select_step(selectable::phase::Event::Release);
         self.edit.clear_input_click();
         self.stop_drag_edge_scroll();
-        self.pointer.clear_for_stage();
+        self.clear_pointer_for_stage();
         self.host.clear_titlebar();
         let Some(playground) = app.playground_mut() else { return };
-        if was_open { self.time_scale = playground.app_time_scale(); } else { playground.set_app_time_scale(self.time_scale); }
-    }
-
-    /// Whether node `i` or an ancestor has a key `is` takes.
-    #[inline]
-    pub(super) fn under(&self, i: usize, is: impl Fn(&str) -> bool) -> bool {
-        self.tree.under(i, is)
+        if was_open {
+            self.time_scale = playground.app_time_scale();
+            playground.reset_story_time_scale();
+        } else {
+            playground.set_app_time_scale(self.time_scale);
+        }
     }
 
     /// Keys nothing else took: Escape gives the keyboard back to the list from the stage, else
@@ -276,6 +321,51 @@ impl RuntimeCore {
 
     /// The paths of the focusable controls in the playground's side column, in order.
     fn playground_side(&self) -> Vec<String> {
-        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.clone()).collect()
+        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.to_string()).collect()
     }
+}
+
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+impl RuntimeCore {
+    #[inline(always)]
+    pub(super) fn latch_playground(&mut self, _: &mut dyn AppDriver, _: &mut Tx) {}
+
+    #[inline(always)]
+    pub(crate) fn prepare_plan_shot(
+        &mut self,
+        _: &mut dyn AppDriver,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(), String> {
+        Err("--plan requires an enabled App::playground".into())
+    }
+
+    #[inline(always)]
+    pub(super) fn apply_playground(&mut self, _: &mut dyn AppDriver) {}
+
+    #[inline(always)]
+    pub(super) fn playground_key(&mut self, _: &mut dyn AppDriver, _: &KeyEvent, _: &mut Tx) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(super) fn playground_nav(&mut self, _: &mut dyn AppDriver, _: &KeyEvent, _: &mut Tx) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(super) fn playground_pointer_down(&mut self, _: &mut dyn AppDriver, _: f32) {}
+
+    #[inline(always)]
+    pub(super) fn poll_playground(&mut self, _: &mut dyn AppDriver, _: f64, _: &mut Tx) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> input::KeyOutcome {
+        self.route_key(app, ev, false, one)
+    }
+
+    #[inline(always)]
+    pub(super) fn sync_side_focus(&mut self, _: &mut dyn AppDriver) {}
 }

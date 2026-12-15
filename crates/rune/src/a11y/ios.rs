@@ -1,6 +1,6 @@
 //! iOS accessibility (`UIAccessibility` for VoiceOver, Switch Control, and Voice Control).
 //!
-//! Pure cross-platform conversion from Rune's `accesskit::TreeUpdate` into UIKit-ready
+//! Pure cross-platform conversion from Rune's `rune_a11y::TreeUpdate` into UIKit-ready
 //! [`IosElement`] descriptors, semantic [`IosTraits`], action-request synthesis, live-region
 //! announcements, and 100 ms scroll-throttled sync (`a11y::android::throttle`). Compiles on
 //! every host target so unit tests verify every role, trait, action, announcement, focus move,
@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
+use rune_a11y::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
 
 use crate::a11y::AccessibilityLink;
 use crate::a11y::android::throttle::{self, Effect, Event, State};
@@ -57,6 +57,11 @@ impl IosTraits {
     pub(crate) const HEADER: Self = Self(1 << 9);
     pub(crate) const TAB_BAR: Self = Self(1 << 10);
     pub(crate) const ALLOWS_DIRECT_INTERACTION: Self = Self(1 << 11);
+    /// Text-entry field surfaced to UIKit via `RuneTextAccessibilityElement` (`UIKeyInput` /
+    /// `UITextInputTraits`) because UIKit exposes no public text-field trait bit.
+    pub(crate) const TEXT_ENTRY: Self = Self(1 << 12);
+    /// Secure/password text field (`isSecureTextEntry == YES` on `RuneTextAccessibilityElement`).
+    pub(crate) const SECURE_TEXT_FIELD: Self = Self(1 << 13);
 
     #[inline]
     pub(crate) const fn contains(self, other: Self) -> bool {
@@ -73,6 +78,7 @@ impl IosTraits {
         Self(self.0 | other.0)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
@@ -114,6 +120,7 @@ impl IosFrame {
     }
 
     /// Translates this view-local point frame into screen point coordinates given `view_origin`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn to_screen_rect(self, view_origin_in_screen: (f64, f64)) -> Self {
         let ox = if view_origin_in_screen.0.is_finite() { view_origin_in_screen.0 } else { 0.0 };
@@ -152,6 +159,8 @@ pub(crate) struct IosElement {
     pub(crate) activatable: bool,
     /// Whether `accessibilityIncrement` / `accessibilityDecrement` are supported.
     pub(crate) adjustable: bool,
+    /// Whether this element is an active, editable text input (neither disabled nor read-only).
+    pub(crate) editable: bool,
     /// Custom actions exposed to VoiceOver's Actions rotor and Switch Control.
     pub(crate) custom_actions: Vec<IosCustomAction>,
     /// Nearest enclosing scrollable container node, for three-finger `accessibilityScroll:`.
@@ -356,6 +365,11 @@ impl IosAdapter {
     }
 
     #[inline]
+    pub(crate) fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
+        self.tree.element_by_node(id)
+    }
+
+    #[inline]
     pub(crate) fn has_modal(&self) -> bool {
         self.tree.has_modal()
     }
@@ -414,7 +428,15 @@ pub(crate) fn traits_for_node(node: &Node) -> IosTraits {
         Role::Link => IosTraits::LINK,
         Role::Image | Role::Canvas | Role::SvgRoot | Role::Figure => IosTraits::IMAGE,
         Role::Heading | Role::ColumnHeader | Role::RowHeader => IosTraits::HEADER,
-        Role::SearchInput => IosTraits::SEARCH_FIELD,
+        Role::SearchInput => IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD),
+        Role::PasswordInput => IosTraits::TEXT_ENTRY.union(IosTraits::SECURE_TEXT_FIELD),
+        Role::TextInput
+        | Role::MultilineTextInput
+        | Role::EmailInput
+        | Role::NumberInput
+        | Role::PhoneNumberInput
+        | Role::UrlInput
+        | Role::EditableComboBox => IosTraits::TEXT_ENTRY,
         Role::TabList => IosTraits::TAB_BAR,
         Role::ProgressIndicator | Role::Meter | Role::Timer => {
             IosTraits::STATIC_TEXT.union(IosTraits::UPDATES_FREQUENTLY)
@@ -516,26 +538,41 @@ fn resolve_value(node: &Node, label: Option<&str>) -> Option<String> {
 }
 
 fn resolve_hint(node: &Node, label: Option<&str>, value: Option<&str>) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = [""; 3];
+    let mut len = 0usize;
     if let Some(desc) = node.description().map(str::trim).filter(|s| !s.is_empty())
         && Some(desc) != label
     {
-        parts.push(desc);
+        parts[len] = desc;
+        len += 1;
     }
     if value.is_none()
         && let Some(ph) = node.placeholder().map(str::trim).filter(|s| !s.is_empty())
         && Some(ph) != label
-        && !parts.contains(&ph)
+        && !parts[..len].contains(&ph)
     {
-        parts.push(ph);
+        parts[len] = ph;
+        len += 1;
     }
     if let Some(rd) = node.role_description().map(str::trim).filter(|s| !s.is_empty())
         && Some(rd) != label
-        && !parts.contains(&rd)
+        && !parts[..len].contains(&rd)
     {
-        parts.push(rd);
+        parts[len] = rd;
+        len += 1;
     }
-    (!parts.is_empty()).then(|| parts.join(". "))
+    if len == 0 {
+        return None;
+    }
+    let cap = parts[..len].iter().map(|s| s.len()).sum::<usize>() + (len - 1) * 2;
+    let mut out = String::with_capacity(cap);
+    for (i, part) in parts[..len].iter().enumerate() {
+        if i > 0 {
+            out.push_str(". ");
+        }
+        out.push_str(part);
+    }
+    Some(out)
 }
 
 fn format_number(value: f64) -> String {

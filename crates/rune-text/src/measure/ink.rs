@@ -4,7 +4,7 @@
 //! and its centre of mass, so a view can centre what is actually drawn.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use parley::PositionedLayoutItem;
@@ -59,15 +59,23 @@ impl Entry {
     fn bytes(&self) -> usize { size_of::<Entry>() + self.text.len() }
 }
 
+struct LastInk {
+    key: u64,
+    text: String,
+    style: TextStyle,
+    ink: Option<TextInk>,
+}
+
 /// Inks by a hash of text and style, checked against both on a hit, so a hit allocates nothing.
-/// Oldest out first, bounded in entries and bytes.
+/// Oldest out first, bounded in entries and bytes, fronted by a 1-slot cache for repeated queries.
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<u64, Entry>,
+    last: Option<LastInk>,
+    entries: rune_core::HashMap<u64, Entry>,
     order: VecDeque<u64>,
     bytes: usize,
-    /// The [`super::font_epoch`] the entries were measured in.
-    epoch: u64,
+    /// The [`super::ink_epoch`] the entries were measured in.
+    epoch: super::InkEpoch,
 }
 
 impl Cache {
@@ -77,8 +85,35 @@ impl Cache {
         h.finish()
     }
 
-    fn get(&self, key: u64, text: &str, style: TextStyle) -> Option<Option<TextInk>> {
-        self.entries.get(&key).filter(|e| &*e.text == text && e.style == style).map(|e| e.ink)
+    fn set_last(&mut self, key: u64, text: &str, style: TextStyle, ink: Option<TextInk>) {
+        match &mut self.last {
+            Some(last) => {
+                last.key = key;
+                last.text.clear();
+                last.text.push_str(text);
+                if last.text.capacity() > 256 && last.text.len() < 64 {
+                    last.text.shrink_to(256);
+                }
+                last.style = style;
+                last.ink = ink;
+            }
+            None => {
+                self.last = Some(LastInk { key, text: text.to_owned(), style, ink });
+            }
+        }
+    }
+
+    fn get(&mut self, key: u64, text: &str, style: TextStyle) -> Option<Option<TextInk>> {
+        if let Some(last) = &self.last
+            && last.key == key
+            && last.text == text
+            && last.style == style
+        {
+            return Some(last.ink);
+        }
+        let ink = self.entries.get(&key).filter(|e| &*e.text == text && e.style == style)?.ink;
+        self.set_last(key, text, style, ink);
+        Some(ink)
     }
 
     fn insert(&mut self, key: u64, text: &str, style: TextStyle, ink: Option<TextInk>) {
@@ -90,9 +125,24 @@ impl Cache {
             Some(old) => self.bytes -= old.bytes(),
             None => self.order.push_back(key),
         }
+        let mut evicted_key = false;
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
             let Some(oldest) = self.order.pop_front() else { break };
-            if let Some(old) = self.entries.remove(&oldest) { self.bytes -= old.bytes(); }
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= old.bytes();
+                if oldest == key {
+                    evicted_key = true;
+                } else if self.last.as_ref().is_some_and(|l| l.key == oldest) {
+                    self.last = None;
+                }
+            }
+        }
+        if evicted_key {
+            if self.last.as_ref().is_some_and(|l| l.key == key) {
+                self.last = None;
+            }
+        } else {
+            self.set_last(key, text, style, ink);
         }
     }
 }
@@ -101,12 +151,28 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
+/// Drops this thread's cached [`ink`] measurements on idle rest so cold strings and hash buckets
+/// do not stay resident indefinitely.
+pub(crate) fn clear_cache() {
+    CACHE.try_with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            let epoch = c.epoch;
+            *c = Cache { epoch, ..Cache::default() };
+        }
+    }).ok();
+}
+
+#[cfg(test)]
+pub(crate) fn cache_len_for_test() -> usize {
+    CACHE.with_borrow(|c| c.entries.len() + usize::from(c.last.is_some()))
+}
+
 /// Where `text` set in `style` puts its ink, or None when it draws nothing (spaces, empty).
 /// Cached per text and style for the thread; the first call for each costs one shaping pass and
 /// a raster of each glyph at 8× size.
 pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
     let key = Cache::key(text, style);
-    let epoch = super::font_epoch();
+    let epoch = super::ink_epoch();
     let hit = CACHE.with_borrow_mut(|c| {
         if c.epoch != epoch {
             *c = Cache { epoch, ..Cache::default() };
@@ -127,12 +193,13 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else { continue };
                 let face = Face::of(&run, &mut coords);
+                let shift_x = crate::layout::mono_cells::center_shift_px(run.style().brush.0, face.size);
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
                 let outlines = font.outline_glyphs();
                 let mut x = run.offset();
                 for g in run.glyphs() {
-                    let (pen_x, pen_y) = (x + g.x, face.baseline + g.y);
+                    let (pen_x, pen_y) = (x + (g.x + shift_x), face.baseline + g.y);
                     let color = crate::raster::colr::rasterize_rgba(&font, g.id, face.size, &coords)
                         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(&font, g.id, face.size));
                     if let Some((rgba, at)) = color {
@@ -159,7 +226,13 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         }
         acc.done()
     });
-    CACHE.with_borrow_mut(|c| c.insert(key, text, style, found));
+    let epoch_after = super::ink_epoch();
+    CACHE.with_borrow_mut(|c| {
+        if c.epoch != epoch_after {
+            *c = Cache { epoch: epoch_after, ..Cache::default() };
+        }
+        c.insert(key, text, style, found);
+    });
     found
 }
 

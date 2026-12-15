@@ -4,21 +4,27 @@
 
 use crate::render::{Gpu, Renderer, SurfaceSetupError};
 
-use super::{blend_target, configure_checked, is_wide_color_config, surface_config_with};
+use super::{
+    WideColorBlend, WideColorDepth, apply_wide_color_depth, blend_target, configure_checked,
+    effective_srgb_blend_for_config, surface_config_with_present_mode,
+};
 
 /// What a host asks of every surface it configures and the renderer that draws into it.
 #[derive(Clone, Copy)]
-pub(crate) struct SurfaceParams {
+pub(crate) struct SurfaceParams<'a> {
     pub(crate) srgb_blend: bool,
     /// The host gates each present on a compositor frame callback (Wayland).
     pub(crate) frame_callback_paced: bool,
     pub(crate) wide_color: bool,
+    pub(crate) wide_color_blend: WideColorBlend,
+    pub(crate) wide_color_depth: WideColorDepth,
     pub(crate) vsync: bool,
-    /// The window's HDR request (`App::hdr` / `Tx::set_hdr`).
-    pub(crate) hdr: crate::window::Hdr,
+    /// Explicit swap-chain presentation mode override (`App::present_mode`, `OverlaySpec::present_mode`).
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     pub(crate) frame_latency: u32,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    pub(crate) prewarm_shaders: &'a [crate::ShaderSpec],
 }
 
 /// Configures `surface` on `gpu` at `size`. `adjust` sets what the host decides from the
@@ -27,19 +33,21 @@ pub(crate) struct SurfaceParams {
 /// `refused()` (a configuration the driver or a gone device refused).
 pub(crate) fn configure_surface<T>(
     gpu: &Gpu,
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
     size: (u32, u32),
-    params: &SurfaceParams,
+    params: &SurfaceParams<'_>,
     unsupported: &str,
-    adjust: impl FnOnce(&mut wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>) -> Result<T, SurfaceSetupError>,
+    adjust: impl FnOnce(&mut rune_gpu::SurfaceConfiguration, Option<rune_gpu::CompositeAlphaMode>) -> Result<T, SurfaceSetupError>,
     refused: impl FnOnce() -> String,
-) -> Result<(wgpu::SurfaceConfiguration, T), SurfaceSetupError> {
-    let (mut config, translucent) = surface_config_with(
-        surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced, params.wide_color, params.vsync, params.hdr,
+) -> Result<(rune_gpu::SurfaceConfiguration, T), SurfaceSetupError> {
+    let (mut config, translucent) = surface_config_with_present_mode(
+        surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced,
+        params.wide_color, params.wide_color_blend, params.vsync, params.present_mode,
+        params.frame_latency,
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
-    config.desired_maximum_frame_latency = params.frame_latency;
     let answer = adjust(&mut config, translucent)?;
+    apply_wide_color_depth(surface, params.wide_color_depth);
     // A refused configuration (the driver's, or a device that is gone) leaves a surface wgpu
     // panics on its next drawable; on a live device with an automatic pick, the fallback chain
     // moves on to the next adapter.
@@ -47,18 +55,35 @@ pub(crate) fn configure_surface<T>(
     Ok((config, answer))
 }
 
+/// Resolves speculative effect prewarming for a window or overlay host attached to a GPU adapter.
+///
+/// Software GPU adapters (`wgpu::DeviceType::Cpu`: Windows WARP, Linux Mesa `lavapipe`/`llvmpipe`)
+/// skip speculative background effect compilation so they do not spend CPU and RAM compiling
+/// shaders that apps avoid on software renderers. Direct `Renderer::set_prewarm_effects` callers
+/// are unaffected.
+pub(crate) const fn host_prewarm_effects(
+    requested: crate::PrewarmEffects,
+    device_type: rune_gpu::DeviceType,
+) -> crate::PrewarmEffects {
+    if matches!(device_type, rune_gpu::DeviceType::Cpu) {
+        crate::PrewarmEffects::NONE
+    } else {
+        requested
+    }
+}
+
 /// The renderer that draws into a surface configured as `config`: `existing` (a prewarmed one,
 /// or the host's own on the same device) moved to its format, or a new one. `marks` records the
 /// launch marks a window's first surface reports.
 pub(crate) fn build_renderer(
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     existing: Option<Renderer>,
-    params: &SurfaceParams,
+    params: &SurfaceParams<'_>,
     marks: bool,
 ) -> Result<Renderer, SurfaceSetupError> {
     if marks { crate::marks::mark("gpu.surface"); }
-    let effective_srgb_blend = if is_wide_color_config(config) { false } else { params.srgb_blend };
+    let effective_srgb_blend = effective_srgb_blend_for_config(config, params.srgb_blend);
     let target_format = blend_target(config.format, effective_srgb_blend);
     if marks { crate::marks::mark("renderer.begin"); }
     let mut renderer = match existing {
@@ -74,16 +99,74 @@ pub(crate) fn build_renderer(
     }
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(effective_srgb_blend);
-    renderer.set_prewarm_effects(params.prewarm_effects);
+    renderer.core.set_prewarm_effects_if_hooked(host_prewarm_effects(
+        params.prewarm_effects,
+        gpu.adapter.get_info().device_type,
+    ));
+    crate::runtime::hooks::set_prewarm_shaders(&mut renderer, params.prewarm_shaders);
     Ok(renderer)
 }
 
 /// The pass that turns premultiplied pixels into straight alpha for a `PostMultiplied` surface on
 /// a backend that composites premultiplied pixels (all but Metal: Core Animation composites
 /// premultiplied pixels even in wgpu's `PostMultiplied` mode).
-pub(crate) fn alpha_pass(gpu: &Gpu, transparent: bool, config: &wgpu::SurfaceConfiguration, format: wgpu::TextureFormat)
+pub(crate) fn alpha_pass(gpu: &Gpu, transparent: bool, config: &rune_gpu::SurfaceConfiguration, format: rune_gpu::TextureFormat)
     -> Option<crate::render::surface_alpha::AlphaSurface> {
-    (transparent && config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied
-        && gpu.adapter.get_info().backend != wgpu::Backend::Metal)
+    (transparent && config.alpha_mode == rune_gpu::CompositeAlphaMode::PostMultiplied
+        && gpu.adapter.get_info().backend != rune_gpu::Backend::Metal)
         .then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, format, (config.width, config.height)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_prewarm_effects;
+    use crate::PrewarmEffects;
+    use rune_gpu::DeviceType;
+
+    #[test]
+    fn host_prewarm_effects_skips_software_cpu_adapter() {
+        for requested in [
+            PrewarmEffects::NONE,
+            PrewarmEffects::ISOLATION,
+            PrewarmEffects::PLUS_LIGHTER,
+            PrewarmEffects::LAYER_BLUR,
+            PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ALL,
+        ] {
+            assert_eq!(
+                host_prewarm_effects(requested, DeviceType::Cpu),
+                PrewarmEffects::NONE,
+                "software adapter must skip speculative prewarm for {requested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_prewarm_effects_preserves_non_cpu_adapters() {
+        let non_cpu = [
+            DeviceType::IntegratedGpu,
+            DeviceType::DiscreteGpu,
+            DeviceType::VirtualGpu,
+            DeviceType::Other,
+        ];
+        let cases = [
+            PrewarmEffects::NONE,
+            PrewarmEffects::ISOLATION,
+            PrewarmEffects::PLUS_LIGHTER,
+            PrewarmEffects::LAYER_BLUR,
+            PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ALL,
+        ];
+        for device_type in non_cpu {
+            for requested in cases {
+                assert_eq!(
+                    host_prewarm_effects(requested, device_type),
+                    requested,
+                    "{device_type:?} must preserve requested prewarm {requested:?}"
+                );
+            }
+        }
+    }
 }

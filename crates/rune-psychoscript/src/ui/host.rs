@@ -7,10 +7,11 @@ use std::rc::Rc;
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use crate::handle::PinGuard;
 use rune::{Color, El};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
+use super::atoms::PropName;
 use super::nodes::{is_props_obj, take_children};
-use super::props::{self, Atom, Props, Value};
+use super::props::{Atom, Props, Value};
 use super::{Callback, Env, Frame, TEMPLATES_CAP, top, unwrap_handle, wrap_handle};
 use crate::Data;
 
@@ -20,7 +21,7 @@ type KnownProps = dyn Fn(&str) -> bool;
 /// A node an app adds to `@rune/ui`: `ui.<name>(props?, children?)` or `ui.<name>(content, props?, children?)`.
 #[derive(Clone)]
 pub struct HostNode {
-    pub(crate) name: String,
+    pub(crate) name: Rc<str>,
     pub(crate) build: Rc<BuildNode>,
     known: Option<Rc<KnownProps>>,
 }
@@ -31,7 +32,7 @@ impl HostNode {
         build: impl Fn(&mut NodeArgs) -> Result<El, String> + 'static,
     ) -> Self {
         HostNode {
-            name: name.into(),
+            name: name.into().into(),
             build: Rc::new(build),
             known: None,
         }
@@ -54,21 +55,20 @@ const MAX_CACHED_DATA_VALUES: usize = 256;
 const DATA_MAX_DEPTH: usize = 64;
 
 struct HostEntry {
-    name: String,
+    name: PropName,
     prop: Option<Prop>,
     raw: Val,
 }
 
-struct CachedEntry {
-    name: Box<str>,
-    atom: Option<Atom>,
-    prop: Option<Prop>,
+pub(super) struct CachedEntry {
+    pub(super) name: PropName,
+    pub(super) prop: Option<Prop>,
 }
 
-struct HostTemplate {
-    entries: Rc<[CachedEntry]>,
+pub(super) struct HostTemplate {
+    pub(super) entries: Rc<[CachedEntry]>,
     budget_used: usize,
-    _pinned: Rc<PinGuard>,
+    pub(super) _pinned: Rc<PinGuard>,
 }
 
 /// Per-VM cache of decoded `Object.freeze(...)` props objects for custom [`HostNode`]s.
@@ -80,9 +80,10 @@ struct HostTemplate {
 /// enter this cache; palette tokens remain unresolved strings and resolve per render against `env`.
 #[derive(Default)]
 pub(crate) struct HostTemplates {
-    entries: FxHashMap<u64, HostTemplate>,
+    pub(super) entries: FxHashMap<u64, HostTemplate>,
     salt: u64,
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     stats: (u64, u64), // (hits, misses)
 }
 
@@ -98,7 +99,6 @@ impl HostTemplates {
         self.entries.clear();
         self.trim();
     }
-    pub(crate) fn trim(&mut self) { let cap = self.entries.len().saturating_mul(2).max(16); if self.entries.capacity() > cap { self.entries.shrink_to(cap); } }
 
     fn get(&mut self, id: u64, salt: u64, budget: usize) -> Option<(Rc<[CachedEntry]>, usize)> {
         self.sync_salt(salt);
@@ -106,12 +106,14 @@ impl HostTemplates {
             && t.budget_used <= budget
         {
             #[cfg(test)]
+            #[cfg(feature = "compiler")]
             {
                 self.stats.0 += 1;
             }
             return Some((Rc::clone(&t.entries), t.budget_used));
         }
         #[cfg(test)]
+        #[cfg(feature = "compiler")]
         {
             self.stats.1 += 1;
         }
@@ -156,7 +158,7 @@ impl HostEntries {
     #[inline]
     fn get(&self, idx: usize) -> (&str, Option<&Prop>) {
         match self {
-            HostEntries::Cached(s) => (s[idx].name.as_ref(), s[idx].prop.as_ref()),
+            HostEntries::Cached(s) => (s[idx].name.as_str(), s[idx].prop.as_ref()),
             HostEntries::Owned(v) => (v[idx].name.as_str(), v[idx].prop.as_ref()),
             HostEntries::Empty => ("", None),
         }
@@ -172,9 +174,16 @@ impl HostEntries {
 
     #[inline]
     fn find_key(&self) -> Option<Rc<str>> {
-        (0..self.len()).rev().find_map(|i| match self.get(i) {
-            ("key", Some(Prop::String(s))) => Some(s.as_str().into()),
-            _ => None,
+        (0..self.len()).rev().find_map(|i| match self {
+            HostEntries::Cached(s) => match (&s[i].name, &s[i].prop) {
+                (PropName::Atom(Atom::Key), Some(Prop::String(v))) => Some(v.as_str().into()),
+                _ => None,
+            },
+            HostEntries::Owned(v) => match (&v[i].name, &v[i].prop) {
+                (PropName::Atom(Atom::Key), Some(Prop::String(s))) => Some(s.as_str().into()),
+                _ => None,
+            },
+            HostEntries::Empty => None,
         })
     }
 
@@ -188,6 +197,7 @@ impl HostEntries {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     fn cached_rc(&self) -> Option<Rc<[CachedEntry]>> {
         match self {
             HostEntries::Cached(rc) => Some(Rc::clone(rc)),
@@ -203,7 +213,7 @@ pub struct NodeArgs {
     over: HostEntries,
     pub children: Vec<El>,
     attach: &'static super::Attach,
-    env: Rc<Env>,
+    pub(super) env: Rc<Env>,
     used: Cell<u64>,
 }
 
@@ -365,14 +375,6 @@ impl NodeArgs {
     }
 }
 
-/// Registers every host node on the `@rune/ui` object.
-pub(crate) fn install_host_nodes(ctx: &mut HostCtx<'_>, ui: Val, nodes: &[HostNode]) {
-    for (index, node) in nodes.iter().enumerate() {
-        let fn_val = ctx.new_local_fn(&node.name, move |ctx, args| ui_host(ctx, args, index));
-        ctx.obj_set_str(ui, &node.name, fn_val);
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ArgKind {
     Props(Val),
@@ -392,19 +394,22 @@ enum ChildrenArg {
 fn classify_arg(ctx: &HostCtx<'_>, v: Val) -> ArgKind {
     if v.is_nullish() {
         ArgKind::Nullish
+    } else if let Some(h) = unwrap_handle(v) {
+        ArgKind::El(h)
     } else if ctx.is_array(v) {
         ArgKind::Array(v)
     } else if is_props_obj(ctx, v) {
-        match unwrap_handle(ctx, v) {
-            Some(h) => ArgKind::El(h),
-            None => ArgKind::Props(v),
-        }
+        ArgKind::Props(v)
     } else {
         ArgKind::Other
     }
 }
 
-fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<Val, Val> {
+pub(crate) fn ui_host(
+    ctx: &mut HostCtx<'_>,
+    args: DirectArgs<'_>,
+    index: usize,
+) -> Result<Val, Val> {
     let lead = args.get(0).is_str();
     let content = lead.then(|| ctx.as_str(args.get(0)).unwrap_or_default());
     let first = usize::from(lead);
@@ -493,7 +498,7 @@ fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<
     })();
 
     let handle = built.map_err(|msg| ctx.error(&msg))?;
-    Ok(wrap_handle(ctx, handle))
+    Ok(wrap_handle(handle))
 }
 
 #[inline]
@@ -538,8 +543,7 @@ fn resolve_host_props(
         let entries: Rc<[CachedEntry]> = owned
             .into_iter()
             .map(|e| CachedEntry {
-                atom: props::atom(&e.name),
-                name: e.name.into_boxed_str(),
+                name: e.name,
                 prop: e.prop,
             })
             .collect();
@@ -565,7 +569,7 @@ fn collect_host_props(
     let mut fn_entries: Vec<(usize, Val)> = Vec::new();
     let mut cacheable = want_cache;
     let cache_floor = (*budget).saturating_sub(MAX_CACHED_DATA_VALUES);
-    ctx.obj_for_each(obj, |k, v| {
+    ctx.obj_for_each_ui_prop(obj, |atom, k, v| {
         if cacheable && out.len() >= MAX_CACHED_ENTRIES {
             cacheable = false;
         }
@@ -582,7 +586,7 @@ fn collect_host_props(
             fn_entries.push((out.len(), v));
             None // populated below once ctx borrow ends
         } else {
-            if cacheable && props::atom(k).is_some_and(is_complex_atom) {
+            if cacheable && atom.is_some_and(is_complex_atom) {
                 cacheable = false;
             }
             let data = if cacheable {
@@ -593,7 +597,7 @@ fn collect_host_props(
             Some(Prop::Data(data))
         };
         out.push(HostEntry {
-            name: k.to_owned(),
+            name: PropName::from_entry(atom, k),
             prop,
             raw: v,
         });
@@ -671,7 +675,7 @@ fn data_from_val_checked(
         });
         return Data::Map(fields);
     }
-    // Functions inside arrays and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
+    // Functions inside arrays, `Val::Token` handles, and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
     *cacheable = false;
     Data::Nil
 }
@@ -750,14 +754,13 @@ impl Apply<'_> {
             HostEntries::Empty => Ok(()),
             HostEntries::Cached(slice) => {
                 for (i, e) in slice.iter().enumerate() {
-                    self.apply_one(ctx, offset + i, e.name.as_ref(), e.atom, e.prop.as_ref(), None)?;
+                    self.apply_one(ctx, offset + i, e.name.as_str(), e.name.atom(), e.prop.as_ref(), None)?;
                 }
                 Ok(())
             }
             HostEntries::Owned(vec) => {
                 for (i, e) in vec.iter().enumerate() {
-                    let name = e.name.as_str();
-                    self.apply_one(ctx, offset + i, name, props::atom(name), e.prop.as_ref(), Some(e.raw))?;
+                    self.apply_one(ctx, offset + i, e.name.as_str(), e.name.atom(), e.prop.as_ref(), Some(e.raw))?;
                 }
                 Ok(())
             }
@@ -796,5 +799,6 @@ fn build_from(
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "host_tests.rs"]
 mod tests;

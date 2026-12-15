@@ -37,8 +37,7 @@ impl Tally {
             self.worst = self.worst.max(d);
         }
         if let Some(log) = self.log.as_mut() {
-            let (n, d) = checked.map_or((serde_json::Value::Null, serde_json::Value::Null), |(n, d)| (n.into(), if d.is_finite() { f64::from(d).into() } else { "inf".into() }));
-            writeln!(log, "{}", serde_json::json!({ "t": t, "input": input, "why": why, "differ": n, "worst": d })).ok();
+            write_row(log, t, input, why, checked).ok();
         }
     }
 
@@ -48,9 +47,14 @@ impl Tally {
     pub(super) fn report(&mut self) -> Result<(), String> {
         if !self.opened { return Ok(()); }
         if let Some(log) = self.log.as_mut() { log.flush().ok(); }
-        let why: Vec<String> = self.why.iter().map(|((input, w), n)| format!("{}{w}: {n}", if *input { "after an event, " } else { "" })).collect();
-        eprintln!("rune: loop check: {} steps checked against ordinary frames, {} differ (at most {} instances, largest difference {}); asked: {}",
-            self.checked, self.differ, self.most, self.worst, why.join(", "));
+        let mut why = String::new();
+        for (idx, ((input, w), n)) in self.why.iter().enumerate() {
+            if idx > 0 { why.push_str(", "); }
+            if *input { why.push_str("after an event, "); }
+            std::fmt::Write::write_fmt(&mut why, format_args!("{w}: {n}")).ok();
+        }
+        eprintln!("rune: loop check: {} steps checked against ordinary frames, {} differ (at most {} instances, largest difference {}); asked: {why}",
+            self.checked, self.differ, self.most, self.worst);
         let fail = if self.checked == 0 { Some("no step was checked (every frame was refused: see why above)".to_owned()) }
             else if self.differ > 0 { Some(format!("{} steps differ from the ordinary frame", self.differ)) } else { None };
         match fail {
@@ -64,4 +68,29 @@ impl Tally {
             }
         }
     }
+}
+
+/// Streams one log line without a per-step `serde_json::Value` tree, keys in the sorted order
+/// `serde_json::json!` printed them in: `differ` and `worst` are `null` when nothing was compared,
+/// and a `worst` that isn't finite is `"inf"`.
+fn write_row(
+    log: &mut dyn std::io::Write,
+    t: f64,
+    input: bool,
+    why: &str,
+    checked: Option<(usize, f32)>,
+) -> std::io::Result<()> {
+    log.write_all(b"{\"differ\":")?;
+    serde_json::to_writer(&mut *log, &checked.map(|(n, _)| n))?;
+    write!(log, ",\"input\":{input},\"t\":")?;
+    serde_json::to_writer(&mut *log, &t)?;
+    log.write_all(b",\"why\":")?;
+    serde_json::to_writer(&mut *log, why)?;
+    log.write_all(b",\"worst\":")?;
+    match checked {
+        None => log.write_all(b"null")?,
+        Some((_, d)) if d.is_finite() => serde_json::to_writer(&mut *log, &f64::from(d))?,
+        Some(_) => log.write_all(b"\"inf\"")?,
+    }
+    log.write_all(b"}\n")
 }

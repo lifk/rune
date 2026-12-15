@@ -17,6 +17,7 @@ mod any_press;
 mod emoji_family_story;
 mod haptics_story;
 mod inline_box_story;
+mod live_tail_story;
 mod mount;
 mod pick;
 mod pointer_lock;
@@ -201,6 +202,7 @@ fn main() {
                 .story(Story::new("Lists/Every device", every_device, devices).stage(Stage::Scroll))
                 .story(scroll_anchor_story::anchor_story())
                 .story(virtual_items_story::story())
+                .story(live_tail_story::story())
                 .story(
                     Story::new("Layout/Display scale", scale_readout_init, scale_readout_view)
                         .trigger('z', "Cycle zoom", |s, _| {
@@ -221,7 +223,7 @@ fn main() {
                         .variant("Half done", |u| u.progress = 48),
                 )
                 .story(
-                    Story::overlay("Toasts/Sync toast", &TOAST, || Toast { message: "Synced 3 devices", failed: false })
+                    Story::overlay("Toasts/Sync toast", &toast(), || Toast { message: "Synced 3 devices", failed: false })
                         .trigger('e', "Fail", |s, _| { s.message = "Sync failed, retrying"; s.failed = true; })
                         .variant("Synced", |_| {})
                         .variant("Failed", |s| { s.message = "Sync failed, retrying"; s.failed = true; }),

@@ -43,25 +43,33 @@ impl Gradient {
     /// Non-finite stop positions are ignored, remaining positions are clamped to `0.0..=1.0` and
     /// sorted ascending, and a single stop produces a flat gradient across `0.0..=1.0`. A
     /// non-finite `angle` or empty stop list produces an empty gradient ([`Self::is_empty`]).
+    #[inline]
     pub fn linear(angle: f32, stops: impl AsRef<[(f32, Color)]>) -> Self {
+        Self::linear_slice(angle, stops.as_ref())
+    }
+
+    /// Non-generic body of [`Self::linear`], so each `stops` container type only instantiates
+    /// the thin shell above.
+    fn linear_slice(angle: f32, raw: &[(f32, Color)]) -> Self {
         if !angle.is_finite() {
             return Self { angle: 0.0, stops: Vec::new() };
         }
-        let mut normalized: Vec<(f32, Color)> = stops
-            .as_ref()
-            .iter()
-            .copied()
-            .filter(|(t, _)| t.is_finite())
-            .map(|(t, c)| (norm_zero(t.clamp(0.0, 1.0)), c))
-            .collect();
+        let mut normalized = Vec::with_capacity(raw.len());
+        for &(t, c) in raw {
+            if t.is_finite() {
+                normalized.push((norm_zero(t.clamp(0.0, 1.0)), c));
+            }
+        }
         if normalized.is_empty() {
             return Self { angle: 0.0, stops: Vec::new() };
         }
+        // Keep stable sort: CSS hard stops sharing an equal position must preserve input order.
         normalized.sort_by(|a, b| a.0.total_cmp(&b.0));
         normalized.truncate(MAX_GRADIENT_STOPS);
         if normalized.len() == 1 {
             let c = normalized[0].1;
-            normalized = vec![(0.0, c), (1.0, c)];
+            normalized[0].0 = 0.0;
+            normalized.push((1.0, c));
         }
         Self { angle: norm_zero(angle), stops: normalized }
     }

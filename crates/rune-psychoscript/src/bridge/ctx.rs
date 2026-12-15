@@ -7,10 +7,11 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Weak;
 
-use super::raw::{ObjEntries, RawHost};
+use super::raw::{ObjEntries, RawHost, UiPropEntries, UiPropKey};
 
 thread_local! {
     static OBJ_ENTRIES_POOL: RefCell<Vec<ObjEntries>> = const { RefCell::new(Vec::new()) };
+    static UI_PROP_ENTRIES_POOL: RefCell<Vec<UiPropEntries>> = const { RefCell::new(Vec::new()) };
 }
 
 const POOL_MAX_BUFFERS: usize = 8;
@@ -19,6 +20,14 @@ const POOL_MAX_ENTRIES: usize = 128;
 
 pub(crate) fn clear_obj_entries_pool() {
     OBJ_ENTRIES_POOL
+        .try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+    UI_PROP_ENTRIES_POOL
         .try_with(|p| {
             if let Ok(mut pool) = p.try_borrow_mut() {
                 pool.clear();
@@ -55,6 +64,43 @@ impl Drop for PooledEntries {
         }
         buf.clear();
         OBJ_ENTRIES_POOL
+            .try_with(|p| {
+                let mut pool = p.borrow_mut();
+                if pool.len() < POOL_MAX_BUFFERS {
+                    pool.push(buf);
+                }
+            })
+            .ok();
+    }
+}
+
+struct PooledUiProps(UiPropEntries);
+
+impl PooledUiProps {
+    #[inline]
+    fn take() -> Self {
+        let buf = UI_PROP_ENTRIES_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(UiPropEntries::new);
+        PooledUiProps(buf)
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut UiPropEntries {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledUiProps {
+    fn drop(&mut self) {
+        let mut buf = std::mem::replace(&mut self.0, UiPropEntries::new());
+        if buf.names.capacity() > POOL_MAX_NAME_BYTES || buf.entries.capacity() > POOL_MAX_ENTRIES {
+            return;
+        }
+        buf.clear();
+        UI_PROP_ENTRIES_POOL
             .try_with(|p| {
                 let mut pool = p.borrow_mut();
                 if pool.len() < POOL_MAX_BUFFERS {
@@ -115,6 +161,7 @@ impl<'a> HostCtx<'a> {
             Val::Null => "null",
             Val::Bool(_) => "boolean",
             Val::Num(_) => "number",
+            Val::Token(_) => "object",
             Val::Slot(_, _, SlotKind::Str) => "string",
             Val::Slot(_, _, SlotKind::Function) => "function",
             Val::Slot(_, _, SlotKind::Object | SlotKind::Array | SlotKind::Bytes) => "object",
@@ -238,22 +285,23 @@ impl<'a> HostCtx<'a> {
     }
 
     #[inline]
-    pub fn new_object(&mut self, _capacity: usize) -> Val {
-        self.raw.borrow_mut().new_object()
+    pub fn new_object(&mut self, capacity: usize) -> Val {
+        self.raw.borrow_mut().new_object(capacity)
     }
 
     pub fn new_object_with(&mut self, fields: &[(Key, Val)]) -> Val {
         let mut raw = self.raw.borrow_mut();
-        let obj = raw.new_object();
+        let obj = raw.new_object(fields.len());
         for &(k, v) in fields {
             raw.obj_set(obj, k.as_str(), v);
         }
         obj
     }
 
+    /// Creates an empty JS array with pre-reserved backing capacity for up to `capacity` elements.
     #[inline]
-    pub fn new_array(&mut self, _capacity: usize) -> Val {
-        self.raw.borrow_mut().new_array_from(&[])
+    pub fn new_array(&mut self, capacity: usize) -> Val {
+        self.raw.borrow_mut().new_array_with_capacity(capacity)
     }
 
     /// Creates a JS array initialized from `items` in a single native allocation.
@@ -279,9 +327,30 @@ impl<'a> HostCtx<'a> {
 
     // ---- Objects & Arrays ---------------------------------------------------------------------
 
+    /// Interns a host-known property `name` into the bounded global [`Key`] table.
+    ///
+    /// # Panics
+    ///
+    /// Panics in both debug and release builds if inserting `name` would exceed
+    /// [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
+    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES). Use [`Self::try_key`] for
+    /// fallible interning, [`Key::new`] for compile-time static names, and [`Self::obj_get_str`] /
+    /// [`Self::obj_set_str`] for dynamic or untrusted keys.
     #[inline]
     pub fn key(&mut self, name: &str) -> Key {
         Key::intern(name)
+    }
+
+    /// Fallibly interns a host-known property `name`, returning `None` if inserting a new entry
+    /// would exceed [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
+    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES).
+    ///
+    /// Already-interned keys always return `Some` even after the table is full. For dynamic or
+    /// untrusted keys, prefer [`Self::obj_get_str`] and [`Self::obj_set_str`].
+    #[inline]
+    #[must_use]
+    pub fn try_key(&self, name: &str) -> Option<Key> {
+        Key::try_intern(name)
     }
 
     #[inline]
@@ -332,6 +401,28 @@ impl<'a> HostCtx<'a> {
         }
     }
 
+    /// Iterates own enumerable properties of `o`, resolving standard `@rune/ui` prop names into
+    /// [`Atom`](crate::ui::atoms::Atom) during the VM walk with zero name copy for known props and
+    /// exact string parity for unknown or custom `HostNode` props.
+    pub(crate) fn obj_for_each_ui_prop(
+        &self,
+        o: Val,
+        mut f: impl FnMut(Option<crate::ui::atoms::Atom>, &str, Val),
+    ) {
+        if !o.is_obj_ref() {
+            return;
+        }
+        let mut guard = PooledUiProps::take();
+        let entries = guard.get_mut();
+        self.raw.borrow_mut().fill_ui_prop_entries(o, entries);
+        for &(key, val) in &entries.entries {
+            match key {
+                UiPropKey::Atom(atom) => f(Some(atom), atom.as_str(), val),
+                UiPropKey::Name(start, end) => f(None, &entries.names[start..end], val),
+            }
+        }
+    }
+
     #[inline]
     pub fn array_len(&self, a: Val) -> Option<usize> {
         if !self.is_array(a) {
@@ -346,6 +437,28 @@ impl<'a> HostCtx<'a> {
             return None;
         }
         self.raw.borrow_mut().array_get(a, index)
+    }
+
+    /// Reads `a[index]`, returning any thrown JS getter exception instead of swallowing it.
+    #[inline]
+    pub(crate) fn try_array_get(&self, a: Val, index: usize) -> Result<Val, Val> {
+        if !self.is_array(a) {
+            return Ok(Val::Undefined);
+        }
+        self.raw.borrow_mut().try_array_get(a, index)
+    }
+
+    /// Current temporary slot watermark for this call frame.
+    #[inline]
+    pub(crate) fn slot_mark(&self) -> usize {
+        self.raw.borrow().slot_mark()
+    }
+
+    /// Reclaims temporary `Val::Slot` entries interned after `mark`.
+    /// Callers must ensure no `Val` allocated after `mark` is used afterward.
+    #[inline]
+    pub(crate) fn truncate_slots(&self, mark: usize) {
+        self.raw.borrow_mut().truncate_slots(mark);
     }
 
     #[inline]
@@ -381,6 +494,27 @@ impl<'a> HostCtx<'a> {
         f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static,
     ) -> Val {
         self.raw.borrow_mut().new_local_fn(name, Box::new(f))
+    }
+
+    /// Creates a GC-reclaimed stateless direct JS function without an intermediate `Box`.
+    #[inline]
+    pub(crate) fn new_static_fn(
+        &mut self,
+        name: &str,
+        f: fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
+    ) -> Val {
+        self.raw.borrow_mut().new_static_fn(name, f)
+    }
+
+    /// Creates a GC-reclaimed indexed direct JS function without an intermediate `Box`.
+    #[inline]
+    pub(crate) fn new_indexed_fn(
+        &mut self,
+        name: &str,
+        index: usize,
+        f: fn(&mut HostCtx<'_>, DirectArgs<'_>, usize) -> Result<Val, Val>,
+    ) -> Val {
+        self.raw.borrow_mut().new_indexed_fn(name, index, f)
     }
 
     /// Creates a one-shot GC-reclaimed single-thread direct JS function whose closure is dropped
@@ -421,8 +555,8 @@ impl<'a> HostCtx<'a> {
             let Some(settle) = ctx.pin_fn(args.get(0)) else {
                 return Err(ctx.type_error("async submit missing settle"));
             };
-            let done = shared.job();
-            let job_id = done.id;
+            let done = shared.job_for(ctx.vm_id());
+            let job_id = done.id();
             ctx.with_user_data_mut::<Sched, _>(|s| s.register_job(job_id, settle));
             if let Err(err) = f(ctx, args.tail(), done) {
                 if let Some(Some(handle)) =

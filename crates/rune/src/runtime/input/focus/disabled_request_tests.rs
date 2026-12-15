@@ -54,7 +54,7 @@ fn culled_feed_view(s: &CulledFeed, _: &mut Cx<CulledFeed>) -> El {
             .disabled(s.disabled)
             .child(
                 col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
-                    .children((0..s.edits.len()).map(|i| field(i))),
+                    .children((0..s.edits.len()).map(field)),
             ),
     )
 }
@@ -120,4 +120,65 @@ fn disabling_a_list_drops_its_culled_rows_focus() {
     assert!(!rt.state.edits[0].focused, "a disabled list kept its culled row's focus request");
     assert!(!rt.commit.virtual_inputs.values().any(|i| i.edit.focused), "a disabled list's culled field was collected as a focus request");
     assert!(rt.kbd.focus.path().is_none(), "a disabled list kept focus on its culled row");
+}
+#[test]
+fn editable_text_input_keeps_focus_across_commits_via_locally_focusable() {
+    #[derive(Default)]
+    struct State {
+        edit: TextEdit,
+        tick: u32,
+    }
+
+    fn edit_view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .key("root")
+            .size(240.0, 120.0)
+            .child(
+                text_input(&s.edit, style)
+                    .key("field")
+                    .size(200.0, 36.0)
+                    .on_edit(|st: &mut State| &mut st.edit),
+            )
+            .child(
+                el().key(format!("other-{}", s.tick))
+                    .size(80.0, 28.0)
+                    .focusable(true)
+                    .role("button"),
+            )
+    }
+
+    let mut rt = Runtime::new(State::default(), edit_view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.state.edit.focused, "focusing field must sync model edit.focused = true");
+
+    // An unrelated sibling rebuild while `s.edit.focused` remains true must preserve focus on
+    // the live editable text field.
+    rt.update(|s, _| {
+        s.tick = 1;
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("field"),
+        "keep_focus must retain focus on a live editable text_input while edit.focused is true"
+    );
+    assert!(rt.state.edit.focused);
+
+    // Explicitly clearing `s.edit.focused = false` must blur the field cleanly instead of
+    // keeping focus pinned across the commit.
+    rt.update(|s, _| {
+        s.edit.focused = false;
+        s.tick = 2;
+    });
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt),
+        None,
+        "explicit model-driven edit.focused = false must blur the text_input cleanly"
+    );
+    assert!(!rt.state.edit.focused);
 }

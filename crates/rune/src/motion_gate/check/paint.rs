@@ -2,8 +2,20 @@
 //! blurs, shadow, effect payload, image and place in the paint order, and how far apart two
 //! frames of it look.
 
+use std::sync::Arc;
+
 use crate::color::{Color, over};
 use crate::el::motion::MotionIntent;
+
+/// Device-pixel bounds and per-glyph origins of emitted non-apron `KIND_GLYPH` instances on one
+/// node, for `pixel-jitter`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphProbe {
+    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]`.
+    pub bounds: [f32; 4],
+    /// Per-glyph `[x, y]` device-pixel origins in emission order.
+    pub origins: Arc<[[f32; 2]]>,
+}
 
 /// Colours an element paints, in linear RGBA (`C_*` index them).
 pub const COLORS: usize = 6;
@@ -43,6 +55,9 @@ pub struct Paint {
     pub rank: u32,
     /// [`MotionIntent`] bits marked on it or an element it sits in.
     pub intent: u16,
+    /// [`MotionIntent`] bits marked directly on this element itself (excluding ancestors), so
+    /// `alpha-kick` honors explicit `MotionIntent::CUT` on the named layer only.
+    pub own_intent: u16,
     /// It or its parent changes at once by design (`El::instant_changes`).
     pub instant: bool,
     /// Channels (a bit per index in [`CHANNELS`]) it lands at once by design: those its own
@@ -52,11 +67,19 @@ pub struct Paint {
     /// when it has a `group_color`). A highlight lands with the pointer by design, so a fill or
     /// group colour that steps with these isn't a snap.
     pub pointer: [f32; 2],
+    /// Unsnapped exact screen edges `[x0, y0, x1, y1]` in device px (before `pixel_snap` /
+    /// `SnapPhase` / `offset_delta_px`), for `pixel-jitter`.
+    pub exact_px: Option<[f32; 4]>,
+    /// Snapped painted box edges `[x0, y0, x1, y1]` in device px, for `pixel-jitter`.
+    pub box_px: Option<[f32; 4]>,
+    /// Device-pixel bounds and per-glyph origins of emitted non-apron `KIND_GLYPH` instances on
+    /// this node, for `pixel-jitter`.
+    pub glyph_px: Option<GlyphProbe>,
 }
 
 impl Default for Paint {
     fn default() -> Self {
-        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, instant: false, at_once: 0, pointer: [0.0; 2] }
+        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, own_intent: 0, instant: false, at_once: 0, pointer: [0.0; 2], exact_px: None, box_px: None, glyph_px: None }
     }
 }
 
@@ -115,10 +138,15 @@ pub fn oklab_de(a: Color, b: Color) -> f32 {
         let [r, g, b, al] = over(c.premul(1.0), bg.premul(1.0));
         seen(Color { r, g, b, a: al })
     };
-    [Color::BLACK, Color::WHITE].into_iter().map(|bg| {
-        let (x, y) = (on(a, bg), on(b, bg));
-        ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
-    }).fold(0.0, f32::max)
+    [Color::BLACK, Color::WHITE]
+        .into_iter()
+        .map(|bg| {
+            let (x, y) = (on(a, bg), on(b, bg));
+            let (dl, da, db) = (x[0] - y[0], x[1] - y[1], x[2] - y[2]);
+            dl * dl + da * da + db * db
+        })
+        .fold(0.0, f32::max)
+        .sqrt()
 }
 
 /// How much a change over `area` pt² counts against a 40×40 control: a large surface's
@@ -239,8 +267,8 @@ pub fn value(p: &Paint, channel: &str) -> String {
         "blur" => format!("{:.1}", p.sizes[S_BLUR]),
         "backdrop-blur" => format!("{:.1}", p.sizes[S_BACKDROP]),
         "shadow-blur" => format!("{:.1}", p.sizes[S_SHADOW]),
-        "effect" => p.effect.map_or("none".into(), |d| format!("[{:.2} {:.2} {:.2} {:.2}]", d[0], d[1], d[2], d[3])),
-        "image" => p.image.map_or("none".into(), |(id, g)| format!("#{id}.{g}")),
+        "effect" => p.effect.map_or_else(|| "none".into(), |d| format!("[{:.2} {:.2} {:.2} {:.2}]", d[0], d[1], d[2], d[3])),
+        "image" => p.image.map_or_else(|| "none".into(), |(id, g)| format!("#{id}.{g}")),
         "z-order" => p.rank.to_string(),
         _ => String::new(),
     }

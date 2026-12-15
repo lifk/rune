@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune_motion::NodeId;
+#[cfg(any(test, target_arch = "wasm32"))]
 use serde_json::{Map, Value, json};
 
 use crate::el::El;
@@ -117,7 +118,7 @@ impl El {
 
     fn set_web_image(mut self, url: String, fit: Option<crate::SurfaceFit>) -> Self {
         let valid = crate::open_url::check_image_url(&url).ok();
-        if valid.is_some() || !self.vis.cold.is_empty() {
+        if valid.is_some() || self.vis.cold.web_image.is_some() {
             let cold = self.vis.cold_mut();
             cold.web_image = valid.map(|u| Rc::new(WebImage { url: Arc::from(u), fit }));
             if cold.web_image.is_some() {
@@ -134,16 +135,18 @@ impl<S> Runtime<S> {
     /// Visible [`El::web_image`] / [`El::web_image_fit`] elements from the last built frame, in
     /// paint order and CSS pixels.
     pub fn web_images(&self) -> &[WebImageDraw] {
-        self.core().paint.web_images()
+        self.core().web_images()
     }
 }
 
 /// Rounds `v` to 0.01 CSS pixels so bridge JSON stays compact and avoids float noise.
+#[cfg(any(test, target_arch = "wasm32"))]
 #[inline]
 fn round2(v: f32) -> f64 {
     (f64::from(v) * 100.0).round() / 100.0
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 #[inline]
 fn round4(v: f32) -> f64 {
     (f64::from(v) * 10_000.0).round() / 10_000.0
@@ -155,7 +158,7 @@ pub(crate) fn css_fit(fit: Option<crate::SurfaceFit>, unscaled: bool) -> &'stati
         "none"
     } else {
         match fit {
-            None => "fill",
+            None | Some(crate::SurfaceFit::Stretch) => "fill",
             Some(crate::SurfaceFit::Fit) => "contain",
             Some(crate::SurfaceFit::Fill) => "cover",
         }
@@ -178,7 +181,7 @@ pub(crate) fn css_position(anchor: [crate::Align; 2]) -> &'static str {
 }
 
 /// Serializes `draws` for `bridge.js::syncWebImages`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn to_json(draws: &[WebImageDraw]) -> String {
     if draws.is_empty() {
         return "[]".into();

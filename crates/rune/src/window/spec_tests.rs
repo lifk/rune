@@ -4,13 +4,13 @@ use winit::dpi::{LogicalSize, Size};
 #[test]
 fn launcher_preset_is_hidden_and_preserves_ordinary_defaults() {
     let preset = WindowOptions::launcher_panel();
-    assert!(preset.native.nonactivating_panel && preset.native.launcher);
-    assert!(!preset.options.visible && preset.options.borderless && preset.options.transparent);
+    assert!(preset.macos_options().nonactivating_panel && preset.macos_options().launcher);
+    assert!(!preset.visible && preset.borderless && preset.transparent);
     assert!(!MacWindowOptions::default().nonactivating_panel(true).launcher);
-    assert!(!preset.native.nonactivating_panel(false).launcher);
+    assert!(!preset.macos_options().nonactivating_panel(false).launcher);
     assert!(WindowOptions::default().visible);
     let spec = AppSpec::new("launcher", (300.0, 100.0), || (), |_, _| crate::el());
-    let app = App::new(spec).configured_options(WindowOptions::launcher_panel());
+    let app = App::new(spec).window_options(WindowOptions::launcher_panel());
     assert!(app.macos_window.launcher);
     assert!(!app.window_options.visible);
     let window = WindowSpec::from_app("launcher", app);
@@ -20,11 +20,11 @@ fn launcher_preset_is_hidden_and_preserves_ordinary_defaults() {
 #[test]
 fn amending_a_preset_keeps_its_launcher_behaviour() {
     let preset = WindowOptions::launcher_panel().macos(|native| native.corner_radius(16.0).shadow(true));
-    assert!(preset.native.launcher && preset.native.nonactivating_panel);
-    assert_eq!((preset.native.corner_radius, preset.native.shadow), (Some(16.0), Some(true)));
-    assert!(!preset.options.visible && preset.options.transparent);
+    assert!(preset.macos_options().launcher && preset.macos_options().nonactivating_panel);
+    assert_eq!((preset.macos_options().corner_radius, preset.macos_options().shadow), (Some(16.0), Some(true)));
+    assert!(!preset.visible && preset.transparent);
     let spec = AppSpec::new("launcher", (300.0, 100.0), || (), |_, _| crate::el());
-    let app = App::new(spec).configured_options(preset);
+    let app = App::new(spec).window_options(preset);
     assert!(app.macos_window.launcher);
     assert_eq!(app.macos_window.corner_radius, Some(16.0));
 }
@@ -135,7 +135,7 @@ fn windows_transparent_attributes_disable_redirection_bitmap() {
     assert!(overlay.transparent);
     assert!(format!("{overlay:?}").contains("no_redirection_bitmap: true"), "{overlay:?}");
 
-    let launcher = WindowOptions::launcher_panel().options.attributes("launcher", (300.0, 100.0), None, false);
+    let launcher = WindowOptions::launcher_panel().attributes("launcher", (300.0, 100.0), None, false);
     assert!(launcher.transparent);
     assert!(format!("{launcher:?}").contains("no_redirection_bitmap: true"), "{launcher:?}");
 }
@@ -178,9 +178,12 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_focus(|_, _, _| {})
         .on_modifiers(|_, _, _| {})
         .on_visibility(|_, _, _| {})
+        .on_network_change(|_, _, _| {})
         .on_file_drag(|_, _, _| {})
+        .on_frame_landed(|_, _, _| {})
         .on_rest(|_, _| false)
         .on_ime(|_, _, _| false)
+        .on_back_gesture(|_, _, _| false)
         .on_field_menu(|_, _, _| {})
         .on_popup_menu(|_, _, _| {})
         .in_window_popup_menus(true)
@@ -190,11 +193,12 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_quit(|_, _| {})
         .turn_scope(|_| {}, |_| {})
         .on_reopen(|_, _, _| false)
-        .on_power(|_, _, _| {})
+        .on_power(|_, _, _| {}).on_clipboard_change(|_, _| {})
         .on_open_url(|_, _, _| {})
         .on_open_files(|_, _, _| {})
         .on_open_args(|_, _, _| {})
         .on_spotlight_open(|_, _, _| {})
+        .on_share(|_, _, _| {})
         .on_window(|_| {})
         .on_window_released(|_| {})
         .on_ready(|_| {})
@@ -217,14 +221,14 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert_eq!(window.app.runtime.max_native_materials, 8);
     assert!(window.app.runtime.modifier_keys && window.app.runtime.media_keys && window.app.runtime.tab_visits_controls);
     assert!(window.app.runtime.on_focus.is_some() && window.app.runtime.on_mods.is_some());
-    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_file_drag.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some() && window.app.runtime.in_window_popup_menus);
+    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_network_change.is_some() && window.app.runtime.on_file_drag.is_some() && window.app.runtime.on_frame_landed.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_back_gesture.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some() && window.app.runtime.in_window_popup_menus);
     assert_eq!(window.app.runtime.dev_stats.map(|f| f()).as_deref(), Some("stats"));
     assert!(window.app.fit_content_height && window.app.float_on_open && window.app.open_inactive);
     assert_eq!(window.app.app_id.as_deref(), Some("io.example.Main.Secondary"));
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some());
+    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_clipboard_change.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some() && window.app.on_share.is_some());
     assert!(window.app.on_window.is_some() && window.app.on_window_released.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
     assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
@@ -399,25 +403,27 @@ fn windows_window_options_defaults_and_builders() {
 }
 
 #[test]
-fn configured_options_chains_windows_and_macos_without_clobbering() {
-    let from_windows = WindowOptions { borderless: true, ..Default::default() }
-        .windows(WindowsWindowOptions::default().undecorated_shadow(true).tool_window(true))
-        .macos(|mac| mac.shadow(false).exclude_from_capture(true));
-    assert!(from_windows.options.borderless);
-    assert_eq!(from_windows.windows.undecorated_shadow, Some(true));
-    assert!(from_windows.windows.tool_window && !from_windows.windows.no_activate);
-    assert_eq!(from_windows.native.shadow, Some(false));
-    assert_eq!(from_windows.native.exclude_from_capture, Some(true));
+fn window_options_chains_windows_and_macos_without_clobbering() {
+    let from_windows = WindowOptions::default()
+        .borderless(true)
+        .windows(|win| win.undecorated_shadow(true).tool_window(true))
+        .windows(|win| win.skip_taskbar(true))
+        .macos(|mac| mac.shadow(false))
+        .macos(|mac| mac.exclude_from_capture(true));
+    assert!(from_windows.borderless);
+    assert_eq!(from_windows.windows_options().undecorated_shadow, Some(true));
+    assert!(from_windows.windows_options().tool_window && from_windows.windows_options().skip_taskbar && !from_windows.windows_options().no_activate);
+    assert_eq!(from_windows.macos_options().shadow, Some(false));
+    assert_eq!(from_windows.macos_options().exclude_from_capture, Some(true));
 
     let from_launcher = WindowOptions::launcher_panel()
         .windows(|win| win.no_activate(true).skip_taskbar(true).exclude_from_capture(true));
-    assert!(from_launcher.native.launcher && from_launcher.native.nonactivating_panel);
-    assert!(from_launcher.windows.no_activate);
-    assert!(from_launcher.windows.skip_taskbar && !from_launcher.windows.tool_window);
-    assert_eq!(from_launcher.windows.exclude_from_capture, Some(true));
+    assert!(from_launcher.macos_options().launcher && from_launcher.macos_options().nonactivating_panel);
+    assert!(from_launcher.windows_options().no_activate);
+    assert!(from_launcher.windows_options().skip_taskbar && !from_launcher.windows_options().tool_window);
+    assert_eq!(from_launcher.windows_options().exclude_from_capture, Some(true));
 
-    let plain: ConfiguredWindowOptions = WindowOptions::default().into();
-    assert_eq!(plain.windows, WindowsWindowOptions::default());
+    assert_eq!(WindowOptions::default().windows_options(), WindowsWindowOptions::default());
 }
 
 #[test]
@@ -447,9 +453,10 @@ fn app_and_window_spec_forward_windows_window_and_exclude_from_capture() {
     assert_eq!(reset.app.windows_window, WindowsWindowOptions::default());
     assert_eq!(reset.app.exclude_from_capture, Some(true));
 
-    let configured = WindowSpec::new("configured", spec()).configured_options(
-        WindowOptions { borderless: true, ..Default::default() }
-            .windows(win_opts.clone()),
+    let configured = WindowSpec::new("configured", spec()).options(
+        WindowOptions::default()
+            .borderless(true)
+            .windows(|_| win_opts.clone()),
     );
     assert_eq!(configured.app.windows_window, win_opts);
     assert!(configured.options.borderless);
@@ -670,19 +677,7 @@ fn app_and_window_spec_cpu_first_default_auto_and_retain_builder_value() {
     let back_to_auto = reset.cpu_first(crate::CpuFirst::Auto);
     assert_eq!(back_to_auto.app.cpu_first, crate::CpuFirst::Auto);
 
-    // Literal construction of WindowOptions stays unchanged.
-    let _literal = WindowOptions {
-        min_size: None,
-        max_size: None,
-        resizable: true,
-        borderless: false,
-        transparent: false,
-        visible: true,
-        always_on_top: false,
-        click_through: false,
-        position: None,
-        physical_size: None,
-    };
+    let _defaults = WindowOptions::default();
 }
 
 #[test]
@@ -788,8 +783,8 @@ fn mac_window_options_document_and_first_mouse_defaults_and_retention() {
     assert_eq!(via_spec.app.macos_window.accepts_first_mouse, Some(false));
     assert!(via_spec.app.macos_window.show_title);
 
-    let configured = WindowSpec::new("cfg", spec()).configured_options(
-        WindowOptions::default().macos(opts.clone()),
+    let configured = WindowSpec::new("cfg", spec()).options(
+        WindowOptions::default().macos(|_| opts.clone()),
     );
     assert_eq!(configured.app.macos_window.accepts_first_mouse, Some(false));
     assert_eq!(configured.app.macos_window.represented_file, opts.represented_file);
@@ -799,8 +794,8 @@ fn mac_window_options_document_and_first_mouse_defaults_and_retention() {
 
     // Amending launcher_panel keeps launcher behavior while setting accepts_first_mouse.
     let amended = WindowOptions::launcher_panel().macos(|m| m.accepts_first_mouse(false));
-    assert!(amended.native.launcher && amended.native.nonactivating_panel);
-    assert_eq!(amended.native.accepts_first_mouse, Some(false));
+    assert!(amended.macos_options().launcher && amended.macos_options().nonactivating_panel);
+    assert_eq!(amended.macos_options().accepts_first_mouse, Some(false));
 
     // Runtime document overlay keeps other MacWindowOptions fields intact and applies updates/clears.
     let updated_path = Some(std::path::PathBuf::from("/tmp/rune-notes/ideas.md"));
@@ -900,14 +895,14 @@ fn mac_window_options_color_space_defaults_to_srgb_and_retains_override() {
     // Replacing WindowOptions via WindowSpec::options resets MacWindowOptions back to defaults.
     assert_eq!(via_spec.options(WindowOptions::default()).app.macos_window.color_space, MacColorSpace::Srgb);
 
-    let configured = WindowSpec::new("cfg", spec()).configured_options(
-        WindowOptions::default().macos(unmanaged.clone()),
+    let configured = WindowSpec::new("cfg", spec()).options(
+        WindowOptions::default().macos(|_| unmanaged.clone()),
     );
     assert_eq!(configured.app.macos_window.color_space, MacColorSpace::Unmanaged);
 
     let amended = WindowOptions::launcher_panel().macos(|m| m.color_space(MacColorSpace::Unmanaged));
-    assert!(amended.native.launcher && amended.native.nonactivating_panel);
-    assert_eq!(amended.native.color_space, MacColorSpace::Unmanaged);
+    assert!(amended.macos_options().launcher && amended.macos_options().nonactivating_panel);
+    assert_eq!(amended.macos_options().color_space, MacColorSpace::Unmanaged);
 
     assert_eq!(unmanaged.with_portable_exclude(Some(true)).color_space, MacColorSpace::Unmanaged);
     assert_eq!(unmanaged.with_runtime_document(None, Some(&true)).color_space, MacColorSpace::Unmanaged);
@@ -954,19 +949,19 @@ fn app_and_window_spec_wide_color_defaults_false_and_retains_opt_in() {
 
 #[test]
 fn app_and_window_spec_vsync_defaults_true_and_retains_opt_out() {
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
     let spec = || AppSpec::new("low-latency", (960.0, 640.0), || (), |_, _| crate::el());
-    assert!(App::new(spec()).vsync);
-    assert!(!App::new(spec()).vsync(false).vsync);
-    assert!(App::new(spec()).vsync(false).vsync(true).vsync);
-
-    let from_app = WindowSpec::from_app("low-latency", App::new(spec()).vsync(false));
-    assert!(!from_app.app.vsync);
-
+    let def = App::new(spec()); assert_eq!((def.vsync, def.present_mode), (true, None));
+    assert!(!App::new(spec()).vsync(false).vsync && App::new(spec()).vsync(false).vsync(true).vsync);
+    let pm_mb = App::new(spec()).vsync(false).present_mode(Mailbox); assert_eq!((pm_mb.present_mode, pm_mb.vsync), (Some(Mailbox), true));
+    let pm_imm = App::new(spec()).present_mode(Immediate); assert_eq!((pm_imm.present_mode, pm_imm.vsync), (Some(Immediate), false));
+    assert_eq!((App::new(spec()).present_mode(AutoNoVsync).vsync, App::new(spec()).present_mode(Mailbox).vsync(true).present_mode), (false, None));
+    assert!(!WindowSpec::from_app("low-latency", App::new(spec()).vsync(false)).app.vsync);
     let via_spec = WindowSpec::new("low-latency", spec()).vsync(false);
-    assert!(!via_spec.app.vsync);
-    // Replacing WindowOptions keeps portable/window-level vsync intact.
-    assert!(!via_spec.options(WindowOptions::default()).app.vsync);
-    assert!(WindowSpec::new("low-latency", spec()).vsync(false).vsync(true).app.vsync);
+    assert!(!via_spec.app.vsync && !via_spec.options(WindowOptions::default()).app.vsync);
+    let pm_spec = WindowSpec::new("low-latency", spec()).present_mode(FifoRelaxed).options(WindowOptions::default());
+    assert_eq!((pm_spec.app.present_mode, pm_spec.app.vsync), (Some(FifoRelaxed), true));
+    let cl = WindowSpec::new("low-latency", spec()).present_mode(Immediate).vsync(true); assert_eq!((cl.app.present_mode, cl.app.vsync), (None, true));
 }
 
 #[test]

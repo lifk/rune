@@ -23,8 +23,47 @@ impl Tx {
         self.cold_mut().hdr = Some(hdr);
     }
 
+    /// Switch this window's wide-color drawable depth between
+    /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16) (8 bytes/px, full EDR/HDR) and
+    /// [`WideColorDepth::Compact`](crate::WideColorDepth::Compact) (4 bytes/px `BGR10_XR*` on
+    /// opaque native Metal `Apple3+` windows) from the next frame, reconfiguring the surface
+    /// before acquiring the next drawable so no undefined frame is ever presented. No-op when the
+    /// window is already in `depth`, is not wide-color, is transparent, or runs off native Metal.
+    pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
+        self.cold_mut().wide_color_depth = Some(depth);
+    }
+
+    /// Pause (`true`) or resume (`false`) every animated image (`GIF`, `WebP`, `APNG`) drawn in
+    /// this window, without rebuilding the view or attaching per-image
+    /// [`AnimationControl`](crate::AnimationControl) handles.
+    ///
+    /// Unpaused (`false`) by default. Pair with [`App::on_focus`](crate::App::on_focus) or
+    /// [`App::on_visibility`](crate::App::on_visibility) to stop scheduling image animation frame
+    /// wakes while the window is unfocused or occluded:
+    ///
+    /// ```
+    /// # use rune::{App, AppSpec, el};
+    /// # let spec = AppSpec::new("Demo", (320.0, 200.0), || (), |_, _| el());
+    /// let _app = App::new(spec)
+    ///     .on_focus(|_, focused, tx| tx.set_animated_images_paused(!focused));
+    /// ```
+    ///
+    /// While paused, visible animated images (both uncontrolled [`Image::pixels`](crate::Image::pixels)
+    /// views and playing [`Image::controlled`](crate::Image::controlled) views, including inline
+    /// pill images) hold their currently displayed frame with zero frame-advance timer wakes or
+    /// background stream prefetches, and newly inserted animated images start held on their first
+    /// frame. Resuming continues smoothly from each held frame without fast-forwarding across the
+    /// paused interval. Per-image [`AnimationControl::pause`](crate::AnimationControl::pause)
+    /// state remains independent, so resuming the window never unpauses an individually paused
+    /// image. Asking for the state already active is a no-op; if multiple handlers call this in
+    /// one turn, the latest call wins.
+    pub fn set_animated_images_paused(&mut self, paused: bool) {
+        self.cold_mut().animated_images_paused = Some(paused);
+    }
+
     /// Record this window's presented frames into `rewind` from the next frame, or stop with
     /// `None` (see [`crate::rewind`]). Nothing records until a handler asks.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub fn record_rewind(&mut self, rewind: Option<&crate::rewind::Rewind>) {
         self.cold_mut().rewind = Some(rewind.cloned());
     }
@@ -93,6 +132,38 @@ impl Tx {
         cold.script_fallbacks = Some(crate::text::build_script_map(entries));
     }
 
+    /// Sets (or clears when `css` parses to no features) the default OpenType features for
+    /// `family` across every window and overlay on this thread, invalidating shaped layouts and
+    /// updating [`rune::text::measure`](crate::text::measure) and
+    /// [`rune::text::font_epoch`](crate::text::font_epoch).
+    ///
+    /// Features apply **only** to runs shaped with a face of `family`, layered under explicit
+    /// `TextStyle::features`, `El::font_features`, and `SpanStyle` features, so stylistic sets
+    /// never leak onto fallback fonts or a user-selected system font.
+    pub fn set_family_features(&mut self, family: impl AsRef<str>, css: impl AsRef<str>) {
+        let feats = crate::text::parse_css_features(css.as_ref());
+        self.set_family_feature_list(family, feats);
+    }
+
+    /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
+    /// `family` across every window and overlay on this thread.
+    pub fn set_family_feature_list(
+        &mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            self.cold_mut().family_feature_updates.push((key, feats));
+        }
+    }
+
+    /// Clears any default OpenType features registered for `family` across every window and
+    /// overlay on this thread.
+    pub fn clear_family_features(&mut self, family: impl AsRef<str>) {
+        self.set_family_feature_list(family, std::iter::empty());
+    }
+
     /// Registers font bytes (TTF, OTF, TTC, or variable font) into the process-wide font
     /// collection at runtime, returning the registered family names in registration order.
     ///
@@ -121,6 +192,20 @@ impl Tx {
         families
     }
 
+    /// Registers static embedded font bytes (`&'static [u8]`) into the process-wide font
+    /// collection at runtime with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font)
+    /// slices, returning the registered family names in registration order.
+    ///
+    /// Identical to [`Self::add_font`], but wraps raw SFNT `&'static [u8]` slices directly
+    /// without copying bytes into a heap `Arc<[u8]>`. WOFF2 slices are still decoded on demand
+    /// when WOFF2 support is enabled. Duplicate slices deduplicate without rehashing raw SFNT
+    /// bytes, invalidating layouts, or advancing [`rune::text::font_epoch`](crate::text::font_epoch).
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
+        if added { self.cold_mut().fonts_added = true; }
+        families
+    }
+
     /// Shapes and breaks the text of `view` into the window's layout cache in its next idle turn,
     /// laid out as the window would lay it out (at its own size, or at `size` in points), without
     /// mounting it: nothing draws, hits, animates or is announced, and no handler runs. A view shown
@@ -131,28 +216,70 @@ impl Tx {
     /// held, the latest, for the window whose state `view` reads; it never runs on a turn with
     /// input waiting, and an idle window wakes for it no more once it ran.
     pub fn prepare_text<S: 'static>(&mut self, view: fn(&S, &mut crate::Cx<S>) -> crate::El, size: Option<(f32, f32)>) {
-        PREPARE.with_borrow_mut(|a| *a = Some((Box::new(view), size)));
+        PREPARE.with_borrow_mut(|a| *a = Some((PreparedSlot::Typed(Box::new(view)), size)));
     }
 
-    /// Takes `prepare_text`'s request if it is for a window of state `S`.
+    /// [`Self::prepare_text`] delivering the active window's state via
+    /// [`StateRef`](crate::StateRef) and an erased [`Cx<()>`](crate::Cx) so non-generic handlers
+    /// can warm text layouts without naming `S`.
+    ///
+    /// Shares the single latest-wins thread-local slot with [`Self::prepare_text`]. Call
+    /// [`StateRef::cast`](crate::StateRef::cast) inside `view` (returning an empty
+    /// [`el()`](crate::el) on `None`) if multiple windows with different state types share the
+    /// thread or a playground stage may have been dropped.
+    pub fn prepare_text_erased(
+        &mut self,
+        view: impl Fn(crate::states::StateRef<'_>, &mut crate::Cx<()>) -> crate::El + 'static,
+        size: Option<(f32, f32)>,
+    ) {
+        PREPARE.with_borrow_mut(|a| *a = Some((PreparedSlot::Erased(Box::new(view)), size)));
+    }
+
+    /// Takes `prepare_text`'s or `prepare_text_erased`'s request if it applies to state `S`.
     #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn take_prepared<S: 'static>() -> Option<(fn(&S, &mut crate::Cx<S>) -> crate::El, Option<(f32, f32)>)> {
+    pub(crate) fn take_prepared<S: 'static>() -> Option<(PreparedRequest<S>, Option<(f32, f32)>)> {
         if !Self::prepare_owed::<S>() { return None; }
-        let (view, size) = PREPARE.with_borrow_mut(Option::take)?;
-        Some((*view.downcast::<fn(&S, &mut crate::Cx<S>) -> crate::El>().ok()?, size))
+        let (slot, size) = PREPARE.with_borrow_mut(Option::take)?;
+        let req = match slot {
+            PreparedSlot::Typed(view) => {
+                PreparedRequest::Typed(*view.downcast::<fn(&S, &mut crate::Cx<S>) -> crate::El>().ok()?)
+            }
+            PreparedSlot::Erased(view) => PreparedRequest::Erased(view),
+        };
+        Some((req, size))
     }
 
-    /// Whether `prepare_text` holds a request for a window of state `S`.
+    /// Whether `prepare_text` or `prepare_text_erased` holds a request for a window of state `S`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_owed<S: 'static>() -> bool {
-        PREPARE.with_borrow(|a| a.as_ref().is_some_and(|(view, _)| view.is::<fn(&S, &mut crate::Cx<S>) -> crate::El>()))
+        PREPARE.with_borrow(|a| {
+            a.as_ref().is_some_and(|(slot, _)| match slot {
+                PreparedSlot::Typed(view) => view.is::<fn(&S, &mut crate::Cx<S>) -> crate::El>(),
+                PreparedSlot::Erased(_) => true,
+            })
+        })
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) type ErasedPrepareFn =
+    Box<dyn Fn(crate::states::StateRef<'_>, &mut crate::Cx<()>) -> crate::El>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum PreparedRequest<S: 'static> {
+    Typed(fn(&S, &mut crate::Cx<S>) -> crate::El),
+    Erased(ErasedPrepareFn),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum PreparedSlot {
+    Typed(Box<dyn std::any::Any>),
+    Erased(ErasedPrepareFn),
+}
+
 thread_local! {
-    /// `Tx::prepare_text`'s latest request on this thread: the view, boxed, and its size in points
-    /// if not the window's.
+    /// `Tx::prepare_text` / `Tx::prepare_text_erased`'s latest request on this thread and its size
+    /// in points if not the window's.
     #[allow(clippy::type_complexity)]
-    static PREPARE: std::cell::RefCell<Option<(Box<dyn std::any::Any>, Option<(f32, f32)>)>> = const { std::cell::RefCell::new(None) };
+    static PREPARE: std::cell::RefCell<Option<(PreparedSlot, Option<(f32, f32)>)>> = const { std::cell::RefCell::new(None) };
 }

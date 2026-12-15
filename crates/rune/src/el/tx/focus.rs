@@ -5,13 +5,15 @@
 use crate::El;
 use crate::Tx;
 
-/// Which asked for focus: [`Tx::focus`], [`Tx::focus_when_shown`], or [`Tx::return_focus`]
-/// handing it back.
+/// Which asked for focus: [`Tx::focus`], [`Tx::focus_when_shown`], [`Tx::focus_next_in`],
+/// [`Tx::focus_previous_in`], or [`Tx::return_focus`] handing it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusAsk {
     Focus,
     WhenShown,
     Return,
+    NextIn,
+    PreviousIn,
 }
 
 /// Deferred operation on the runtime's saved pre-menubar focus target.
@@ -46,7 +48,14 @@ impl Tx {
     /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
     /// in the same change wins over it. Nothing happens when no such element shows.
     pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
-        self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Focus));
+        self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
+    }
+
+    /// [`Tx::focus`] scoped to elements inside an ancestor keyed `scope` (matching
+    /// [`Tx::scroll_into_view_in`]), so repeated controls sharing a local key (such as a drag
+    /// handle keyed `"grip"` inside each row of a list) never collide across rows.
+    pub fn focus_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
     }
 
     /// [`Tx::focus`] for an element that may not be shown yet: content still loading, a card that
@@ -56,7 +65,37 @@ impl Tx {
     /// the prompt). It's dropped when the user presses a key or a pointer button, or when another
     /// focus is asked for.
     pub fn focus_when_shown(&mut self, key: impl Into<String>, ring: bool) {
-        self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::WhenShown));
+        self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// [`Tx::focus_when_shown`] scoped to elements inside an ancestor keyed `scope` (matching
+    /// [`Tx::focus_in`] and [`Tx::scroll_into_view_in`]).
+    pub fn focus_when_shown_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// Move keyboard focus to the next Tab stop strictly inside the element keyed `scope` once
+    /// this handler's change is on screen, drawing its focus ring when `ring` (`:focus-visible`)
+    /// and scrolling it into view like Tab.
+    ///
+    /// Respects `tab_index`, roving `El::focus_group`s, `El::disabled`, `El::inert`, active
+    /// modals, key layers, inline `Link`s, `caret_row_stops`, and `Cx::tab_into_view`. When
+    /// focus is outside `scope` (or nowhere), lands on the first stop inside `scope`. Clamps at
+    /// the last stop without wrapping or exiting the host page, and does nothing when `scope` is
+    /// missing or has no reachable stops.
+    pub fn focus_next_in(&mut self, scope: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::NextIn));
+    }
+
+    /// Move keyboard focus to the previous Tab stop strictly inside the element keyed `scope`
+    /// once this handler's change is on screen, drawing its focus ring when `ring`
+    /// (`:focus-visible`) and scrolling it into view like Shift+Tab.
+    ///
+    /// Mirror of [`Tx::focus_next_in`]: lands on the last stop inside `scope` when focus is
+    /// outside `scope` (or nowhere), and clamps at the first stop without wrapping or exiting
+    /// the host page.
+    pub fn focus_previous_in(&mut self, scope: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::PreviousIn));
     }
 
     /// [`Tx::focus`] for focus a closing menu or popover hands back to its trigger, as a web
@@ -74,7 +113,7 @@ impl Tx {
         if !self.blur
             && self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return)
         {
-            self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Return));
+            self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Return));
         }
     }
 
@@ -169,6 +208,7 @@ impl Tx {
     /// The range is clamped to the text and its character boundaries; Cmd+C then copies it and Cmd+A selects all of its text or group.
     /// Nothing happens when `key` (the element's final key; a [`memo`](crate::memo())'s id replaces one set inside) names no selectable text.
     pub fn select_text(&mut self, key: impl Into<String>, range: std::ops::Range<usize>) {
+        crate::runtime::hooks::register_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::Range(key.into(), range));
         cold.select_from_change = false;
@@ -179,6 +219,7 @@ impl Tx {
     /// does (including from the first to the last row of a virtual list): `select_all_text("note")`
     /// on a selectable `Markdown` keyed `note` selects the whole document. After this handler's commit, as [`Tx::select_text`], with its `key` rules.
     pub fn select_all_text(&mut self, key: impl Into<String>) {
+        crate::runtime::hooks::register_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::All(key.into()));
         cold.select_from_change = false;
@@ -186,6 +227,7 @@ impl Tx {
 
     /// Clear the [`El::selectable`] text selection, as a click elsewhere does.
     pub fn clear_text_selection(&mut self) {
+        crate::runtime::hooks::register_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::Clear);
         cold.select_from_change = false;

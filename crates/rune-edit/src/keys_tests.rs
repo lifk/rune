@@ -116,7 +116,7 @@ const EXPECTED_WASM: [[bool; 3]; 32] = [
 
 #[test]
 fn primary_alone_matches_truth_table_for_all_modifier_combinations_and_platforms() {
-    let table = if cfg!(target_arch = "wasm32") {
+    let table = if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         &EXPECTED_WASM
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         &EXPECTED_MACOS
@@ -163,10 +163,14 @@ fn is_command_chord_matches_platform_alt_and_altgr_conventions() {
         // Plain and Shift text (including Linux and Windows Right-Alt AltGr) always types.
         (text("d", Mods::default()), [false, false, false]),
         (text("D", Mods { shift: true, ..Mods::default() }), [false, false, false]),
-        // Alt alone (or with Shift/Super) types on macOS (Option), but is a chord elsewhere.
+        // Alt alone (or with Shift) types on macOS (Option), but is a chord elsewhere.
         (text("d", Mods { alt: true, ..Mods::default() }), [false, true, true]),
         (text("D", Mods { alt: true, shift: true, ..Mods::default() }), [false, true, true]),
-        (text("d", Mods { alt: true, logo: true, ..Mods::default() }), [false, true, true]),
+        // Alt+Logo is Option+⌘ on macOS and Alt+Super elsewhere: a command chord on every platform.
+        (text("d", Mods { alt: true, logo: true, ..Mods::default() }), [true, true, true]),
+        // Logo+Shift (⌘⇧K) and Logo+Space (⌘Space) are command chords on macOS, not off macOS.
+        (text("K", Mods { logo: true, shift: true, ..Mods::default() }), [true, false, false]),
+        (text(" ", Mods { logo: true, ..Mods::default() }), [true, false, false]),
         // Ctrl+Alt is AltGr off macOS (types), but a command chord on macOS.
         (text("€", Mods { ctrl: true, cmd: true, alt: true, ..Mods::default() }), [true, false, false]),
         (text("€", Mods { ctrl: true, alt: true, ..Mods::default() }), [true, false, false]),
@@ -266,4 +270,18 @@ fn browser_platform_detects_windows_mac_and_linux_with_uad_precedence() {
             "userAgentData={uad:?}, platform={platform:?}"
         );
     }
+}
+
+#[test]
+fn mods_constants_and_combinators() {
+    assert!(Mods::NONE.is_empty());
+    assert_eq!(Mods::NONE, Mods::default());
+    assert!(!Mods::ALT.is_empty());
+    assert!(Mods::CMD.primary());
+    const CHORD: Mods = Mods::CTRL.union(Mods::SHIFT);
+    assert_eq!(CHORD, Mods::CTRL | Mods::SHIFT);
+    assert!(CHORD.ctrl && CHORD.shift && !CHORD.alt && !CHORD.cmd && !CHORD.logo);
+    let mut acc = Mods::ALT;
+    acc |= Mods::LOGO;
+    assert_eq!(acc, Mods { alt: true, logo: true, ..Mods::NONE });
 }

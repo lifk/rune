@@ -298,6 +298,7 @@ fn destroy_closes_wake_gate_before_touch_cancel_and_detach_callbacks() {
             x: 10.0,
             y: 20.0,
             time_secs: 1.0,
+            telemetry: Default::default(),
         },
     );
 
@@ -503,13 +504,22 @@ fn sanitizes_dynamic_type_text_scale_bounds_and_invalid_values() {
 #[test]
 fn decodes_all_observed_uikit_lifecycle_notifications() {
     use super::lifecycle::{
-        LifecycleNotification, OBSERVED_NOTIFICATIONS, UI_A11Y_REDUCE_MOTION_CHANGED,
+        LifecycleNotification, NS_CURRENT_LOCALE_DID_CHANGE, NS_SYSTEM_CLOCK_DID_CHANGE,
+        NS_SYSTEM_TIME_ZONE_DID_CHANGE, OBSERVED_NOTIFICATIONS, UI_A11Y_BOLD_TEXT_CHANGED,
+        UI_A11Y_BUTTON_SHAPES_CHANGED, UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED,
+        UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED, UI_A11Y_INVERT_COLORS_CHANGED,
+        UI_A11Y_REDUCE_MOTION_CHANGED, UI_A11Y_REDUCE_TRANSPARENCY_CHANGED,
         UI_APP_DID_BECOME_ACTIVE, UI_APP_DID_ENTER_BACKGROUND, UI_APP_DID_RECEIVE_MEMORY_WARNING,
-        UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE, UI_APP_WILL_TERMINATE,
-        UI_CONTENT_SIZE_CATEGORY_CHANGED, notification_from_name,
+        UI_APP_SIGNIFICANT_TIME_CHANGE, UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE,
+        UI_APP_WILL_TERMINATE, UI_CONTENT_SIZE_CATEGORY_CHANGED,
+        UI_LARGE_CONTENT_VIEWER_ENABLED_STATUS_CHANGED, notification_from_name,
     };
 
-    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 8);
+    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 19);
+    assert_eq!(
+        notification_from_name(UI_LARGE_CONTENT_VIEWER_ENABLED_STATUS_CHANGED),
+        Some(LifecycleNotification::LargeContentViewerEnabledChanged)
+    );
     assert_eq!(
         notification_from_name(UI_APP_WILL_RESIGN_ACTIVE),
         Some(LifecycleNotification::WillResignActive)
@@ -539,8 +549,48 @@ fn decodes_all_observed_uikit_lifecycle_notifications() {
         Some(LifecycleNotification::ReduceMotionChanged)
     );
     assert_eq!(
+        notification_from_name(UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED),
+        Some(LifecycleNotification::IncreasedContrastChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_REDUCE_TRANSPARENCY_CHANGED),
+        Some(LifecycleNotification::ReducedTransparencyChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_BOLD_TEXT_CHANGED),
+        Some(LifecycleNotification::BoldTextChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_BUTTON_SHAPES_CHANGED),
+        Some(LifecycleNotification::ButtonShapesChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED),
+        Some(LifecycleNotification::DifferentiateWithoutColorChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_INVERT_COLORS_CHANGED),
+        Some(LifecycleNotification::InvertColorsChanged)
+    );
+    assert_eq!(
         notification_from_name(UI_CONTENT_SIZE_CATEGORY_CHANGED),
         Some(LifecycleNotification::ContentSizeCategoryChanged)
+    );
+    assert_eq!(
+        notification_from_name(NS_SYSTEM_TIME_ZONE_DID_CHANGE),
+        Some(LifecycleNotification::TimeZoneChanged)
+    );
+    assert_eq!(
+        notification_from_name(NS_CURRENT_LOCALE_DID_CHANGE),
+        Some(LifecycleNotification::LocaleChanged)
+    );
+    assert_eq!(
+        notification_from_name(NS_SYSTEM_CLOCK_DID_CHANGE),
+        Some(LifecycleNotification::SystemClockChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_APP_SIGNIFICANT_TIME_CHANGE),
+        Some(LifecycleNotification::SignificantTimeChange)
     );
     assert_eq!(notification_from_name("UIDeviceOrientationDidChangeNotification"), None);
 }
@@ -597,6 +647,66 @@ fn reduce_motion_and_dynamic_type_propagate_into_cx_and_invalidate_memos() {
     rt.frame(0.0);
     assert!((scale.get() - (33.0 / 17.0)).abs() < 1e-6);
     assert_eq!(memo_builds.get(), 3);
+}
+
+#[test]
+fn increased_contrast_and_reduced_transparency_propagate_into_cx_and_invalidate_memos() {
+    use crate::{Cx, El, Env, Runtime, el, memo, text};
+
+    struct Probe {
+        contrast: Rc<Cell<bool>>,
+        transparency: Rc<Cell<bool>>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    let contrast = Rc::new(Cell::new(false));
+    let transparency = Rc::new(Cell::new(false));
+    let memo_builds = Rc::new(Cell::new(0));
+
+    let mut rt = Runtime::new(
+        Probe {
+            contrast: contrast.clone(),
+            transparency: transparency.clone(),
+            memo_builds: memo_builds.clone(),
+        },
+        |s: &Probe, cx: &mut Cx<Probe>| -> El {
+            let ic = cx.system_increased_contrast();
+            let rt_pref = cx.system_reduced_transparency();
+            s.contrast.set(ic);
+            s.transparency.set(rt_pref);
+            let builds = s.memo_builds.clone();
+            el().size(390.0, 844.0).child(memo("ios-a11y-prefs", 0u8, move || {
+                builds.set(builds.get() + 1);
+                text(format!("{ic}:{rt_pref}"))
+            }))
+        },
+        (390.0, 844.0),
+        Env::new(true, 3.0),
+    );
+
+    rt.frame(0.0);
+    assert!(!contrast.get());
+    assert!(!transparency.get());
+    assert_eq!(memo_builds.get(), 1);
+
+    rt.set_system_increased_contrast(true);
+    rt.frame(0.0);
+    assert!(contrast.get());
+    assert!(!transparency.get());
+    assert_eq!(memo_builds.get(), 2);
+
+    rt.set_system_reduced_transparency(true);
+    rt.frame(0.0);
+    assert!(contrast.get());
+    assert!(transparency.get());
+    assert_eq!(memo_builds.get(), 3);
+
+    rt.set_system_increased_contrast(false);
+    rt.set_system_reduced_transparency(false);
+    rt.frame(0.0);
+    assert!(!contrast.get());
+    assert!(!transparency.get());
+    assert_eq!(memo_builds.get(), 4);
 }
 
 #[test]

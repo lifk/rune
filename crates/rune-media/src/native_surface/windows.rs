@@ -1,181 +1,59 @@
 //! D3D shared textures from another process or API, read on Rune's D3D12 device.
 //!
-//! The producer renders BGRA8 frames into textures it shares by name (a D3D11 texture made with
-//! `D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, then
-//! `IDXGIResource1::CreateSharedHandle`, or a D3D12 one with `CreateSharedHandle`), on the adapter
-//! from [`adapter_luid`]. Rune copies a pushed frame into a texture of its own the first time it
-//! draws it, so the shared texture is read once, in one short submission. When the frame names a
-//! release fence, Rune signals it to the frame's value on its GPU queue after that copy; the
-//! producer may write the texture again once the fence reaches the value. A frame replaced before
-//! it was drawn is never read and signals nothing: the next frame's higher value covers it.
+//! Producers deliver `BGRA8`, `RGBA16F`, `NV12`, or `P010` frames via:
+//! - a named shared texture ([`SharedTexture::named`]),
+//! - an unnamed NT shared handle ([`SharedTexture::from_nt_handle`]),
+//! - a shared `ID3D11Texture2D` ([`SharedTexture::from_d3d11_texture`]) or `ID3D12Resource`
+//!   ([`SharedTexture::from_d3d12_resource`]), including indexed slices of texture arrays, or
+//! - a non-shared D3D11 decoder texture array copied on the GPU through [`D3d11FrameBridge`],
+//!   on the adapter from [`adapter_luid`].
+//!
+//! Rune copies a pushed frame into a pooled texture of its own the first time it draws it, so the
+//! shared texture is read once, in one short submission. When the frame names a release fence or
+//! attaches [`SharedTexture::on_release`], Rune signals/fires it after that copy completes on the
+//! GPU; the producer may write the texture again once released.
 
 #![allow(unsafe_code)]
 
-use super::*;
-use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
-use ::windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Device, ID3D12Fence, ID3D12Resource};
-use ::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use ::windows::core::{HSTRING, Interface};
-use std::sync::atomic::{AtomicU64, Ordering};
-use wgpu::hal::api::Dx12;
+mod acquire;
+mod cache;
+mod copy;
+mod d3d11;
+mod device;
+pub(crate) mod format;
+mod shared;
 
-/// How many opened textures and fences an importer keeps across active surfaces.
-const OPENED: usize = 16;
-/// Imports on one surface without touching a cached shared texture before it is considered
-/// abandoned (e.g. a producer recreated handles at the same dimensions). Matches `OPENED` so
-/// producers cycling up to 16 ring textures stay cached without reopening every frame.
-const STALE_IMPORTS: u64 = OPENED as u64;
+pub use ::windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+pub use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+pub use d3d11::D3d11FrameBridge;
+pub use device::adapter_luid;
+pub(crate) use device::{DecodedPlanes, note_adapter, release_decoded, release_removed_device};
+#[cfg(feature = "windows-media")]
+pub(crate) use device::{VideoFences, device_generation, presenting_device};
+pub use shared::SharedTexture;
+
+use super::*;
+#[cfg(test)]
+use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+#[cfg(test)]
+use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use ::windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+#[cfg(test)]
+use ::windows::core::HSTRING;
+use ::windows::core::Interface;
+use cache::{CachedFence, CachedTexture, RetainedFence, retire_fences_on};
+#[cfg(test)]
+use cache::{STALE_IMPORTS, TextureKey};
+use std::collections::VecDeque;
+use std::sync::Weak;
+
+use rune_gpu::hal::api::Dx12;
+
 /// Owned copy targets kept per active surface: enough to avoid stalling against in-flight
 /// swapchain frames while capping VRAM well below `KEPT_BINDS`.
 const COPY_SLOTS: usize = 3;
-
-/// A frame in a named D3D shared texture, BGRA8 (`DXGI_FORMAT_B8G8R8A8_UNORM`), complete before
-/// it is pushed. Build one with [`named`](Self::named).
-#[derive(Clone, Debug)]
-pub struct SharedTexture {
-    name: String,
-    size: [u32; 2],
-    release: Option<(String, u64)>,
-}
-
-impl SharedTexture {
-    /// The texture shared under `name`, `width` × `height` pixels.
-    ///
-    /// ```
-    /// use rune_media::native_surface::windows::SharedTexture;
-    /// let frame = SharedTexture::named("my-app-frame-0", 1280, 720).release_fence("my-app-read", 42);
-    /// # let _ = frame;
-    /// // surface.push_shared(frame, 42)?;
-    /// ```
-    pub fn named(name: impl Into<String>, width: u32, height: u32) -> Self {
-        Self { name: name.into(), size: [width, height], release: None }
-    }
-
-    /// Signal the fence shared under `name` (`ID3D11Fence` or `ID3D12Fence`, made with a shared
-    /// flag and shared by name) to `value` once Rune has read the texture. Values must grow from
-    /// frame to frame.
-    pub fn release_fence(mut self, name: impl Into<String>, value: u64) -> Self {
-        self.release = Some((name.into(), value));
-        self
-    }
-
-    pub(crate) fn size(&self) -> [u32; 2] {
-        self.size
-    }
-}
-
-/// One NV12 picture Rune's video decoder (`video::windows`) wrote into a shared texture it opened
-/// on Rune's D3D12 device. Rune samples its two planes in place (`with_plane_slice`): no copy.
-pub(crate) struct DecodedPlanes {
-    pub(crate) resource: ID3D12Resource,
-    pub(crate) size: [u32; 2],
-    pub(crate) fences: Arc<VideoFences>,
-    /// The raw `ID3D12Device` the resource and fences were opened on.
-    pub(crate) device: usize,
-}
-
-/// A decoder's two fences on Rune's D3D12 device: it signals `ready` once a picture is written;
-/// Rune waits on it before drawing the picture and signals `release` with the same value after
-/// the submission that drew it, when the decoder may write that texture again.
-pub(crate) struct VideoFences {
-    pub(crate) ready: ID3D12Fence,
-    pub(crate) release: ID3D12Fence,
-}
-
-/// The D3D12 device of the last window Rune made with D3D12, which video decoders open their
-/// textures on.
-static DEVICE: Mutex<Option<ID3D12Device>> = Mutex::new(None);
-
-pub(crate) fn presenting_device() -> Option<ID3D12Device> {
-    crate::lock::lock(&DEVICE).clone()
-}
-
-/// Forgets the last window's device once it is removed. Decoders opening a clip then wait for
-/// the next one (`presenting_device` is None until a window notes it).
-pub(crate) fn release_removed_device() {
-    let mut device = crate::lock::lock(&DEVICE);
-    // SAFETY: a plain query on a device this slot holds.
-    if device.as_ref().is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err()) {
-        *device = None;
-    }
-}
-
-/// Counts the windows' D3D12 devices Rune made: it moves when one replaces a lost one, so what
-/// was opened on the old device (a decoder's textures and fences) is opened again.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn device_generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
-}
-
-static ADAPTER_LUID: AtomicU64 = AtomicU64::new(0);
-
-/// The LUID (`HighPart`, `LowPart`) of the adapter Rune last made a window's device on, once it
-/// has made one with D3D12: a producer of shared textures renders on it so Rune can open them.
-/// Chromium takes it as `--use-adapter-luid=HIGH,LOW`.
-pub fn adapter_luid() -> Option<(i32, u32)> {
-    let luid = ADAPTER_LUID.load(Ordering::Relaxed);
-    (luid != 0).then_some(((luid >> 32) as i32, luid as u32))
-}
-
-/// Remembers `device`'s adapter for [`adapter_luid`]; nothing off D3D12.
-pub(crate) fn note_adapter(device: &wgpu::Device) {
-    // SAFETY: the raw device is only asked for its LUID.
-    let Some(hal) = (unsafe { device.as_hal::<Dx12>() }) else { return };
-    // SAFETY: a plain query on the live device.
-    let luid = unsafe { hal.raw_device().GetAdapterLuid() };
-    ADAPTER_LUID.store((u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart), Ordering::Relaxed);
-    *crate::lock::lock(&DEVICE) = Some(hal.raw_device().clone());
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-}
-
-struct CachedTexture {
-    surface: usize,
-    name: String,
-    size: [u32; 2],
-    last_import: u64,
-    resource: ID3D12Resource,
-}
-
-struct CachedFence {
-    surface: usize,
-    name: String,
-    fence: ID3D12Fence,
-    /// Whether `ID3D12CommandQueue::Signal` has been called on this fence.
-    signaled: bool,
-}
-
-/// `ID3D12Fence` kept alive in a `wgpu` completion callback until the GPU has executed every
-/// queued `ID3D12CommandQueue::Signal` referencing it.
-struct RetainedFence {
-    _fence: ID3D12Fence,
-    #[cfg(test)]
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-// SAFETY: D3D12 COM objects (`ID3D12Fence`) are free-threaded and `IUnknown::Release` is
-// thread-safe per the D3D12 specification.
-unsafe impl Send for RetainedFence {}
-
-#[cfg(test)]
-impl Drop for RetainedFence {
-    fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-struct CopySlot {
-    texture: wgpu::Texture,
-    /// Weak handle to the `Imported` frame currently using this slot; `strong_count() == 0`
-    /// means no live cache entry, prepared draw, or in-flight submission still uses it.
-    in_use: std::sync::Weak<()>,
-}
-
-struct CopyRing {
-    surface: usize,
-    size: [u32; 2],
-    slots: Vec<CopySlot>,
-}
 
 struct PendingSignal {
     surface: usize,
@@ -185,26 +63,32 @@ struct PendingSignal {
 }
 
 pub(crate) struct Importer {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     /// Queue used for shared copies and raw `ID3D12CommandQueue::Signal` calls, kept so
     /// evicted or dropped signaled fences can be retired behind a wgpu submission.
-    queue: Option<wgpu::Queue>,
-    textures: Vec<CachedTexture>,
-    fences: Vec<CachedFence>,
+    queue: Option<rune_gpu::Queue>,
+    textures: VecDeque<CachedTexture>,
+    fences: VecDeque<CachedFence>,
     /// Per-surface monotonic import counter (keyed by `NativeSurface::key()`).
     import_counts: Vec<(usize, u64)>,
     /// Per-surface ring of owned copy targets, sized lazily up to `COPY_SLOTS`.
-    copies: Vec<CopyRing>,
+    copies: Vec<copy::CopyRing>,
     /// Decoded pictures' plane wrappers, by resource: a decoder cycles a few textures. Each goes
     /// once its decoder and every picture in it are gone.
-    planes: Vec<(usize, std::sync::Weak<DecodedPlanes>, [wgpu::Texture; 2])>,
+    planes: Vec<(usize, Weak<DecodedPlanes>, [rune_gpu::Texture; 2])>,
     /// Shared-texture copy commands batched across one `prepare()` call, submitted together in
     /// `flush_batch` so multiple shared surfaces share one `CommandEncoder` and one `queue.submit`.
-    pending_copy: Option<wgpu::CommandEncoder>,
+    pending_copy: Option<rune_gpu::CommandEncoder>,
     /// Signaled fences evicted since the last submission; attached to `pending_copy` when one is
     /// submitted so fence retirement does not force an extra empty `queue.submit`.
     pending_retire: Vec<RetainedFence>,
-    /// Release-fence signals to issue on the raw D3D12 queue strictly after `pending_copy` submits.
+    /// One-shot producer release callbacks for copies recorded in `pending_copy`, retired from
+    /// `on_submitted_work_done` strictly after the copy submission completes.
+    pending_releases: Vec<Arc<release::ReleaseGuard>>,
+    /// Internal ring-slot leases (e.g. `D3d11FrameBridge`) held until `pending_copy` completes.
+    pending_leases: Vec<Arc<()>>,
+    /// Acquire waits and release-fence signals bracketing `pending_copy`'s submission.
+    pending_waits: Vec<acquire::PendingWait>,
     pending_signals: Vec<PendingSignal>,
     /// Set when a retirement submission or resize drop happened during `import` so the caller
     /// wakes `CompletionWorker` at the end of `prepare`.
@@ -213,12 +97,17 @@ pub(crate) struct Importer {
     in_flight_fences: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     submits: usize,
+    #[cfg(test)]
+    source_wraps: usize,
 }
 
 impl Drop for Importer {
     fn drop(&mut self) {
         self.pending_copy = None;
+        self.pending_waits.clear();
         self.pending_signals.clear();
+        self.pending_releases.clear();
+        self.pending_leases.clear();
         let mut retired = std::mem::take(&mut self.pending_retire);
         let fences = std::mem::take(&mut self.fences);
         retired.extend(
@@ -232,7 +121,7 @@ impl Drop for Importer {
 }
 
 impl Importer {
-    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+    pub fn new(device: &rune_gpu::Device) -> Result<Self, String> {
         // SAFETY: only checks the backend.
         if unsafe { device.as_hal::<Dx12>() }.is_none() {
             return Err("shared textures need wgpu's D3D12 backend".into());
@@ -240,19 +129,24 @@ impl Importer {
         Ok(Self {
             device: device.clone(),
             queue: None,
-            textures: Vec::new(),
-            fences: Vec::new(),
+            textures: VecDeque::new(),
+            fences: VecDeque::new(),
             import_counts: Vec::new(),
             copies: Vec::new(),
             planes: Vec::new(),
             pending_copy: None,
             pending_retire: Vec::new(),
+            pending_releases: Vec::new(),
+            pending_leases: Vec::new(),
+            pending_waits: Vec::new(),
             pending_signals: Vec::new(),
             needs_poll: false,
             #[cfg(test)]
             in_flight_fences: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             submits: 0,
+            #[cfg(test)]
+            source_wraps: 0,
         })
     }
 
@@ -260,15 +154,25 @@ impl Importer {
     /// decoder's write of `value` is done on the GPU. The wrappers start and stay in the shader
     /// resource state as far as wgpu knows: a shared resource leaves every submission in COMMON
     /// and is promoted to a read state implicitly, so wgpu never transitions it.
-    pub fn import_decoded(&mut self, queue: &wgpu::Queue, planes: &Arc<DecodedPlanes>, value: u64) -> Result<[wgpu::Texture; 2], String> {
+    pub fn import_decoded(
+        &mut self,
+        queue: &rune_gpu::Queue,
+        planes: &Arc<DecodedPlanes>,
+        value: u64,
+    ) -> Result<[rune_gpu::Texture; 2], String> {
         // SAFETY: only the raw device is compared.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }.ok_or("decoded video needs wgpu's D3D12 backend")?;
+        let hal = unsafe { self.device.as_hal::<Dx12>() }
+            .ok_or("decoded video needs wgpu's D3D12 backend")?;
         if hal.raw_device().as_raw() as usize != planes.device {
             return Err("the video was decoded for another GPU device".into());
         }
         drop(hal);
         let key = planes.resource.as_raw() as usize;
-        let textures = match self.planes.iter().find(|(k, live, _)| *k == key && live.strong_count() > 0) {
+        let textures = match self
+            .planes
+            .iter()
+            .find(|(k, live, _)| *k == key && live.strong_count() > 0)
+        {
             Some((_, _, textures)) => textures.clone(),
             None => {
                 let [w, h] = planes.size;
@@ -277,29 +181,53 @@ impl Importer {
                     // SAFETY: the resource is a 2D, single-mip NV12 texture of `planes.size` on this
                     // device; plane 0 is `w`x`h` R8, plane 1 is half that in RG8.
                     let hal = unsafe {
-                        wgpu::hal::dx12::Device::texture_from_raw(planes.resource.clone(), format, desc.dimension, desc.size, 1, 1)
+                        rune_gpu::hal::dx12::Device::texture_from_raw(
+                            planes.resource.clone(),
+                            format,
+                            desc.dimension,
+                            desc.size,
+                            1,
+                            1,
+                        )
                     }
                     .with_plane_slice(plane);
                     // SAFETY: as above; it is only ever sampled.
-                    unsafe { self.device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::RESOURCE) }
+                    unsafe {
+                        self.device.create_texture_from_hal::<Dx12>(
+                            hal,
+                            &desc,
+                            rune_gpu::TextureUses::RESOURCE,
+                        )
+                    }
                 };
-                let textures = [wrap(wgpu::TextureFormat::R8Unorm, w, h, 0), wrap(wgpu::TextureFormat::Rg8Unorm, w / 2, h / 2, 1)];
+                let textures = [
+                    wrap(rune_gpu::TextureFormat::R8Unorm, w, h, 0),
+                    wrap(rune_gpu::TextureFormat::Rg8Unorm, w / 2, h / 2, 1),
+                ];
                 self.forget_gone_planes();
-                self.planes.push((key, Arc::downgrade(planes), textures.clone()));
+                self.planes
+                    .push((key, Arc::downgrade(planes), textures.clone()));
                 textures
             }
         };
         // SAFETY: the raw queue only gets a wait, ordered before the work that samples the planes.
-        let raw = unsafe { queue.as_hal::<Dx12>() }.ok_or("decoded video needs wgpu's D3D12 backend")?;
+        let raw =
+            unsafe { queue.as_hal::<Dx12>() }.ok_or("decoded video needs wgpu's D3D12 backend")?;
         // SAFETY: as above; the fence is live and opened on this device.
-        unsafe { raw.as_raw().Wait(&planes.fences.ready, value) }.map_err(|e| format!("wait for the decoder: {e}"))?;
+        unsafe { raw.as_raw().Wait(&planes.fences.ready, value) }
+            .map_err(|e| format!("wait for the decoder: {e}"))?;
         Ok(textures)
     }
 
     /// Copies `frame` into a pooled texture of Rune's own, submits immediately, and signals its
-    /// release fence. Returns the copied textures and an optional pool lease (None on overflow).
-    pub fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &SharedTexture) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
-        let copied = self.import_batched(queue, surface, frame);
+    /// release fence (or defers when an unsignaled fence uses `FenceWaitMode::DeferUntilSignaled`).
+    pub fn import(
+        &mut self,
+        queue: &rune_gpu::Queue,
+        surface: usize,
+        frame: &SharedTexture,
+    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
+        let copied = self.import_batched(queue, surface, frame, 0);
         let errors = self.flush_batch(Some(queue));
         if let Some((_, err)) = errors.into_iter().find(|(s, _)| *s == surface) {
             return Err(err);
@@ -307,31 +235,102 @@ impl Importer {
         copied
     }
 
-    /// Encodes `frame`'s copy into the shared batch encoder and defers submission and release
-    /// fence signaling until `finish_batch` / `flush_batch`.
+    /// Encodes `frame`'s copy into the shared batch encoder and defers acquire wait, submission,
+    /// and release fence signaling until `finish_batch` / `flush_batch`.
     pub(crate) fn import_batched(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: usize,
         frame: &SharedTexture,
-    ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
+        frame_gen: u64,
+    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
         self.queue = Some(queue.clone());
+        let wait = self.prepare_acquire(surface, frame.acquire())?;
+        let wait = match wait {
+            fence::ImportStep::Deferred(step) => return Ok(fence::ImportStep::Deferred(step)),
+            fence::ImportStep::Ready(w) => w,
+        };
         let import_gen = self.next_import_gen(surface);
-        let fence = match &frame.release {
-            Some((name, value)) => Some((self.fence(surface, name)?, name.clone(), *value)),
+        let release = frame.take_release();
+        let slot_lease = frame.take_slot_lease();
+        let fence = match frame.release_info() {
+            Some((name, value)) => Some((
+                self.fence(surface, name, acquire::FenceRole::Release)?,
+                name.to_owned(),
+                value,
+            )),
             None => {
-                let retired = self.take_surface_fences(surface, None);
+                let retired = self.take_surface_fences(surface, acquire::FenceRole::Release, None);
                 self.pending_retire.extend(retired);
                 None
             }
         };
-        let copied = self.encode_copy(surface, import_gen, frame);
-        if let Some((fence, name, value)) = fence {
-            // Ordered after the copy's submission (or at once on flush if copy failed), so the
-            // producer never waits on a frame Rune gave up on.
-            self.pending_signals.push(PendingSignal { surface, name, fence, value });
+        let copied = self.encode_copy(surface, import_gen, frame_gen, frame);
+        if copied.is_ok() {
+            if let Some(guard) = release {
+                self.pending_releases.push(guard);
+            }
+            if let Some(lease) = slot_lease {
+                self.pending_leases.push(lease);
+            }
+            if let Some(w) = wait {
+                if w.name.is_none() {
+                    self.pending_retire
+                        .push(self.wrap_retained(w.fence.clone()));
+                }
+                self.pending_waits.push(w);
+            }
         }
-        copied
+        if let Some((fence, name, value)) = fence {
+            self.pending_signals.push(PendingSignal {
+                surface,
+                name,
+                fence,
+                value,
+            });
+        }
+        copied.map(fence::ImportStep::Ready)
+    }
+
+    fn prepare_acquire(
+        &mut self,
+        surface: usize,
+        acq: Option<&fence::WinFence>,
+    ) -> Result<fence::ImportStep<Option<acquire::PendingWait>>, String> {
+        let Some(acq) = acq else {
+            let retired = self.take_surface_fences(surface, acquire::FenceRole::Acquire, None);
+            self.pending_retire.extend(retired);
+            return Ok(fence::ImportStep::Ready(None));
+        };
+        let (d3d, name) = match &acq.kind {
+            fence::WinFenceKind::Named(name) if name.is_empty() => {
+                return Err("D3D12 shared fence name must not be empty".into());
+            }
+            fence::WinFenceKind::Named(name) => (
+                self.fence(surface, name, acquire::FenceRole::Acquire)?,
+                Some(name.clone()),
+            ),
+            fence::WinFenceKind::Handle(h) => {
+                let retired = self.take_surface_fences(surface, acquire::FenceRole::Acquire, None);
+                self.pending_retire.extend(retired);
+                (acquire::open_handle_fence(&self.device, h)?, None)
+            }
+        };
+        let done = acquire::is_fence_completed(&d3d, acq.value)?;
+        match fence::resolve_wait_strategy(true, done, acq.mode, true) {
+            fence::WaitStrategy::ReadyNow => Ok(fence::ImportStep::Ready(None)),
+            fence::WaitStrategy::DeferOffThread => Ok(fence::ImportStep::Deferred(
+                acquire::make_wait_step(d3d, acq.value),
+            )),
+            fence::WaitStrategy::GpuWait => {
+                Ok(fence::ImportStep::Ready(Some(acquire::PendingWait {
+                    surface,
+                    name,
+                    fence: d3d,
+                    value: acq.value,
+                })))
+            }
+        }
     }
 
     /// Lets go of decoded plane wrappers whose decoder and pictures are gone, and prunes cached
@@ -342,12 +341,17 @@ impl Importer {
         wake
     }
 
+    /// Returns and clears whether a submitted copy or fence retirement needs completion polling.
+    pub(crate) fn take_needs_poll(&mut self) -> bool {
+        std::mem::take(&mut self.needs_poll)
+    }
+
     /// Prunes gone surfaces, submits any batched shared-texture copies together with retired
     /// fences in a single `queue.submit`, then issues deferred release-fence signals strictly
     /// after that submission.
     pub(crate) fn finish_batch(
         &mut self,
-        queue: Option<&wgpu::Queue>,
+        queue: Option<&rune_gpu::Queue>,
         is_live_shared: impl FnMut(usize) -> bool,
     ) -> (bool, Vec<(usize, String)>) {
         let dropped = self.forget_gone_defer(is_live_shared);
@@ -359,65 +363,79 @@ impl Importer {
         let before = self.planes.len() + self.textures.len() + self.copies.len();
         self.forget_gone_planes();
         // Dropping cached `ID3D12Resource` clones here is GPU-safe: every submitted copy already
-        // moved its own COM reference into a `wgpu::Texture` retained by wgpu until completion.
-        self.textures.retain(|e| is_live_shared(e.surface));
+        // moved its own COM reference into a `rune_gpu::Texture` retained by wgpu until completion.
+        self.textures
+            .retain(|e| e.is_live() && is_live_shared(e.surface));
         self.copies.retain(|c| is_live_shared(c.surface));
-        self.import_counts.retain(|(surface, _)| is_live_shared(*surface));
+        self.import_counts
+            .retain(|(surface, _)| is_live_shared(*surface));
         let mut i = 0;
         while i < self.fences.len() {
             if is_live_shared(self.fences[i].surface) {
                 i += 1;
-            } else {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
-                    self.pending_retire.push(self.wrap_retained(evicted.fence));
-                }
+            } else if let Some(evicted) = self.fences.remove(i)
+                && evicted.signaled
+            {
+                self.pending_retire.push(self.wrap_retained(evicted.fence));
             }
         }
         self.planes.len() + self.textures.len() + self.copies.len() < before
     }
 
-    fn flush_batch(&mut self, queue: Option<&wgpu::Queue>) -> Vec<(usize, String)> {
-        let queue = queue.or(self.queue.as_ref());
+    fn flush_batch(&mut self, queue: Option<&rune_gpu::Queue>) -> Vec<(usize, String)> {
+        let queue = queue.cloned().or_else(|| self.queue.clone());
         let encoder = self.pending_copy.take();
-        let retired = std::mem::take(&mut self.pending_retire);
+        let waits = std::mem::take(&mut self.pending_waits);
+        let mut retired = std::mem::take(&mut self.pending_retire);
+        let releases = std::mem::take(&mut self.pending_releases);
+        let leases = std::mem::take(&mut self.pending_leases);
         let signals = std::mem::take(&mut self.pending_signals);
-
+        let mut errors = Vec::new();
         let mut submitted_retire = false;
         if let Some(encoder) = encoder {
-            if !retired.is_empty() {
-                // Every fence in `retired` was signaled in an earlier submission, so attaching
-                // its drop to this copy submission retires it strictly after those signals with
-                // no extra empty submission.
-                encoder.on_submitted_work_done(move || drop(retired));
+            let (waited_named, wait_errs) = acquire::issue_queue_waits(queue.as_ref(), waits);
+            errors.extend(wait_errs);
+            for (s, n, f) in waited_named {
+                self.mark_fence_signaled(s, acquire::FenceRole::Acquire, &n, f, &mut retired);
+            }
+            if !retired.is_empty() || !releases.is_empty() || !leases.is_empty() {
+                encoder.on_submitted_work_done(move || {
+                    drop(retired);
+                    drop(releases);
+                    drop(leases);
+                });
                 submitted_retire = true;
             }
-            if let Some(queue) = queue {
+            if let Some(queue) = queue.as_ref() {
                 queue.submit([encoder.finish()]);
                 #[cfg(test)]
                 {
                     self.submits += 1;
                 }
             }
-        } else if !retired.is_empty() {
-            submitted_retire = retire_fences_on(&self.device, queue, retired);
-            #[cfg(test)]
-            if submitted_retire {
-                self.submits += 1;
+        } else {
+            drop((waits, releases, leases));
+            if !retired.is_empty() {
+                submitted_retire = retire_fences_on(&self.device, queue.as_ref(), retired);
+                #[cfg(test)]
+                if submitted_retire {
+                    self.submits += 1;
+                }
             }
         }
         if submitted_retire {
             self.needs_poll = true;
         }
-
-        let mut errors = Vec::new();
         let mut post_signal_retire = Vec::new();
         if !signals.is_empty() {
             // SAFETY: the raw queue only gets Signal calls, ordered after work wgpu already submitted.
-            let raw_queue = queue.and_then(|q| unsafe { q.as_hal::<Dx12>() });
+            let raw_queue = queue.as_ref().and_then(|q| unsafe { q.as_hal::<Dx12>() });
             for sig in signals {
                 let Some(hal) = raw_queue.as_ref() else {
-                    errors.push((sig.surface, "shared textures need wgpu's D3D12 backend".into()));
+                    errors.push((
+                        sig.surface,
+                        "shared textures need wgpu's D3D12 backend".into(),
+                    ));
                     continue;
                 };
                 // SAFETY: `sig.fence` is a live shared fence opened on this device.
@@ -425,21 +443,20 @@ impl Importer {
                     errors.push((sig.surface, format!("signal release fence: {e}")));
                     continue;
                 }
-                if let Some(entry) = self
-                    .fences
-                    .iter_mut()
-                    .rev()
-                    .find(|e| e.surface == sig.surface && e.name == sig.name)
-                {
-                    entry.signaled = true;
-                } else {
-                    // Surface was evicted (e.g. copy failed) after opening this fence: retire
-                    // the signaled fence strictly after this Signal.
-                    post_signal_retire.push(self.wrap_retained(sig.fence));
-                }
+                // If the surface was evicted (e.g. copy failed) after opening this fence, retire
+                // the signaled fence strictly after this Signal.
+                self.mark_fence_signaled(
+                    sig.surface,
+                    acquire::FenceRole::Release,
+                    &sig.name,
+                    sig.fence,
+                    &mut post_signal_retire,
+                );
             }
         }
-        if !post_signal_retire.is_empty() && retire_fences_on(&self.device, queue, post_signal_retire) {
+        if !post_signal_retire.is_empty()
+            && retire_fences_on(&self.device, queue.as_ref(), post_signal_retire)
+        {
             self.needs_poll = true;
             #[cfg(test)]
             {
@@ -453,32 +470,6 @@ impl Importer {
         self.planes.retain(|(_, live, _)| live.strong_count() > 0);
     }
 
-    fn wrap_retained(&self, fence: ID3D12Fence) -> RetainedFence {
-        #[cfg(test)]
-        {
-            self.in_flight_fences.fetch_add(1, Ordering::SeqCst);
-            RetainedFence { _fence: fence, in_flight: self.in_flight_fences.clone() }
-        }
-        #[cfg(not(test))]
-        RetainedFence { _fence: fence }
-    }
-
-    fn take_surface_fences(&mut self, surface: usize, keep_name: Option<&str>) -> Vec<RetainedFence> {
-        let mut retired = Vec::new();
-        let mut i = 0;
-        while i < self.fences.len() {
-            if self.fences[i].surface == surface && keep_name != Some(self.fences[i].name.as_str()) {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
-                    retired.push(self.wrap_retained(evicted.fence));
-                }
-            } else {
-                i += 1;
-            }
-        }
-        retired
-    }
-
     fn next_import_gen(&mut self, surface: usize) -> u64 {
         if let Some((_, count)) = self.import_counts.iter_mut().find(|(s, _)| *s == surface) {
             *count += 1;
@@ -489,187 +480,100 @@ impl Importer {
         }
     }
 
-    fn acquire_copy(&mut self, surface: usize, size: [u32; 2]) -> (wgpu::Texture, Option<Arc<()>>) {
-        let i = match self.copies.iter().position(|r| r.surface == surface) {
-            Some(i) => i,
-            None => {
-                self.copies.push(CopyRing { surface, size, slots: Vec::new() });
-                self.copies.len() - 1
-            }
-        };
-        let ring = &mut self.copies[i];
-        if ring.size != size {
-            ring.size = size;
-            ring.slots.clear();
-            self.needs_poll = true;
-        }
-        // Prefer an idle slot and rotate it to the back so slots cycle evenly.
-        if let Some(i) = ring.slots.iter().position(|s| s.in_use.strong_count() == 0) {
-            let mut slot = ring.slots.remove(i);
-            let lease = Arc::new(());
-            slot.in_use = Arc::downgrade(&lease);
-            let texture = slot.texture.clone();
-            ring.slots.push(slot);
-            return (texture, Some(lease));
-        }
-        let mut desc = pipeline::descriptor(size[0], size[1], wgpu::TextureFormat::Bgra8Unorm);
-        desc.usage |= wgpu::TextureUsages::COPY_DST;
-        let texture = self.device.create_texture(&desc);
-        if ring.slots.len() < COPY_SLOTS {
-            let lease = Arc::new(());
-            ring.slots.push(CopySlot { texture: texture.clone(), in_use: Arc::downgrade(&lease) });
-            (texture, Some(lease))
-        } else {
-            // All pooled slots are held by live/in-flight frames: allocate a one-shot texture
-            // so we never overwrite a target an unsubmitted or in-flight draw still samples.
-            (texture, None)
-        }
-    }
-
-    fn encode_copy(&mut self, surface: usize, import_gen: u64, frame: &SharedTexture) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
-        let [width, height] = frame.size;
-        let resource = self.texture(surface, import_gen, &frame.name, width, height)?;
-        let mut desc = pipeline::descriptor(width, height, wgpu::TextureFormat::Bgra8Unorm);
-        desc.usage = wgpu::TextureUsages::COPY_SRC;
-        // SAFETY: `resource` was opened on this device and checked to be a 2D, single-mip,
-        // single-sample BGRA8 texture of `desc`'s size.
-        let hal = unsafe {
-            wgpu::hal::dx12::Device::texture_from_raw(
-                resource,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            )
-        };
-        // A shared resource enters and leaves each submission in COMMON, which wgpu's D3D12
-        // backend calls PRESENT.
-        // SAFETY: the resource was checked against `desc` above and belongs to this device.
-        let source = unsafe { self.device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::PRESENT) };
-        let (owned, lease) = self.acquire_copy(surface, frame.size);
-        let encoder = self.pending_copy.get_or_insert_with(|| {
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shared texture copy") })
-        });
-        encoder.copy_texture_to_texture(source.as_image_copy(), owned.as_image_copy(), desc.size);
-        encoder.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition { texture: &source, selector: None, state: wgpu::TextureUses::PRESENT }),
-        );
-        Ok(([owned.clone(), owned], lease))
-    }
-
-    fn texture(&mut self, surface: usize, import_gen: u64, name: &str, width: u32, height: u32) -> Result<ID3D12Resource, String> {
-        let size = [width, height];
-        // Drop handles for this surface whose size no longer matches (resize) or that have not
-        // been referenced for `STALE_IMPORTS` frames (producer switched to new handle names).
-        let before = self.textures.len();
-        self.textures.retain(|e| {
-            e.surface != surface || (e.size == size && import_gen.saturating_sub(e.last_import) <= STALE_IMPORTS)
-        });
-        if self.textures.len() < before {
-            self.needs_poll = true;
-        }
-        if let Some(i) = self.textures.iter().position(|e| e.surface == surface && e.name == name) {
-            let mut entry = self.textures.remove(i);
-            entry.last_import = import_gen;
-            let resource = entry.resource.clone();
-            self.textures.push(entry);
-            return Ok(resource);
-        }
-        let resource: ID3D12Resource = self.open(name)?;
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { resource.GetDesc() };
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || desc.Width != u64::from(width)
-            || desc.Height != height
-            || desc.DepthOrArraySize != 1
-            || desc.MipLevels != 1
-            || desc.SampleDesc.Count != 1
-            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+    fn encode_copy(
+        &mut self,
+        surface: usize,
+        import_gen: u64,
+        frame_gen: u64,
+        frame: &SharedTexture,
+    ) -> Result<([rune_gpu::Texture; 2], Option<Arc<()>>), String> {
+        let fmt = frame.format();
+        if matches!(fmt, Format::P010Video | Format::P010Full)
+            && !pipeline::supports_16bit_unorm(&self.device)
         {
-            return Err(format!("shared texture {name:?} isn't a {width}x{height} BGRA8 texture"));
+            return Err(
+                "10-bit P010 import requires rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
+                    .into(),
+            );
         }
-        if self.textures.len() >= OPENED {
-            self.textures.remove(0);
-            self.needs_poll = true;
-        }
-        self.textures.push(CachedTexture {
+        let (source_textures, array_size) = self.texture(surface, import_gen, frame)?;
+        let (owned, lease) = copy::acquire_copy_slot(
+            &self.device,
+            &mut self.copies,
+            &mut self.needs_poll,
             surface,
-            name: name.to_owned(),
-            size,
-            last_import: import_gen,
-            resource: resource.clone(),
+            frame.size(),
+            fmt,
+            frame_gen,
+        );
+        let encoder = self.pending_copy.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+                    label: Some("shared texture copy"),
+                })
         });
-        Ok(resource)
-    }
-
-    fn fence(&mut self, surface: usize, name: &str) -> Result<ID3D12Fence, String> {
-        if let Some(i) = self.fences.iter().position(|e| e.surface == surface && e.name == name) {
-            let entry = self.fences.remove(i);
-            let fence = entry.fence.clone();
-            self.fences.push(entry);
-            return Ok(fence);
-        }
-        let fence: ID3D12Fence = self.open(name)?;
-        let mut retired = self.take_surface_fences(surface, Some(name));
-        if self.fences.len() >= OPENED {
-            let evicted = self.fences.remove(0);
-            if evicted.signaled {
-                retired.push(self.wrap_retained(evicted.fence));
-            }
-        }
-        self.pending_retire.extend(retired);
-        self.fences.push(CachedFence { surface, name: name.to_owned(), fence: fence.clone(), signaled: false });
-        Ok(fence)
-    }
-
-    fn open<T: Interface>(&self, name: &str) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for the calls below.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }.ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
-        // SAFETY: opens a named shared object; the handle is closed once the object holds its
-        // own reference.
-        let handle: HANDLE = unsafe { device.OpenSharedHandleByName(&HSTRING::from(name), GENERIC_ALL.0) }
-            .map_err(|e| format!("open shared {name:?}: {e}"))?;
-        let mut object: Option<T> = None;
-        // SAFETY: `handle` is the live handle opened above; `object` receives a new reference.
-        let opened = unsafe { device.OpenSharedHandle(handle, &mut object) };
-        // SAFETY: `handle` is ours and closed once; the opened object keeps the resource alive.
-        unsafe { CloseHandle(handle) }.ok();
-        opened.map_err(|e| format!("open shared {name:?}: {e}"))?;
-        object.ok_or_else(|| format!("open shared {name:?}: no object"))
+        copy::encode_resource_copy(
+            encoder,
+            &source_textures,
+            frame.size(),
+            array_size,
+            frame.array_slice_index(),
+            &owned,
+        );
+        Ok((owned, lease))
     }
 }
 
-/// After the submission that drew a decoded picture: the decoder may write its texture again.
-pub(crate) fn release_decoded(queue: &wgpu::Queue, planes: &DecodedPlanes, value: u64) {
-    // SAFETY: the raw queue only gets a signal, ordered after work wgpu already submitted.
-    if let Some(raw) = unsafe { queue.as_hal::<Dx12>() } {
-        // SAFETY: as above; the fence is live and belongs to this device.
-        unsafe { raw.as_raw().Signal(&planes.fences.release, value) }.ok();
+impl Importer {
+    /// Shrinks every surface's idle `CopyRing` from `COPY_SLOTS` down to 1 resident slot while
+    /// preserving any actively leased (`in_use > 0`) slots.
+    #[allow(dead_code)]
+    pub(crate) fn trim_idle_copies(&mut self) -> bool {
+        let mut evicted = Vec::new();
+        self.trim_idle_copies_with(u64::MAX, |_| false, &mut evicted)
     }
-}
 
-/// Keeps `retired` fences alive until an empty wgpu submission placed strictly after every
-/// earlier raw `ID3D12CommandQueue::Signal` completes on the GPU.
-fn retire_fences_on(device: &wgpu::Device, queue: Option<&wgpu::Queue>, retired: Vec<RetainedFence>) -> bool {
-    if retired.is_empty() {
-        return false;
+    /// Shrinks idle (`current_frame_gen > last_import_frame_gen`) or unshown (`!is_shown`)
+    /// surfaces' `CopyRing`s from `COPY_SLOTS` down to 1 resident slot.
+    pub(crate) fn trim_idle_copies_with(
+        &mut self,
+        current_frame_gen: u64,
+        is_shown: impl Fn(usize) -> bool,
+        evicted_out: &mut Vec<rune_gpu::Texture>,
+    ) -> bool {
+        let dropped =
+            copy::trim_idle_copy_rings(&mut self.copies, current_frame_gen, is_shown, evicted_out);
+        self.needs_poll |= dropped;
+        dropped
     }
-    let Some(queue) = queue else {
-        return false;
-    };
-    let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("retire shared fences") });
-    encoder.on_submitted_work_done(move || drop(retired));
-    queue.submit([encoder.finish()]);
-    true
+
+    /// Logical bytes and distinct plane count of unleased copy-ring slots (`in_use == 0`).
+    pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
+        self.copies
+            .iter()
+            .flat_map(|r| &r.slots)
+            .filter(|s| s.in_use.strong_count() == 0)
+            .fold((0u64, 0u32), |(b, n), s| {
+                let (sb, sn) = pipeline::copy_slot_bytes(&s.textures);
+                (b.saturating_add(sb), n.saturating_add(sn))
+            })
+    }
 }
 
 #[cfg(test)]
 impl Importer {
     pub(super) fn cached_texture_names(&self) -> Vec<&str> {
-        self.textures.iter().map(|e| e.name.as_str()).collect()
+        self.textures
+            .iter()
+            .filter_map(|e| match &e.key {
+                TextureKey::Named(name) => Some(name.as_str()),
+                TextureKey::NtHandle(_) => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn cached_texture_count(&self) -> usize {
+        self.textures.len()
     }
 
     pub(super) fn cached_fence_count(&self) -> usize {
@@ -681,11 +585,18 @@ impl Importer {
     }
 
     pub(super) fn copy_pool_counts(&self) -> Vec<(usize, [u32; 2], usize)> {
-        self.copies.iter().map(|c| (c.surface, c.size, c.slots.len())).collect()
+        self.copies
+            .iter()
+            .map(|c| (c.surface, c.size, c.slots.len()))
+            .collect()
     }
 
     pub(super) fn submit_count(&self) -> usize {
         self.submits
+    }
+
+    pub(super) fn source_wrap_count(&self) -> usize {
+        self.source_wraps
     }
 }
 

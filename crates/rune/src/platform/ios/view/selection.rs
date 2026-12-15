@@ -10,27 +10,29 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 
-use crate::TouchPhase;
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::edit_menu::{
-    self, EditMenuActions, EditMenuEffect, EditMenuEvent, EditMenuHost,
+    self, EditMenuActions, EditMenuContent, EditMenuEffect, EditMenuEvent, EditMenuHost,
 };
 use crate::platform::ios::field_touch::{
     self, FieldTouchEffect, FieldTouchEvent, HandleOverlayPose, SelectionHandlesOverlay,
 };
-use crate::platform::ios::machine::{Event, Surface};
-use crate::platform::ios::text::geometry;
-use crate::platform::ios::text::session::SessionId;
-use crate::platform::ios::text::undo::{
-    self, ShakeAlertHost, ShakeChoice, UndoEffect, UndoEvent,
-};
-use crate::platform::ios::{pacing, touch};
+use crate::platform::ios::machine::Surface;
+use crate::platform::ios::text::undo::{self, ShakeAlertHost, ShakeChoice, UndoEffect, UndoEvent};
 
-use super::{ViewInner, cell_ptr, mutate_text_session, retain_live_view, step_view_retained};
+use super::ViewInner;
+
+mod callbacks;
+
+pub(super) use callbacks::route_touch;
+pub(in crate::platform::ios) use callbacks::{
+    handle_edit_menu_dismissed, handle_edit_menu_pick, handle_edit_menu_popup_pick,
+    handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
+    handle_motion_ended, handle_shake_choice,
+};
 
 /// UIKit objects owned outside `cell.inner` so synchronous delegate callbacks never double-borrow.
 #[derive(Default)]
@@ -45,8 +47,8 @@ pub(super) struct SelectionUiHost {
 #[derive(Default)]
 pub(super) struct PendingSelectionUi {
     pub(super) overlay: Option<HandleOverlayPose>,
-    pub(super) menu_present: Option<([f32; 4], (f32, f32), EditMenuActions)>,
-    pub(super) menu_update: Option<([f32; 4], EditMenuActions)>,
+    pub(super) menu_present: Option<([f32; 4], (f32, f32), EditMenuContent)>,
+    pub(super) menu_update: Option<([f32; 4], EditMenuContent)>,
     pub(super) menu_dismiss: bool,
     pub(super) shake_present: Option<(bool, bool)>,
     pub(super) shake_dismiss: bool,
@@ -103,10 +105,12 @@ pub(super) unsafe fn flush_ui(
         if let Some(pose) = pending.overlay {
             unsafe { host.handles.apply(view, pose) };
         }
-        if let Some((rect, pt, actions)) = pending.menu_present {
-            unsafe { host.edit_menu.present(view, slot, rect, pt, actions) };
-        } else if let Some((rect, actions)) = pending.menu_update {
-            unsafe { host.edit_menu.update_position(view, rect, actions) };
+        if let Some((rect, pt, content)) = pending.menu_present {
+            // SAFETY: caller guarantees main thread, live `view`, and unborrowed `cell.inner`.
+            unsafe { host.edit_menu.present(view, slot, rect, pt, content) };
+        } else if let Some((rect, content)) = pending.menu_update {
+            // SAFETY: caller guarantees main thread, live `view`, and unborrowed `cell.inner`.
+            unsafe { host.edit_menu.update_position(view, rect, content) };
         }
         if let Some((can_undo, can_redo)) = pending.shake_present {
             let shown = unsafe {
@@ -167,19 +171,19 @@ fn apply_edit_menu_effects(
             EditMenuEffect::Present {
                 target_rect,
                 source_point,
-                actions,
+                content,
             } => {
                 pending.menu_dismiss = false;
                 pending.menu_update = None;
-                pending.menu_present = Some((target_rect, source_point, actions));
+                pending.menu_present = Some((target_rect, source_point, content));
             }
             EditMenuEffect::UpdatePosition {
                 target_rect,
-                actions,
+                content,
                 ..
             } => {
                 if pending.menu_present.is_none() {
-                    pending.menu_update = Some((target_rect, actions));
+                    pending.menu_update = Some((target_rect, content));
                 }
             }
             EditMenuEffect::Dismiss => {
@@ -188,7 +192,7 @@ fn apply_edit_menu_effects(
                 pending.menu_dismiss = true;
             }
             EditMenuEffect::ResolvePopup(picked) => {
-                inner.app.resolve_text_menu(picked);
+                inner.app.resolve_text_menu(picked.as_deref());
                 needs_wake = true;
             }
             EditMenuEffect::DispatchAction(action) => {
@@ -208,7 +212,7 @@ fn request_menu_for_selection(inner: &mut ViewInner, pending: &mut PendingSelect
     if inner.app.open_selection_text_menu()
         && let Some(show) = inner.app.take_text_menu()
     {
-        let actions = EditMenuActions::from_popup_menu(
+        let content = EditMenuContent::from_popup_menu(
             &show.menu,
             snap.is_some_and(|s| s.can_select_all),
         );
@@ -217,11 +221,14 @@ fn request_menu_for_selection(inner: &mut ViewInner, pending: &mut PendingSelect
             EditMenuEvent::Show {
                 target_rect,
                 source_point,
-                actions,
+                content,
                 has_pending_popup: true,
             },
         );
         return apply_edit_menu_effects(inner, effs, pending);
+    }
+    if snap.is_some() {
+        return false;
     }
     let actions = query_live_actions(inner, false);
     if !actions.is_empty() {
@@ -230,7 +237,7 @@ fn request_menu_for_selection(inner: &mut ViewInner, pending: &mut PendingSelect
             EditMenuEvent::Show {
                 target_rect,
                 source_point,
-                actions,
+                content: EditMenuContent::Standard(actions),
                 has_pending_popup: false,
             },
         );
@@ -288,11 +295,19 @@ pub(super) fn sync_after_frame(inner: &mut ViewInner, pending: &mut PendingSelec
         field_touch::step_field_touch(&mut inner.field_touch, FieldTouchEvent::Sync { snapshot: snap });
     let _ = apply_field_touch_effects(inner, ft_effs, pending);
 
-    let (target_rect, source_point) =
-        edit_menu::anchor_for_selection(snap.as_ref(), current_caret_rect(inner), current_viewport(inner));
-
     if let Some(show) = text_menu {
-        let actions = EditMenuActions::from_popup_menu(
+        let fallback_rect = if snap.is_none()
+            && show.at.0.is_finite()
+            && show.at.1.is_finite()
+            && (show.at.0 != 0.0 || show.at.1 != 0.0)
+        {
+            [show.at.0, show.at.1, 2.0, 18.0]
+        } else {
+            current_caret_rect(inner)
+        };
+        let (target_rect, source_point) =
+            edit_menu::anchor_for_selection(snap.as_ref(), fallback_rect, current_viewport(inner));
+        let content = EditMenuContent::from_popup_menu(
             &show.menu,
             snap.is_some_and(|s| s.can_select_all),
         );
@@ -301,21 +316,47 @@ pub(super) fn sync_after_frame(inner: &mut ViewInner, pending: &mut PendingSelec
             EditMenuEvent::Show {
                 target_rect,
                 source_point,
-                actions,
+                content,
                 has_pending_popup: true,
             },
         );
         let _ = apply_edit_menu_effects(inner, effs, pending);
     } else if inner.edit_menu.is_visible() && !inner.field_touch.is_manipulating() {
-        let actions = query_live_actions(inner, false);
-        let effs = edit_menu::step_edit_menu(
-            &mut inner.edit_menu,
+        let (target_rect, source_point) = if inner.edit_menu.has_pending_popup()
+            && snap.is_none()
+            && inner.text_sessions.active().is_none()
+            && let edit_menu::EditMenuPhase::Visible {
+                target_rect,
+                source_point,
+                ..
+            } = &inner.edit_menu.phase
+        {
+            (*target_rect, *source_point)
+        } else {
+            edit_menu::anchor_for_selection(
+                snap.as_ref(),
+                current_caret_rect(inner),
+                current_viewport(inner),
+            )
+        };
+        let ev = if inner.edit_menu.has_pending_popup() {
+            // Preserve the open popup's custom EditMenuContent across subsequent frames while
+            // the runtime's front text menu stays open; only reposition on rect_moved or dismiss
+            // once the runtime's front text menu has ended.
+            EditMenuEvent::SyncPopup {
+                target_rect,
+                source_point,
+                popup_still_open: inner.app.has_open_text_menu(),
+            }
+        } else {
+            let actions = query_live_actions(inner, false);
             EditMenuEvent::Sync {
                 target_rect,
                 source_point,
-                actions,
-            },
-        );
+                content: EditMenuContent::Standard(actions),
+            }
+        };
+        let effs = edit_menu::step_edit_menu(&mut inner.edit_menu, ev);
         let _ = apply_edit_menu_effects(inner, effs, pending);
     }
 }
@@ -344,415 +385,5 @@ pub(super) fn cancel_all(inner: &mut ViewInner, pending: &mut PendingSelectionUi
     let _ = apply_edit_menu_effects(inner, menu_effs, pending);
     if teardown {
         pending.teardown = true;
-    }
-}
-
-/// Routes one raw UIKit touch through three-finger undo and selection handle drag before falling
-/// back to normal `RuneView` touch forwarding. Returns `true` when the touch was consumed.
-pub(super) unsafe fn route_touch(
-    view: &Retained<AnyObject>,
-    id: u64,
-    raw_phase: isize,
-    x: f32,
-    y: f32,
-    time_secs: f64,
-) -> bool {
-    let Some(phase) = touch::phase_from_raw(raw_phase) else {
-        return false;
-    };
-    let Some((x, y)) = touch::sanitize_point(x, y) else {
-        return false;
-    };
-    let time_secs = touch::sanitize_timestamp(time_secs);
-
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return false;
-    }
-
-    let mut pending = PendingSelectionUi::default();
-    let (consumed, needs_wake) = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return false;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return false;
-        };
-
-        let mut wake = false;
-        let was_claiming_3f = inner.undo_gestures.claims_touches();
-        let undo_effs = undo::step_undo(
-            &mut inner.undo_gestures,
-            UndoEvent::Touch {
-                id,
-                phase,
-                x,
-                y,
-                time_secs,
-            },
-        );
-        for eff in undo_effs {
-            match eff {
-                UndoEffect::ClaimTouches => {
-                    let ft_effs = field_touch::step_field_touch(
-                        &mut inner.field_touch,
-                        FieldTouchEvent::CancelAll,
-                    );
-                    let (w, _) = apply_field_touch_effects(inner, ft_effs, &mut pending);
-                    wake |= w;
-                    for tid in inner.state.touches.cancel_all() {
-                        inner.app.touch(tid, TouchPhase::Cancelled, 0.0, 0.0, time_secs);
-                        wake = true;
-                    }
-                }
-                UndoEffect::Perform(action) => {
-                    if inner.app.perform_edit_action(action) {
-                        wake = true;
-                    }
-                }
-                UndoEffect::ToggleEditMenu => {
-                    let snap = inner.app.touch_selection_snapshot();
-                    let (target_rect, source_point) = edit_menu::anchor_for_selection(
-                        snap.as_ref(),
-                        current_caret_rect(inner),
-                        current_viewport(inner),
-                    );
-                    let actions = query_live_actions(inner, true);
-                    let effs = edit_menu::step_edit_menu(
-                        &mut inner.edit_menu,
-                        EditMenuEvent::Toggle {
-                            target_rect,
-                            source_point,
-                            actions,
-                        },
-                    );
-                    wake |= apply_edit_menu_effects(inner, effs, &mut pending);
-                }
-                UndoEffect::PresentShakeAlert { .. } | UndoEffect::DismissShakeAlert => {}
-            }
-        }
-
-        if was_claiming_3f || inner.undo_gestures.claims_touches() {
-            (true, wake)
-        } else {
-            let was_claiming_handle = inner.field_touch.claims_touch(id);
-            let ft_ev = match phase {
-                TouchPhase::Started => FieldTouchEvent::TouchBegan { id, x, y },
-                TouchPhase::Moved => FieldTouchEvent::TouchMoved { id, x, y },
-                TouchPhase::Ended => FieldTouchEvent::TouchEnded { id, x, y },
-                TouchPhase::Cancelled => FieldTouchEvent::TouchCancelled { id },
-            };
-            let ft_effs = field_touch::step_field_touch(&mut inner.field_touch, ft_ev);
-            let (w, _) = apply_field_touch_effects(inner, ft_effs, &mut pending);
-            wake |= w;
-            let claimed = was_claiming_handle || inner.field_touch.claims_touch(id);
-            (claimed, wake)
-        }
-    };
-
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &**view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    if needs_wake {
-        unsafe { step_view_retained(view, Event::Wake) };
-    }
-    consumed
-}
-
-pub(in crate::platform::ios) unsafe fn handle_floating_cursor_begin(
-    view: &Retained<AnyObject>,
-    sid: SessionId,
-    point: (f32, f32),
-) {
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    let mut pending = PendingSelectionUi::default();
-    let needs_wake = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        let Some(session) = inner.text_sessions.active_for(sid) else {
-            return;
-        };
-        let caret_rect = session.caret_rect;
-        let effs = field_touch::step_field_touch(
-            &mut inner.field_touch,
-            FieldTouchEvent::BeginFloatingCursor { point, caret_rect },
-        );
-        apply_field_touch_effects(inner, effs, &mut pending).0
-    };
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &**view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    if needs_wake {
-        unsafe { step_view_retained(view, Event::Wake) };
-    }
-}
-
-pub(in crate::platform::ios) unsafe fn handle_floating_cursor_update(
-    view: &Retained<AnyObject>,
-    sid: SessionId,
-    point: (f32, f32),
-) {
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    let mut pending = PendingSelectionUi::default();
-    let target_pos = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        let effs = field_touch::step_field_touch(
-            &mut inner.field_touch,
-            FieldTouchEvent::UpdateFloatingCursor { point },
-        );
-        let (_, target) = apply_field_touch_effects(inner, effs, &mut pending);
-        target.and_then(|pt| {
-            let session = inner.text_sessions.active_for(sid)?;
-            Some(geometry::closest_position_to_point(
-                &session.doc,
-                &session.lines,
-                pt,
-                None,
-            ))
-        })
-    };
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &**view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    if let Some(pos) = target_pos {
-        unsafe { mutate_text_session(view, sid, |doc| doc.set_selected_range(pos, pos)) };
-    }
-}
-
-pub(in crate::platform::ios) unsafe fn handle_floating_cursor_end(
-    view: &Retained<AnyObject>,
-    sid: SessionId,
-) {
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    let mut pending = PendingSelectionUi::default();
-    let needs_wake = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        if inner.text_sessions.active_for(sid).is_none() {
-            return;
-        }
-        let effs = field_touch::step_field_touch(
-            &mut inner.field_touch,
-            FieldTouchEvent::EndFloatingCursor,
-        );
-        apply_field_touch_effects(inner, effs, &mut pending).0
-    };
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &**view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    if needs_wake {
-        unsafe { step_view_retained(view, Event::Wake) };
-    }
-}
-
-pub(in crate::platform::ios) unsafe fn handle_edit_menu_pick(
-    view: &Retained<AnyObject>,
-    action: EditAction,
-) {
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    let mut pending = PendingSelectionUi::default();
-    let needs_wake = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        let effs = edit_menu::step_edit_menu(
-            &mut inner.edit_menu,
-            EditMenuEvent::ActionPicked(action),
-        );
-        let mut wake = apply_edit_menu_effects(inner, effs, &mut pending);
-        // After Select All selects non-empty text, keep the edit menu available for Copy/Cut.
-        if action == EditAction::SelectAll && inner.app.can_perform_edit_action(EditAction::Copy) {
-            wake |= request_menu_for_selection(inner, &mut pending);
-        }
-        wake
-    };
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &**view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    if needs_wake {
-        unsafe { step_view_retained(view, Event::Wake) };
-    }
-}
-
-pub(in crate::platform::ios) unsafe fn handle_edit_menu_dismissed(view: &Retained<AnyObject>) {
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    let mut pending = PendingSelectionUi::default();
-    let needs_wake = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        let effs = edit_menu::step_edit_menu(&mut inner.edit_menu, EditMenuEvent::UiKitDismissed);
-        apply_edit_menu_effects(inner, effs, &mut pending)
-    };
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &**view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    if needs_wake {
-        unsafe { step_view_retained(view, Event::Wake) };
-    }
-}
-
-pub(in crate::platform::ios) unsafe fn handle_motion_ended(
-    this: *mut AnyObject,
-    subtype: isize,
-) -> bool {
-    let Some(view) = (unsafe { retain_live_view(this) }) else {
-        return false;
-    };
-    let cell = unsafe { cell_ptr(&*view) };
-    if cell.is_null() {
-        return false;
-    }
-    let mut pending = PendingSelectionUi::default();
-    let handled = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return false;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return false;
-        };
-        let can_undo = inner.app.can_perform_edit_action(EditAction::Undo);
-        let can_redo = inner.app.can_perform_edit_action(EditAction::Redo);
-        let now_secs = pacing::current_media_time();
-        let effs = undo::step_undo(
-            &mut inner.undo_gestures,
-            UndoEvent::MotionEnded {
-                subtype,
-                now_secs,
-                can_undo,
-                can_redo,
-            },
-        );
-        let mut shook = false;
-        for eff in effs {
-            if let UndoEffect::PresentShakeAlert { can_undo, can_redo } = eff {
-                pending.shake_present = Some((can_undo, can_redo));
-                shook = true;
-            }
-        }
-        shook
-    };
-    if !pending.is_empty() {
-        unsafe {
-            flush_ui(
-                &(*cell).selection_host,
-                &*view,
-                &(*cell).slot,
-                pending,
-                (*cell).slot.is_alive(),
-            );
-        }
-    }
-    handled
-}
-
-pub(in crate::platform::ios) unsafe fn handle_shake_choice(
-    view: &Retained<AnyObject>,
-    choice: ShakeChoice,
-) {
-    let cell = unsafe { cell_ptr(&**view) };
-    if cell.is_null() {
-        return;
-    }
-    let needs_wake = {
-        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
-            return;
-        };
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        let effs = undo::step_undo(&mut inner.undo_gestures, UndoEvent::ShakeResolved(choice));
-        let mut wake = false;
-        for eff in effs {
-            if let UndoEffect::Perform(action) = eff {
-                wake |= inner.app.perform_edit_action(action);
-            }
-        }
-        wake
-    };
-    if needs_wake {
-        unsafe { step_view_retained(view, Event::Wake) };
     }
 }

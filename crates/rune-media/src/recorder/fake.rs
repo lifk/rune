@@ -1,6 +1,6 @@
 //! The fake microphone headless runs record from, and the WAV files it reads and writes.
 use super::MicPermission;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -171,28 +171,21 @@ pub(super) fn write_wav(path: &Path, input: &Input, frames: u64) -> Result<(), S
 }
 
 fn wav_header(rate: u32, data: u32) -> [u8; 44] {
-    let mut h = [0u8; 44];
-    let put = |h: &mut [u8; 44], at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
-    put(&mut h, 0, b"RIFF");
-    put(&mut h, 4, &36u32.saturating_add(data).to_le_bytes());
-    put(&mut h, 8, b"WAVEfmt ");
-    put(&mut h, 16, &16u32.to_le_bytes());
-    put(&mut h, 20, &1u16.to_le_bytes()); // PCM
-    put(&mut h, 22, &1u16.to_le_bytes()); // mono
-    put(&mut h, 24, &rate.to_le_bytes());
-    put(&mut h, 28, &rate.saturating_mul(2).to_le_bytes());
-    put(&mut h, 32, &2u16.to_le_bytes());
-    put(&mut h, 34, &16u16.to_le_bytes());
-    put(&mut h, 36, b"data");
-    put(&mut h, 40, &data.to_le_bytes());
-    h
+    super::container::wav_header(rate, 1, data)
 }
 
 /// Reads a PCM or float WAV, mixed to mono: (sample rate, samples).
 pub(crate) fn read_wav(path: &Path) -> Result<(u32, Vec<f32>), String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut bytes)).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
-    parse_wav(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    // `fs::read` sizes the buffer from the file's metadata, so the WAV lands in one allocation.
+    let bytes = std::fs::read(path).map_err(|e| wav_err("couldn't read ", path, &e))?;
+    parse_wav(&bytes).map_err(|e| wav_err("", path, &e))
+}
+
+/// Formats a WAV read failure for `path` (`<prefix><path>: <e>`); outlined off the read path.
+#[cold]
+#[inline(never)]
+fn wav_err(prefix: &str, path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!("{prefix}{}: {e}", path.display())
 }
 
 pub(super) fn parse_wav(b: &[u8]) -> Result<(u32, Vec<f32>), &'static str> {

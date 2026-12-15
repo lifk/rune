@@ -8,6 +8,9 @@
 //! radius and the shader applies `r` per pixel. A connector is a line between two moved copies of
 //! one point, owned by a single band.
 
+mod bounded;
+
+pub(crate) use bounded::build_bounded_closed;
 use zeno::Command;
 
 /// A flat quadratic: x0, y0, cx, cy, x1, y1.
@@ -22,6 +25,7 @@ pub(crate) const SORT_MIN: usize = 4;
 pub(crate) const CONNECTOR: u32 = 1 << 8;
 
 /// A built record, positions relative to its own first texel.
+#[derive(Clone, Debug)]
 pub(crate) struct Built {
     pub texels: Vec<[u32; 4]>,
     /// Ink box in font units before dilation: x0, y0, x1, y1 (y up).
@@ -30,9 +34,38 @@ pub(crate) struct Built {
     pub upem: f32,
 }
 
+/// Band, curve and texel counts verified when building a bounded diagram outline record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagramBuildStats {
+    pub band_count: u32,
+    pub total_curves: usize,
+    pub max_curves_in_band: usize,
+    pub texel_count: usize,
+}
+
+/// A built bounded diagram record paired with its verified [`DiagramBuildStats`].
+#[derive(Clone, Debug)]
+pub(crate) struct BoundedBuilt {
+    pub built: Built,
+    pub stats: DiagramBuildStats,
+}
+
 /// Builds `commands` (y up, `unit` font units each) leaning `skew` (tan of the oblique angle),
 /// or None for an empty outline.
 pub(crate) fn build(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Option<Built> {
+    let mut texels = Vec::new();
+    let bbox = build_into(commands, unit, skew, &mut texels)?;
+    Some(Built { texels, bbox, upem: 0.0 })
+}
+
+/// Like [`build`], writing the encoded texels directly into caller-provided `out_texels` so
+/// repeated extractions reuse one `Vec<[u32; 4]>` buffer without allocating or copying.
+pub(crate) fn build_into(
+    commands: impl Iterator<Item = Command>,
+    unit: f64,
+    skew: f64,
+    out_texels: &mut Vec<[u32; 4]>,
+) -> Option<[f32; 4]> {
     let contours = contours(commands, unit, skew);
     if contours.iter().all(|c| c.is_empty()) {
         return None;
@@ -45,7 +78,11 @@ pub(crate) fn build(commands: impl Iterator<Item = Command>, unit: f64, skew: f6
     let bbox = contours.iter().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
         [b[0].min(q[0]).min(q[2]).min(q[4]), b[1].min(q[1]).min(q[3]).min(q[5]), b[2].max(q[0]).max(q[2]).max(q[4]), b[3].max(q[1]).max(q[3]).max(q[5])]
     });
-    (bbox[2] >= bbox[0] && bbox[3] >= bbox[1]).then(|| Built { texels: bands(&elements, bbox[1], bbox[3]), bbox: bbox.map(|v| v as f32), upem: 0.0 })
+    if !(bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
+        return None;
+    }
+    bands_into(&elements, bbox[1], bbox[3], out_texels);
+    Some(bbox.map(|v| v as f32))
 }
 
 /// One drawn element: a moved monotone piece, or a connector at `q[0..2]`.
@@ -107,10 +144,18 @@ fn contours(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Ve
 /// A cubic as quadratics, as many as keep the error under `TOLERANCE` font units.
 fn cubic_quads(p: [[f64; 2]; 4], out: &mut Vec<Quad>) {
     const TOLERANCE: f64 = 0.1;
+    let err = cubic_quad_error(p);
+    let n = ((err / TOLERANCE).cbrt().ceil() as usize).clamp(1, 16);
+    cubic_quads_step(p, n, out);
+}
+
+fn cubic_quad_error(p: [[f64; 2]; 4]) -> f64 {
     // The error of one quadratic is √3/36 of the third difference.
     let d = [p[3][0] - 3.0 * p[2][0] + 3.0 * p[1][0] - p[0][0], p[3][1] - 3.0 * p[2][1] + 3.0 * p[1][1] - p[0][1]];
-    let err = (d[0] * d[0] + d[1] * d[1]).sqrt() * 3f64.sqrt() / 36.0;
-    let n = ((err / TOLERANCE).cbrt().ceil() as usize).clamp(1, 16);
+    (d[0] * d[0] + d[1] * d[1]).sqrt() * 3f64.sqrt() / 36.0
+}
+
+fn cubic_quads_step(p: [[f64; 2]; 4], n: usize, out: &mut Vec<Quad>) {
     let at = |t: f64| {
         let u = 1.0 - t;
         let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
@@ -135,9 +180,11 @@ fn cubic_quads(p: [[f64; 2]; 4], out: &mut Vec<Quad>) {
             [2.0 * m[0] - (a[0] + b[0]) / 2.0, 2.0 * m[1] - (a[1] + b[1]) / 2.0]
         };
         // A control point far off the chord means an inflection: the midpoint fit is safer.
-        let chord = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-        let off = ((c[0] - (a[0] + b[0]) / 2.0).powi(2) + (c[1] - (a[1] + b[1]) / 2.0).powi(2)).sqrt();
-        let c = if den.abs() > 1e-12 && off <= chord * 2.0 { c } else {
+        let (cdx, cdy) = (b[0] - a[0], b[1] - a[1]);
+        let (odx, ody) = (c[0] - (a[0] + b[0]) / 2.0, c[1] - (a[1] + b[1]) / 2.0);
+        let chord2 = cdx * cdx + cdy * cdy;
+        let off2 = odx * odx + ody * ody;
+        let c = if den.abs() > 1e-12 && off2 <= chord2 * 4.0 { c } else {
             let m = at((t0 + t1) / 2.0);
             [2.0 * m[0] - (a[0] + b[0]) / 2.0, 2.0 * m[1] - (a[1] + b[1]) / 2.0]
         };
@@ -166,20 +213,22 @@ fn dilation_elements(contour: &[Quad], out: &mut Vec<Element>) {
     if contour.is_empty() {
         return;
     }
-    let mut pieces: Vec<(Quad, u32)> = Vec::new();
+    let mut pieces: Vec<(Quad, u32)> = Vec::with_capacity(contour.len());
+    let mut split = Vec::with_capacity(3);
     for q in contour {
         let degenerate = q[0] == q[4] && q[1] == q[5];
         if degenerate {
             pieces.push((*q, code(0, 1)));
             continue;
         }
-        let mut split = Vec::with_capacity(3);
+        split.clear();
         monotone(q, &mut split);
-        for s in split {
+        for &s in &split {
             pieces.push((s, direction_code(&s)));
         }
     }
     let n = pieces.len();
+    out.reserve(n);
     for i in 0..n {
         let (q, c) = pieces[i];
         if q[1] != q[3] || q[1] != q[5] {
@@ -244,10 +293,10 @@ fn monotone(q: &Quad, out: &mut Vec<Quad>) {
     out.push(rest);
 }
 
-/// The record's texels: a header `[band base, band count, y0, 1 / band height]`, one texel per
-/// band `[first element, count]`, then each band's elements, two texels each:
+/// Encodes the record's texels into `texels`: header `[band base, band count, y0, 1 / band height]`,
+/// one texel per band `[first element, count]`, then each band's elements, two texels each:
 /// `[p0, p1]`, `[p2, code, right edge]`. Element and band offsets are relative to the header.
-fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
+fn bands_into(elements: &[Element], y0: f64, y1: f64, texels: &mut Vec<[u32; 4]>) {
     let n = elements.len();
     let r = if n <= TARGET_PER_BAND { 1 } else { n.div_ceil(TARGET_PER_BAND).min(MAX_BANDS) };
     let inv_h = if r > 1 && y1 > y0 { r as f64 / (y1 - y0) } else { 0.0 };
@@ -265,11 +314,16 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
         }
     }
     let f = |v: f64| (v as f32).to_bits();
-    let mut texels = vec![[1, r as u32, f(y0), (inv_h as f32).to_bits()]];
+    let total_texels = 1 + r + buckets.iter().map(Vec::len).sum::<usize>() * 2;
+    texels.clear();
+    texels.reserve(total_texels);
+    texels.push([1, r as u32, f(y0), (inv_h as f32).to_bits()]);
     texels.resize(1 + r, [0; 4]);
     for (b, bucket) in buckets.iter_mut().enumerate() {
         if bucket.len() > SORT_MIN {
-            bucket.sort_by(|&a, &c| elements[c].x_max().total_cmp(&elements[a].x_max()));
+            bucket.sort_unstable_by(|&a, &c| {
+                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c))
+            });
         }
         texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];
         for &k in bucket.iter() {
@@ -278,5 +332,4 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
             texels.push([f(e.q[4]), f(e.q[5]), e.code, f(e.x_max())]);
         }
     }
-    texels
 }

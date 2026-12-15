@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -113,18 +113,23 @@ struct SecurityScopedProvider {
 impl FileHandleProvider for SecurityScopedProvider {
     fn reader(&self) -> io::Result<Box<dyn Read + Send>> {
         let file = std::fs::File::open(self.guard.path())?;
-        Ok(Box::new(ScopedFile {
+        Ok(Box::new(BufReader::new(ScopedFile {
             file,
             _guard: Arc::clone(&self.guard),
-        }))
+        })))
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(self.guard.path())?;
+        crate::file_dialog::read_file_range(&mut file, offset, len)
     }
 
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
         let file = std::fs::File::create(self.guard.path())?;
-        Ok(Box::new(ScopedFile {
+        Ok(Box::new(BufWriter::new(ScopedFile {
             file,
             _guard: Arc::clone(&self.guard),
-        }))
+        })))
     }
 
     fn size(&self) -> Option<u64> {
@@ -187,7 +192,8 @@ impl DocumentPickerDelegate {
     }
 
     fn disarm(&self) {
-        if let Some(cb) = self.ivars().state.borrow_mut().take() {
+        let cb = self.ivars().state.borrow_mut().take();
+        if let Some(cb) = cb {
             cleanup_temp_dir(cb.temp_dir.as_deref());
         }
     }

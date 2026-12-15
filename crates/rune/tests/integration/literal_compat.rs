@@ -5,15 +5,16 @@
 //! Companion guards live in:
 //! - `app_spec_compat.rs` (`AppSpec`)
 //! - `env_compat.rs` (`Env`)
-//! - `window_panel_compat.rs` (`AppSpec`, `OverlaySpec`, `WindowOptions`, `WindowSpec`)
+//! - `window_panel_compat.rs` (`AppSpec`, `WindowSpec`, plus `WindowOptions` / `OverlaySpec` builders)
 //! - `crates/rune-kit/tests/integration/palette_seed_compat.rs` (`PaletteSeed`)
 //!
 //! `rune_kit::Elevation` is no longer literal-constructible (`pub(crate) input`); its
 //! `Elevation::default()` + field-assignment + `with_input` contract is guarded in
 //! `crates/rune-kit/tests/integration/elevation_compat.rs`.
 
-use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
-use rune::render::{Blend, LayerSpec};
+#[cfg(feature = "media")]
+use rune::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
+use rune::render::{Blend, ClipCurve, LayerSpec};
 use rune::{Color, Family, OpticalSize, RunOptions, ScrollSpec, Span, TextStyle};
 
 const RUN_OPTIONS: RunOptions = RunOptions { accessory: true };
@@ -52,6 +53,7 @@ const LAYER_SPEC: LayerSpec = LayerSpec {
     blend: Blend::SourceOver,
     blur: 4.0,
     clip_radius: 8.0,
+    clip_curve: ClipCurve::Continuous,
 };
 
 #[test]
@@ -115,6 +117,7 @@ fn span_exhaustive_literal_compiles() {
     assert!(italic);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn byte_frame_exhaustive_literal_compiles() {
     let frame = ByteFrame {
@@ -132,11 +135,14 @@ fn byte_frame_exhaustive_literal_compiles() {
     assert!(planes[1].is_empty());
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn surface_draw_exhaustive_literal_compiles() {
     let draw = SurfaceDraw {
         surface: NativeSurface::default(),
         fit: SurfaceFit::Fit,
+        place: SurfacePlace::CENTRED,
+        filter: ImageFilter::Linear,
         before_instance: 3,
         rect: [0.0, 0.0, 64.0, 32.0],
         radii: [4.0; 4],
@@ -144,22 +150,40 @@ fn surface_draw_exhaustive_literal_compiles() {
         fade: [0; 4],
         opacity: 1.0,
     };
-    let SurfaceDraw { surface, fit, before_instance, rect, radii, clip, fade, opacity } = draw;
+    let SurfaceDraw { surface, fit, place, filter, before_instance, rect, radii, clip, fade, opacity } = draw;
     assert_eq!(surface.counts(), (0, 0));
     assert_eq!(fit, SurfaceFit::Fit);
+    assert_eq!(place, SurfacePlace::CENTRED);
+    assert_eq!(filter, ImageFilter::Linear);
     assert_eq!(before_instance, 3);
     assert_eq!(rect, [0.0, 0.0, 64.0, 32.0]);
     assert_eq!(radii, [4.0; 4]);
     assert_eq!(clip, [0.0, 0.0, 64.0, 32.0]);
     assert_eq!(fade, [0; 4]);
     assert_eq!(opacity, 1.0);
+    let defaults = SurfaceDraw::new(surface, [1.0, 2.0, 64.0, 32.0]);
+    assert_eq!(defaults.fit, SurfaceFit::Fit);
+    assert_eq!(defaults.place, SurfacePlace::CENTRED);
+    assert_eq!(defaults.filter, ImageFilter::Linear);
+    assert_eq!(defaults.before_instance, 0);
+    assert_eq!(defaults.radii, [0.0; 4]);
+    assert_eq!(defaults.clip, rune::render::NO_CLIP);
+    assert_eq!(defaults.fade, [0; 4]);
+    assert_eq!(defaults.opacity, 1.0);
 }
 
 #[test]
 fn layer_spec_exhaustive_literal_compiles() {
-    let LayerSpec { opacity, blend, blur, clip_radius } = LAYER_SPEC;
+    let LayerSpec { opacity, blend, blur, clip_radius, clip_curve } = LAYER_SPEC;
     assert_eq!(opacity, 0.75);
     assert_eq!(blend, Blend::SourceOver);
     assert_eq!(blur, 4.0);
     assert_eq!(clip_radius, 8.0);
+    assert_eq!(clip_curve, ClipCurve::Continuous);
+    let defaults = LayerSpec::default();
+    assert_eq!(defaults.opacity, 1.0);
+    assert_eq!(defaults.blend, Blend::SourceOver);
+    assert_eq!(defaults.blur, 0.0);
+    assert_eq!(defaults.clip_radius, 0.0);
+    assert_eq!(defaults.clip_curve, ClipCurve::Circular);
 }

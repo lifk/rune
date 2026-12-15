@@ -3,7 +3,7 @@
 use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
-use super::source::MediaSource;
+use super::source::{MediaSource, MediaStream};
 use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
@@ -95,11 +95,39 @@ impl Player {
     pub fn url(url: impl Into<String>) -> Self {
         Self::new(MediaSource::Url(url.into()))
     }
+    /// A video from an in-memory byte stream ([MediaStream]), muted. The container plays from
+    /// its bytes directly, with no temporary file. See [`Player::audio_stream`] for sound.
+    ///
+    /// ```no_run
+    /// use rune_media::{MediaStream, Player};
+    /// use std::sync::Arc;
+    ///
+    /// let bytes: Arc<[u8]> = Arc::from(std::fs::read("clip.mp4").unwrap());
+    /// let clip = Player::stream(MediaStream::from_bytes(bytes, "video/mp4", "mp4"));
+    /// clip.play();
+    /// ```
+    pub fn stream(stream: impl Into<MediaStream>) -> Self {
+        Self::new(MediaSource::Stream(stream.into()))
+    }
     /// An audio clip (mp3, m4a/AAC, wav, aiff, flac; Ogg Vorbis, Ogg Opus and WebM Opus with
     /// the default `ogg-audio` feature) from a path or URL, unmuted. It plays without any
     /// element, draws nothing and pulls no frames.
     pub fn audio(source: impl Into<MediaSource>) -> Self {
         Self::create(source.into(), Kind::Audio, Vec::new())
+    }
+    /// An in-memory audio clip from a byte stream ([MediaStream]), unmuted, playing without an
+    /// element like [`Player::audio`] and with no temporary file.
+    ///
+    /// ```no_run
+    /// use rune_media::{MediaStream, Player};
+    /// use std::sync::Arc;
+    ///
+    /// let bytes: Arc<[u8]> = Arc::from(std::fs::read("sound.wav").unwrap());
+    /// let clip = Player::audio_stream(MediaStream::from_bytes(bytes, "audio/wav", "wav"));
+    /// clip.play();
+    /// ```
+    pub fn audio_stream(stream: impl Into<MediaStream>) -> Self {
+        Self::create(MediaSource::Stream(stream.into()), Kind::Audio, Vec::new())
     }
     /// A URL to open with request headers: `Player::request(url).header(name, value).audio()`
     /// (or `.video()`). See [`MediaRequest`](super::MediaRequest).
@@ -120,6 +148,7 @@ impl Player {
             native: Mutex::new(backend::Native::default()),
             backend: &BACKEND,
         });
+        super::register_enable_hook();
         backend::created(&shared);
         if kind == Kind::Audio && !playback_enabled() {
             HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
@@ -356,7 +385,7 @@ impl Player {
     ///
     /// Returns `None` in headless runs (before a windowed web event loop starts), on failed
     /// clips, or if the browser document is unavailable.
-    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     pub fn js_element(&self) -> Option<wasm_bindgen::JsValue> {
         backend::js_element(&self.shared)
     }
@@ -384,11 +413,11 @@ impl Player {
     /// }
     /// ```
     pub fn add_text_track(&self, url: &str, language: &str, label: Option<&str>) -> Option<u64> {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::add_text_track(&self.shared, url, language, label)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             let _ = (url, language, label);
             None
@@ -405,11 +434,11 @@ impl Player {
     /// Returns `false` if `id` is unknown, `url` is invalid, the clip has failed, or the platform
     /// does not support WebVTT text tracks.
     pub fn replace_text_track(&self, id: u64, url: &str, language: &str, label: Option<&str>) -> bool {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::replace_text_track(&self.shared, id, url, language, label)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             let _ = (id, url, language, label);
             false
@@ -421,11 +450,11 @@ impl Player {
     ///
     /// Returns `false` if `id` is unknown or unsupported on this platform.
     pub fn remove_text_track(&self, id: u64) -> bool {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::remove_text_track(&self.shared, id)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             let _ = id;
             false
@@ -435,7 +464,7 @@ impl Player {
     /// Removes all registered WebVTT text tracks, clearing the active selection and cues.
     /// No-op on platforms without WebVTT text-track support.
     pub fn clear_text_tracks(&self) {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         backend::clear_text_tracks(&self.shared);
     }
 
@@ -444,11 +473,11 @@ impl Player {
     /// Returns `true` on web when `id` is `None` or matches a registered track; `false` when `id`
     /// is unknown or on platforms without WebVTT text-track support.
     pub fn select_text_track(&self, id: Option<u64>) -> bool {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::select_text_track(&self.shared, id)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             let _ = id;
             false
@@ -458,11 +487,11 @@ impl Player {
     /// Returns the ID of the currently selected WebVTT text track, or `None` when disabled or
     /// unsupported.
     pub fn active_text_track(&self) -> Option<u64> {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::active_text_track(&self.shared)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             None
         }
@@ -475,11 +504,11 @@ impl Player {
     /// the active cue list. Returns an empty `Vec` when no track is active, between cues, or on
     /// platforms without WebVTT text-track support.
     pub fn active_text_cues(&self) -> Vec<String> {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::active_text_cues(&self.shared)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             Vec::new()
         }
@@ -488,49 +517,81 @@ impl Player {
     /// Convenience wrapper over [`active_text_cues`](Self::active_text_cues) that joins all
     /// simultaneous active cues with `"\n"`, returning `None` when no cue is active.
     pub fn active_text_cue(&self) -> Option<String> {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::active_text_cue(&self.shared)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             None
         }
     }
 
-    /// Requests browser Picture-in-Picture for this video clip on web (`wasm32`, `web-video`).
+    /// Whether this video clip can enter Picture-in-Picture on the current platform.
     ///
-    /// Dispatches `HTMLVideoElement.requestPictureInPicture()` synchronously so calling it from a
-    /// click or key handler preserves transient user activation, lazily creating the detached
-    /// `<video>` element when needed. Missing APIs, disabled Picture-in-Picture, audio clips,
-    /// headless runs, failed clips, and rejected promises are ignored without panicking.
+    /// - **macOS:** `true` when `AVPictureInPictureController.isPictureInPictureSupported` is
+    ///   enabled, the clip is a non-failed video in a windowed run, and its lazily attached
+    ///   controller currently reports `isPictureInPicturePossible`. Stays `true` while active if
+    ///   the controller remains possible so toggle controls can stay visible.
+    /// - **Web (`wasm32`, `web-video`):** `true` when `document.pictureInPictureEnabled` is
+    ///   `true`, `video.disablePictureInPicture` is not set, and `requestPictureInPicture` is
+    ///   exposed.
+    /// - Always `false` on unsupported platforms (Windows, Linux, web without `web-video`), for
+    ///   [`Player::audio`], in headless runs, and on failed clips.
+    pub fn can_enter_picture_in_picture(&self) -> bool {
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        {
+            backend::can_enter_picture_in_picture(&self.shared)
+        }
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+        {
+            false
+        }
+    }
+
+    /// Requests Picture-in-Picture for this video clip on macOS (`AVKit`) and web (`wasm32`,
+    /// `web-video`).
     ///
-    /// No-op on non-web platforms.
+    /// - **macOS:** attaches an `AVPictureInPictureController` to the clip's existing `AVPlayer`
+    ///   session so playback, audio, and position carry over continuously while the floating
+    ///   system window is open (even when the inline view stops drawing). If the controller is
+    ///   still preparing, the request starts automatically once `isPictureInPicturePossible` turns
+    ///   `true`. Playback is pinned against parked-player eviction and inline stall recreation
+    ///   while Picture-in-Picture is starting or active.
+    /// - **Web (`wasm32`, `web-video`):** dispatches `HTMLVideoElement.requestPictureInPicture()`
+    ///   synchronously so calling it from a click or key handler preserves transient user
+    ///   activation, lazily creating the detached `<video>` element when needed.
+    ///
+    /// Missing APIs, disabled Picture-in-Picture, audio clips, headless runs, failed clips, and
+    /// rejected promises are ignored without panicking. No-op on unsupported platforms.
     pub fn request_picture_in_picture(&self) {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         backend::request_picture_in_picture(&self.shared);
     }
 
-    /// Exits browser Picture-in-Picture if this clip's `<video>` element is currently the active
-    /// Picture-in-Picture element. Missing APIs and rejected promises are ignored cleanly.
+    /// Exits Picture-in-Picture if this video clip is currently active (or cancels a pending start
+    /// request on macOS). Supported on macOS (`AVKit`) and web (`wasm32`, `web-video`).
     ///
-    /// No-op on non-web platforms or for [`Player::audio`].
+    /// Missing APIs and rejected promises are ignored cleanly. No-op on unsupported platforms or
+    /// for [`Player::audio`].
     pub fn exit_picture_in_picture(&self) {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         backend::exit_picture_in_picture(&self.shared);
     }
 
-    /// Whether this video clip is currently in browser Picture-in-Picture mode.
+    /// Whether this video clip is currently in Picture-in-Picture mode on macOS (`AVKit`) or web
+    /// (`wasm32`, `web-video`).
     ///
-    /// Updated from `enterpictureinpicture` and `leavepictureinpicture` events (never
-    /// optimistically), waking views when state changes. Always `false` on non-web platforms or
-    /// for [`Player::audio`].
+    /// Updated from `AVPictureInPictureControllerDelegate` callbacks on macOS and
+    /// `enterpictureinpicture` / `leavepictureinpicture` events on web (never optimistically),
+    /// waking views when state changes. Always `false` on unsupported platforms, in headless runs,
+    /// or for [`Player::audio`].
     pub fn is_picture_in_picture(&self) -> bool {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             backend::is_picture_in_picture(&self.shared)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
         {
             false
         }
@@ -550,9 +611,9 @@ impl Player {
     /// Calling this while already in Picture-in-Picture updates the active track's mode
     /// immediately. No-op on non-web platforms or for [`Player::audio`].
     pub fn set_pip_native_captions(&self, show: bool) {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         backend::set_pip_native_captions(&self.shared, show);
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         let _ = show;
     }
 
@@ -561,11 +622,11 @@ impl Player {
     ///
     /// Defaults to `false`. Always `false` on non-web platforms or for [`Player::audio`].
     pub fn pip_native_captions(&self) -> bool {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
         {
             backend::pip_native_captions(&self.shared)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             false
         }

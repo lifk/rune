@@ -1,7 +1,7 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, col, el, text};
 use rune_kit::{
     Button, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, DialogMetrics, Kit, Menu,
-    MenuEntry, MenuItem, MenuMetrics, Metrics, Popover, PopoverMetrics, PopupItem, PopupList,
+    MenuCheckPlacement, MenuEntry, MenuItem, MenuMetrics, Metrics, Popover, PopoverMetrics, PopupItem, PopupList,
     PopupRowMetrics, Radius, Select, SelectAppearance, SelectMetrics, root,
 };
 
@@ -26,10 +26,13 @@ fn settled<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32
 fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
     let mut k = Kit::neutral(true);
     assert_eq!(k.metrics, Metrics::default());
-    assert_eq!(DialogMetrics::kit(&k), DialogMetrics { radius: 6.0, padding: 16.0, title: None });
-    assert_eq!(PopupRowMetrics::kit(&k), PopupRowMetrics { height: 28.0, radius: 4.0 });
+    assert_eq!(
+        DialogMetrics::kit(&k),
+        DialogMetrics { radius: 6.0, padding: 16.0, title: None, fill: None, border_width: 0.0, border_color: None, close_button_size: None }
+    );
+    assert_eq!(PopupRowMetrics::kit(&k), PopupRowMetrics { height: 28.0, radius: 4.0, selected_fill: None });
     assert_eq!(SelectMetrics::kit(&k), SelectMetrics { chevron: 16.0, chevron_box: 20.0 });
-    assert_eq!(PopoverMetrics::kit(&k), PopoverMetrics { min_width: 200.0, max_width: 320.0 });
+    assert_eq!(PopoverMetrics::kit(&k), PopoverMetrics { min_width: 200.0, max_width: 320.0, border_width: 1.0, border_color: None });
     assert_eq!(
         MenuMetrics::kit(&k),
         MenuMetrics {
@@ -40,6 +43,12 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
             standard_separator_above: 4.0,
             standard_separator_below: 4.0,
             standard_inner_border: 1.0,
+            border_width: 0.0,
+            border_color: None,
+            fill: None,
+            check_placement: MenuCheckPlacement::Trailing,
+            check_color: None,
+            selected_fill: None,
         },
     );
 
@@ -52,10 +61,10 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
         fn bad_view(bad: &f32, _: &mut Cx<f32>) -> El {
             let mut k = Kit::neutral(true);
             k.radius = Radius { xs: *bad, sm: *bad, md: *bad, lg: *bad, xl: *bad };
-            k.metrics.dialog = Some(DialogMetrics { radius: *bad, padding: *bad, title: None });
-            k.metrics.popup_row = Some(PopupRowMetrics { height: *bad, radius: *bad });
+            k.metrics.dialog = Some(DialogMetrics { radius: *bad, padding: *bad, border_width: *bad, ..DialogMetrics::kit(&k) });
+            k.metrics.popup_row = Some(PopupRowMetrics { height: *bad, radius: *bad, selected_fill: None });
             k.metrics.select = Some(SelectMetrics { chevron: *bad, chevron_box: *bad });
-            k.metrics.popover = Some(PopoverMetrics { min_width: *bad, max_width: *bad });
+            k.metrics.popover = Some(PopoverMetrics { min_width: *bad, max_width: *bad, border_width: *bad, border_color: None });
             k.metrics.menu = Some(MenuMetrics {
                 padding: *bad,
                 standard_padding: *bad,
@@ -64,6 +73,12 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
                 standard_separator_above: *bad,
                 standard_separator_below: *bad,
                 standard_inner_border: *bad,
+                border_width: *bad,
+                border_color: None,
+                fill: None,
+                check_placement: MenuCheckPlacement::Trailing,
+                check_color: None,
+                selected_fill: None,
             });
             let mut layer = Vec::new();
             Dialog::new("d", "Title").open(true).fit().build(&k, &mut layer);
@@ -153,6 +168,7 @@ fn dialog_metrics_apply_radius_padding_title_and_keep_viewport_margin() {
             radius: 14.0,
             padding: 10.0,
             title: s.custom_title.then(|| TextStyle::new(20.0, 600.0).lh(26.0)),
+            ..DialogMetrics::kit(&k)
         });
         let mut layer = Vec::new();
         let mut dlg = Dialog::new("dlg", "Confirm").open(true).fit();
@@ -192,7 +208,7 @@ fn compact_menu_follows_popup_row_metrics_for_hit_area_highlight_and_keys() {
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r });
+        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r, selected_fill: None });
         let mut layer = Vec::new();
         let trigger = Menu::new("m")
             .trigger(Button::new("Open").on_press(|s: &mut State| s.open = true).build(&k))
@@ -251,7 +267,7 @@ fn select_follows_popup_row_and_chevron_metrics_including_scroll_into_view() {
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r });
+        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r, selected_fill: None });
         k.metrics.select = Some(SelectMetrics { chevron: s.chevron, chevron_box: s.chevron_box });
         let mut layer = Vec::new();
         let options: Vec<String> = (0..20).map(|i| format!("Option {i:02}")).collect();
@@ -331,7 +347,7 @@ fn popup_list_and_combobox_share_one_virtual_row_height_and_row_radius_override(
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r });
+        k.metrics.popup_row = Some(PopupRowMetrics { height: s.row_h, radius: s.row_r, selected_fill: None });
         let mut layer = Vec::new();
         let items: Vec<_> = (0..s.count).map(|i| PopupItem::new(format!("id-{i}"), format!("Item {i:02}"))).collect();
         let mut pl = PopupList::<State>::new("pl", "anchor")
@@ -411,7 +427,7 @@ fn popover_width_limits_respect_content_and_clamp_inversions() {
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut k = Kit::neutral(true);
-        k.metrics.popover = Some(PopoverMetrics { min_width: s.min_w, max_width: s.max_w });
+        k.metrics.popover = Some(PopoverMetrics { min_width: s.min_w, max_width: s.max_w, ..PopoverMetrics::kit(&k) });
         let mut layer = Vec::new();
         let trigger = Popover::new("pop")
             .trigger(Button::new("Open").build(&k))
@@ -453,6 +469,7 @@ fn menu_metrics_builders_padding_zero_border_zero_submenu_inheritance_and_clampi
             standard_separator_above: 5.0,
             standard_separator_below: 9.0,
             standard_inner_border: 0.0,
+            ..MenuMetrics::kit(&k)
         });
         let mut layer = Vec::new();
         let sub = vec![

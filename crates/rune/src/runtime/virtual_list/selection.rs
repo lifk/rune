@@ -5,20 +5,25 @@ mod collect;
 mod document_copy;
 #[path = "incremental_copy.rs"]
 pub(crate) mod incremental_copy;
+#[path = "selection/order.rs"]
+mod order;
+#[path = "selection/row_walk.rs"]
+mod row_walk;
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use taffy::style::{Display, FlexDirection};
-
 use super::phase::{self, Far, Selection};
 use super::{SelectedText, kept, same_keyed_path, trim_uncopied};
-use crate::el::{El, SelectionCopy, TextSpec};
 use crate::runtime::RuntimeCore;
 
+pub(crate) use order::{OrderStep, TreeOrder};
 #[path = "pins.rs"]
 pub(crate) mod pins;
 pub(crate) use pins::{OffscreenText, PinnedSelection, Pins, PinsEvent, Scope, Source};
+#[cfg(test)]
+pub(crate) use row_walk::{collect_row_into_pins, collect_virtual_row_selection};
+pub(crate) use row_walk::{collect_row_into_pins_with_state, collect_virtual_row_selection_with_state};
 
 /// Maximum number of unbuilt virtual rows built on demand when copying or reading a selection.
 /// Past this cap, collection stops building further unbuilt rows and returns the prefix collected
@@ -59,119 +64,7 @@ pub(crate) enum EndRef {
     Offscreen(usize, usize),
 }
 
-/// Collects selectable texts and `selection_copy` providers from an offscreen row `row_el`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_virtual_row_selection(
-    row_el: &El,
-    list_path: &str,
-    row_key: &str,
-    row_index: usize,
-    list_group: Option<&str>,
-    list_inert: bool,
-    list_selection_off: bool,
-    texts: &mut Vec<OffscreenText>,
-    copy_providers: &mut Vec<(String, SelectionCopy)>,
-) {
-    let mut order_in_row = 0usize;
-    let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
-    walk_row_el(
-        row_el, list_path, row_key, row_index, &row_path, "",
-        list_group, list_inert, list_selection_off, &mut order_in_row, texts, copy_providers,
-    );
-}
-
-/// Collects one built row's selectable texts into `pins`. A row builder that panics before this
-/// leaves everything collected before it in the state, as dev wrote straight into its list did.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_row_into_pins(
-    pins: &mut Pins,
-    row_el: &El,
-    list_path: &str,
-    row_key: &str,
-    row_index: usize,
-    list_group: Option<&str>,
-    list_inert: bool,
-    list_selection_off: bool,
-) {
-    if let Some((texts, providers)) = pins.text_buffers() {
-        collect_virtual_row_selection(
-            row_el, list_path, row_key, row_index, list_group, list_inert, list_selection_off, texts, providers,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_row_el<'a>(
-    el: &'a El,
-    list_path: &str,
-    row_key: &str,
-    row_index: usize,
-    path: &'a str,
-    rel_path: &str,
-    parent_group: Option<&'a str>,
-    parent_inert: bool,
-    parent_selection_off: bool,
-    order_in_row: &mut usize,
-    texts: &mut Vec<OffscreenText>,
-    copy_providers: &mut Vec<(String, SelectionCopy)>,
-) {
-    if el.vis.opacity <= 0.001
-        || el.vis.cold.get().is_some_and(|c| c.layer_opacity <= 0.001)
-        || el.cold.live.iter().any(|b| {
-            b.property == crate::live::Property::Opacity
-                && b.peek_f32().is_some_and(|v| v <= 0.001)
-        })
-    {
-        return;
-    }
-    let inert = parent_inert || el.flags.has(crate::el::ElFlags::INERT);
-    let selection_off = crate::el::selection_off(el.cold.selection_enabled, parent_selection_off);
-    let group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { parent_group };
-    if !inert && let Some(f) = el.handlers.get().and_then(|h| h.selection_copy.as_ref()) {
-        copy_providers.push((path.to_owned(), f.clone()));
-    }
-    let is_row = el.style.display() == Display::Flex
-        && matches!(el.style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    let mut had_child_text = false;
-    if !inert && !selection_off && el.cold.input.is_none() && let Some(t) = &el.text && t.selectable && !t.redacted {
-        let mut spec = TextSpec::clone(t);
-        if spec.positioned().is_none() {
-            spec.apply_isolates();
-            spec.apply_case();
-        }
-        texts.push(OffscreenText {
-            list_path: list_path.to_owned(),
-            row_key: row_key.to_owned(),
-            row_index,
-            order_in_row: *order_in_row,
-            rel_path: rel_path.to_owned(),
-            path: path.to_owned(),
-            key: el.key.to_string_opt(),
-            group_path: group.map(str::to_owned),
-            spec,
-            tab_before: false,
-        });
-        *order_in_row += 1;
-        had_child_text = true;
-    }
-    for (i, child) in el.all_children().enumerate() {
-        let child_path = crate::runtime::flatten::node_path(path, child.key.as_deref(), i);
-        let child_rel = crate::runtime::flatten::node_path(rel_path, child.key.as_deref(), i);
-        let before_len = texts.len();
-        walk_row_el(
-            child, list_path, row_key, row_index, &child_path, &child_rel,
-            group, inert, selection_off, order_in_row, texts, copy_providers,
-        );
-        if texts.len() > before_len {
-            if had_child_text {
-                texts[before_len].tab_before = is_row;
-            }
-            had_child_text = true;
-        }
-    }
-}
-
-pub(super) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Option<&str>) -> SelectedText {
+pub(in crate::runtime::selection) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Option<&str>) -> SelectedText {
     let path = match base {
         Some(b) if b == t.path => String::new(),
         Some(b) => t.path.strip_prefix(b).and_then(|p| p.strip_prefix('/')).unwrap_or(&t.path).to_owned(),
@@ -202,7 +95,7 @@ impl RuntimeCore {
     /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
     /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
     pub(crate) fn selection_allowed(&self, i: usize) -> bool {
-        self.allowed(i) || (!self.tree.nodes[i].inert && self.blocked_only_by_menu_modal(i))
+        self.allowed(i) || (self.tree.nodes.get(i).is_some_and(|n| !n.inert()) && self.blocked_only_by_menu_modal(i))
     }
 
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {
@@ -210,10 +103,12 @@ impl RuntimeCore {
             && !self.commit.virtuals.get(list_path).is_some_and(|v| v.selection.scope.inert)
     }
 
+    #[track_caller]
     pub(crate) fn offscreen_text(&self, vi: usize, ti: usize) -> &OffscreenText {
         &self.commit.virtuals.iter().nth(vi).unwrap().1.selection.pins.texts()[ti]
     }
 
+    #[track_caller]
     pub(crate) fn end_path(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => &self.tree.nodes[i].path,
@@ -221,6 +116,7 @@ impl RuntimeCore {
         }
     }
 
+    #[track_caller]
     pub(crate) fn end_content(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => self.content_of(i),
@@ -228,6 +124,7 @@ impl RuntimeCore {
         }
     }
 
+    #[track_caller]
     pub(crate) fn end_group_path(&self, end: EndRef) -> Option<&str> {
         match end {
             EndRef::Mounted(i) => self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()),
@@ -237,34 +134,6 @@ impl RuntimeCore {
 
     pub(crate) fn end_same_group(&self, a: EndRef, b: EndRef) -> bool {
         self.end_group_path(a).is_some_and(|ga| self.end_group_path(b) == Some(ga))
-    }
-
-    /// Canonical pre-order key `(list_or_node_slot, row_index, in_row_order)` for any mounted or
-    /// offscreen selectable text.
-    pub(crate) fn tree_order(&self, end: EndRef) -> (usize, usize, usize) {
-        match end {
-            EndRef::Offscreen(vi, ti) => {
-                let t = self.offscreen_text(vi, ti);
-                let list_node = self.selection_live(&t.list_path).unwrap_or(0);
-                let row_index = self.commit.virtuals.get(&t.list_path)
-                    .and_then(|v| v.index_of(&t.row_key))
-                    .unwrap_or(t.row_index);
-                (list_node * 2 + 1, row_index, t.order_in_row)
-            }
-            EndRef::Mounted(i) => {
-                let mut cur = i;
-                while let Some(p) = self.tree.nodes[cur].parent {
-                    if let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path) {
-                        let row_index = self.tree.nodes[cur].key.as_deref()
-                            .and_then(|k| v.index_of(k))
-                            .unwrap_or(0);
-                        return (p * 2 + 1, row_index, i);
-                    }
-                    cur = p;
-                }
-                (i * 2, 0, 0)
-            }
-        }
     }
 
     /// Virtual-list row identity of `end`, if `end` lies inside a virtual list.
@@ -285,19 +154,19 @@ impl RuntimeCore {
             }
             EndRef::Mounted(i) => {
                 let mut cur = i;
-                while let Some(p) = self.tree.nodes[cur].parent {
-                    if let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path) {
-                        let row_key = self.tree.nodes[cur].key.clone()?;
-                        let row_index = v.index_of(&row_key)?;
+                while let Some(p) = self.tree.nodes[cur].parent() {
+                    if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
+                        let row_key = self.tree.nodes[cur].key.as_deref()?;
+                        let row_index = v.index_of(row_key)?;
                         let row_path = &self.tree.nodes[cur].path;
                         let rel_path = if i == cur {
                             String::new()
                         } else {
-                            self.tree.nodes[i].path.strip_prefix(row_path)?.strip_prefix('/')?.to_owned()
+                            self.tree.nodes[i].path.strip_prefix(row_path.as_str())?.strip_prefix('/')?.to_owned()
                         };
                         return Some(VirtualEnd {
-                            list_path: self.tree.nodes[p].path.clone(),
-                            row_key,
+                            list_path: self.tree.nodes[p].path.to_string(),
+                            row_key: row_key.to_owned(),
                             row_index,
                             rel_path,
                             offset,
@@ -375,8 +244,8 @@ impl RuntimeCore {
 
     /// Updates the selection's `anchor_end` and far `end`, and each list's pins.
     pub(crate) fn sync_selection_pins(&mut self) {
-        let Some(sel) = self.edit.selectable.phase.selection() else {
-            // With nothing selected nothing lies between its ends.
+        let Some(sel) = self.edit.selectable.phase.selection().filter(|s| !s.host_owned) else {
+            // Empty or host-owned (symbolic unmounted endpoints are never pinned per commit).
             self.edit.selectable.mounted_between.clear();
             for v in self.commit.virtuals.values_mut() {
                 v.selection.pins.sync(PinsEvent::Clear);
@@ -397,39 +266,13 @@ impl RuntimeCore {
         let a_end = sel.anchor_end.clone();
         let f_end = sel.far.as_ref().and_then(|f| f.end.clone());
         for (list_path, v) in &mut self.commit.virtuals {
-            let anchor = a_end.as_ref().filter(|a| &a.list_path == list_path).map(|a| a.row_key.as_str());
-            let focus = f_end.as_ref().filter(|f| &f.list_path == list_path).map(|f| f.row_key.as_str());
-            v.selection.pins.sync(PinsEvent::Select { anchor, focus });
+            let anchor = a_end.as_ref().and_then(|a| pin_row_key(a, list_path, v)).map(str::to_owned);
+            let focus = f_end.as_ref().and_then(|f| pin_row_key(f, list_path, v)).map(str::to_owned);
+            v.selection.pins.sync(PinsEvent::Select {
+                anchor: anchor.as_deref(),
+                focus: focus.as_deref(),
+            });
             v.retain_row_reads();
-        }
-    }
-
-    /// Whether `h` and `f` span across virtual rows (either between different rows of a virtual
-    /// list, or between an element outside the virtual list and a row inside or past it).
-    fn is_cross_row_virtual(&self, h: EndRef, f: EndRef) -> Option<(String, usize, usize)> {
-        let (first, last) = if self.tree_order(h) <= self.tree_order(f) { (h, f) } else { (f, h) };
-        let va = self.virtual_end_of(first, 0);
-        let vb = self.virtual_end_of(last, 0);
-        match (va, vb) {
-            (Some(a), Some(b)) => {
-                (a.list_path == b.list_path && a.row_index != b.row_index)
-                    .then(|| (a.list_path, a.row_index.min(b.row_index), a.row_index.max(b.row_index)))
-            }
-            (Some(a), None) => {
-                let v = self.commit.virtuals.get(&a.list_path)?;
-                (!v.keys.is_empty()).then(|| (a.list_path, a.row_index, v.keys.len() - 1))
-            }
-            (None, Some(b)) => Some((b.list_path, 0, b.row_index)),
-            (None, None) => {
-                let (first_ord, last_ord) = (self.tree_order(first), self.tree_order(last));
-                self.commit.virtuals.iter().find_map(|(lp, v)| {
-                    if v.keys.is_empty() { return None; }
-                    let ln = self.live(lp)?;
-                    let list_ord = (ln * 2 + 1, 0, 0);
-                    (first_ord < list_ord && last_ord > list_ord)
-                        .then(|| (lp.clone(), 0, v.keys.len() - 1))
-                })
-            }
         }
     }
 
@@ -437,7 +280,7 @@ impl RuntimeCore {
         let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
         let row_node = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)?;
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = rune_core::fx::FxHasher::default();
         for j in (row_node..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, row_node)) {
             if self.is_selectable(j)
                 && !self.subtree_exiting(j)
@@ -450,54 +293,6 @@ impl RuntimeCore {
         Some(hasher.finish())
     }
 
-    pub(crate) fn between_hash_ends(&self, h: EndRef, f: EndRef) -> u64 {
-        let mut hasher = rustc_hash::FxHasher::default();
-        let Some(g_path) = self.end_group_path(h).filter(|_| h != f) else {
-            return hasher.finish();
-        };
-        let (first, last) = if self.tree_order(h) < self.tree_order(f) { (h, f) } else { (f, h) };
-        if let Some((list_path, r0, r1)) = self.is_cross_row_virtual(first, last) {
-            if let Some(g) = self.live(g_path) && let Some(ln) = self.live(&list_path) {
-                let (first_ord, last_ord) = (self.tree_order(first), self.tree_order(last));
-                for j in (g + 1..self.tree.nodes.len()).filter(|&j| !self.tree.is_descendant(j, ln) && self.member(j, g)) {
-                    let ord = self.tree_order(EndRef::Mounted(j));
-                    if ord > first_ord && ord < last_ord {
-                        (&self.tree.nodes[j].path, self.content_of(j)).hash(&mut hasher);
-                    }
-                }
-            }
-            if let Some(v) = self.commit.virtuals.get(&list_path) && r1 < v.keys.len() {
-                v.keys[r0..=r1].hash(&mut hasher);
-            }
-            if let Some(rev) = self.virtual_document_copy_revision_for(first, last) {
-                (true, rev).hash(&mut hasher);
-            }
-            return hasher.finish();
-        }
-        match (first, last) {
-            (EndRef::Mounted(i0), EndRef::Mounted(i1)) => {
-                if let Some(g) = self.group_of(i0) {
-                    for j in (i0 + 1..i1).filter(|&j| self.member(j, g)) {
-                        (&self.tree.nodes[j].path, self.content_of(j)).hash(&mut hasher);
-                    }
-                }
-            }
-            (EndRef::Offscreen(vi0, ti0), EndRef::Offscreen(vi1, ti1)) if vi0 == vi1 => {
-                let (_, v) = self.commit.virtuals.iter().nth(vi0).unwrap();
-                let texts = v.selection.pins.texts();
-                let row_key = &texts[ti0].row_key;
-                let (o0, o1) = (texts[ti0].order_in_row, texts[ti1].order_in_row);
-                for t in texts {
-                    if &t.row_key == row_key && t.order_in_row > o0 && t.order_in_row < o1 && t.group_path.as_deref() == Some(g_path) {
-                        (&t.path, t.spec.content_str()).hash(&mut hasher);
-                    }
-                }
-            }
-            _ => {}
-        }
-        hasher.finish()
-    }
-
     pub(crate) fn seal_between(&mut self) {
         self.sync_selection_pins();
         self.edit.selectable.mounted_between.clear();
@@ -508,22 +303,28 @@ impl RuntimeCore {
         };
         let between = self.between_hash_ends(h, f);
         if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.between = between; }
-        if let Some(g_path) = self.end_group_path(h).map(str::to_owned)
-            && let Some((list_path, r0, r1)) = self.is_cross_row_virtual(h, f)
-            && let Some(v) = self.commit.virtuals.get(&list_path)
-        {
-            let range = v.range.clone();
-            let start = r0.saturating_add(1).max(range.start);
-            let end = r1.min(range.end);
-            let keys: Vec<String> = (start..end)
-                .filter_map(|r| v.keys.get(r).cloned())
-                .collect();
-            for key in keys {
-                if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {
-                    self.edit.selectable.mounted_between.insert(key, hash);
+        if let Some(g_path) = self.end_group_path(h).map(str::to_owned) {
+            let (oh, of) = (self.tree_order(h), self.tree_order(f));
+            let (first_ord, last_ord) = if oh <= of { (oh, of) } else { (of, oh) };
+            let crossed = self.top_level_crossed_virtuals(&first_ord, &last_ord);
+            let multi = crossed.len() > 1;
+            for (list_path, _, r0, r1) in crossed {
+                let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
+                let range = v.range.clone();
+                let start = r0.saturating_add(1).max(range.start);
+                let end = r1.min(range.end);
+                let keys: Vec<String> = (start..end)
+                    .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
+                    .collect();
+                for key in keys {
+                    if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {
+                        let map_key = if multi { format!("{list_path}/{key}") } else { key };
+                        self.edit.selectable.mounted_between.insert(map_key, hash);
+                    }
                 }
             }
         }
+        self.sync_frozen_selection();
         self.remember_pick();
     }
 
@@ -534,24 +335,29 @@ impl RuntimeCore {
         if self.between_hash_ends(h, f) != sealed {
             return false;
         }
-        if let Some(g_path) = self.end_group_path(h).map(str::to_owned)
-            && let Some((list_path, r0, r1)) = self.is_cross_row_virtual(h, f)
-            && let Some(v) = self.commit.virtuals.get(&list_path)
-        {
-            let range = v.range.clone();
-            let start = r0.saturating_add(1).max(range.start);
-            let end = r1.min(range.end);
-            let keys: Vec<String> = (start..end)
-                .filter_map(|r| v.keys.get(r).cloned())
-                .collect();
-            for key in keys {
-                if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {
-                    if let Some(&prev) = self.edit.selectable.mounted_between.get(&key) {
-                        if prev != hash {
-                            return false;
+        if let Some(g_path) = self.end_group_path(h).map(str::to_owned) {
+            let (oh, of) = (self.tree_order(h), self.tree_order(f));
+            let (first_ord, last_ord) = if oh <= of { (oh, of) } else { (of, oh) };
+            let crossed = self.top_level_crossed_virtuals(&first_ord, &last_ord);
+            let multi = crossed.len() > 1;
+            for (list_path, _, r0, r1) in crossed {
+                let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
+                let range = v.range.clone();
+                let start = r0.saturating_add(1).max(range.start);
+                let end = r1.min(range.end);
+                let keys: Vec<String> = (start..end)
+                    .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
+                    .collect();
+                for key in keys {
+                    if let Some(hash) = self.mounted_row_hash(&list_path, &key, &g_path) {
+                        let map_key = if multi { format!("{list_path}/{key}") } else { key };
+                        if let Some(&prev) = self.edit.selectable.mounted_between.get(&map_key) {
+                            if prev != hash {
+                                return false;
+                            }
+                        } else {
+                            self.edit.selectable.mounted_between.insert(map_key, hash);
                         }
-                    } else {
-                        self.edit.selectable.mounted_between.insert(key, hash);
                     }
                 }
             }
@@ -561,6 +367,7 @@ impl RuntimeCore {
 
     /// True when the current selection is non-empty (mounted or offscreen).
     pub(crate) fn has_nonempty_selection(&self) -> bool {
+        if self.is_host_selection() { return self.has_nonempty_host_selection(); }
         let Some(h) = self.selection_holder_end() else { return false };
         let Some(f) = self.focus_holder_end(h) else { return false };
         if h == f {
@@ -574,6 +381,7 @@ impl RuntimeCore {
 
     /// True when the selection touches any offscreen/unbuilt virtual row.
     pub(crate) fn selection_spans_unmounted(&self) -> bool {
+        if self.is_host_selection() { return self.host_selection_spans_unmounted(); }
         let Some(h) = self.selection_holder_end() else { return false };
         let Some(f) = self.focus_holder_end(h) else { return false };
         if matches!(h, EndRef::Offscreen(..)) || matches!(f, EndRef::Offscreen(..)) {
@@ -583,20 +391,17 @@ impl RuntimeCore {
         if i0 == i1 {
             return false;
         }
-        let (first_ord, last_ord) = (self.tree_order(EndRef::Mounted(i0.min(i1))), self.tree_order(EndRef::Mounted(i0.max(i1))));
+        let (o0, o1) = (self.tree_order(EndRef::Mounted(i0)), self.tree_order(EndRef::Mounted(i1)));
+        let (first_ord, last_ord) = if o0 <= o1 { (o0, o1) } else { (o1, o0) };
         self.commit.virtuals.iter().any(|(list_path, v)| {
             if v.keys.is_empty() || (v.range.start == 0 && v.range.end >= v.keys.len()) {
                 return false;
             }
-            let Some(ln) = self.live(list_path) else { return false };
-            let head_unmounted = v.range.start > 0
-                && (ln * 2 + 1, 0, usize::MAX) >= first_ord
-                && (ln * 2 + 1, 0, 0) <= last_ord;
-            let last_r = v.keys.len() - 1;
-            let tail_unmounted = v.range.end < v.keys.len()
-                && (ln * 2 + 1, last_r, usize::MAX) >= first_ord
-                && (ln * 2 + 1, last_r, 0) <= last_ord;
-            head_unmounted || tail_unmounted
+            let Some(ln) = self.selection_live(list_path) else { return false };
+            let Some((r0, r1)) = self.list_row_span_in_range(ln, v, &first_ord, &last_ord) else {
+                return false;
+            };
+            span_has_unmounted(v, r0, r1)
         })
     }
 
@@ -651,12 +456,11 @@ impl RuntimeCore {
             let Some(ln) = self.selection_live(list_path) else {
                 continue;
             };
-            let slot = ln * 2 + 1;
-            if first_ord.0 > slot || last_ord.0 < slot {
+            let Some((r0, r1)) = self.list_row_span_in_range(ln, v, &first_ord, &last_ord) else {
                 continue;
-            }
-            let start_r = if first_ord.0 == slot { first_ord.1.saturating_add(1) } else { 0 };
-            let end_r = if last_ord.0 == slot { last_ord.1 } else { v.keys.len() }.min(v.keys.len());
+            };
+            let start_r = if self.ord_in_list(&first_ord, ln) { r0.saturating_add(1) } else { r0 };
+            let end_r = if self.ord_in_list(&last_ord, ln) { r1 } else { r1.saturating_add(1) }.min(v.keys.len());
             if start_r >= end_r {
                 continue;
             }
@@ -672,9 +476,8 @@ impl RuntimeCore {
     /// True when the active selection spans unmounted rows of at least one virtual list that opted
     /// into `El::virtual_selection_skip_eager(true)`.
     pub(crate) fn selection_skips_eager_collection(&self) -> bool {
-        if !self.selection_spans_unmounted() {
-            return false;
-        }
+        if !self.selection_spans_unmounted() { return false; }
+        if self.is_host_selection() { return true; }
         let Some(h) = self.selection_holder_end() else { return false };
         let Some(f) = self.focus_holder_end(h) else { return false };
         for end in [h, f] {
@@ -694,15 +497,10 @@ impl RuntimeCore {
                 return false;
             }
             let Some(ln) = self.selection_live(list_path) else { return false };
-            let slot = ln * 2 + 1;
-            let head_unmounted = v.range.start > 0
-                && (slot, 0, usize::MAX) >= first_ord
-                && (slot, 0, 0) <= last_ord;
-            let last_r = v.keys.len() - 1;
-            let tail_unmounted = v.range.end < v.keys.len()
-                && (slot, last_r, usize::MAX) >= first_ord
-                && (slot, last_r, 0) <= last_ord;
-            head_unmounted || tail_unmounted
+            let Some((r0, r1)) = self.list_row_span_in_range(ln, v, &first_ord, &last_ord) else {
+                return false;
+            };
+            span_has_unmounted(v, r0, r1)
         })
     }
 
@@ -718,8 +516,9 @@ impl RuntimeCore {
 
     /// After a commit: drop a selection whose texts went away, stopped being selectable or
     /// changed what it selected, or whose texts between its ends changed.
-    pub(crate) fn prune_text_selection(&mut self) {
-        if self.edit.selectable.phase.selection().is_none() { return; }
+    pub(in crate::runtime) fn prune_text_selection_impl(&mut self) {
+        if self.is_host_selection() { self.prune_host_selection(); return; }
+        if self.edit.selectable.phase.selection().is_none() { self.sync_frozen_selection(); return; }
         let mut rebind = false;
         if self.selection_holder_end().is_none()
             && let Some(sel) = self.edit.selectable.phase.selection().filter(|s| s.anchor_end.is_none())
@@ -728,13 +527,13 @@ impl RuntimeCore {
             let upto = sel.anchor.max(sel.focus).max(sel.origin.1);
             if let Some(i) = self.rebound(&old_path, &sel.content, upto) {
                 let old_ancs: Vec<&str> = std::iter::successors(Some(old_path.as_str()), |p| p.rsplit_once('/').map(|(a, _)| a)).collect();
-                let new_ancs: Vec<usize> = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).collect();
+                let new_ancs: Vec<usize> = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).collect();
                 for (&old_anc, &new_anc) in old_ancs.iter().zip(&new_ancs) {
                     if let Some(v) = self.edit.sel_heard.by_path.remove(old_anc) {
-                        self.edit.sel_heard.by_path.insert(self.tree.nodes[new_anc].path.clone(), v);
+                        self.edit.sel_heard.by_path.insert(self.tree.nodes[new_anc].path.to_string(), v);
                     }
                 }
-                if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.path = self.tree.nodes[i].path.clone(); }
+                if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.path = self.tree.nodes[i].path.to_string(); }
                 rebind = true;
             }
         }
@@ -744,7 +543,7 @@ impl RuntimeCore {
             && let Some(far) = sel.far.as_ref().filter(|f| f.end.is_none())
             && let Some(j) = self.rebound(&far.path, &far.content, sel.focus)
         {
-            if let Some(far) = self.edit.selectable.phase.selection_mut().and_then(|s| s.far.as_mut()) { far.path = self.tree.nodes[j].path.clone(); }
+            if let Some(far) = self.edit.selectable.phase.selection_mut().and_then(|s| s.far.as_mut()) { far.path = self.tree.nodes[j].path.to_string(); }
             rebind = true;
         }
         if rebind && let Some((h, f)) = self.selection_holder_end().and_then(|h| Some((h, self.focus_holder_end(h)?))) {
@@ -770,6 +569,7 @@ impl RuntimeCore {
             }
         }
         self.sync_selection_pins();
+        self.sync_frozen_selection();
     }
 
     /// Selects from the start of `first` to the end of `last` (mounted or offscreen).
@@ -788,6 +588,45 @@ impl RuntimeCore {
     }
 }
 
+#[inline]
+fn span_has_unmounted(v: &crate::el::virtual_list::VirtualList, r0: usize, r1: usize) -> bool {
+    if r0 == r1 {
+        return !v.is_mounted(r0);
+    }
+    if r1 >= v.range.end {
+        return true;
+    }
+    if r0 >= v.range.start {
+        return false;
+    }
+    let need_hi = r1.min(v.range.start - 1);
+    let need_len = need_hi - r0 + 1;
+    v.pinned_headers.len() < need_len || (r0..=need_hi).any(|r| !v.pinned_headers.contains(r))
+}
+
+/// Returns the row key of `end` inside `list_path` — either directly when `end.list_path == list_path`,
+/// or the enclosing outer row key when `end` lives inside a nested virtual list under `list_path`.
+fn pin_row_key<'a>(
+    end: &'a VirtualEnd,
+    list_path: &str,
+    v: &'a crate::el::virtual_list::VirtualList,
+) -> Option<&'a str> {
+    if end.list_path == list_path {
+        return Some(end.row_key.as_str());
+    }
+    let rest = end.list_path.strip_prefix(list_path)?.strip_prefix('/')?;
+    let seg = rest.split_once('/').map_or(rest, |(head, _)| head);
+    if let Some(i) = v.index_of(seg) {
+        return Some(v.keys[i].as_str());
+    }
+    let decoded = crate::runtime::commit::path::decode_key_segment(seg)?;
+    let i = v.index_of(&decoded)?;
+    Some(v.keys[i].as_str())
+}
+
 #[cfg(test)]
 #[path = "dependency_tests.rs"]
 mod dependency_tests;
+#[cfg(test)]
+#[path = "multi_selection_tests.rs"]
+mod multi_selection_tests;

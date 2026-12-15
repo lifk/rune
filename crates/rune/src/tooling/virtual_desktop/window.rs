@@ -27,9 +27,11 @@ const RADIUS: f32 = 10.0;
 #[derive(Default)]
 pub(crate) struct Changes {
     /// Shown or ordered in front: it goes to the top.
-    pub(super) front: bool,
+    pub(crate) front: bool,
     /// It takes the keyboard.
-    pub(super) keys: bool,
+    pub(crate) keys: bool,
+    /// Releases keyboard focus when this member currently holds it.
+    pub(crate) release_keys: bool,
 }
 
 /// One window of a `--desktop` run, whatever its state type.
@@ -43,11 +45,17 @@ pub(crate) trait Member {
     fn enable_key_warnings(&mut self) {}
     fn run_on_ready(&mut self) -> bool { false }
     fn click_through(&self) -> bool;
+    fn opacity(&self) -> f32 { 1.0 }
+    fn hit_local(&self, _local: (f32, f32)) -> bool { !self.click_through() }
+    fn can_key(&self) -> bool { self.visible() && !self.click_through() }
     fn on_top(&self) -> bool;
+    fn z_rank(&self) -> u8 { u8::from(self.on_top()) }
     /// Corner radius in points.
     fn radius(&self) -> f32;
     fn shadow(&self) -> bool;
-    fn features(&self) -> wgpu::Features;
+    /// True when this window renders premultiplied sRGB bytes into `Slot::srgb_blend_view`.
+    fn srgb_blend(&self) -> bool { true }
+    fn features(&self) -> rune_gpu::Features;
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { None }
     fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { None }
     /// Its first frame: where it opens on `desktop` when it has no position.
@@ -59,6 +67,8 @@ pub(crate) trait Member {
     fn pending(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool { false }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    fn has_pending_overlays(&self) -> bool { false }
+    fn take_pending_overlays(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
     /// Its last frame no longer shows its state, size or input.
     fn stale(&self) -> bool;
     fn advance(&mut self, dt: f64);
@@ -77,6 +87,10 @@ pub(crate) trait Member {
     fn reopen_hook(&mut self, has_visible_windows: bool) -> bool;
     /// Runs `App::on_power` if live.
     fn power_hook(&mut self, _event: crate::PowerEvent) {}
+    /// Runs `App::on_clipboard_change` if live.
+    fn clipboard_change_hook(&mut self) {}
+    /// Applies mid-run host accessibility preference overrides if live.
+    fn apply_prefs(&mut self, _prefs: crate::tooling::LivePrefs) {}
     /// Shows it in front with the keyboard, as the default reopen.
     fn reopen(&mut self) -> Changes;
     /// Runs `App::on_close_request` and closes the window unless it defers.
@@ -90,6 +104,7 @@ pub(crate) trait Member {
     fn file_dialog_open(&self) -> bool;
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError>;
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError>;
+    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError>;
     fn user_presence_open(&self) -> bool;
     fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError>;
     /// Draws its frame into `slot`, `px` device pixels.
@@ -98,7 +113,7 @@ pub(crate) trait Member {
     fn backdrop_dark(&self) -> Option<bool>;
     fn tree(&self, t: f64) -> Value;
     fn trace(&mut self, trace: &mut Trace, t_ms: f64, cpu_ms: f64);
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
 }
 
 type DesktopRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
@@ -112,15 +127,17 @@ pub(super) trait DesktopApp {
     fn run_on_close(&mut self);
     fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool;
     fn run_on_power(&mut self, event: crate::PowerEvent);
+    fn run_on_clipboard_change(&mut self);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests;
     fn has_updates(&self) -> bool;
     fn is_shared_stale(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool;
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn drop_compositor(&mut self);
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
@@ -147,6 +164,7 @@ impl dyn DesktopApp + '_ {
     }
     fn frame(&mut self, dt: f64) -> bool { self.driver(|rt, app| rt.frame(app, dt)) }
     fn window_focus(&mut self, focused: bool) { self.driver(|rt, app| rt.window_focus(app, focused)); }
+    fn keys_lost(&mut self) { self.driver(|rt, app| rt.keys_lost(app)); }
     fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
         self.driver(|rt, app| { crate::tooling::script_input(rt, app, kind, at); });
     }
@@ -162,6 +180,7 @@ pub(super) struct TypedDesktopApp<S: 'static> {
     pub(super) on_close: Option<fn(&mut S, &mut crate::Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
+    pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
 }
 
 impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
@@ -194,6 +213,9 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
     fn run_on_power(&mut self, event: crate::PowerEvent) {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
+    fn run_on_clipboard_change(&mut self) {
+        if let Some(f) = self.on_clipboard_change { self.rt.update(f); }
+    }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
         let reqs = self.shared.drain(|f| {
             self.rt.update_if(f);
@@ -212,14 +234,19 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.rt.take_pending_shared_windows(Arc::new(|| {}), self.shared_defaults.as_ref(), from_handle)
     }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
-    fn compositor_features(&self) -> wgpu::Features {
-        self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
     }
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn drop_compositor(&mut self) {
+        if let Some(mut c) = self.comp.take() {
+            c.release_gpu();
+        }
+    }
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
     #[cfg(test)]
@@ -230,13 +257,14 @@ fn inherited_window_args(args: &Args, selected: bool) -> Args {
     // --size is the whole output here; each window keeps its own size.
     let mut inherited = args.clone();
     inherited.size = None;
-    if !selected { inherited.scene = None; inherited.playground = None; inherited.variant = None; }
+    if !selected { inherited.scene = None; inherited.playground = None; inherited.variant = None; inherited.stage = None; }
     inherited
 }
 
 pub(super) struct WindowInit {
     pub(super) key: String,
     pub(super) shared_core: Arc<SharedCore>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) menus: crate::native_menu::MenuGuard,
@@ -270,6 +298,7 @@ pub(crate) struct Window {
     key: String,
     app: Box<dyn DesktopApp>,
     shared_core: Arc<SharedCore>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     shortcuts_core: Arc<crate::shortcuts::HubCore>,
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
@@ -290,6 +319,7 @@ pub(crate) struct Window {
     visible: [f32; 4],
     limits: ((f32, f32), Option<(f32, f32)>),
     frame_anim: Option<crate::window::frame::FrameAnim>,
+    opacity: crate::window::opacity::WindowOpacity,
     idle: bool,
     virtual_t: f64,
     shadow: bool,
@@ -312,7 +342,14 @@ impl Window {
     }
 
     pub(crate) fn try_new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
-        let WindowSpec { key, mut app, options, .. } = spec;
+        let WindowSpec { key, mut app, mut options, .. } = spec;
+        options.apply_pending_extra(
+            &mut app.macos_window,
+            &mut app.windows_window,
+            &mut app.linux_window,
+            &mut app.resize_edges,
+            &mut app.transient,
+        );
         let own = app.try_resolve_args(inherited_window_args(args, selected))?;
         let (initial_gpu, frame_sink, comp) = (app.gpu.take().map(Arc::new), app.frame_sink.take(), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
@@ -320,13 +357,14 @@ impl Window {
         let on_frame_observation = app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new);
         let keep_awake = app.keep_awake;
         let color_scheme = app.color_scheme;
-        let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
-            app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
+        let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power, on_clipboard_change) = (
+            app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power, app.on_clipboard_change,
         );
         let native = std::mem::take(&mut app.macos_window);
         let (chrome, titlebar) = (app.chrome, app.titlebar);
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, state, shared, mut runtime) = app
@@ -336,24 +374,30 @@ impl Window {
         if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
         let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-        let size = own.size.unwrap_or(spec.size);
+        let mut size = own.size.unwrap_or(spec.size);
         let min_size = spec.min_size;
         let dark = own.theme.as_deref() != Some("light");
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
         rt.core_mut().set_window_key(Some(&key));
+        own.apply_accessibility_preferences_with(args, rt.core_mut());
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
                 .map_err(crate::tooling::StartError::Headless)?;
+        }
+        if own.playground.is_some() && let Some(stage) = own.stage && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+            size = window;
+            rt.set_viewport(size, scale);
         }
         let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
         let rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, Arc::new(|| {}), shared_defaults.clone()),
             None => HostRuntime::Owned(rt),
         };
-        let typed = Box::new(TypedDesktopApp { rt, shared, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_reopen, on_power });
+        let typed = Box::new(TypedDesktopApp { rt, shared, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_reopen, on_power, on_clipboard_change });
         Ok(Self::from_app(typed, WindowInit {
             key,
             shared_core,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults,
             shortcuts_core,
             shortcuts,
             menus,
@@ -384,7 +428,7 @@ impl Window {
 
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
-            key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
+            key, shared_core, #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults, shortcuts_core, shortcuts, menus, handle, options, native,
             chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, frame_sink, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
@@ -400,7 +444,7 @@ impl Window {
             rt.host.keep_awake = keep_awake;
             if let Some(h) = &handle { h.seed_keep_awake(keep_awake); }
             rt.track_marks = has_comp;
-            if key_warnings { rt.commit.enable_key_warnings(); }
+            if key_warnings { rt.enable_key_warnings(); }
         }
         let mut reports = FrameReports::with_observability(on_frame_encoded, false, on_frame_observation, Some(&key));
         reports.set_refresh(Some(fps));
@@ -413,6 +457,7 @@ impl Window {
             key,
             app,
             shared_core,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults,
             shortcuts_core,
             shortcuts,
             menus,
@@ -431,6 +476,7 @@ impl Window {
             visible: [0.0, 0.0, 1920.0, 1080.0],
             limits,
             frame_anim: None,
+            opacity: crate::window::opacity::WindowOpacity::new(),
             idle: true,
             virtual_t: 0.0,
             shadow: native.shadow != Some(false),
@@ -486,7 +532,7 @@ impl Window {
     fn hide(&mut self) {
         if !self.life.shown() { return; }
         self.life.hide(crate::platform::reopen::stamp);
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
@@ -515,6 +561,8 @@ impl Window {
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
             self.app.cancel_user_presence();
+            self.app.drop_compositor();
+            self.renderer = None;
             self.life.finish();
         }
     }
@@ -547,10 +595,16 @@ impl Window {
         {
             h.set_keep_awake_state(keep_awake);
         }
+        if let Some(chrome) = self.app.rt_mut().host.system_chrome.take_change().copied()
+            && let Some(h) = &self.handle
+        {
+            h.set_system_chrome_state(chrome);
+        }
+        self.take_desktop_opacity(start);
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
-        if request.size.is_none() && !request.center { return; }
+        if !request.has_frame_change() { return; }
         let size = request.size.map(|s| {
             crate::window::frame::clamp_size_with_aspect(s, self.limits.0, self.limits.1, self.aspect_ratio)
         });
@@ -560,23 +614,58 @@ impl Window {
             ratio,
             chrome: (0.0, 0.0),
         });
-        let to = crate::window::frame::snap_anchored(
-            crate::window::frame::target(base, size, self.limits.0, request.center, self.visible, self.resize_anchor, aspect),
-            scale,
+        let explicit_origin = request.origin.is_some() && !request.center;
+        let raw_to = crate::window::frame::target_with_origin(
+            base,
+            request.origin,
+            size,
+            self.limits.0,
+            request.center,
+            self.visible,
             self.resize_anchor,
+            aspect,
         );
-        self.frame_anim = Some(crate::window::frame::FrameAnim::retarget(
-            self.frame_anim.as_ref(),
-            request.spring,
-            start,
-            self.frame,
-            to,
-        ));
+        let to = if explicit_origin {
+            crate::window::frame::snap_edges(raw_to, scale)
+        } else {
+            crate::window::frame::snap_anchored(raw_to, scale, self.resize_anchor)
+        };
+        if let Some(prev) = self.frame_anim.as_ref().filter(|p| p.notify) {
+            let cur = prev.snap_rect(prev.sample(start).0, scale, self.resize_anchor);
+            rt.push_frame_landed(crate::FrameLanded { frame: cur, superseded: true });
+        }
+        let spring = request.spring.or_else(|| {
+            self.frame_anim
+                .as_ref()
+                .and_then(|a| a.spring)
+                .filter(|_| request.size.is_none() && request.origin.is_none())
+        });
+        self.frame_anim = Some(
+            crate::window::frame::FrameAnim::retarget(
+                self.frame_anim.as_ref(),
+                spring,
+                start,
+                self.frame,
+                to,
+            )
+            .with_meta(request.notifies(), explicit_origin),
+        );
+    }
+
+    fn take_desktop_opacity(&mut self, start: f64) {
+        let rt = self.app.rt_mut();
+        let (Some(request), reduced) = (rt.host.window_opacity.take(), rt.reduced_motion) else { return };
+        self.opacity.set(request, start, reduced, self.life.shown());
+        if let Some(h) = &self.handle { h.set_opacity_state(self.opacity.current()); }
+    }
+    fn step_desktop_opacity(&mut self) {
+        let reduced = self.app.rt().reduced_motion;
+        if let (Some(a), Some(h)) = (self.opacity.step(self.virtual_t, reduced, self.life.shown()), &self.handle) { h.set_opacity_state(a); }
     }
 
     fn step_desktop_frame(&mut self, scale: f32) {
         let Some(moving) = self.frame_anim else { return };
-        let rect = crate::window::frame::snap_anchored(moving.sample(self.virtual_t).0, scale, self.resize_anchor);
+        let rect = moving.snap_rect(moving.sample(self.virtual_t).0, scale, self.resize_anchor);
         if self.frame != rect {
             self.frame = rect;
             self.resize_from = (rect[2], rect[3]);
@@ -584,7 +673,12 @@ impl Window {
             rt.step_viewport((rect[2], rect[3]), scale);
             rt.set_window_origin((rect[0], rect[1]));
         }
-        if moving.done(self.virtual_t) { self.frame_anim = None; }
+        if moving.done(self.virtual_t) {
+            self.frame_anim = None;
+            if moving.notify {
+                self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame: rect, superseded: false });
+            }
+        }
     }
 
     fn move_to(&mut self, (x, y): (f32, f32)) {

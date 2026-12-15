@@ -71,27 +71,43 @@
 ///
 /// Other platforms: always true.
 pub fn single_instance(id: &str) -> bool {
+    // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`
+    // or claiming/forwarding the single-instance lock so the supervisor never times out waiting for
+    // `'M'` and a parked Linux replacement never touches the socket before `'G'`.
+    #[cfg(not(target_arch = "wasm32"))]
+    rune_core::handoff::enter_if_not_yet();
     // A relaunch (`Tx::relaunch`) claims once the process it restarts has let go.
-    #[cfg(target_os = "windows")]
-    {
-        crate::relaunch::wait_for_previous_release();
-        windows::claim(id)
+    let primary = {
+        #[cfg(target_os = "windows")]
+        {
+            crate::relaunch::wait_for_previous_release();
+            windows::claim(id)
+        }
+        #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
+        crate::relaunch::wait_for_previous();
+        #[cfg(target_os = "linux")]
+        {
+            linux::claim(id)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if crate::relaunch::bundled() { true } else { linux::claim(id) }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            let _ = id;
+            true
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if !primary {
+        // Launch was handed to an already-running primary instance and the caller is about to
+        // return `0`; satisfy `'R'` / `$RUNE_READY_DIR` so a racing update does not roll back.
+        crate::platform::ready_signal::note_ready(
+            crate::platform::ready_signal::ReadySource::Forwarded,
+        );
     }
-    #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
-    crate::relaunch::wait_for_previous();
-    #[cfg(target_os = "linux")]
-    {
-        linux::claim(id)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if crate::relaunch::bundled() { true } else { linux::claim(id) }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        let _ = id;
-        true
-    }
+    primary
 }
 
 /// Lets go of the app's single-instance name before the process ends (Windows, Linux): call it
@@ -137,7 +153,8 @@ where
     S: AsRef<str>,
 {
     let schemes = schemes.into_iter().map(|s| s.as_ref().to_ascii_lowercase()).collect();
-    *SCHEMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(schemes);
+    let prev = SCHEMES.lock().unwrap_or_else(|e| e.into_inner()).replace(schemes);
+    drop(prev);
 }
 
 /// Whether `arg` is a link the app opens: a link ([`is_link`]) and, when the app named its
@@ -181,13 +198,20 @@ pub(crate) fn sort_arguments<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> (Vec<Stri
 
 /// `sort_arguments` with the app's schemes (`url_schemes`) given.
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[inline]
 pub(crate) fn sort_with<A: AsRef<std::ffi::OsStr>>(args: &[A], schemes: Option<&[String]>) -> (Vec<String>, Vec<std::path::PathBuf>) {
+    sort_os(&mut args.iter().map(<A as AsRef<std::ffi::OsStr>>::as_ref), schemes)
+}
+
+/// Non-generic body of `sort_with`: one copy for every caller's argument type.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn sort_os(args: &mut dyn Iterator<Item = &std::ffi::OsStr>, schemes: Option<&[String]>) -> (Vec<String>, Vec<std::path::PathBuf>) {
     #[cfg(target_os = "linux")]
     {
         let mut links = Vec::new();
         let mut files = Vec::new();
         for arg in args {
-            let Some(arg) = arg.as_ref().to_str() else { continue };
+            let Some(arg) = arg.to_str() else { continue };
             if arg.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
                 files.extend(file_uri::file_path(arg));
             } else if opens(arg, schemes) {
@@ -199,8 +223,7 @@ pub(crate) fn sort_with<A: AsRef<std::ffi::OsStr>>(args: &[A], schemes: Option<&
     #[cfg(not(target_os = "linux"))]
     {
         (
-            args.iter()
-                .filter_map(|a| a.as_ref().to_str())
+            args.filter_map(|a| a.to_str())
                 .filter(|a| opens(a, schemes))
                 .map(str::to_owned)
                 .collect(),
@@ -389,8 +412,9 @@ mod handoff {
 
     /// The loop goes on with a window shown: the launches so far reached it.
     pub(crate) fn served() {
-        WAITING.lock().unwrap_or_else(|e| e.into_inner()).launches.clear();
+        let dropped = std::mem::take(&mut WAITING.lock().unwrap_or_else(|e| e.into_inner()).launches);
         PENDING.store(false, Ordering::Release);
+        drop(dropped);
     }
 
     /// The loop ended: each launch no window served starts the app again once this process lets
@@ -410,7 +434,8 @@ mod handoff {
 
     /// The loop runs: a launch without links calls `relaunch` from now on (`WakeEvent::Reopen`).
     pub(crate) fn on_relaunch(relaunch: impl Fn() -> bool + Send + 'static) {
-        *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(relaunch));
+        let prev = RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).replace(Box::new(relaunch));
+        drop(prev);
     }
 
     /// What a later launch hands this process: its raw `OsString` arguments and optional caller

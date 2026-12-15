@@ -19,27 +19,165 @@ fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
 
 fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> bool {
     let crate::el::VisualCold {
-        surface, surface_place, border_bottom, border_sides, border_layout, border_dash, border_dash_phase, shadows, blur_motion,
-        clip, clip_radius, clip_corners, clip_in_scroll, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
-        grid, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
-        group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
-        origin, rotate_motion, child_exit, child_exit_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, brightness_motion, paint_contain, motion_snaps, hairline, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, slant, mark, mirror_rtl, paint_order,
+        rare,
+        icon,
+        clip,
+        hover_fill,
+        press_fill,
+        group_opacity,
+        clip_radius,
+        clip_axes,
+        clip_in_scroll,
+        clip_fade_while_moving,
+        clip_to_content,
+        icon_inked,
+        icon_one_color,
+        hover_alone,
+        mirror_rtl,
     } = b;
-    (match (&a.surface, surface) {
-        (None, None) => true,
-        (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
-        _ => false,
-    }) && a.surface_place == *surface_place && a.border_bottom == *border_bottom && a.border_sides == *border_sides && a.border_layout == *border_layout && a.border_dash == *border_dash
-        && a.border_dash_phase == *border_dash_phase && a.shadows == *shadows
-        && opt_box_eq(&a.blur_motion, blur_motion) && a.clip == *clip
-        && a.clip_radius == *clip_radius && a.clip_corners == *clip_corners && a.clip_in_scroll == *clip_in_scroll && a.cutouts == *cutouts
+    a.clip == *clip
+        && a.clip_axes == *clip_axes
+        && a.clip_radius == *clip_radius
+        && a.clip_in_scroll == *clip_in_scroll
+        && a.clip_fade_while_moving == *clip_fade_while_moving
+        && a.clip_to_content == *clip_to_content
         && match (&a.icon, icon) {
             (None, None) => true,
-            (Some((ia, ca)), Some((ib, cb))) => std::ptr::eq(*ia, *ib) && ca == cb,
+            (Some((ia, ca)), Some((ib, cb))) => ia.same_identity(ib) && ca == cb,
             _ => false,
         }
-        && a.icon_inked == *icon_inked && a.icon_one_color == *icon_one_color && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
+        && a.icon_inked == *icon_inked
+        && a.icon_one_color == *icon_one_color
+        && a.group_opacity == *group_opacity
+        && a.hover_fill == *hover_fill
+        && a.press_fill == *press_fill
+        && a.hover_alone == *hover_alone
+        && a.mirror_rtl == *mirror_rtl
+        && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_visual_rare(&a.rare, rare))
+}
+
+fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> bool {
+    let crate::el::VisualRare {
+        #[cfg(feature = "media")]
+        surface,
+        surface_place,
+        border_bottom,
+        border_sides,
+        border_layout,
+        border_dash,
+        border_dash_phase,
+        shadows,
+        alpha_cast,
+        shadow_outside,
+        blur_motion,
+        clip_corners,
+        cutouts,
+        icon_stroke_scale,
+        icon_anim_rate,
+        icon_playback,
+        gradient,
+        radial,
+        outline,
+        shape,
+        shape_builder,
+        grid,
+        dot_cycle,
+        pixels,
+        pixels_fit,
+        pixels_wrap,
+        pixels_tint,
+        web_image,
+        image_filter,
+        image_menu,
+        effect,
+        shader,
+        backdrop_blur,
+        backdrop_color_matrix,
+        hover_motion,
+        hover_motion_default,
+        hover_within,
+        press_motion,
+        group_color,
+        group_fill,
+        group_border,
+        hover_share,
+        hover_pointer_only,
+        group_focus,
+        group_motion,
+        icon_turn,
+        cache_key,
+        offset_motion,
+        scale_motion,
+        origin,
+        rotate_motion,
+        rotate_y_motion,
+        rotate_x_motion,
+        child_exit,
+        child_exit_motion,
+        child_exit_opacity_motion,
+        enter_delay,
+        exit_delay,
+        motion_intent,
+        instant_motion,
+        flight_fit,
+        flight_in_place,
+        launch_fill,
+        hold_landing,
+        row_face,
+        adaptive_stream,
+        press_color,
+        hover_border,
+        press_border,
+        brightness,
+        hover_brightness,
+        press_brightness,
+        hover_scale,
+        group_scale,
+        hover_radius,
+        group_radius,
+        brightness_motion,
+        color_matrix,
+        ignores_invert_colors,
+        blend_mode,
+        paint_contain,
+        motion_snaps,
+        reflow_motion,
+        reflow_turn,
+        glide_wrap,
+        hairline,
+        no_offset_snap,
+        growth_card,
+        offset,
+        paint_alpha,
+        layer_opacity,
+        blur,
+        rotate,
+        rotate_y,
+        rotate_x,
+        perspective,
+        slant,
+        affine,
+        transform_3d,
+        mask,
+        motion_blur,
+        mark,
+        paint_order,
+        screen_units,
+        screen_box,
+    } = b;
+    ({
+        #[cfg(feature = "media")]
+        match (&a.surface, surface) {
+            (None, None) => true,
+            (Some((sa, fa)), Some((sb, fb))) => sa.key() == sb.key() && fa == fb,
+            _ => false,
+        }
+        #[cfg(not(feature = "media"))]
+        { true }
+    }) && a.surface_place == *surface_place && a.border_bottom == *border_bottom && a.border_sides == *border_sides && a.border_layout == *border_layout && a.border_dash == *border_dash
+        && a.border_dash_phase == *border_dash_phase && a.shadows == *shadows && a.alpha_cast == *alpha_cast && a.shadow_outside == *shadow_outside
+        && opt_box_eq(&a.blur_motion, blur_motion) && a.clip_corners == *clip_corners && a.cutouts == *cutouts
+        && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
         && opt_box_eq(&a.gradient, gradient) && opt_box_eq(&a.radial, radial)
         && a.outline == *outline && opt_rc_eq(&a.shape, shape)
         && match (&a.shape_builder, shape_builder) {
@@ -58,7 +196,8 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
             (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
             _ => false,
         }
-        && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur
+        && opt_box_eq(&a.dot_cycle, dot_cycle)
+        && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
         && match (&a.hover_motion, hover_motion) {
             (None, None) => true,
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
@@ -75,7 +214,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
             _ => false,
         }
-        && a.group_opacity == *group_opacity && a.group_color == *group_color && a.group_fill == *group_fill && a.group_border == *group_border && a.hover_alone == *hover_alone && a.hover_share == *hover_share
+        && a.group_color == *group_color && a.group_fill == *group_fill && a.group_border == *group_border && a.hover_share == *hover_share
         && a.hover_pointer_only == *hover_pointer_only && a.group_focus == *group_focus
         && match (&a.group_motion, group_motion) {
             (None, None) => true,
@@ -84,85 +223,208 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         }
         && a.icon_turn == *icon_turn && a.cache_key == *cache_key
         && opt_box_eq(&a.offset_motion, offset_motion) && opt_box_eq(&a.scale_motion, scale_motion)
-        && a.origin == *origin && opt_box_eq(&a.rotate_motion, rotate_motion)
-        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && a.enter_delay == *enter_delay
+        && a.origin == *origin && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion) && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
+        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion
-        && a.clip_to_content == *clip_to_content
-        && a.flight_crop == *flight_crop
+        && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
-        && a.row_face == *row_face && a.hold_landing == *hold_landing && a.press_color == *press_color
-        && a.hover_fill == *hover_fill && a.press_fill == *press_fill && a.hover_border == *hover_border && a.press_border == *press_border
+        && a.launch_fill == *launch_fill
+        && a.row_face == *row_face && a.adaptive_stream == *adaptive_stream
+        && a.hold_landing == *hold_landing && a.press_color == *press_color
+        && a.hover_border == *hover_border && a.press_border == *press_border
         && a.brightness == *brightness && a.hover_brightness == *hover_brightness && a.press_brightness == *press_brightness
+        && a.hover_scale == *hover_scale && a.group_scale == *group_scale
+        && a.hover_radius == *hover_radius && a.group_radius == *group_radius
         && opt_box_eq(&a.brightness_motion, brightness_motion)
-        && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.hairline == *hairline && a.growth_card == *growth_card
+        && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.blend_mode == *blend_mode
+        && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn) && a.glide_wrap == *glide_wrap && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && a.paint_alpha == *paint_alpha && a.layer_opacity == *layer_opacity
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && a.blur == *blur && a.rotate == *rotate && a.slant == *slant && a.mark == *mark && a.mirror_rtl == *mirror_rtl && a.paint_order == *paint_order
+        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.paint_order == *paint_order && a.screen_units == *screen_units && a.screen_box == *screen_box
 }
 
-pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
-    let Visual { fill, radius, opacity, box_paint, cold } = b;
-    a.fill == *fill && a.radius.to_bits() == radius.to_bits() && a.opacity == *opacity
-        && (crate::cold::Cold::ptr_eq(&a.box_paint, box_paint) || *a.box_paint == **box_paint)
-        && (crate::cold::Cold::ptr_eq(&a.cold, cold) || same_visual_cold(&a.cold, cold))
+pub(crate) fn same_visual(a: &Visual, b: &Visual) -> bool {
+    let Visual {
+        fill,
+        radius,
+        opacity,
+        cold,
+    } = b;
+    a.fill == *fill
+        && a.radius.to_bits() == radius.to_bits()
+        && a.opacity == *opacity
+        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, cold)
+            || (*a.box_paint() == *b.box_paint()
+                && (crate::el::VisualColdSlot::cold_ptr_eq(&a.cold, cold)
+                    || same_visual_cold(&a.cold, cold))))
 }
 
 fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
     let crate::el::ElCold {
-        focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, span_y_of, motion, frame_motion, opacity_motion, lead,
-        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, on_path, data,
-        expanded_memo: _,
-        virtual_flat: _,
-        #[cfg(debug_assertions)]
-        scroll_source: _,
-        #[cfg(debug_assertions)]
-        virtual_source: _,
-        #[cfg(debug_assertions)]
-        virtual_append_source: _,
-        #[cfg(debug_assertions)]
-        virtual_items_source: _,
+        rare,
+        focus,
+        memo: _,
+        input,
+        a11y,
+        label,
+        help,
+        trace_name,
+        trace_namespace,
+        time_scale,
+        scroll,
+        scroll_axes,
+        help_cut,
+        help_open,
+        help_side,
+        selection_enabled,
+        trailing_space_on_double_click,
+        freeze_while_selected,
     } = b;
     crate::cold::Cold::ptr_eq(&a.focus, focus)
-        && opt_box_eq(&a.looping, looping)
-        && a.loop_times == *loop_times
+        && a.input.is_none()
+        && input.is_none()
+        && a.a11y == *a11y
+        && a.label == *label
+        && a.help == *help
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && a.ride_bottom.map(f32::to_bits) == ride_bottom.map(f32::to_bits)
+        && a.time_scale == *time_scale
+        && a.scroll == *scroll
+        && a.scroll_axes == *scroll_axes
+        && a.help_cut == *help_cut
+        && a.help_open == *help_open
+        && a.help_side == *help_side
+        && a.selection_enabled == *selection_enabled
+        && a.trailing_space_on_double_click == *trailing_space_on_double_click
+        && a.freeze_while_selected == *freeze_while_selected
+        && (crate::cold::Cold::ptr_eq(&a.rare, rare)
+            || same_el_rare(&a.rare, rare, expanded_virtual_root))
+}
+
+fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_root: bool) -> bool {
+    let crate::el::ElRare {
+        looping,
+        loop_times,
+        transition,
+        motion,
+        ride_bottom,
+        role,
+        live,
+        above,
+        above_boundary,
+        portal,
+        span_y_of,
+        frame_motion,
+        opacity_motion,
+        lead,
+        animated_changes,
+        unmirrored,
+        width_leads,
+        instant_entrances,
+        option_as_alt,
+        ime_purpose,
+        window_drag_cold,
+        transition_motion,
+        transition_opacity_motion,
+        enter_in_instant,
+        matched,
+        matched_motion,
+        sticky,
+        scroll_edges,
+        growth,
+        virtual_estimate,
+        virtual_axis,
+        virtual_grid,
+        virtual_grid_full_rows,
+        virtual_rows,
+        virtual_rows_version,
+        virtual_rows_prefix_version,
+        virtual_rows_append_only,
+        virtual_selection_skip_eager,
+        virtual_overscan,
+        virtual_fill,
+        virtual_row_heights,
+        virtual_row_heights_version,
+        virtual_row_estimates,
+        virtual_row_estimates_version,
+        virtual_row_set_pos,
+        virtual_row_labels,
+        virtual_sticky_headers,
+        virtual_visible_inset,
+        virtual_items,
+        retained,
+        retained_layer,
+        glide,
+        help_icons,
+        help_cut_target,
+        help_cut_rest,
+        help_delay,
+        help_anchor,
+        large_content,
+        material,
+        native_view,
+        aspect_fit,
+        list_disc,
+        wheel_scrolls,
+        stick_bottom_stop,
+        scroll_snap,
+        on_path,
+        data,
+        expanded_memo: _,
+        memo_identity: _,
+        virtual_flat: _,
+        #[cfg(debug_assertions)]
+            scroll_source: _,
+        #[cfg(debug_assertions)]
+            virtual_source: _,
+        #[cfg(debug_assertions)]
+            virtual_append_source: _,
+        #[cfg(debug_assertions)]
+            virtual_items_source: _,
+    } = b;
+    opt_box_eq(&a.looping, looping)
+        && a.loop_times == *loop_times
+        && opt_box_eq(&a.transition, transition)
+        && a.motion == *motion
+        && a.ride_bottom == *ride_bottom
         && a.role == *role
-        && a.label == *label
         && a.live.is_empty()
         && live.is_empty()
         && a.above == *above
         && a.above_boundary == *above_boundary
+        && a.portal.is_none()
+        && portal.is_none()
         && a.span_y_of == *span_y_of
-        && a.motion == *motion
         && opt_box_eq(&a.frame_motion, frame_motion)
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.unmirrored == *unmirrored
+        && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
-        && a.window_resize == *window_resize
-        && opt_box_eq(&a.transition, transition)
+        && a.window_drag_cold == *window_drag_cold
         && opt_box_eq(&a.transition_motion, transition_motion)
+        && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
-        && a.scroll == *scroll
-        && a.scroll_axes == *scroll_axes
         && opt_box_eq(&a.sticky, sticky)
         && a.scroll_edges == *scroll_edges
         && opt_box_eq(&a.growth, growth)
         && a.virtual_estimate == *virtual_estimate
         && a.virtual_axis == *virtual_axis
         && a.virtual_grid == *virtual_grid
-        && (opt_rc_eq(&a.virtual_rows, virtual_rows) || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
+        && a.virtual_grid_full_rows == *virtual_grid_full_rows
+        && (opt_rc_eq(&a.virtual_rows, virtual_rows)
+            || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
         && a.virtual_rows_version == *virtual_rows_version
+        && a.virtual_rows_prefix_version == *virtual_rows_prefix_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
+        && a.virtual_fill == *virtual_fill
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
             (None, None) => true,
@@ -180,29 +442,51 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
             (None, None) => true,
             _ => false,
         }
+        && match (&a.virtual_row_labels, virtual_row_labels) {
+            (Some(x), Some(y)) => x.ptr_eq(y),
+            (None, None) => true,
+            _ => false,
+        }
         && a.virtual_sticky_headers == *virtual_sticky_headers
+        && a.virtual_visible_inset == *virtual_visible_inset
         && opt_rc_eq(&a.virtual_items, virtual_items)
+        && opt_rc_eq(&a.retained, retained)
+        && match (&a.retained_layer, retained_layer) {
+            (Some(x), Some(y)) => x.same_bits(y),
+            (None, None) => true,
+            _ => false,
+        }
         && a.glide == *glide
-        && a.input.is_none()
-        && input.is_none()
-        && a.time_scale == *time_scale
-        && a.help == *help
         && a.help_icons == *help_icons
-        && a.help_cut == *help_cut
-        && a.help_side == *help_side
+        && a.help_cut_target == *help_cut_target
+        && a.help_cut_rest == *help_cut_rest
         && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_anchor == *help_anchor
-        && a.help_open == *help_open
+        && opt_box_eq(&a.large_content, large_content)
         && a.list_disc == *list_disc
         && a.material == *material
+        && a.native_view == *native_view
         && a.aspect_fit == *aspect_fit
-        && a.a11y == *a11y
-        && a.selection_enabled == *selection_enabled
-        && a.trailing_space_on_double_click == *trailing_space_on_double_click
         && a.wheel_scrolls == *wheel_scrolls
+        && a.stick_bottom_stop == *stick_bottom_stop
+        && a.scroll_snap == *scroll_snap
         && opt_rc_eq(&a.on_path, on_path)
         && a.data.len() == data.len()
-        && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && a.data
+            .iter()
+            .zip(data)
+            .all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+}
+
+fn same_gesture_arena(
+    a: &Option<Box<crate::input::canvas_input::GestureArenaSpec>>,
+    b: &Option<Box<crate::input::canvas_input::GestureArenaSpec>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(&x.setup, &y.setup) && Rc::ptr_eq(&x.handler, &y.handler),
+        _ => false,
+    }
 }
 
 fn same_gestures(
@@ -212,18 +496,30 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, buttons } = &**y;
-            x.buttons == *buttons && opt_rc_eq(&x.wheel, wheel) && opt_rc_eq(&x.magnify, magnify)
-                && opt_rc_eq(&x.rotate, rotate) && opt_rc_eq(&x.smart_magnify, smart_magnify) && opt_rc_eq(&x.button, button)
+            let crate::input::canvas_input::CanvasInput {
+                wheel,
+                magnify,
+                rotate,
+                smart_magnify,
+                button,
+                touch,
+                gesture_arena,
+                buttons,
+            } = &**y;
+            x.buttons == *buttons
+                && opt_rc_eq(&x.wheel, wheel)
+                && opt_rc_eq(&x.magnify, magnify)
+                && opt_rc_eq(&x.rotate, rotate)
+                && opt_rc_eq(&x.smart_magnify, smart_magnify)
+                && opt_rc_eq(&x.button, button)
+                && opt_rc_eq(&x.touch, touch)
+                && same_gesture_arena(&x.gesture_arena, gesture_arena)
         }
         _ => false,
     }
 }
 
-fn same_drop(
-    a: &Option<Box<crate::el::DropSpec>>,
-    b: &Option<Box<crate::el::DropSpec>>,
-) -> bool {
+fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::DropSpec>>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
@@ -284,180 +580,27 @@ fn same_app_drop(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            x.required_type == y.required_type
-                && opt_rc_eq(&x.accepts, &y.accepts)
-                && opt_rc_eq(&x.on_hover, &y.on_hover)
-                && opt_rc_eq(&x.on_drop, &y.on_drop)
+            let crate::app_drag::AppDropSpec { accepts, on_hover, drops } = &**y;
+            opt_rc_eq(&x.accepts, accepts)
+                && opt_rc_eq(&x.on_hover, on_hover)
+                && x.drops.same_by_ptr(drops)
         }
         _ => false,
     }
 }
 
-fn same_handlers(
-    a: &crate::cold::Cold<crate::el::Handlers>,
-    b: &crate::cold::Cold<crate::el::Handlers>,
-) -> bool {
-    if crate::cold::Cold::ptr_eq(a, b) {
-        return true;
-    }
-    let crate::el::Handlers {
-        on_a11y_action,
-        custom_a11y_actions,
-        on_paste,
-        on_window_focus,
-        on_spellcheck,
-        on_spellcheck_languages,
-        modal,
-        on_escape,
-        key_layer,
-        key_layer_up,
-        menu_bar_key,
-        on_press,
-        on_double_press,
-        on_secondary_press,
-        on_middle_press,
-        on_any_press,
-        on_hover,
-        on_hover_change,
-        on_focus_change,
-        on_focus_within_change,
-        hover_delay,
-        hover_tracks_bounds,
-        on_pointer_move,
-        pointer_lock,
-        gestures,
-        on_drag,
-        drag_out,
-        drag_threshold,
-        touch_at_once,
-        touch_drag_axis,
-        claims_drag_axis,
-        edge_drags,
-        press_on_down,
-        control_click_presses,
-        on_drag_start,
-        on_drag_end,
-        drop,
-        app_drag,
-        app_drop,
-        on_at_bottom,
-        on_growth_settled,
-        on_far_from_bottom,
-        on_visible_rows,
-        on_layout,
-        on_screen_layout,
-        on_drawn_layout,
-        on_visible,
-        on_mount,
-        drawn_rect,
-        on_scroll_offset,
-        selection_copy,
-        selection_copy_html,
-        virtual_document_copy,
-        on_selection_change,
-        cursor,
-        no_disabled_cursor,
-        press_scale,
-        press_offset,
-        local_only,
-        #[cfg(debug_assertions)]
-        sites: _,
-    } = &**b;
-    a.modal.is_none()
-        && modal.is_none()
-        && opt_rc_eq(&a.on_escape, on_escape)
-        && opt_rc_eq(&a.key_layer, key_layer)
-        && opt_rc_eq(&a.key_layer_up, key_layer_up)
-        && opt_rc_eq(&a.menu_bar_key, menu_bar_key)
-        && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
-        && match (&a.custom_a11y_actions, custom_a11y_actions) {
-            (None, None) => true,
-            (Some(xa), Some(xb)) => xa.len() == xb.len()
-                && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label && Rc::ptr_eq(&x.handler, &y.handler)),
-            _ => false,
-        }
-        && match (&a.on_paste, on_paste) {
-            (None, None) => true,
-            (Some(pa), Some(pb)) => pa.rich == pb.rich && Rc::ptr_eq(&pa.call, &pb.call),
-            _ => false,
-        }
-        && opt_rc_eq(&a.on_window_focus, on_window_focus)
-        && match (&a.on_spellcheck, on_spellcheck) {
-            (None, None) => true,
-            (Some((on_a, fa)), Some((on_b, fb))) => on_a == on_b && Rc::ptr_eq(fa, fb),
-            _ => false,
-        }
-        && opt_rc_eq(&a.on_spellcheck_languages, on_spellcheck_languages)
-        && opt_rc_eq(&a.on_press, on_press)
-        && opt_rc_eq(&a.on_double_press, on_double_press)
-        && opt_rc_eq(&a.on_secondary_press, on_secondary_press)
-        && opt_rc_eq(&a.on_middle_press, on_middle_press)
-        && opt_rc_eq(&a.on_any_press, on_any_press)
-        && opt_rc_eq(&a.on_hover, on_hover)
-        && opt_rc_eq(&a.on_hover_change, on_hover_change)
-        && opt_rc_eq(&a.on_focus_change, on_focus_change)
-        && opt_rc_eq(&a.on_focus_within_change, on_focus_within_change)
-        && a.hover_delay == *hover_delay
-        && a.hover_tracks_bounds == *hover_tracks_bounds
-        && opt_rc_eq(&a.on_pointer_move, on_pointer_move)
-        && opt_rc_eq(&a.pointer_lock, pointer_lock)
-        && same_gestures(&a.gestures, gestures)
-        && opt_rc_eq(&a.on_drag, on_drag)
-        && opt_rc_eq(&a.drag_out, drag_out)
-        && a.drag_threshold == *drag_threshold
-        && a.touch_at_once == *touch_at_once
-        && a.touch_drag_axis == *touch_drag_axis
-        && a.claims_drag_axis == *claims_drag_axis
-        && match (&a.edge_drags, edge_drags) {
-            (None, None) => true,
-            (Some(ea), Some(eb)) => ea.same(eb),
-            _ => false,
-        }
-        && a.press_on_down == *press_on_down
-        && a.control_click_presses == *control_click_presses
-        && opt_rc_eq(&a.on_drag_start, on_drag_start)
-        && opt_rc_eq(&a.on_drag_end, on_drag_end)
-        && same_drop(&a.drop, drop)
-        && same_app_drag(&a.app_drag, app_drag)
-        && same_app_drop(&a.app_drop, app_drop)
-        && opt_rc_eq(&a.on_at_bottom, on_at_bottom)
-        && opt_rc_eq(&a.on_growth_settled, on_growth_settled)
-        && match (&a.on_far_from_bottom, on_far_from_bottom) {
-            (None, None) => true,
-            (Some((da, ba, fa)), Some((db, bb, fb))) => da == db && ba == bb && Rc::ptr_eq(fa, fb),
-            _ => false,
-        }
-        && opt_rc_eq(&a.on_visible_rows, on_visible_rows)
-        && opt_rc_eq(&a.on_layout, on_layout)
-        && opt_rc_eq(&a.on_screen_layout, on_screen_layout)
-        && opt_rc_eq(&a.on_drawn_layout, on_drawn_layout)
-        && opt_rc_eq(&a.on_visible, on_visible)
-        && opt_rc_eq(&a.on_mount, on_mount)
-        && match (&a.drawn_rect, drawn_rect) {
-            (None, None) => true,
-            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
-            _ => false,
-        }
-        && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
-        && opt_rc_eq(&a.selection_copy, selection_copy)
-        && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
-        && match (&a.virtual_document_copy, virtual_document_copy) {
-            (None, None) => true,
-            (Some(va), Some(vb)) => va.revision == vb.revision && Rc::ptr_eq(&va.call, &vb.call),
-            _ => false,
-        }
-        && opt_rc_eq(&a.on_selection_change, on_selection_change)
-        && a.cursor == *cursor
-        && a.no_disabled_cursor == *no_disabled_cursor
-        && a.press_scale == *press_scale
-        && a.press_offset == *press_offset
-        && a.local_only == *local_only
-}
+#[path = "same/handlers.rs"]
+mod handlers;
+use handlers::same_handlers;
 
 /// Exhaustively checks that `el` has not been mutated by builders after `Built::placeholder`
 /// returned it (apart from `key` and `virtual_mount`, which flattening handles explicitly).
 /// `expanded`: `el` is the placeholder after `El::expand_memo` copied the shared children in.
-pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expanded: bool) -> bool {
+pub(in crate::runtime) fn same_root_el(
+    el: &El,
+    built: &crate::memo::Built,
+    expanded: bool,
+) -> bool {
     let base = &built.root;
     let El {
         style,
@@ -466,7 +609,6 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         key: _,
         text,
         handlers,
-        memo: _,
         cold,
         scale,
         flags,
@@ -474,7 +616,11 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         vis_flags,
     } = base;
     // Flags flattening handles itself, or that only describe the children.
-    let ignored = crate::el::ElFlags::HAS_VIRTUAL | crate::el::ElFlags::MEMO_EXTENDED | crate::el::ElFlags::VIRTUAL_MOUNT;
+    let ignored = crate::el::ElFlags::HAS_VIRTUAL
+        | crate::el::ElFlags::HAS_PORTAL
+        | crate::el::ElFlags::HAS_RETAINED
+        | crate::el::ElFlags::MEMO_EXTENDED
+        | crate::el::ElFlags::VIRTUAL_MOUNT;
     let mut a = el.flags;
     let mut b = *flags;
     a.set(ignored, false);
@@ -487,7 +633,10 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
             taffy::style::ExpandedLengthPercentage::Length(x) => Some(x),
             _ => None,
         };
-        if cold.virtual_grid.is_some_and(crate::el::virtual_list::VirtualGridSpec::is_active) {
+        if cold
+            .virtual_grid
+            .is_some_and(crate::el::virtual_list::VirtualGridSpec::is_active)
+        {
             false
         } else if cold.virtual_axis == Some(crate::el::virtual_list::VirtualAxis::Horizontal) {
             if let (Some(left), Some(right)) = (pt(bp.left), pt(bp.right)) {
@@ -509,7 +658,11 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
     } else {
         el.style == *style
     };
-    (expanded || (el.children.is_empty() && el.memo_children().is_some_and(|mc| Rc::ptr_eq(mc, &built.children))))
+    (expanded
+        || (el.children.is_empty()
+            && el
+                .memo_children()
+                .is_some_and(|mc| Rc::ptr_eq(mc, &built.children))))
         && el.role == *role
         && a == b
         && el.vis_flags == *vis_flags
@@ -524,5 +677,6 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         && el.scale == *scale
         && cold.live.is_empty()
         && cold.input.is_none()
-        && (crate::cold::Cold::ptr_eq(&el.cold, cold) || same_el_cold(&el.cold, cold, expanded_virtual_root))
+        && (crate::el::ElColdSlot::cold_ptr_eq(&el.cold, cold)
+            || same_el_cold(&el.cold, cold, expanded_virtual_root))
 }

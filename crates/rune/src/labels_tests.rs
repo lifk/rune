@@ -12,6 +12,7 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NeedsAttention), "Needs attention");
     assert_eq!(label(Label::Unread), "Unread");
     assert_eq!(label(Label::Failed), "Failed");
+    assert_eq!(label(Label::Saved), "Saved");
     assert_eq!(label(Label::Loading), "Loading");
     assert_eq!(label(Label::Search(None)), "Search");
     assert_eq!(label(Label::Search(Some(""))), "Search");
@@ -26,7 +27,15 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NextMatch), "Next match");
     assert_eq!(label(Label::NoMatches), "No matches");
     assert_eq!(label(Label::MatchCount(3, 12)), "3 of 12");
+    assert_eq!(label(Label::ExpandFold(12)), "Expand fold at line 12");
+    assert_eq!(label(Label::CollapseFold(12)), "Collapse fold at line 12");
     assert_eq!(label(Label::Key("Ctrl")), "Ctrl");
+    assert_eq!(label(Label::SpellingAndGrammar), "Spelling and Grammar");
+    assert_eq!(label(Label::CheckSpellingWhileTyping), "Check Spelling While Typing");
+    assert_eq!(label(Label::Substitutions), "Substitutions");
+    assert_eq!(label(Label::SmartQuotes), "Smart Quotes");
+    assert_eq!(label(Label::SmartDashes), "Smart Dashes");
+    assert_eq!(label(Label::TextReplacement), "Text Replacement");
 
     set_labels(|l| match l {
         Label::Clear => Some("Leeren".into()),
@@ -35,6 +44,7 @@ fn kit_label_defaults_and_overrides() {
         Label::NeedsAttention => Some("Aufmerksamkeit erforderlich".into()),
         Label::Unread => Some("Ungelesen".into()),
         Label::Failed => Some("Fehlgeschlagen".into()),
+        Label::Saved => Some("Gespeichert".into()),
         Label::Loading => Some("Wird geladen".into()),
         Label::Search(None) => Some("Suchen".into()),
         Label::Search(Some(name)) => Some(format!("{name} durchsuchen")),
@@ -48,6 +58,8 @@ fn kit_label_defaults_and_overrides() {
         Label::NextMatch => Some("Nächster Treffer".into()),
         Label::NoMatches => Some("Keine Treffer".into()),
         Label::MatchCount(cur, total) => Some(format!("{cur} von {total}")),
+        Label::ExpandFold(line) => Some(format!("Zeile {line} ausklappen")),
+        Label::CollapseFold(line) => Some(format!("Zeile {line} einklappen")),
         _ => None,
     });
 
@@ -57,6 +69,7 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NeedsAttention), "Aufmerksamkeit erforderlich");
     assert_eq!(label(Label::Unread), "Ungelesen");
     assert_eq!(label(Label::Failed), "Fehlgeschlagen");
+    assert_eq!(label(Label::Saved), "Gespeichert");
     assert_eq!(label(Label::Loading), "Wird geladen");
     assert_eq!(label(Label::Search(None)), "Suchen");
     assert_eq!(label(Label::Search(Some("Modelle"))), "Modelle durchsuchen");
@@ -70,6 +83,8 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NextMatch), "Nächster Treffer");
     assert_eq!(label(Label::NoMatches), "Keine Treffer");
     assert_eq!(label(Label::MatchCount(3, 12)), "3 von 12");
+    assert_eq!(label(Label::ExpandFold(12)), "Zeile 12 ausklappen");
+    assert_eq!(label(Label::CollapseFold(12)), "Zeile 12 einklappen");
 }
 
 #[test]

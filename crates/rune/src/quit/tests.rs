@@ -1,20 +1,28 @@
 use super::*;
 
 #[test]
-fn quit_reason_merge_prefers_session_end_over_user_over_unknown() {
+fn quit_reason_merge_prefers_session_end_over_update_over_user_over_unknown() {
     use QuitReason::*;
-    assert!(!User.is_session_end());
-    assert!(SessionEnd.is_session_end());
-    assert!(!Unknown.is_session_end());
+    assert!(!User.is_session_end() && !User.is_update());
+    assert!(!Update.is_session_end() && Update.is_update());
+    assert!(SessionEnd.is_session_end() && !SessionEnd.is_update());
+    assert!(!Unknown.is_session_end() && !Unknown.is_update());
 
     assert_eq!(Unknown.merge(Unknown), Unknown);
     assert_eq!(Unknown.merge(User), User);
     assert_eq!(User.merge(Unknown), User);
     assert_eq!(User.merge(User), User);
+    assert_eq!(Unknown.merge(Update), Update);
+    assert_eq!(Update.merge(Unknown), Update);
+    assert_eq!(User.merge(Update), Update);
+    assert_eq!(Update.merge(User), Update);
+    assert_eq!(Update.merge(Update), Update);
     assert_eq!(Unknown.merge(SessionEnd), SessionEnd);
     assert_eq!(SessionEnd.merge(Unknown), SessionEnd);
     assert_eq!(User.merge(SessionEnd), SessionEnd);
     assert_eq!(SessionEnd.merge(User), SessionEnd);
+    assert_eq!(Update.merge(SessionEnd), SessionEnd);
+    assert_eq!(SessionEnd.merge(Update), SessionEnd);
     assert_eq!(SessionEnd.merge(SessionEnd), SessionEnd);
 }
 
@@ -234,6 +242,100 @@ fn quit_state_machine_session_end_closes_windows_and_survives_exiting_unknown() 
 }
 
 #[test]
+fn quit_state_machine_session_end_clamps_relaunch_and_cancel_restores_fresh_relaunch() {
+    // 1. macOS Start(Relaunch, User) followed by Start(ending: false, Exit, SessionEnd)
+    //    clamps After to Exit and emits no Effect::Relaunch on Exited.
+    let (s, eff) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(eff, vec![Effect::RunHooks]);
+    let (s, eff) = step(
+        s,
+        Event::Start { ending: false, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    assert_eq!(eff, vec![Effect::RunHooks]);
+    let (s, eff) = step(s, Event::Exited);
+    assert_eq!(s, State::Done { reason: QuitReason::SessionEnd });
+    assert!(eff.is_empty());
+
+    // 2. Start(ending: false, Exit, SessionEnd) followed by Start(ending: false, Relaunch, User)
+    //    stays clamped to After::Exit across both Hooks::Owed and Hooks::Ran, emitting vec![] on Exited.
+    let (s, _) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, _) = step(
+        s,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, _) = step(s, Event::HooksRan);
+    let (s, eff) = step(
+        s,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Ran, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    assert!(eff.is_empty());
+    let (s, eff) = step(s, Event::Exited);
+    assert_eq!(s, State::Done { reason: QuitReason::SessionEnd });
+    assert!(eff.is_empty());
+
+    // 3. Running -> Start(Relaunch, SessionEnd) clamps immediately, and Exited defense-in-depth
+    //    never emits Effect::Relaunch when reason is SessionEnd.
+    let (s, _) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::SessionEnd },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, eff) = step(
+        State::Quitting { hooks: Hooks::Ran, after: After::Relaunch, reason: QuitReason::SessionEnd },
+        Event::Exited,
+    );
+    assert_eq!(s, State::Done { reason: QuitReason::SessionEnd });
+    assert!(eff.is_empty());
+
+    // 4. Windows Event::Cancel after SessionEnd resets to Running so a later Start(Relaunch, User)
+    //    emits vec![Effect::Relaunch] on Exited.
+    let (s, _) = step(
+        State::Running,
+        Event::Start { ending: false, after: After::Exit, reason: QuitReason::SessionEnd },
+    );
+    let (s, eff) = step(s, Event::Cancel);
+    assert_eq!(s, State::Running);
+    assert!(eff.is_empty());
+    let (s, eff) = step(
+        s,
+        Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(
+        s,
+        State::Quitting { hooks: Hooks::Owed, after: After::Relaunch, reason: QuitReason::User },
+    );
+    assert_eq!(eff, vec![Effect::RunHooks]);
+    let (s, eff) = step(s, Event::Exited);
+    assert_eq!(s, State::Done { reason: QuitReason::User });
+    assert_eq!(eff, vec![Effect::Relaunch]);
+}
+
+#[test]
 fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
     assert!(!quitting());
     assert_eq!(quit_reason(), None);
@@ -265,4 +367,53 @@ fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
     assert!(!quitting());
     assert_eq!(quit_reason(), None);
     assert!(!session_ending());
+}
+
+#[test]
+fn fast_exit_sequence_hides_before_last_by_default_and_after_last_when_deferred() {
+    let normal = std::cell::RefCell::new(Vec::new());
+    process::run_fast_exit_sequence(
+        false,
+        || normal.borrow_mut().push("hide"),
+        || normal.borrow_mut().push("teardown"),
+        || normal.borrow_mut().push("last"),
+    );
+    assert_eq!(*normal.borrow(), vec!["hide", "teardown", "last"]);
+
+    let handoff = std::cell::RefCell::new(Vec::new());
+    process::run_fast_exit_sequence(
+        true,
+        || handoff.borrow_mut().push("hide"),
+        || handoff.borrow_mut().push("teardown"),
+        || handoff.borrow_mut().push("last"),
+    );
+    assert_eq!(*handoff.borrow(), vec!["teardown", "last", "hide"]);
+}
+
+#[cfg(target_os = "macos")]
+mod mac_fast_exit_tests {
+    use objc2::MainThreadMarker;
+
+    crate::testing::register_main_thread_tests!(
+        order_out_own_windows_is_safe_off_main_and_without_nsapp
+            => order_out_own_windows_is_safe_off_main_and_without_nsapp_on_main,
+    );
+
+    #[test]
+    fn order_out_own_windows_is_safe_off_main_and_without_nsapp() {
+        crate::testing::on_main();
+    }
+
+    fn order_out_own_windows_is_safe_off_main_and_without_nsapp_on_main(mtm: MainThreadMarker) {
+        // Off the main thread: always a no-op (guarded by `MainThreadMarker::new()`).
+        std::thread::spawn(super::super::mac::order_out_own_windows)
+            .join()
+            .expect("off-main order_out_own_windows must not panic");
+
+        // On the real main thread: must never initialize `NSApp` when nil.
+        let had_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        super::super::mac::order_out_own_windows();
+        let has_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        assert_eq!(had_app, has_app, "order_out_own_windows must not initialize NSApplication");
+    }
 }

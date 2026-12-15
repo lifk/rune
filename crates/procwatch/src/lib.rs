@@ -7,6 +7,11 @@
 //! - [`usage`]: just the footprint, its peak, resident size, total CPU time and open files,
 //!   without walking threads or touching the heap counters: cheap enough for a recorder to sample
 //!   every second.
+//! - [`memory_usage`]: memory counters only, skipping open file descriptor enumeration and CPU
+//!   time syscalls (zero heap allocations).
+//! - [`os_version`]: the host OS name and version (macOS/iOS `kern.osproductversion`, Windows
+//!   `RtlGetVersion`, Linux `/etc/os-release`, Android `ro.build.version.release`), read once
+//!   and cached for the process.
 //! - [`alloc::Counting`]: an optional counting global allocator for dev builds and tests.
 //! - [`Gauge`]: named byte counts for memory the allocator never sees (pixel buffers,
 //!   IOSurfaces, GPU textures). With both, [`Snapshot::unaccounted`] is the footprint nothing
@@ -17,20 +22,36 @@
 //!   hands each warning to a callback.
 //! - [`serve`]: a fresh snapshot as JSON on a loopback port, for a dev panel or `curl`.
 //!
-//! [`usage`] reads process memory and CPU time on macOS, Windows, and Linux; [`snapshot`] and
-//! [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
+//! [`usage`] reads process memory and CPU time on macOS, Windows, Linux, and Android;
+//! [`snapshot`] and [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 pub mod alloc;
 pub mod gauge;
+mod macos;
+mod os_version;
 mod usage;
+mod watcher;
 
+pub use gauge::GAUGES;
 pub use gauge::Gauge;
+pub use gauge::GaugeKind;
 pub use gauge::Lease;
+pub use gauge::external_gauges;
 pub use gauge::gauges;
+pub use gauge::gauges_enabled;
+pub use macos::MacosFootprint;
+pub use macos::macos_footprint;
+pub use os_version::OsVersion;
+pub use os_version::os_version;
 pub use usage::Usage;
+pub use usage::memory_usage;
 pub use usage::usage;
+#[cfg(not(target_arch = "wasm32"))]
+pub use watcher::Watcher;
+#[cfg(test)]
+use watcher::{Gate, busiest};
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -76,16 +97,25 @@ impl Snapshot {
         (self.cpu_s - self.threads.iter().map(|t| t.cpu_s).sum::<f64>()).max(0.0)
     }
 
-    /// Footprint minus the counted Rust heap and every gauge; `None` without
-    /// [`alloc::Counting`]. It has a floor (code, stacks, allocator overhead, system
-    /// libraries), so watch it grow rather than reading it alone.
+    /// Footprint minus the counted Rust heap and every external ([`Gauge::new`]) gauge; `None`
+    /// without [`alloc::Counting`]. Rust-heap breakdown gauges ([`Gauge::heap`]) are already
+    /// inside `heap.live` and are not subtracted again. It has a floor (code, stacks, allocator
+    /// overhead, system libraries), so watch it grow rather than reading it alone.
     pub fn unaccounted(&self) -> Option<i64> {
         let heap = self.heap.as_ref()?;
-        Some(self.footprint as i64 - heap.live.max(0) - self.gauges.iter().map(|(_, b)| b).sum::<i64>())
+        let external: i64 = self
+            .gauges
+            .iter()
+            .filter(|(name, _)| !gauge::is_heap(name))
+            .map(|(_, b)| *b)
+            .sum();
+        Some(self.footprint as i64 - heap.live.max(0) - external)
     }
 
     pub fn to_json(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::with_capacity(
+            256 + self.threads.len().saturating_mul(48) + self.gauges.len().saturating_mul(32),
+        );
         write!(
             s,
             "{{\"pid\":{},\"footprint\":{},\"footprint_peak\":{},\"resident\":{},\"cpu_s\":{:.3},\"exited_cpu_s\":{:.3},\"fds\":{},\"threads\":[",
@@ -98,7 +128,7 @@ impl Snapshot {
             self.fds,
         ).ok();
         for (i, t) in self.threads.iter().enumerate() {
-            write!(s, "{}{{\"name\":\"{}\",\"cpu_s\":{:.3}}}", if i > 0 { "," } else { "" }, clean(&t.name), t.cpu_s).ok();
+            write!(s, "{}{{\"name\":\"{}\",\"cpu_s\":{:.3}}}", if i > 0 { "," } else { "" }, Clean(&t.name), t.cpu_s).ok();
         }
         s.push(']');
         if let Some(h) = &self.heap {
@@ -120,14 +150,23 @@ impl Snapshot {
     }
 }
 
-fn clean(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect()
+struct Clean<'a>(&'a str);
+
+impl std::fmt::Display for Clean<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for c in self.0.chars() {
+            if !c.is_control() && c != '"' && c != '\\' {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn json_map(s: &mut String, entries: &[(&'static str, i64)]) {
     s.push('{');
     for (i, (name, bytes)) in entries.iter().enumerate() {
-        write!(s, "{}\"{}\":{bytes}", if i > 0 { "," } else { "" }, clean(name)).ok();
+        write!(s, "{}\"{}\":{bytes}", if i > 0 { "," } else { "" }, Clean(name)).ok();
     }
     s.push('}');
 }
@@ -194,6 +233,17 @@ pub fn snapshot_of(_pid: i32) -> Option<Snapshot> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn macos_memory_usage() -> Usage {
+    let mut out = Usage::default();
+    if let Some(u) = rusage(std::process::id() as i32) {
+        out.footprint = Some(u.ri_phys_footprint);
+        out.footprint_peak = Some(u.ri_lifetime_max_phys_footprint);
+        out.resident = Some(u.ri_resident_size);
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn macos_usage() -> Usage {
     let pid = std::process::id() as i32;
     let mut out = Usage { fds: open_fds(pid), ..Usage::default() };
@@ -210,7 +260,7 @@ pub(crate) fn macos_usage() -> Usage {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
+pub(crate) fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: a zeroed buffer of the size RUSAGE_INFO_V4 fills; read only on success.
     unsafe {
@@ -241,11 +291,18 @@ fn open_fds(pid: i32) -> Option<u32> {
     }
 }
 
-/// Returns `(numer, denom)` from `mach_timebase_info`, or `None` if the call fails or either
+/// Returns `(numer, denom)` from `mach_timebase_info` (caching non-zero ratios process-wide
+/// in an atomic without pinning transient failures), or `None` if the call fails or either
 /// component is zero.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn mach_timebase() -> Option<(u32, u32)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TIMEBASE: AtomicU64 = AtomicU64::new(0);
+    let cached = TIMEBASE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Some(((cached >> 32) as u32, cached as u32));
+    }
     #[repr(C)]
     struct Timebase {
         numer: u32,
@@ -259,6 +316,8 @@ fn mach_timebase() -> Option<(u32, u32)> {
     if unsafe { mach_timebase_info(&mut base) } != 0 || base.numer == 0 || base.denom == 0 {
         return None;
     }
+    let packed = (u64::from(base.numer) << 32) | u64::from(base.denom);
+    TIMEBASE.store(packed, Ordering::Relaxed);
     Some((base.numer, base.denom))
 }
 
@@ -392,176 +451,27 @@ pub fn watch_with(config: Config, on_warning: impl Fn(&Event, &Snapshot) + Send 
     }
 }
 
-/// The judging half of [`watch`], fed samples so tests can drive it.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct Watcher {
-    pub config: Config,
-    history: Vec<(Instant, Snapshot)>,
-    /// The footprint last warned about (0: none yet); the next warning needs twice it.
-    warned_footprint: u64,
-    growth: Gate,
-    cpu: Gate,
-    report: Gate,
-}
+struct DisplayMb(u64);
 
-/// One message of a kind per window: the first goes out at once, the next a window after it.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Default)]
-struct Gate {
-    last: Option<Instant>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Gate {
-    /// Whether a message may go out at `now`, `window` after the last; if so, it counts as sent.
-    fn pass(&mut self, now: Instant, window: Duration) -> bool {
-        let open = self.last.is_none_or(|at| now.duration_since(at) >= window);
-        if open {
-            self.last = Some(now);
+impl std::fmt::Display for DisplayMb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0;
+        if bytes >= 10 << 30 {
+            write!(f, "{:.0} GB", bytes as f64 / (1u64 << 30) as f64)
+        } else if bytes >= 1 << 30 {
+            write!(f, "{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+        } else {
+            write!(f, "{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
         }
-        open
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Watcher {
-    pub fn new(config: Config) -> Watcher {
-        Watcher { config, history: Vec::new(), warned_footprint: 0, growth: Gate::default(), cpu: Gate::default(), report: Gate::default() }
-    }
-
-    /// Takes a sample; returns what to log.
-    pub fn observe(&mut self, now: Instant, s: &Snapshot) -> Vec<Event> {
-        let c = &self.config;
-        let mut out = Vec::new();
-        // Keep one sample at or past the longest window, so a window always has a start even
-        // when sleeps run a little long.
-        let keep = c.growth_window.max(c.cpu_window);
-        if let Some(edge) = self.history.iter().rposition(|(at, _)| now.duration_since(*at) >= keep) {
-            self.history.drain(..edge);
-        }
-        self.history.push((now, s.clone()));
-        let history = &self.history;
-        // The samples from the last one at or past `window` ago up to now.
-        let since = |window: Duration| {
-            let start = history.iter().rposition(|(at, _)| now.duration_since(*at) >= window).unwrap_or(0);
-            &history[start..]
-        };
-        let event = |kind, line| Event { kind, line };
-
-        if s.footprint >= c.warn_footprint && s.footprint >= self.warned_footprint.saturating_mul(2) {
-            self.warned_footprint = s.footprint;
-            out.push(event(
-                Kind::Footprint,
-                format!("{}: warning: footprint {} (peak {}){}", c.name, mb(s.footprint), mb(s.footprint_peak), memory_note(s)),
-            ));
-        }
-        let window = since(c.growth_window);
-        if let Some((then, first)) = window.first()
-            && now.duration_since(*then) >= c.growth_window.mul_f64(0.9)
-        {
-            let rising = window.windows(2).all(|w| w[1].1.footprint >= w[0].1.footprint);
-            let grew = s.footprint.saturating_sub(first.footprint);
-            if rising && grew >= c.warn_growth && self.growth.pass(now, c.growth_window) {
-                out.push(event(
-                    Kind::Growth,
-                    format!(
-                        "{}: warning: footprint grew {} in {:.0}s to {}{}",
-                        c.name,
-                        mb(grew),
-                        c.growth_window.as_secs_f64(),
-                        mb(s.footprint),
-                        memory_note(s)
-                    ),
-                ));
-            }
-        }
-        if let Some((then, old)) = since(c.cpu_window).first() {
-            let span = now.duration_since(*then).as_secs_f64();
-            let cores = (s.cpu_s - old.cpu_s) / span.max(1e-9);
-            if span >= c.cpu_window.as_secs_f64() * 0.9 && cores >= c.warn_cpu_cores && self.cpu.pass(now, c.cpu_window) {
-                out.push(event(Kind::Cpu, format!("{}: warning: {:.0}% CPU over {:.0}s: {}", c.name, cores * 100.0, span, busiest(old, s, span))));
-            }
-        }
-        if let Some(every) = c.report
-            && self.report.pass(now, every)
-        {
-            out.push(event(
-                Kind::Report,
-                format!(
-                    "{}: footprint {} (peak {}), resident {}, CPU {:.1}s ({:.1}s in exited threads), {} threads, {} fds{}",
-                    c.name,
-                    mb(s.footprint),
-                    mb(s.footprint_peak),
-                    mb(s.resident),
-                    s.cpu_s,
-                    s.exited_cpu_s(),
-                    s.threads.len(),
-                    s.fds,
-                    memory_note(s)
-                ),
-            ));
-        }
-        out
-    }
-}
-
-/// The threads that used the most CPU between two samples, as percentages of one core.
-fn busiest(old: &Snapshot, new: &Snapshot, span: f64) -> String {
-    let mut used: Vec<(String, f64)> = new
-        .threads
-        .iter()
-        .map(|t| {
-            let before = old.threads.iter().find(|o| o.id == t.id).map_or(0.0, |o| o.cpu_s);
-            let name = if t.name.is_empty() { "unnamed".to_owned() } else { t.name.clone() };
-            (name, (t.cpu_s - before).max(0.0))
-        })
-        .collect();
-    // Whatever the live threads don't account for went to threads that exited in between,
-    // counting only their CPU since `old`, not their whole lives.
-    let exited = (new.cpu_s - old.cpu_s) - used.iter().map(|(_, s)| s).sum::<f64>();
-    if exited > 0.01 * span {
-        used.push(("exited threads".into(), exited));
-    }
-    used.sort_by(|a, b| b.1.total_cmp(&a.1));
-    used.iter()
-        .take(4)
-        .filter(|(_, s)| *s > 0.0)
-        .map(|(n, s)| format!("{n} {:.0}%", 100.0 * s / span.max(1e-9)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Where the footprint sits: the counted heap, the biggest gauges, and what nothing claims.
-fn memory_note(s: &Snapshot) -> String {
-    let mut note = match &s.heap {
-        Some(h) if h.big_blocks > 0 => format!(
-            "; heap {} live, {} in {} big blocks, largest request {}",
-            mb(h.live.max(0) as u64),
-            mb(h.big_live.max(0) as u64),
-            h.big_blocks,
-            mb(h.largest as u64)
-        ),
-        Some(h) => format!("; heap {} live (peak {})", mb(h.live.max(0) as u64), mb(h.peak.max(0) as u64)),
-        None => String::new(),
-    };
-    let top: Vec<String> = s.gauges.iter().filter(|(_, b)| *b > 0).take(3).map(|(n, b)| format!("{n} {}", mb(*b as u64))).collect();
-    if !top.is_empty() {
-        write!(note, "; {}", top.join(", ")).ok();
-    }
-    if let Some(bytes) = s.unaccounted() {
-        write!(note, "; unaccounted {}", mb(bytes.max(0) as u64)).ok();
-    }
-    note
 }
 
 pub fn mb(bytes: u64) -> String {
-    if bytes >= 10 << 30 {
-        format!("{:.0} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else if bytes >= 1 << 30 {
-        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else {
-        format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64)
-    }
+    // Every reading fits (`u64::MAX` is "17179869184 GB", 14 bytes): one allocation, where
+    // `to_string` grows from empty.
+    let mut out = String::with_capacity(16);
+    write!(out, "{}", DisplayMb(bytes)).ok();
+    out
 }
 
 /// Answers every request on `addr` (keep it loopback) with a fresh [`snapshot`] as JSON.
@@ -577,7 +487,8 @@ pub fn serve(addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr
             }
             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
             let _bytes = stream.read(&mut [0; 1024]).unwrap_or(0);
-            let body = snapshot().map_or_else(|| "null".to_owned(), |s| s.to_json());
+            let json = snapshot().map(|s| s.to_json());
+            let body = json.as_deref().unwrap_or("null");
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

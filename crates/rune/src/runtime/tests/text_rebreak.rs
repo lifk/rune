@@ -8,7 +8,7 @@ fn resize_view(s: &bool, _: &mut Cx<bool>) -> El {
 }
 
 fn layout_of<'a>(rt: &'a Runtime<bool>, key: &str) -> &'a Rc<Layout<Ink>> {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout.as_ref()?.single()).unwrap()
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout()?.single()).unwrap()
 }
 
 /// A commit lets go of the last commit's text layouts before measuring, so on a resize each
@@ -184,9 +184,9 @@ fn by_line_rich_log_with_underline_defers_offscreen_plain_lines() {
 
     let log_layout = |rt: &Runtime<LogState>| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
-        match n.text_layout.as_ref().unwrap() {
+        match n.text_layout().unwrap() {
             crate::text::TextLayout::Paragraphs(p) => p.clone(),
-            crate::text::TextLayout::Single(_) | crate::text::TextLayout::Columns(_) => panic!("expected ParagraphLayout"),
+            crate::text::TextLayout::Single(_) | crate::text::TextLayout::Columns(_) | crate::text::TextLayout::Custom(_) => panic!("expected ParagraphLayout"),
         }
     };
 
@@ -220,7 +220,7 @@ fn by_line_rich_log_with_underline_defers_offscreen_plain_lines() {
 
     // Accessibility tree builds cleanly over mixed shaped + waiting paragraphs.
     let tree = underlined.accessibility_tree();
-    let text_runs = tree.nodes.iter().filter(|(_, n)| n.role() == accesskit::Role::TextRun).count();
+    let text_runs = tree.nodes.iter().filter(|(_, n)| n.role() == rune_a11y::Role::TextRun).count();
     assert!(text_runs >= 1000, "a11y tree exposes runs across shaped and waiting paragraphs (got {text_runs})");
 
     // Once the visible margin fills, the idle window asks for no frames and shapes nothing.
@@ -298,7 +298,7 @@ fn spanned_multiline_text_input_keystrokes_shape_only_edited_paragraph() {
     rt.frame(0.0);
     let editor_waiting = |rt: &Runtime<crate::TextEdit>| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
-        matches!(n.text_layout.as_ref(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
+        matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
     };
     assert!(editor_waiting(&rt), "initial load of >64-line spanned text_input should defer plain interior");
     // Let lazy fills settle completely (debug builds take a few dozen 1.5 ms frames).

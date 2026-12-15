@@ -1,14 +1,15 @@
 use super::*;
-use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, Request, SaveFileChoice};
+use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogChoice, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, PhotoPickerOptions, Request, SaveFileChoice, normalize_checked_ids};
 
 impl RuntimeCore {
     /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
-    /// [`Tx::save_file`] or [`Tx::open_folder`].
+    /// [`Tx::save_file`], [`Tx::open_folder`] or [`Tx::open_folders`].
     pub fn file_dialog(&self) -> Option<(FileDialogKind, &FileDialogOptions)> {
         self.host.file_dialog.pending().map(|d| (d.kind, &d.options))
     }
 
-    /// True when the pending file dialog allows selecting multiple files ([`Tx::open_files`]).
+    /// True when the pending file dialog allows selecting multiple files or folders
+    /// ([`Tx::open_files`], [`Tx::open_folders`]).
     ///
     /// ```no_run
     /// # fn check(rt: &rune::Runtime<()>) {
@@ -51,6 +52,32 @@ impl RuntimeCore {
         Ok(())
     }
 
+    /// Answers the pending file dialog with a [`FileDialogChoice`] (chosen path(s), optional Save
+    /// filter index, and checked checkbox IDs), or cancels with `None`. Single-selection requests
+    /// (`!multiple` or Save) keep only the first path and treat an empty path list as `None`
+    /// (cancelled); out-of-range filter indices (and filter indices on non-Save dialogs) normalize
+    /// to `None`; `checked` normalizes to known IDs declared in [`FileDialogOptions::checkboxes`].
+    /// Its callback runs on the next frame.
+    pub fn resolve_file_dialog_choice(&mut self, choice: Option<FileDialogChoice>) -> Result<(), FileDialogError> {
+        let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
+        let filter_count = pending.options.filters.len();
+        let is_save = pending.kind == FileDialogKind::Save;
+        let single = !pending.multiple || is_save;
+        let checkboxes = pending.options.checkboxes.clone();
+        let id = pending.id;
+        let normalized = choice.and_then(|mut c| {
+            if single {
+                if c.paths.is_empty() { return None; }
+                c.paths.truncate(1);
+            }
+            c.filter_index = is_save.then(|| c.filter_index.filter(|&i| i < filter_count)).flatten();
+            c.checked = normalize_checked_ids(&checkboxes, &c.checked);
+            Some(c)
+        });
+        self.answer_file_dialog(id, Ok(DialogAnswer::Choice(normalized)));
+        Ok(())
+    }
+
     /// Answers the open file dialog as if the user chose `paths`, or cancelled with `None`.
     /// For a single-file dialog, the first path (if any) is delivered. Its callback runs on
     /// the next frame. For tests and headless drivers; native dialogs answer themselves.
@@ -76,7 +103,7 @@ impl RuntimeCore {
 
     /// Answers the pending file dialog with one or more [`FileHandle`]s, or cancels with `None`.
     /// Returns an error if no dialog is open, or if the dialog requires local paths (`open_file`,
-    /// `open_files`, `save_file`, `open_folder`) and any supplied handle has `path().is_none()`.
+    /// `open_files`, `save_file`, `open_folder`, `open_folders`) and any supplied handle has `path().is_none()`.
     pub fn resolve_file_dialog_handles(&mut self, handles: Option<Vec<FileHandle>>) -> Result<(), FileDialogError> {
         let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
         if !pending.handles && let Some(list) = &handles && list.iter().any(|h| h.path().is_none()) {
@@ -98,28 +125,42 @@ impl RuntimeCore {
             self.host.push_offscreen_file_dialog_refusal(id);
             return;
         }
-        if self.host.native_overlay {
-            self.trace_event("file-dialog:overlay");
-            self.frame.queue.push(Action::FileDialog(id, Err(FileDialogError("overlays cannot open file dialogs".into()))));
-            return;
-        }
         if self.host.file_dialog.is_open() {
             self.trace_event("file-dialog:busy");
             self.frame.queue.push(Action::FileDialog(id, Err(FileDialogError("a file dialog is already open".into()))));
             return;
         }
-        self.trace_event(format_args!("file-dialog:open:{:?}", request.kind));
+        if request.photos.is_some() {
+            self.trace_event("file-dialog:open:Photos");
+        } else {
+            self.trace_event(format_args!("file-dialog:open:{:?}", request.kind));
+        }
         self.host.file_dialog = DialogState::Requested(Pending {
             id,
             kind: request.kind,
             multiple: request.multiple,
             handles: request.handles,
             options: request.options,
+            photos: request.photos,
         });
     }
 
-    /// The dialog for the host to show, marked shown. Nothing while it shows.
+    /// The photo library picker for the host to show, marked shown. Nothing while one shows or
+    /// when the pending dialog is a regular file dialog.
+    pub(crate) fn take_photo_picker(&mut self) -> Option<(u64, PhotoPickerOptions)> {
+        if !self.host.file_dialog.pending().is_some_and(|d| d.photos.is_some()) {
+            return None;
+        }
+        let d = self.host.file_dialog.show()?;
+        Some((d.id, d.photos.clone()?))
+    }
+
+    /// The dialog for the host to show, marked shown. Nothing while it shows or when the pending
+    /// request is a photo library picker (claimed via [`Self::take_photo_picker`]).
     pub(crate) fn take_file_dialog(&mut self) -> Option<(u64, FileDialogKind, bool, FileDialogOptions)> {
+        if self.host.file_dialog.pending().is_some_and(|d| d.photos.is_some()) {
+            return None;
+        }
         let d = self.host.file_dialog.show()?;
         Some((d.id, d.kind, d.multiple, d.options.clone()))
     }
@@ -142,6 +183,7 @@ impl RuntimeCore {
         let _key_guard = crate::compose::suppress_offscreen_refusal_keys();
         let mut one = self.transaction(app);
         if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cb(self, app, &mut one);
                 self.latch_requests(app, &mut one);
@@ -199,7 +241,7 @@ impl RuntimeCore {
         for id in self.host.take_offscreen_file_dialog_refusals() {
             self.host.file_dialog_answers.retain(|(d, _)| *d != id);
         }
-        if include_waiting_file_dialog && let Some((id, ..)) = self.take_file_dialog() {
+        if include_waiting_file_dialog && let Some(id) = self.host.file_dialog.show().map(|d| d.id) {
             self.host.file_dialog.answered(id);
             self.host.file_dialog_answers.retain(|(d, _)| *d != id);
         }
@@ -230,8 +272,24 @@ impl RuntimeCore {
 
     /// Answers a dialog this host can't show with `why`.
     pub(crate) fn refuse_file_dialog(&mut self, why: &str) {
-        if let Some((id, ..)) = self.take_file_dialog() {
+        if let Some(id) = self.host.file_dialog.show().map(|d| d.id) {
             self.answer_file_dialog(id, Err(FileDialogError(why.into())));
+        }
+    }
+
+    /// Answers a dialog this host doesn't support: photo library pickers receive
+    /// [`DialogAnswer::Unsupported`] (mapping to `PhotoPickerError::Unsupported`), while regular
+    /// file dialogs receive `FileDialogError(why)`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn refuse_file_dialog_unsupported(&mut self, why: &str) {
+        if let Some(d) = self.host.file_dialog.show() {
+            let id = d.id;
+            let outcome = if d.photos.is_some() {
+                Ok(DialogAnswer::Unsupported)
+            } else {
+                Err(FileDialogError(why.into()))
+            };
+            self.answer_file_dialog(id, outcome);
         }
     }
 
@@ -248,7 +306,7 @@ impl RuntimeCore {
         let mut refused = false;
         while *remaining > 0 {
             let mut ids = self.host.take_offscreen_file_dialog_refusals();
-            if include_waiting && let Some((id, ..)) = self.take_file_dialog() {
+            if include_waiting && let Some(id) = self.host.file_dialog.show().map(|d| d.id) {
                 self.host.file_dialog.answered(id);
                 ids.push(id);
             }
@@ -266,13 +324,13 @@ impl RuntimeCore {
             }
         }
         let leftover = self.host.take_offscreen_file_dialog_refusals();
-        let waiting = include_waiting.then(|| self.take_file_dialog()).flatten();
+        let waiting = include_waiting.then(|| self.host.file_dialog.show().map(|d| d.id)).flatten();
         if !leftover.is_empty() || waiting.is_some() {
             eprintln!("rune: offscreen file dialog callbacks kept asking for dialogs; dropping pending");
             for id in leftover {
                 self.host.file_dialog_answers.retain(|(d, _)| *d != id);
             }
-            if let Some((id, ..)) = waiting {
+            if let Some(id) = waiting {
                 self.host.file_dialog.answered(id);
                 self.host.file_dialog_answers.retain(|(d, _)| *d != id);
             }
@@ -282,11 +340,14 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn run_file_dialog(&mut self, app: &mut dyn AppDriver, id: u64, result: DialogOutcome, one: &mut Tx) -> bool {
         let Some(i) = self.host.file_dialog_answers.iter().position(|(dialog, _)| *dialog == id) else { return false };
-        let (_, f) = self.host.file_dialog_answers.remove(i);
-        self.trace_event(format_args!(
-            "file-dialog:answer:{}",
-            if result.as_ref().is_ok_and(DialogAnswer::is_some) { "path" } else if result.is_ok() { "cancel" } else { "error" }
-        ));
+        let (_, f) = self.host.file_dialog_answers.swap_remove(i);
+        let tag = match &result {
+            Ok(DialogAnswer::Unsupported) => "unsupported",
+            Ok(ans) if ans.is_some() => "path",
+            Ok(_) => "cancel",
+            Err(_) => "error",
+        };
+        self.trace_event(format_args!("file-dialog:answer:{tag}"));
         f(app.states(), result, one);
         true
     }
@@ -316,6 +377,7 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::FileDialog(..)));
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn file_dialog_json(&self) -> Option<serde_json::Value> {
         self.host.file_dialog.pending().map(Pending::to_json)
     }

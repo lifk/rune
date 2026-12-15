@@ -57,14 +57,15 @@ pub(crate) use sync::{HideSync, SyncPoll};
 #[cfg_attr(wayland_only, allow(unused_imports))]
 pub(crate) use watch::Watch;
 use keymap::{key_event, key_modifier_state, key_mods, read_keymap_fd, unmodified_text};
+pub(crate) use keymap::{modifier_keysym, named_keysym};
 #[cfg(test)]
-use keymap::{feed_compose, modifier_keysym, named_keysym};
+use keymap::feed_compose;
 
 pub(crate) enum Input {
     Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
-    Pinch { delta: f64, phase: crate::GesturePhase },
-    Rotate { degrees: f32, phase: crate::GesturePhase },
+    Pinch { delta: f64, phase: crate::GesturePhase, cancelled: bool },
+    Rotate { degrees: f32, phase: crate::GesturePhase, cancelled: bool },
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
     KeyModifierState(crate::KeyModifierState),
@@ -301,8 +302,8 @@ impl State {
     fn step_pinch(&mut self, event: pinch::Event) {
         for effect in pinch::step(&mut self.pinch, event) {
             match effect {
-                pinch::Effect::Pinch { delta, phase } => self.input.push(Input::Pinch { delta, phase }),
-                pinch::Effect::Rotate { degrees, phase } => self.input.push(Input::Rotate { degrees, phase }),
+                pinch::Effect::Pinch { delta, phase, cancelled } => self.input.push(Input::Pinch { delta, phase, cancelled }),
+                pinch::Effect::Rotate { degrees, phase, cancelled } => self.input.push(Input::Rotate { degrees, phase, cancelled }),
             }
         }
     }
@@ -579,6 +580,7 @@ pub(crate) struct LayerSurface {
     regions: std::cell::RefCell<Option<Vec<[i32; 4]>>>,
     seat: Option<WlSeat>,
     options: OverlayOptions,
+    pointer_edge: crate::PointerEdgePolicy,
     layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
     output_area: Option<(f32, f32)>,
     pointer_anchor: Option<(f32, f32)>,

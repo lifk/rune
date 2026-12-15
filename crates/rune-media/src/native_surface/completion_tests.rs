@@ -1,8 +1,9 @@
 use super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw};
-use super::pipeline::completion::{CompletionWorker, Parked, ReadWorker};
-use std::ops::ControlFlow;
-use rune_gpu::configure::Gate;
+use super::pipeline::completion::{
+    BackoffEffect, BackoffEvent, BackoffState, CompletionWorker, Parked, step_backoff,
+};
 use super::*;
+use rune_gpu::configure::Gate;
 use rune_gpu::health::PollFailed;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -11,7 +12,7 @@ use std::time::Duration;
 /// Generous bound on test channels that should only ever fail on a genuine deadlock.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Drop witness representing the worker's `wgpu::Device` clone: records the instant the worker
+/// Drop witness representing the worker's `rune_gpu::Device` clone: records the instant the worker
 /// releases it so tests can assert the device is dropped before `CompletionWorker::drop` returns.
 #[derive(Debug)]
 struct DeviceWitness(Arc<AtomicBool>);
@@ -42,12 +43,19 @@ fn idle_worker_joins_and_releases_device_on_drop() {
     let worker = CompletionWorker::spawn_with(move || {
         let _ = &witness;
         polls_for.fetch_add(1, Ordering::SeqCst);
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
     assert!(!released.load(Ordering::SeqCst));
     drop(worker);
-    assert!(released.load(Ordering::SeqCst), "worker must release its device before drop returns");
-    assert_eq!(polls.load(Ordering::SeqCst), 0, "idle worker should never poll");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "worker must release its device before drop returns"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "idle worker should never poll"
+    );
 }
 
 #[test]
@@ -64,12 +72,14 @@ fn drop_waits_for_in_flight_poll_then_exits_without_polling_again() {
         entered_tx.send(()).ok();
         release_rx.recv().ok();
         // Report work still pending; shutdown must still exit without another poll.
-        Ok(wgpu::PollStatus::Poll)
+        Ok(rune_gpu::PollStatus::Poll)
     });
 
     let waker = worker.waker();
     worker.wake();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered poll");
+    entered_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker entered poll");
 
     let (dropped_tx, dropped_rx) = mpsc::channel();
     let dropper = std::thread::spawn(move || {
@@ -86,11 +96,20 @@ fn drop_waits_for_in_flight_poll_then_exits_without_polling_again() {
     );
     release_tx.send(()).ok();
     drop(release_tx);
-    dropped_rx.recv_timeout(WAIT_TIMEOUT).expect("drop finishes once poll returns");
+    dropped_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("drop finishes once poll returns");
     dropper.join().expect("dropper thread");
 
-    assert!(released.load(Ordering::SeqCst), "device witness must drop before join returns");
-    assert_eq!(polls.load(Ordering::SeqCst), 1, "worker must not poll again after stop");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "device witness must drop before join returns"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "worker must not poll again after stop"
+    );
 }
 
 #[test]
@@ -101,7 +120,7 @@ fn drop_wakes_worker_sleeping_between_polls() {
     let worker = CompletionWorker::spawn_with(move || {
         let _ = &witness;
         polled_tx.send(()).ok();
-        Ok(wgpu::PollStatus::Poll)
+        Ok(rune_gpu::PollStatus::Poll)
     });
 
     worker.wake();
@@ -116,7 +135,7 @@ fn external_waker_clone_does_not_block_shutdown() {
     let witness = DeviceWitness(released.clone());
     let worker = CompletionWorker::spawn_with(move || {
         let _ = &witness;
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
     // Simulates an unfired on_submitted_work_done closure still holding a waker clone.
     let lingering_waker = worker.waker();
@@ -141,7 +160,10 @@ fn lost_device_exits_worker_and_releases_device() {
     let waker = worker.waker();
     worker.wake();
     waker.wait_stopped();
-    assert!(released.load(Ordering::SeqCst), "lost device must exit worker and release device");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "lost device must exit worker and release device"
+    );
     // Further wakes after exit are no-ops and drop joins cleanly.
     worker.wake();
     worker.wait_polling();
@@ -161,7 +183,10 @@ fn worker_panic_releases_device_and_drop_does_not_panic() {
     worker.wake();
     worker.wait_polling();
     drop(worker);
-    assert!(released.load(Ordering::SeqCst), "panicking worker must release its device before drop returns");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "panicking worker must release its device before drop returns"
+    );
 }
 
 #[test]
@@ -174,12 +199,14 @@ fn caller_unwind_joins_worker_without_aborting() {
         let _ = &witness;
         entered_tx.send(()).ok();
         release_rx.recv().ok();
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
 
     let waker = worker.waker();
     worker.wake();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered poll");
+    entered_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker entered poll");
     let unblocker = std::thread::spawn(move || {
         waker.wait_stopped();
         release_tx.send(()).ok();
@@ -191,7 +218,10 @@ fn caller_unwind_joins_worker_without_aborting() {
     }));
     unblocker.join().expect("unblocker thread");
     assert!(unwound.is_err());
-    assert!(released.load(Ordering::SeqCst), "unwind drop must join worker and release device");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "unwind drop must join worker and release device"
+    );
 }
 
 #[test]
@@ -208,15 +238,24 @@ fn dropping_worker_from_inside_poll_callback_does_not_self_join_deadlock() {
         polls_for.fetch_add(1, Ordering::SeqCst);
         // Drop the worker on the worker thread itself (e.g. from a FrameObserver).
         slot_for.lock().unwrap().take();
-        Ok(wgpu::PollStatus::Poll)
+        Ok(rune_gpu::PollStatus::Poll)
     });
     let waker = worker.waker();
     *slot.lock().unwrap() = Some(worker);
     waker.wake();
 
-    released_rx.recv_timeout(WAIT_TIMEOUT).expect("worker dropped from its own callback must exit cleanly");
-    assert!(released.load(Ordering::SeqCst), "worker dropped from its own callback must exit cleanly");
-    assert_eq!(polls.load(Ordering::SeqCst), 1, "worker must not poll again after self-drop");
+    released_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker dropped from its own callback must exit cleanly");
+    assert!(
+        released.load(Ordering::SeqCst),
+        "worker dropped from its own callback must exit cleanly"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "worker must not poll again after self-drop"
+    );
 }
 
 #[test]
@@ -234,7 +273,7 @@ fn rewake_during_active_poll_runs_another_poll_before_parking() {
         } else if n == 2 {
             second_tx.send(()).ok();
         }
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
 
     worker.wake();
@@ -242,13 +281,17 @@ fn rewake_during_active_poll_runs_another_poll_before_parking() {
     // A second submission arrives while the first poll is still running.
     worker.wake();
     continue_tx.send(()).ok();
-    second_rx.recv_timeout(WAIT_TIMEOUT).expect("rewake must trigger second poll");
+    second_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("rewake must trigger second poll");
     drop(worker);
     assert_eq!(polls.load(Ordering::SeqCst), 2);
 }
 
 fn drop_joins_completion_thread(with_timestamps: bool) {
-    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
     let surface = NativeSurface::new();
     surface.push_bytes(synthetic(16, 16, 0), 1).unwrap();
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -265,17 +308,27 @@ fn drop_joins_completion_thread(with_timestamps: bool) {
     }));
 
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+        (16, 16),
+    );
     let target = Offscreen::new(&gpu.device, 16, 16);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let timestamp_writes = with_timestamps.then(|| renderer.timestamp_writes()).flatten();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let timestamp_writes = with_timestamps
+            .then(|| renderer.timestamp_writes())
+            .flatten();
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
+                },
             })],
             timestamp_writes,
             ..Default::default()
@@ -285,8 +338,14 @@ fn drop_joins_completion_thread(with_timestamps: bool) {
     renderer.submit(&gpu.queue, encoder);
 
     // Wait until the completion worker is inside device.poll() running our observer.
-    let worker_tid = gpu.wait(&entered_rx, Duration::from_secs(10)).expect("completion callback on worker");
-    assert_ne!(worker_tid, std::thread::current().id(), "completion should run on the worker thread");
+    let worker_tid = gpu
+        .wait(&entered_rx, Duration::from_secs(10))
+        .expect("completion callback on worker");
+    assert_ne!(
+        worker_tid,
+        std::thread::current().id(),
+        "completion should run on the worker thread"
+    );
 
     // Dropping the renderer must block until the worker finishes its in-flight poll and exits,
     // rather than returning while the worker is still polling the device. The renderer stays on
@@ -348,10 +407,20 @@ fn parked_work_waits_out_a_surface_configure() {
 
 /// The completion thread as `CompletionWorker::spawn` runs it, over a gate and a submit of the
 /// test's own: flush what is parked, then poll.
-fn worker_over(gate: Arc<Gate>, parked: Arc<Parked<u32>>, submitted: mpsc::Sender<u32>) -> CompletionWorker {
+fn worker_over(
+    gate: Arc<Gate>,
+    parked: Arc<Parked<u32>>,
+    submitted: mpsc::Sender<u32>,
+) -> CompletionWorker {
     CompletionWorker::spawn_with(move || {
-        let flushed = parked.flush(&gate, |work| work.into_iter().for_each(|w| submitted.send(w).unwrap()));
-        Ok(if flushed { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::Poll })
+        let flushed = parked.flush(&gate, |work| {
+            work.into_iter().for_each(|w| submitted.send(w).unwrap())
+        });
+        Ok(if flushed {
+            rune_gpu::PollStatus::QueueEmpty
+        } else {
+            rune_gpu::PollStatus::Poll
+        })
     })
 }
 
@@ -367,17 +436,33 @@ fn the_completion_thread_submits_what_a_configure_kept_back_once_it_is_done() {
         worker.wake();
         worker.wait_polling();
         // The worker keeps coming back, and keeps being refused, while the surface configures.
-        assert!(submitted.recv_timeout(Duration::from_millis(60)).is_err(), "submitted while a surface was being configured");
+        assert!(
+            submitted.recv_timeout(Duration::from_millis(60)).is_err(),
+            "submitted while a surface was being configured"
+        );
     });
-    assert_eq!(submitted.recv_timeout(WAIT_TIMEOUT), Ok(7), "the parked work was never submitted");
+    assert_eq!(
+        submitted.recv_timeout(WAIT_TIMEOUT),
+        Ok(7),
+        "the parked work was never submitted"
+    );
     drop(worker);
 }
 
 /// A frame drawn with timestamp queries, whose resolve a completion callback submits after it.
 fn timed_frame_resolves(configure_meanwhile: bool) {
-    let Some(gpu) = Gpu::headless_wgpu() else { return };
-    if !gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        eprintln!("adapter has no timestamp queries: {:?}", gpu.adapter.get_info());
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    if !gpu
+        .device
+        .features()
+        .contains(rune_gpu::Features::TIMESTAMP_QUERY)
+    {
+        eprintln!(
+            "adapter has no timestamp queries: {:?}",
+            gpu.adapter.get_info()
+        );
         return;
     }
     let surface = NativeSurface::new();
@@ -389,16 +474,24 @@ fn timed_frame_resolves(configure_meanwhile: bool) {
         }
     }));
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+        (16, 16),
+    );
     let target = Offscreen::new(&gpu.device, 16, 16);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
+                },
             })],
             timestamp_writes: renderer.timestamp_writes(),
             ..Default::default()
@@ -410,17 +503,26 @@ fn timed_frame_resolves(configure_meanwhile: bool) {
         // submissions, waits for the frame, and runs the frame's completion callback itself.
         rune_gpu::configure::configuring(|| {
             renderer.submit(&gpu.queue, encoder);
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            gpu.device
+                .poll(rune_gpu::PollType::wait_indefinitely())
+                .unwrap();
             // The frame is done and its callback has run, here or on the completion thread: the
             // resolve it has to submit stays parked, so nothing lands in the queue wgpu is
             // about to check, and the frame isn't reported complete yet.
-            assert!(completed.recv_timeout(Duration::from_millis(150)).is_err(), "the resolve was submitted while a surface was being configured");
+            assert!(
+                completed.recv_timeout(Duration::from_millis(150)).is_err(),
+                "the resolve was submitted while a surface was being configured"
+            );
         });
     } else {
         renderer.submit(&gpu.queue, encoder);
     }
     // With no configure in the way (any more), the resolve is submitted and brings the GPU's times.
-    assert_eq!(gpu.wait(&completed, Duration::from_secs(10)), Some(true), "the frame's times never came");
+    assert_eq!(
+        gpu.wait(&completed, Duration::from_secs(10)),
+        Some(true),
+        "the frame's times never came"
+    );
 }
 
 #[test]
@@ -431,279 +533,6 @@ fn a_timestamp_resolve_is_not_submitted_while_a_surface_is_being_configured() {
 #[test]
 fn a_timestamp_resolve_is_submitted_at_once_with_no_configure_in_the_way() {
     timed_frame_resolves(false);
-}
-
-#[test]
-fn read_worker_idle_joins_and_releases_device_on_drop() {
-    let released = Arc::new(AtomicBool::new(false));
-    let waits = Arc::new(AtomicUsize::new(0));
-    let witness = DeviceWitness(released.clone());
-    let waits_for = waits.clone();
-    let worker = ReadWorker::<u32>::spawn("test-dmabuf-read", move |_| {
-        let _ = &witness;
-        waits_for.fetch_add(1, Ordering::SeqCst);
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-    assert!(!released.load(Ordering::SeqCst));
-    drop(worker);
-    assert!(released.load(Ordering::SeqCst), "worker must release its device before drop returns");
-    assert_eq!(waits.load(Ordering::SeqCst), 0, "idle worker should never wait");
-}
-
-#[test]
-fn read_worker_drop_waits_for_in_flight_wait_and_skips_queued_items() {
-    let released = Arc::new(AtomicBool::new(false));
-    let waits = Arc::new(AtomicUsize::new(0));
-    let skipped_a = Arc::new(AtomicBool::new(false));
-    let skipped_b = Arc::new(AtomicBool::new(false));
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let witness = DeviceWitness(released.clone());
-    let waits_for = waits.clone();
-    let worker = ReadWorker::spawn("test-dmabuf-read", move |(id, _item): (u32, DeviceWitness)| {
-        let _ = &witness;
-        waits_for.fetch_add(1, Ordering::SeqCst);
-        if id == 1 {
-            entered_tx.send(()).ok();
-            release_rx.recv().ok();
-        }
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-
-    let first_dropped = Arc::new(AtomicBool::new(false));
-    let stop_probe = worker.stop_probe();
-    worker.send((1, DeviceWitness(first_dropped))).unwrap();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered wait");
-    // Enqueue two more items while the first wait is blocked in flight.
-    worker.send((2, DeviceWitness(skipped_a.clone()))).unwrap();
-    worker.send((3, DeviceWitness(skipped_b.clone()))).unwrap();
-
-    let (dropped_tx, dropped_rx) = mpsc::channel();
-    let dropper = std::thread::spawn(move || {
-        drop(worker);
-        dropped_tx.send(()).ok();
-    });
-
-    // Wait for `drop(worker)` to transition the queue out of `Running` before checking that drop
-    // blocks on the in-flight wait and releasing item 1.
-    stop_probe.wait_stopping();
-    assert!(
-        dropped_rx.recv_timeout(Duration::from_millis(20)).is_err(),
-        "drop must wait for the in-flight wait to finish"
-    );
-    release_tx.send(()).ok();
-    drop(release_tx);
-    dropped_rx.recv_timeout(WAIT_TIMEOUT).expect("drop finishes once wait returns");
-    dropper.join().expect("dropper thread");
-
-    assert!(released.load(Ordering::SeqCst), "device witness must drop before join returns");
-    assert_eq!(waits.load(Ordering::SeqCst), 1, "worker must not wait on queued items after stop");
-    assert!(skipped_a.load(Ordering::SeqCst) && skipped_b.load(Ordering::SeqCst), "unpolled queued items must be dropped on stop");
-}
-
-#[test]
-fn read_worker_lost_device_exits_releases_device_and_rejects_further_sends() {
-    let released = Arc::new(AtomicBool::new(false));
-    let waits = Arc::new(AtomicUsize::new(0));
-    let queued_dropped = Arc::new(AtomicBool::new(false));
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let witness = DeviceWitness(released.clone());
-    let waits_for = waits.clone();
-    let worker = ReadWorker::spawn("test-dmabuf-read", move |(id, _item): (u32, DeviceWitness)| {
-        let _ = &witness;
-        waits_for.fetch_add(1, Ordering::SeqCst);
-        if id == 1 {
-            entered_tx.send(()).ok();
-            release_rx.recv().ok();
-        }
-        ControlFlow::Break(())
-    })
-    .unwrap();
-
-    worker.send((1, DeviceWitness(Arc::new(AtomicBool::new(false))))).unwrap();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered wait");
-    worker.send((2, DeviceWitness(queued_dropped.clone()))).unwrap();
-    release_tx.send(()).ok();
-    worker.wait_stopped();
-
-    assert!(released.load(Ordering::SeqCst), "lost device must exit worker and release device before drop");
-    assert!(queued_dropped.load(Ordering::SeqCst), "queued items after lost device must be dropped");
-    assert!(worker.send((3, DeviceWitness(Arc::new(AtomicBool::new(false))))).is_err(), "sends after exit must fail");
-    drop(worker);
-    assert_eq!(waits.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn read_worker_continues_after_non_fatal_wait_error() {
-    let (done_tx, done_rx) = mpsc::channel();
-    let worker = ReadWorker::spawn("test-dmabuf-read", move |id: u32| {
-        done_tx.send(id).ok();
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-
-    worker.send(1).unwrap();
-    worker.send(2).unwrap();
-    assert_eq!(done_rx.recv_timeout(WAIT_TIMEOUT), Ok(1));
-    assert_eq!(done_rx.recv_timeout(WAIT_TIMEOUT), Ok(2));
-    drop(worker);
-}
-
-#[test]
-fn read_worker_panic_releases_device_and_drop_does_not_panic() {
-    let released = Arc::new(AtomicBool::new(false));
-    let queued_dropped = Arc::new(AtomicBool::new(false));
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let witness = DeviceWitness(released.clone());
-    let worker = ReadWorker::spawn("test-dmabuf-read", move |(_id, _item): (u32, DeviceWitness)| {
-        let _ = &witness;
-        entered_tx.send(()).ok();
-        release_rx.recv().ok();
-        panic!("simulated on_read panic");
-    })
-    .unwrap();
-
-    worker.send((1, DeviceWitness(Arc::new(AtomicBool::new(false))))).unwrap();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered wait");
-    worker.send((2, DeviceWitness(queued_dropped.clone()))).unwrap();
-    release_tx.send(()).ok();
-    worker.wait_stopped();
-
-    assert!(released.load(Ordering::SeqCst), "panicking worker must release its device");
-    assert!(queued_dropped.load(Ordering::SeqCst), "panicking worker must drop queued items");
-    assert!(worker.send((3, DeviceWitness(Arc::new(AtomicBool::new(false))))).is_err());
-    drop(worker);
-}
-
-#[test]
-fn read_worker_caller_unwind_joins_worker_without_aborting() {
-    let released = Arc::new(AtomicBool::new(false));
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let witness = DeviceWitness(released.clone());
-    let worker = ReadWorker::spawn("test-dmabuf-read", move |(): ()| {
-        let _ = &witness;
-        entered_tx.send(()).ok();
-        release_rx.recv().ok();
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-
-    let stop_probe = worker.stop_probe();
-    worker.send(()).unwrap();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered wait");
-    let unblocker = std::thread::spawn(move || {
-        stop_probe.wait_stopping();
-        release_tx.send(()).ok();
-    });
-
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _keep = worker;
-        panic!("simulated caller panic");
-    }));
-    unblocker.join().expect("unblocker thread");
-    assert!(unwound.is_err());
-    assert!(released.load(Ordering::SeqCst), "unwind drop must join worker and release device");
-}
-
-#[test]
-fn read_worker_self_drop_from_callback_does_not_deadlock() {
-    let released = Arc::new(AtomicBool::new(false));
-    let waits = Arc::new(AtomicUsize::new(0));
-    let queued_dropped = Arc::new(AtomicBool::new(false));
-    type WorkerSlot = Arc<Mutex<Option<ReadWorker<(u32, DeviceWitness)>>>>;
-    let slot: WorkerSlot = Arc::new(Mutex::new(None));
-    let slot_for = slot.clone();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let witness = DeviceWitness(released.clone());
-    let waits_for = waits.clone();
-    let worker = ReadWorker::spawn("test-dmabuf-read", move |(id, _item): (u32, DeviceWitness)| {
-        let _ = &witness;
-        waits_for.fetch_add(1, Ordering::SeqCst);
-        if id == 1 {
-            entered_tx.send(()).ok();
-            release_rx.recv().ok();
-            // Drop the worker from inside its own callback (e.g. an on_read closure).
-            slot_for.lock().unwrap().take();
-        }
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-
-    let stop_probe = worker.stop_probe();
-    worker.send((1, DeviceWitness(Arc::new(AtomicBool::new(false))))).unwrap();
-    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker entered wait");
-    worker.send((2, DeviceWitness(queued_dropped.clone()))).unwrap();
-    *slot.lock().unwrap() = Some(worker);
-    release_tx.send(()).ok();
-
-    stop_probe.wait_stopped();
-    assert!(released.load(Ordering::SeqCst), "worker dropped from its own callback must exit cleanly");
-    assert!(queued_dropped.load(Ordering::SeqCst), "self-drop must discard unpolled items");
-    assert_eq!(waits.load(Ordering::SeqCst), 1, "worker must not wait again after self-drop");
-}
-
-#[test]
-fn read_worker_stop_is_idempotent() {
-    let released = Arc::new(AtomicBool::new(false));
-    let witness = DeviceWitness(released.clone());
-    let mut worker = ReadWorker::<()>::spawn("test-dmabuf-read", move |()| {
-        let _ = &witness;
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-    worker.stop();
-    assert!(released.load(Ordering::SeqCst));
-    worker.stop();
-    drop(worker);
-}
-
-#[test]
-fn read_worker_device_notifies_on_read_and_drop_joins_in_flight_callback() {
-    let Some(gpu) = Gpu::headless_wgpu() else { return };
-    let worker = ReadWorker::spawn_device("rune-dmabuf-read", gpu.device.clone(), Duration::from_secs(10)).unwrap();
-    let encoder = gpu.device.create_command_encoder(&Default::default());
-    let submission = gpu.queue.submit([encoder.finish()]);
-
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let callback_finished = Arc::new(AtomicBool::new(false));
-    let callback_finished_for = callback_finished.clone();
-    assert!(
-        worker
-            .send((
-                submission,
-                Box::new(move |result| {
-                    assert!(result.is_ok(), "submitted copy should succeed: {result:?}");
-                    let current = std::thread::current();
-                    entered_tx.send((current.id(), current.name().map(str::to_owned))).ok();
-                    release_rx.recv().ok();
-                    callback_finished_for.store(true, Ordering::SeqCst);
-                }),
-            ))
-            .is_ok()
-    );
-
-    let (worker_tid, worker_name) = gpu.wait(&entered_rx, Duration::from_secs(10)).expect("on_read ran on worker");
-    assert_ne!(worker_tid, std::thread::current().id(), "on_read must run on the worker thread");
-    assert_eq!(worker_name.as_deref(), Some("rune-dmabuf-read"));
-
-    let stop_probe = worker.stop_probe();
-    let releaser = std::thread::spawn(move || {
-        stop_probe.wait_stopping();
-        release_tx.send(()).ok();
-    });
-    drop(worker);
-    assert!(
-        callback_finished.load(Ordering::SeqCst),
-        "ReadWorker::drop returned while the read thread was still running"
-    );
-    releaser.join().expect("releaser thread");
 }
 
 #[test]
@@ -718,4 +547,268 @@ fn completion_worker_degrades_cleanly_when_thread_spawn_fails() {
     waker.wait_stopped();
     worker.stop();
     drop(worker);
+}
+
+#[test]
+fn step_backoff_progresses_1_4_8_ms_and_resets_on_wakeup() {
+    let mut state = BackoffState::default();
+    assert_eq!(state, BackoffState::Fast1Ms);
+    assert_eq!(
+        step_backoff(&mut state, BackoffEvent::BusyPoll),
+        BackoffEffect::Sleep(Duration::from_millis(1))
+    );
+    assert_eq!(state, BackoffState::Medium4Ms);
+    assert_eq!(
+        step_backoff(&mut state, BackoffEvent::BusyPoll),
+        BackoffEffect::Sleep(Duration::from_millis(4))
+    );
+    assert_eq!(state, BackoffState::Slow8Ms);
+    for _ in 0..3 {
+        assert_eq!(
+            step_backoff(&mut state, BackoffEvent::BusyPoll),
+            BackoffEffect::Sleep(Duration::from_millis(8))
+        );
+        assert_eq!(state, BackoffState::Slow8Ms);
+    }
+    assert_eq!(
+        step_backoff(&mut state, BackoffEvent::Reset),
+        BackoffEffect::None
+    );
+    assert_eq!(state, BackoffState::Fast1Ms);
+    assert_eq!(
+        step_backoff(&mut state, BackoffEvent::BusyPoll),
+        BackoffEffect::Sleep(Duration::from_millis(1))
+    );
+}
+
+#[test]
+fn completion_worker_backs_off_busy_polls_rewakes_promptly_and_stops() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let (fourth_tx, fourth_rx) = mpsc::channel();
+    let (sixth_tx, sixth_rx) = mpsc::channel();
+    let polls_for = polls.clone();
+    let done_for = done.clone();
+    let worker = CompletionWorker::spawn_with(move || {
+        let n = polls_for.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 4 {
+            fourth_tx.send(rune_core::time::now()).ok();
+        } else if n == 6 {
+            sixth_tx.send(rune_core::time::now()).ok();
+        }
+        if done_for.load(Ordering::Acquire) {
+            Ok(rune_gpu::PollStatus::QueueEmpty)
+        } else {
+            Ok(rune_gpu::PollStatus::Poll)
+        }
+    });
+
+    let started = rune_core::time::now();
+    worker.wake();
+    let fourth_at = fourth_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker reaches 4th busy poll");
+    assert!(fourth_at.saturating_duration_since(started) >= Duration::from_millis(10));
+    worker.wake();
+    sixth_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("rewake reaches 6th poll");
+    done.store(true, Ordering::Release);
+    worker.wake();
+    drop(worker);
+}
+
+#[test]
+fn completion_worker_request_exit_when_idle_stops_idle_and_drains_in_flight_poll() {
+    // 1. Idle worker transitions straight to Stopped and releases its device witness on drop.
+    let released_idle = Arc::new(AtomicBool::new(false));
+    let witness_idle = DeviceWitness(released_idle.clone());
+    let mut idle_worker = CompletionWorker::spawn_with(move || {
+        let _ = &witness_idle;
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    assert!(
+        idle_worker.request_exit_when_idle(),
+        "idle worker must transition to Stopped immediately"
+    );
+    idle_worker.stop();
+    assert!(released_idle.load(Ordering::SeqCst));
+
+    // 2. Active worker finishes its in-flight poll, then exits on QueueEmpty instead of parking.
+    let released_busy = Arc::new(AtomicBool::new(false));
+    let witness_busy = DeviceWitness(released_busy.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let busy_worker = CompletionWorker::spawn_with(move || {
+        let _ = &witness_busy;
+        entered_tx.send(()).ok();
+        release_rx.recv().ok();
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    let waker = busy_worker.waker();
+    busy_worker.wake();
+    entered_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker entered poll");
+    assert!(
+        !busy_worker.request_exit_when_idle(),
+        "in-flight worker must defer exit until QueueEmpty"
+    );
+    release_tx.send(()).ok();
+    waker.wait_stopped();
+    assert!(busy_worker.is_stopped());
+    drop(busy_worker);
+    assert!(
+        released_busy.load(Ordering::SeqCst),
+        "in-flight worker must exit and release its device once QueueEmpty arrives"
+    );
+}
+
+#[test]
+fn surface_renderer_spawns_completion_lazily_and_stops_on_idle_trim_and_drop() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(
+        !renderer.completion.is_spawned(),
+        "SurfaceRenderer::new must not spawn a completion thread before first submit"
+    );
+
+    let surface = NativeSurface::new();
+    surface.push_bytes(synthetic(16, 16, 0), 1).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    surface.set_observer(Arc::new(move |t| {
+        if t.completed_at.is_some() {
+            done_tx.send(t.frame_id).ok();
+        }
+    }));
+
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+        (16, 16),
+    );
+    assert!(
+        !renderer.completion.is_spawned(),
+        "preparing a CPU byte surface must not spawn a completion thread before submit"
+    );
+
+    let target = Offscreen::new(&gpu.device, 16, 16);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.draw(&mut pass, 0);
+    }
+    renderer.submit(&gpu.queue, encoder);
+    assert!(
+        renderer.completion.is_spawned(),
+        "first submit must spawn the completion thread"
+    );
+    assert_eq!(
+        gpu.wait(&done_rx, Duration::from_secs(10)),
+        Some(1),
+        "first frame completion callback must fire"
+    );
+
+    // Clear all surfaces and trim: once idle, the completion thread must exit cleanly.
+    let waker = renderer.completion.waker();
+    renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 16));
+    renderer.trim_unused();
+    waker.wait_stopped();
+    assert!(
+        !renderer.completion.is_spawned(),
+        "trim_unused with zero live surfaces must retire the idle completion thread"
+    );
+
+    // A subsequent submit cleanly re-spawns the completion thread and joins on drop.
+    surface.push_bytes(synthetic(16, 16, 1), 2).unwrap();
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+        (16, 16),
+    );
+    let mut encoder2 = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder2.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        renderer.draw(&mut pass, 0);
+    }
+    renderer.submit(&gpu.queue, encoder2);
+    assert!(renderer.completion.is_spawned());
+    assert_eq!(
+        gpu.wait(&done_rx, Duration::from_secs(10)),
+        Some(2),
+        "respawned completion thread must deliver second frame completion"
+    );
+    drop(renderer);
+}
+
+#[test]
+fn callback_wake_after_retire_when_idle_drains_rewake_then_exits() {
+    let released = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let witness = DeviceWitness(released.clone());
+    let polls_for = polls.clone();
+    let worker = CompletionWorker::spawn_with(move || {
+        let _ = &witness;
+        let n = polls_for.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            entered_tx.send(()).ok();
+            release_rx.recv().ok();
+        }
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+
+    let waker = worker.waker();
+    worker.wake();
+    entered_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker entered first poll");
+
+    // Idle retirement requested while a GPU poll is still in flight.
+    assert!(!worker.request_exit_when_idle());
+
+    // A late timestamp callback wakes the worker while retirement is pending: it must drain the
+    // callback's follow-up poll WITHOUT cancelling `exit_when_idle`, then exit cleanly.
+    waker.wake_for_callback();
+    release_tx.send(()).ok();
+
+    waker.wait_stopped();
+    assert!(worker.is_stopped());
+    drop(worker);
+    assert!(
+        released.load(Ordering::SeqCst),
+        "worker must exit and release device after draining callback rewake"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "callback rewake must still run its follow-up poll before exiting"
+    );
 }

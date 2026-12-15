@@ -15,33 +15,36 @@ fn cache_counts(mh: u32, mm: u32, ph: u32, pm: u32) -> FrameCacheCounts {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Json { Null, Bool(bool), Num(f64, String), Str(String), Arr(Vec<Json>), Obj(BTreeMap<String, Json>) }
+pub(crate) enum Json { Null, Bool(bool), Num(f64, String), Str(String), Arr(Vec<Json>), Obj(BTreeMap<String, Json>) }
 
 impl Json {
-    fn as_obj(&self) -> &BTreeMap<String, Json> {
+    pub(crate) fn as_obj(&self) -> &BTreeMap<String, Json> {
         match self { Self::Obj(m) => m, o => panic!("expected obj, got {o:?}") }
     }
-    fn as_arr(&self) -> &[Json] {
+    pub(crate) fn as_arr(&self) -> &[Json] {
         match self { Self::Arr(v) => v, o => panic!("expected arr, got {o:?}") }
     }
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self { Self::Str(s) => s, o => panic!("expected str, got {o:?}") }
     }
-    fn as_f64(&self) -> f64 {
+    pub(crate) fn as_f64(&self) -> f64 {
         match self { Self::Num(n, _) => *n, o => panic!("expected num, got {o:?}") }
+    }
+    pub(crate) fn as_bool(&self) -> bool {
+        match self { Self::Bool(b) => *b, o => panic!("expected bool, got {o:?}") }
     }
     fn as_raw_num(&self) -> &str {
         match self { Self::Num(_, raw) => raw, o => panic!("expected num, got {o:?}") }
     }
-    fn get(&self, key: &str) -> &Json {
+    pub(crate) fn get(&self, key: &str) -> &Json {
         self.as_obj().get(key).unwrap_or_else(|| panic!("missing JSON key {key:?}"))
     }
 }
 
-struct JsonParser<'a> { bytes: &'a [u8], pos: usize }
+pub(crate) struct JsonParser<'a> { bytes: &'a [u8], pos: usize }
 
 impl<'a> JsonParser<'a> {
-    fn parse(input: &'a str) -> Result<Json, String> {
+    pub(crate) fn parse(input: &'a str) -> Result<Json, String> {
         let mut p = Self { bytes: input.as_bytes(), pos: 0 };
         p.skip_ws();
         let v = p.value()?;
@@ -450,8 +453,8 @@ fn json_export_escaping_f32_year_9999_nullability_and_dictionaries() {
     assert_eq!(parsed.get("meta").get("scaleFactor"), &Json::Null);
 
     let stages_dict = parsed.get("dictionaries").get("stages").as_arr();
-    assert_eq!(stages_dict.len(), 18);
-    assert_eq!(stages_dict[17].as_str(), "other");
+    assert_eq!(stages_dict.len(), EXPORT_STAGE_COUNT);
+    assert_eq!(stages_dict[EXPORT_STAGE_COUNT - 1].as_str(), "other");
 
     let row12 = parsed.get("frames").get("rows").as_arr()[2].as_arr();
     assert_eq!(row12[8], Json::Null); // allocB
@@ -488,4 +491,491 @@ fn json_export_escaping_f32_year_9999_nullability_and_dictionaries() {
         }
         assert_eq!(j.get("meta").get("displayHz"), &Json::Null);
     }
+}
+
+#[test]
+fn memory_breakdown_omitted_when_empty_and_deduped_sorted_escaped_when_set() {
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let now = rune::time::now();
+    let mut empty = mon.capture_export_at(now, ExportMeta::default(), None, "off");
+    empty.set_memory_breakdown(std::iter::empty());
+    assert!(empty.memory_breakdown().is_empty());
+    let empty_json = JsonParser::parse(&empty.to_json_string()).unwrap();
+    assert!(
+        !empty_json.get("memory").as_obj().contains_key("breakdown"),
+        "empty breakdown must be omitted for backwards compatibility"
+    );
+
+    let populated = empty.with_memory_breakdown([
+        ("pages", 2_048),
+        ("transcripts", 1_024),
+        ("alpha", 2_048),
+        ("pages", 4_096),
+        ("esc\"key\\line\n", 512),
+    ]);
+    assert_eq!(
+        populated.memory_breakdown(),
+        &[
+            ("pages", 4_096),
+            ("alpha", 2_048),
+            ("transcripts", 1_024),
+            ("esc\"key\\line\n", 512),
+        ]
+    );
+    let raw = populated.to_json_string();
+    let p_pages = raw.find("\"pages\": 4096").unwrap();
+    let p_alpha = raw.find("\"alpha\": 2048").unwrap();
+    let p_tx = raw.find("\"transcripts\": 1024").unwrap();
+    assert!(p_pages < p_alpha && p_alpha < p_tx, "serialized largest first");
+
+    let parsed = JsonParser::parse(&raw).expect("valid RFC 8259 JSON without duplicate keys");
+    let bd = parsed.get("memory").get("breakdown");
+    assert_eq!(bd.get("pages").as_f64(), 4_096.0);
+    assert_eq!(bd.get("alpha").as_f64(), 2_048.0);
+    assert_eq!(bd.get("transcripts").as_f64(), 1_024.0);
+    assert_eq!(bd.get("esc\"key\\line\n").as_f64(), 512.0);
+}
+
+#[test]
+fn memory_breakdown_captures_positive_procwatch_gauges_and_merges_app_rows() {
+    static TEST_GAUGE: procwatch::Gauge = procwatch::Gauge::new("test.perf_monitor.cache");
+    static ZERO_GAUGE: procwatch::Gauge = procwatch::Gauge::new("test.perf_monitor.zero");
+
+    ZERO_GAUGE.set(0);
+    let mut lease = procwatch::Lease::empty(&TEST_GAUGE);
+    lease.set(16_384);
+
+    let snap = gauge_breakdown();
+    assert!(snap.contains(&("test.perf_monitor.cache", 16_384)));
+    assert!(!snap.iter().any(|(k, _)| *k == "test.perf_monitor.zero"));
+
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let exp = mon
+        .capture_export_at(rune::time::now(), ExportMeta::default(), None, "active")
+        .with_memory_breakdown([("transcripts", 32_768)])
+        .with_procwatch_gauges();
+    let parsed = JsonParser::parse(&exp.to_json_string()).unwrap();
+    let bd = parsed.get("memory").get("breakdown");
+    assert_eq!(bd.get("transcripts").as_f64(), 32_768.0);
+    assert_eq!(bd.get("test.perf_monitor.cache").as_f64(), 16_384.0);
+    assert!(!bd.as_obj().contains_key("test.perf_monitor.zero"));
+
+    drop(lease);
+    assert!(!gauge_breakdown().iter().any(|(k, _)| *k == "test.perf_monitor.cache"));
+
+    // Refreshing with `with_procwatch_gauges()` removes gauges that dropped to 0 while keeping
+    // caller-supplied manual rows intact.
+    let refreshed = exp.with_procwatch_gauges();
+    let refreshed_json = JsonParser::parse(&refreshed.to_json_string()).unwrap();
+    let rbd = refreshed_json.get("memory").get("breakdown");
+    assert_eq!(rbd.get("transcripts").as_f64(), 32_768.0);
+    assert!(!rbd.as_obj().contains_key("test.perf_monitor.cache"));
+}
+
+#[test]
+fn gauge_breakdown_sums_duplicate_static_names_without_duplicate_json_keys() {
+    static DUP_A: procwatch::Gauge = procwatch::Gauge::heap("test.perf_monitor.dup");
+    static DUP_B: procwatch::Gauge = procwatch::Gauge::heap("test.perf_monitor.dup");
+
+    let _la = DUP_A.track(1_500);
+    let _lb = DUP_B.track(2_500);
+
+    let snap = gauge_breakdown();
+    let matches: Vec<u64> = snap.iter().filter(|(k, _)| *k == "test.perf_monitor.dup").map(|(_, v)| *v).collect();
+    assert_eq!(matches, vec![4_000]);
+
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let raw = mon.capture_export_at(rune::time::now(), ExportMeta::default(), None, "active").to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("duplicate gauge names summed into single JSON key");
+    assert_eq!(parsed.get("memory").get("breakdown").get("test.perf_monitor.dup").as_f64(), 4_000.0);
+}
+
+#[test]
+fn frozen_capture_exports_gauge_breakdown_from_freeze_instant() {
+    static FROZEN_G: procwatch::Gauge = procwatch::Gauge::heap("test.perf_monitor.frozen");
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+
+    let mut lease = procwatch::Lease::empty(&FROZEN_G);
+    lease.set(8_192);
+    mon.control(Control::Freeze, base);
+
+    // Mutate and drop gauge AFTER freeze; exported capture must reflect the freeze-time snapshot.
+    lease.set(65_536);
+    drop(lease);
+
+    let frozen_exp = mon.capture_export_at(base + Duration::from_secs(5), ExportMeta::default(), None, "active");
+    let parsed = JsonParser::parse(&frozen_exp.to_json_string()).unwrap();
+    assert_eq!(parsed.get("memory").get("breakdown").get("test.perf_monitor.frozen").as_f64(), 8_192.0);
+
+    // Resuming returns to live gauge reads (now dropped to 0).
+    mon.control(Control::Resume, base + Duration::from_secs(6));
+    let live_exp = mon.capture_export_at(base + Duration::from_secs(7), ExportMeta::default(), None, "active");
+    assert!(!live_exp.memory_breakdown().iter().any(|(k, _)| *k == "test.perf_monitor.frozen"));
+}
+
+#[test]
+fn memory_export_includes_trailing_anon_rss_column_some_and_null() {
+    let base = rune::time::now();
+    let mut mem = ProcessHistory::default();
+    mem.set_export_recording(true);
+
+    let mut with_anon = procwatch::Usage::default();
+    with_anon.resident = Some(128 << 20);
+    with_anon.anonymous_resident = Some(64 << 20);
+    mem.push(MemorySample { at: base, usage: with_anon, heap_live_bytes: Some(12 << 20) });
+
+    let mut without_anon = procwatch::Usage::default();
+    without_anon.resident = Some(130 << 20);
+    without_anon.footprint = Some(90 << 20);
+    without_anon.anonymous_resident = None;
+    mem.push(MemorySample {
+        at: base + Duration::from_secs(1),
+        usage: without_anon,
+        heap_live_bytes: None,
+    });
+
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let raw = mon
+        .capture_export_at(base + Duration::from_secs(2), ExportMeta::default(), Some(&mem), "active")
+        .to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("valid export json");
+    let mem_obj = parsed.get("memory");
+    let cols: Vec<&str> = mem_obj.get("cols").as_arr().iter().map(Json::as_str).collect();
+    assert_eq!(
+        cols,
+        vec!["atMs", "rss", "footprint", "commit", "heapLive", "rssPeak", "footprintPeak", "anonRss"]
+    );
+    let rows = mem_obj.get("rows").as_arr();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].as_arr().len(), cols.len());
+    assert_eq!(rows[0].as_arr()[7].as_f64(), (64u64 << 20) as f64);
+    assert_eq!(rows[1].as_arr().len(), cols.len());
+    assert_eq!(rows[1].as_arr()[7], Json::Null);
+}
+
+#[test]
+fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
+    let base = rune::time::now();
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let mut snap = rune::render::WindowResidency::new(3, 99);
+    snap.owner_mut(rune::render::ResourceOwner::LayerSurfaces).add_evictable(8 << 20, 0, 2);
+    snap.owner_mut(rune::render::ResourceOwner::CpuGlyphAtlas).add_pinned(512 << 10, 256 << 10, 1);
+
+    let export = mon
+        .capture_export_at(base, ExportMeta::default(), None, "idle")
+        .with_memory_breakdown([("app.transcripts", 1 << 20)])
+        .with_residency(snap);
+    assert_eq!(export.residency(), Some(snap));
+
+    let raw = export.to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("valid residency export json");
+    let mem_obj = parsed.get("memory");
+    // Breakdown holds heap entries only; GPU logical bytes are never summed into it.
+    let breakdown = mem_obj.get("breakdown");
+    assert_eq!(breakdown.get("app.transcripts").as_f64(), (1u64 << 20) as f64);
+
+    let res = mem_obj.get("residency");
+    assert_eq!(res.get("deviceEpoch").as_f64(), 3.0);
+    assert_eq!(res.get("windowId").as_f64(), 99.0);
+    assert_eq!(res.get("gpuLogical").get("allocated").as_f64(), (8u64 << 20) as f64);
+    assert_eq!(res.get("gpuLogical").get("evictable").as_f64(), (8u64 << 20) as f64);
+    assert_eq!(res.get("cpuHeap").get("allocated").as_f64(), (512u64 << 10) as f64);
+    assert_eq!(
+        res.get("owners").get("layer_surfaces").get("domain").as_str(),
+        "gpu_logical"
+    );
+    assert_eq!(
+        res.get("owners").get("cpu_glyph_atlas").get("domain").as_str(),
+        "cpu_heap"
+    );
+}
+
+#[test]
+fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_drop() {
+    use crate::export_ring::ExportFrameParts;
+
+    assert!(std::mem::size_of::<ExportFrame>() <= 184);
+
+    // 1. Packed ExportFrame round-trips all 21 24-bit stages (including 2s and max 16.78s),
+    //    8 packed host spans, top_system index, and scalars without setting SATURATED.
+    let mut stages = [0u32; EXPORT_STAGE_COUNT];
+    for (i, slot) in stages.iter_mut().enumerate() {
+        *slot = match i {
+            0 => 0,
+            1 => 1,
+            2 => 2_000_000, // 2.0 s: lossless in 24-bit stage slots
+            3 => 0xAB_CDEF,
+            20 => 0x00FF_FFFF, // 16.777 s exact max
+            n => (n as u32) * 1_337,
+        };
+    }
+    let mut spans = [HostSpanEntry::default(); EXPORT_TOP_SPANS];
+    for (i, slot) in spans.iter_mut().enumerate() {
+        *slot = HostSpanEntry {
+            stage_idx: (i as u8 + 10).min((EXPORT_STAGE_COUNT - 1) as u8),
+            span_id: (i as u8 * 2).min(15),
+            us: if i == 7 { (1 << 23) - 1 } else { (i as u32 + 1) * 10_000 },
+        };
+    }
+    let frame = ExportFrame::from_parts(ExportFrameParts {
+        seq: 42,
+        at_us: 123_456_789,
+        outcome: FrameOutcome::Drawn,
+        work_us: Some(4_567),
+        pacing_us: 1_234,
+        input_to_frame_us: Some(9_876),
+        poll_count: 3,
+        flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
+        ui_alloc_bytes: 262_144,
+        ui_alloc_count: 17,
+        ui_net_alloc_bytes: 65_536,
+        stages_us: stages,
+        host_spans: spans,
+        host_span_len: EXPORT_TOP_SPANS as u8,
+        omitted_host_us: 555,
+        runtime_uninstrumented_us: 777,
+        top_system_idx: 1,
+        top_system_us: 888,
+        gpu_us: Some(1_420),
+        draw_calls: 37,
+        render_passes: 3,
+        damage_pct: Some(28),
+        exec_path: crate::FrameExecPath::Commit,
+        whole_why_idx: 0,
+        paint_passes: 1,
+        pacing_code: crate::FramePacingCode::Tick,
+        present_wait_us: Some(120),
+        present_dt_us: Some(16_667),
+        target_lag_us: Some(-250),
+    });
+    assert!(!frame.is_saturated());
+    assert_eq!(frame.stages_us(), stages);
+    for (i, &expected) in stages.iter().enumerate() {
+        assert_eq!(frame.stage_us(i), expected, "stage {i} mismatch");
+    }
+    assert_eq!(frame.host_spans_iter().collect::<Vec<_>>(), spans);
+    assert_eq!(frame.work_us(), Some(4_567));
+    assert_eq!(frame.pacing_us(), 1_234);
+    assert_eq!(frame.input_to_frame_us(), Some(9_876));
+    assert_eq!(frame.ui_alloc_bytes(), 262_144);
+    assert_eq!(frame.ui_alloc_count, 17);
+    assert_eq!(frame.ui_net_alloc_bytes(), 65_536);
+    assert_eq!(frame.omitted_host_us(), 555);
+    assert_eq!(frame.runtime_uninstrumented_us(), 777);
+    assert_eq!(frame.top_system_from(&["sys.render"]), Some("sys.render"));
+    assert_eq!(frame.top_system_us(), 888);
+
+    // Saturation sets EXPORT_FLAG_SATURATED and never collides with the u32::MAX None sentinel.
+    let mut over_stages = [0u32; EXPORT_STAGE_COUNT];
+    over_stages[4] = 20_000_000;
+    let mut over_spans = [HostSpanEntry::default(); EXPORT_TOP_SPANS];
+    over_spans[0] = HostSpanEntry { stage_idx: 3, span_id: 1, us: 10_000_000 };
+    let sat_frame = ExportFrame::from_parts(ExportFrameParts {
+        seq: 43,
+        at_us: 0,
+        outcome: FrameOutcome::Drawn,
+        work_us: Some(u32::MAX),
+        pacing_us: 0,
+        input_to_frame_us: Some(u32::MAX),
+        poll_count: 0,
+        flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
+        ui_alloc_bytes: u64::from(u32::MAX) + 1,
+        ui_alloc_count: 1,
+        ui_net_alloc_bytes: -12_345,
+        stages_us: over_stages,
+        host_spans: over_spans,
+        host_span_len: 1,
+        omitted_host_us: 0,
+        runtime_uninstrumented_us: 0,
+        top_system_idx: 0,
+        top_system_us: 0,
+        gpu_us: Some(20_000_000),
+        draw_calls: 0,
+        render_passes: 0,
+        damage_pct: None,
+        exec_path: crate::FrameExecPath::Unknown,
+        whole_why_idx: 0,
+        paint_passes: 1,
+        pacing_code: crate::FramePacingCode::Unknown,
+        present_wait_us: None,
+        present_dt_us: None,
+        target_lag_us: None,
+    });
+    assert!(sat_frame.is_saturated());
+    assert_eq!(sat_frame.stage_us(4), 0x00FF_FFFF);
+    assert_eq!(sat_frame.work_us(), Some(u32::MAX - 1));
+    assert_eq!(sat_frame.input_to_frame_us(), Some(u32::MAX - 1));
+    assert_eq!(sat_frame.ui_alloc_bytes(), u64::from(u32::MAX));
+    assert_eq!(sat_frame.host_spans_iter().next().unwrap().us, (1 << 23) - 1);
+
+    // 2. Hidden monitor + Dormant empty ring holds zero extra bytes until shown or first record.
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let hidden_bytes = mon.retained_bytes();
+    assert!(hidden_bytes <= 5_000, "hidden monitor should be ~4.7 KiB, got {hidden_bytes}");
+    mon.set_export_recording(true);
+    assert!(!mon.is_export_ring_allocated(), "enabling while hidden starts Dormant (0 B)");
+    assert_eq!(mon.retained_bytes(), hidden_bytes);
+
+    mon.set_visible(true);
+    assert!(mon.is_export_ring_allocated());
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+    let initial_visible_bytes = mon.retained_bytes();
+    assert!(
+        initial_visible_bytes < 220 * 1024,
+        "compact visible monitor with geometric ExportRing must stay well below old 871 KiB, got {initial_visible_bytes}"
+    );
+    let empty_ring_bytes = mon.export_ring_ref().unwrap().retained_bytes();
+
+    // Hiding an EMPTY ring releases its heap storage into Dormant; showing re-materializes at 64.
+    mon.set_visible(false);
+    assert!(!mon.is_export_ring_allocated(), "hiding an empty ring releases capacity");
+    assert_eq!(initial_visible_bytes - mon.retained_bytes(), empty_ring_bytes);
+    mon.set_visible(true);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+
+    // 3. Recorded frames + top_system are PRESERVED across hide -> show -> export!
+    let base = rune::time::now();
+    let table = HostSpanTable::new(&["work"]).unwrap();
+    mon.set_host_span_table(table);
+    let spans_h = mon.host_spans();
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    spans_h.record_system_sample("sys.kept", Duration::from_micros(420));
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+
+    mon.set_visible(false);
+    assert!(mon.is_export_ring_allocated(), "hiding must preserve recorded live frames");
+    assert_eq!(mon.export_frame_count(), 1);
+    mon.set_visible(true);
+    assert_eq!(mon.export_frame_count(), 1);
+    let kept_json = JsonParser::parse(
+        &mon.capture_export_at(t(base, 2_000), ExportMeta::default(), None, "off").to_json_string(),
+    )
+    .unwrap();
+    assert_eq!(kept_json.get("frames").get("rows").as_arr().len(), 1);
+    assert_eq!(kept_json.get("frames").get("rows").as_arr()[0].as_arr()[14].as_str(), "sys.kept");
+
+    // 4. Frozen -> Resume while hidden drops an empty ring to Dormant and preserves non-empty frames.
+    mon.control(Control::Clear, t(base, 3_000));
+    mon.control(Control::Freeze, t(base, 3_100));
+    mon.set_visible(false);
+    assert!(mon.is_export_ring_allocated(), "frozen ring stays allocated while hidden");
+    mon.control(Control::Resume, t(base, 3_200));
+    assert!(!mon.is_export_ring_allocated(), "resuming empty ring while hidden drops to Dormant");
+
+    // 5. Armed trigger freeze on frame 65 (64 -> 128 growth) syncs gauge BEFORE enter_frozen().
+    mon.set_visible(true);
+    mon.control(Control::Arm, t(base, 10_000));
+    for seq in 10..74u64 {
+        mon.observe_encoded_parts(t(base, 10_000 + seq * 1_000), seq, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    }
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+    let bytes_at_64 = mon.retained_bytes();
+    // 65th frame grows ExportRing 64 -> 128 AND triggers ArmedTrigger freeze!
+    mon.observe_encoded_parts(t(base, 90_000), 74, FrameOutcome::Drawn, Some(12.0), Some(1.0), None, None);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128);
+    assert_eq!(mon.snapshot(t(base, 90_000)).capture(), Capture::Frozen);
+    if procwatch::gauges_enabled() {
+        let expected_min_frozen = bytes_at_64 + 64 * std::mem::size_of::<ExportFrame>();
+        let frozen_exp = mon.capture_export_at(t(base, 95_000), ExportMeta::default(), None, "active");
+        let monitor_gauge = frozen_exp
+            .memory_breakdown()
+            .iter()
+            .find(|&&(k, _)| k == "rune.perf.monitor")
+            .map(|&(_, v)| v as usize)
+            .unwrap_or(0);
+        assert!(
+            monitor_gauge >= expected_min_frozen,
+            "frozen rune.perf.monitor ({monitor_gauge}) must include trigger-frame 64->128 growth (>= {expected_min_frozen})"
+        );
+    }
+}
+
+#[test]
+fn export_ring_geometric_growth_and_wraparound_preserves_fifo_order() {
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        export_capacity: 150,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+
+    let base = rune::time::now();
+    for seq in 0..200u64 {
+        mon.observe_encoded_parts(
+            t(base, seq * 1_000),
+            seq,
+            FrameOutcome::Drawn,
+            Some(1.0),
+            Some(0.5),
+            None,
+            None,
+        );
+        match seq {
+            63 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64),
+            64 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128),
+            127 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128),
+            128 => assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 150),
+            _ => {}
+        }
+    }
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 150);
+    assert_eq!(mon.export_frame_count(), 150);
+
+    let parsed = JsonParser::parse(
+        &mon.capture_export_at(t(base, 200_000), ExportMeta::default(), None, "off").to_json_string(),
+    )
+    .unwrap();
+    let frames_obj = parsed.get("frames");
+    assert_eq!(frames_obj.get("seqBase").as_f64(), 50.0);
+    let rows = frames_obj.get("rows").as_arr();
+    assert_eq!(rows.len(), 150);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.as_arr()[0].as_f64(), i as f64, "wrap-around FIFO order broken at row {i}");
+    }
+}
+
+#[test]
+fn fast_paths_pacing_drain_round_trips_and_resets_only_on_counter_regression() {
+    use rune::{FrameFastPaths, FrameObservation, RemountBlockerCounts, RemountFastPathSnapshot};
+    use rune_present::PacingFastPathSnapshot;
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    let rem = RemountFastPathSnapshot::new(1, 0, RemountBlockerCounts::default());
+
+    let mut p0 = PacingFastPathSnapshot::new().with_producer(1);
+    (p0.hw_period_us, p0.effective_period_us, p0.drain_floor_us, p0.drain_plateau_us) = (8_333, 8_333, 16_666, 16_666);
+    (p0.drain_probes_improved, p0.drain_probes_unchanged) = (1, 2);
+    let fp0 = FrameFastPaths::new(1, 0, rem, None).with_pacing(Some(p0));
+    mon.observe(FrameObservation::FastPaths(&fp0));
+
+    // Gauge drop (`drain_plateau_us` 16_666 -> 0) stays in the same interval (`intervalResets == 0`).
+    let mut p1 = p0;
+    (p1.drain_plateau_us, p1.drain_last_pre_skip_lag_us, p1.drain_last_post_skip_lag_us) = (0, 25_000, 16_666);
+    (p1.drain_probes_improved, p1.drain_floor_latches) = (3, 1);
+    let fp1 = FrameFastPaths::new(1, 1, rem, None).with_pacing(Some(p1));
+    mon.observe(FrameObservation::FastPaths(&fp1));
+
+    let j1 = JsonParser::parse(&mon.capture_export_at(t(base, 1_000), ExportMeta::default(), None, "off").to_json_string()).unwrap();
+    let pc1 = j1.get("fastPaths").get("pacing");
+    assert_eq!(pc1.get("intervalResets").as_f64(), 0.0);
+    let dr1 = pc1.get("drain");
+    assert_eq!((dr1.get("floorUs").as_f64(), dr1.get("plateauUs").as_f64()), (16_666.0, 0.0));
+    assert_eq!((dr1.get("lastPreSkipLagUs").as_f64(), dr1.get("lastPostSkipLagUs").as_f64()), (25_000.0, 16_666.0));
+    assert_eq!((dr1.get("probesImproved").as_f64(), dr1.get("probesUnchanged").as_f64(), dr1.get("floorLatches").as_f64()), (2.0, 0.0, 1.0));
+
+    // Decreasing a monotonic drain counter triggers an interval reset.
+    let mut p2 = p1;
+    p2.drain_probes_improved = 0;
+    let fp2 = FrameFastPaths::new(1, 2, rem, None).with_pacing(Some(p2));
+    mon.observe(FrameObservation::FastPaths(&fp2));
+    let j2 = JsonParser::parse(&mon.capture_export_at(t(base, 2_000), ExportMeta::default(), None, "off").to_json_string()).unwrap();
+    assert_eq!(j2.get("fastPaths").get("pacing").get("intervalResets").as_f64(), 1.0);
 }

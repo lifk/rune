@@ -8,9 +8,27 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod library;
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod slot;
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use library::{
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary,
+    HotLibraryError, KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
+    latest_staged_cdylib, parse_shadow_generation, send_restart_required, shadow_filename,
+    shadow_filename_for, take_staged_cdylib,
+};
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use slot::{
+    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable,
+    RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, dylib_abi_hash,
+};
+
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
-use crate::tooling::{AppSpec, Args, runtime_for_configured, tree_json_core};
+use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
 
 thread_local! {
     static ORIGINAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -190,13 +208,17 @@ fn hub() -> &'static Hub {
     let hub = HUB.get_or_init(|| { fresh = true; Hub::default() });
     if fresh {
         subsecond::register_handler(Arc::new(|| hub.patched()));
-        connect();
+        connect(hub);
     }
     hub
 }
 
 #[allow(unsafe_code)]
-fn connect() {
+fn connect(hub: &'static Hub) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if library::connect_cdylib_listener(hub) {
+        return;
+    }
     // dioxus-devtools reads the same variables and connects silently, or not at all.
     let var = rune_core::env::var;
     let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
@@ -281,16 +303,26 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// removed) is reported, not a panic: the app keeps running and the next request retries.
 fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
     let temp = png.with_extension("tmp.png");
-    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?; }
-    let file = std::fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fastest);
-    encoder.write_header().map_err(|e| format!("{}: {e}", temp.display()))?.write_image_data(pixels).map_err(|e| format!("{}: {e}", temp.display()))?;
-    std::fs::rename(&temp, png).map_err(|e| format!("{}: {e}", png.display()))?;
-    let json = serde_json::to_vec_pretty(tree).map_err(|e| format!("{}: {e}", png.display()))?;
-    atomic_write(&png.with_extension("json"), &json).map_err(|e| format!("{}: {e}", png.with_extension("json").display()))
+    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
+    #[cfg(feature = "png")]
+    {
+        let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fastest);
+        encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let bytes = rune_transfer::drag_out::encode_png_stored(w, h, pixels)
+            .ok_or_else(|| path_error(&temp, &"invalid PNG dimensions or RGBA buffer"))?;
+        std::fs::write(&temp, bytes).map_err(|e| path_error(&temp, &e))?;
+    }
+    std::fs::rename(&temp, png).map_err(|e| path_error(png, &e))?;
+    let json = serde_json::to_vec_pretty(tree).map_err(|e| path_error(png, &e))?;
+    let json_path = png.with_extension("json");
+    atomic_write(&json_path, &json).map_err(|e| path_error(&json_path, &e))
 }
 
 #[cfg(test)]
@@ -346,9 +378,10 @@ fn headless_core(
     sleep: std::sync::mpsc::Receiver<()>,
 ) {
     if let Some(bars) = args.scroll_bars { core.set_system_scroll_bars(bars); }
+    args.apply_accessibility_preferences(core);
     let srgb_blend = core.srgb_blend();
     let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-    let (gpu, mut renderer) = Gpu::for_headless_setup(wgpu::Features::empty(), |gpu| {
+    let (gpu, mut renderer) = Gpu::for_headless_setup(rune_gpu::Features::empty(), |gpu| {
         Renderer::try_new_classified(&gpu.device, target_format)
             .map_err(crate::render::SurfaceSetupError::from_shader)
     })
@@ -401,18 +434,26 @@ fn headless_core(
                 target = Offscreen::with_format(&gpu.device, w, h, format);
             }
             renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
+            #[cfg(feature = "media")]
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
             renderer.set_fade_stops(core.fade_stops());
             renderer.set_element_shaders(core.element_shaders());
+            renderer.set_layer_masks(core.layer_masks());
+            renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+            renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
+            renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+            renderer.set_presence_blur_cohort(core.presence_blur_cohort());
+            renderer.set_backdrop_filters(core.backdrop_filters());
+            renderer.set_effect_backdrops(core.effect_backdrops());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            renderer.draw(&mut enc, &target.view, core.clear_color());
+            renderer.draw(&mut enc, &target.view, core.clear_color_for([w as f32, h as f32]));
             target.copy(&mut enc);
             gpu.queue.submit([enc.finish()]);
             let pixels = target.read(&gpu.device);
             let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);
-            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.tree.hot_motion(&core.scene)});
+            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.hot_motion()});
             crate::tooling::apply_tree_hook(&mut tree);
             match publish_snapshot(png, &pixels, &tree, (w, h)) {
                 Ok(()) => {

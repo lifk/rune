@@ -1,13 +1,17 @@
-//! ⌘⇧K as a side panel down the window's right edge: it slides in on [`Knobs::slide`] and pushes the
-//! page over, its left edge drags to resize it, and its groups are listed in one scroll (see
+//! ⌃⌥⌘K as a side panel down the window's right edge: it slides in on [`Knobs::slide`] and pushes
+//! the page over, its left edge drags to resize it, and its groups are listed in one scroll (see
 //! [`crate::tree`] for what's listed and folded, [`crate::side_list`] for how). The group last
 //! used is the panel's: its name heads the panel, over its presets, and Random and Reset act
 //! on it. Under the list, a line says what the hovered or keyboard's knob does.
 
 use std::collections::BTreeSet;
 
-use rune::{Cursor, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col, edit_access, el, row, spacer, text, text_input};
+use rune::{
+    Cursor, Curve, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col,
+    edit_access, el, row, spacer, text, text_input,
+};
 
+use crate::menu::{Host, overlays};
 use crate::rows::{Ctx, LABEL, PAD, VALUE, presets};
 use crate::side_list::{list, tabs};
 use crate::tree::{Did, Node, Plan, plan};
@@ -27,8 +31,9 @@ pub(crate) fn section_key(i: usize) -> String {
 fn node_key(n: Node, groups: &[Group]) -> String {
     match n {
         Node::Page(p) => format!("knobs-page-{}", groups.iter().position(|g| g.page() == p).unwrap_or(0)),
-        Node::Group(g) => format!("{}/head", section_key(g)),
-        Node::Knob(g, i) => format!("{}/body/knobs-card/knobs-knob-{i}", section_key(g)),
+        // One formatted key each, not `section_key` built and then copied into a second string.
+        Node::Group(g) => format!("knobs-sec-{g}/head"),
+        Node::Knob(g, i) => format!("knobs-sec-{g}/body/knobs-card/knobs-knob-{i}"),
     }
 }
 
@@ -42,9 +47,14 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
     // Shut, the panel isn't built: it was a few hundred elements every commit of every app.
     // Its removal holds it through the slide out.
     let slide = k.slide();
-    let panel = k.open.then(|| {
+    let open_plan = k.open.then(|| plan(k, groups, seen(k, groups)));
+    let menus = match &open_plan {
+        Some(p) => overlays(k, groups, st, lens, Host::Side(p)),
+        None => Vec::new(),
+    };
+    let panel = open_plan.map(|plan| {
         let out = Transition::identity().springs(SpringPair::new(slide, Spring::new(slide.duration * 1.4, 0.0)));
-        panel(k, groups, st, lens, w).transition(out)
+        panel(k, groups, st, lens, w, plan).transition(out)
     });
     let edge = el()
         .key("knobs-edge")
@@ -68,11 +78,25 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
             }
         })
         .on_double_press(move |s: &mut S| lens(s).width = 0.0);
-    let mut bx = el().key("knobs-side").w(if k.open { w } else { 0.0 }).h_full().clip_soft(0.0).motion(slide).children(panel);
+    let mut bx = el()
+        .key("knobs-side")
+        .w(if k.open { w } else { 0.0 })
+        .h_full()
+        .clip_soft(0.0)
+        .hover_motion_within(Curve::Instant, Curve::Instant)
+        .motion(slide)
+        .children(panel);
     if k.open {
         bx = bx.child(edge);
     }
-    row().key("knobs-frame").w_full().h_full().min_h(0.0).child(host).child(bx)
+    row()
+        .key("knobs-frame")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(host)
+        .child(bx)
+        .children(menus)
 }
 
 /// The groups whose part of the window shows now: their region is laid out and overlaps the
@@ -87,14 +111,13 @@ fn seen(k: &Knobs, groups: &[Group]) -> BTreeSet<usize> {
     (0..groups.len()).filter(|&g| !groups[g].region.is_empty() && rune::memo::window_layout_with(groups[g].region, overlaps) == Some(true)).collect()
 }
 
-fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32) -> El {
+fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32, plan: Plan) -> El {
     let g = k.current(groups);
     let title = match g {
         Some(g) => g.name,
         None => "Pick a part",
     };
     let cx = Ctx { k, st, lens, w: w - 2.0 * INSET };
-    let plan = plan(k, groups, seen(k, groups));
     let mut top = col().key("knobs-top").w_full().px(INSET).pt(INSET).pb(8.0).gap(PAD).child(head(k, groups, st, lens, g, title, true).pl(PAD));
     top = match g {
         Some(g) => top.child(presets(cx, &g)),
@@ -105,7 +128,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
         top = top.child(tabs(st, lens, &plan));
     }
     let scroll = col().key("knobs-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(24.0).child(list(cx, groups, &plan));
-    let keys = plan.clone();
+    let keys = plan;
     col()
         .key("knobs-panel")
         .absolute(0.0, 0.0)
@@ -119,6 +142,10 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             let k = lens(s);
             if !k.open {
                 return false;
+            }
+            k.prune_menu(groups, false, Some(&keys));
+            if k.menu_open() {
+                return k.handle_menu_key(groups, ev, tx);
             }
             let did = k.tree_key(groups, &keys, ev);
             took(k, did, groups, tx)
@@ -192,20 +219,20 @@ fn filter<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&
         r = r.child(el().key("knobs-filter-field").grow(1.0).min_w(0.0).h_full().center_y().focus_return("knobs-panel").child(field));
     } else {
         r = r
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 let k = lens(s);
                 k.kbd = true;
                 k.start_filter();
             })
-            .child(text(if typed { k.query.clone() } else { "Press / to filter".to_owned() }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
+            .child(text(if typed { k.query.as_str() } else { "Press / to filter" }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
     }
     if typed {
         let n: usize = plan.sections.iter().flat_map(|s| &s.subs).map(|s| s.knobs.len()).sum();
         if !k.filtering {
             r = r.child(spacer());
         }
-        r = r.child(text(if n == 1 { "1 knob".to_owned() } else { format!("{n} knobs") }).font(VALUE).color(st.fg3));
+        r = r.child(text(if n == 1 { std::borrow::Cow::Borrowed("1 knob") } else { std::borrow::Cow::Owned(format!("{n} knobs")) }).font(VALUE).color(st.fg3));
     }
     r
 }
@@ -235,7 +262,7 @@ fn about(k: &Knobs, groups: &[Group], st: Style) -> El {
                 _ => None,
             };
             match opt.and_then(|j| Some((d.labels.get(j)?, d.hint(j)))) {
-                Some((label, hint)) if !hint.is_empty() => c.child(text(format!("{label}: {hint}")).key("knobs-about-option").font(ABOUT).color(st.fg2).truncate_fade()),
+                Some((label, hint)) if !hint.is_empty() => c.child(text([*label, ": ", hint].concat()).key("knobs-about-option").font(ABOUT).color(st.fg2).truncate_fade()),
                 _ => c,
             }
         }

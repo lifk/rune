@@ -82,6 +82,22 @@ pub struct Watch {
     seen: u64,
 }
 
+impl Watch {
+    /// A field just focused: settled, as the selection change that focuses it checks it.
+    fn focused(path: String, text: u64, range: (usize, usize)) -> Watch {
+        Watch {
+            path,
+            text,
+            range,
+            seq: Seq::default(),
+            pause: Pause::Settled,
+            wake: None,
+            pending_wake: None,
+            seen: super::arrivals(),
+        }
+    }
+}
+
 /// Steps the focused field `path`'s machine by what changed since the last paint, and returns
 /// the byte whose word waits unmarked. A field just focused starts settled, as the selection
 /// change that focuses it checks it.
@@ -89,22 +105,20 @@ pub struct Watch {
 pub fn observe(watch: &mut Option<Watch>, path: &str, text: &str, range: (usize, usize), now: f64) -> Option<usize> {
     let hash = {
         use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         text.hash(&mut h);
         h.finish()
     };
     let w = match watch {
         Some(w) if w.path == path => w,
-        _ => watch.insert(Watch {
-            path: path.to_owned(),
-            text: hash,
-            range,
-            seq: Seq::default(),
-            pause: Pause::Settled,
-            wake: None,
-            pending_wake: None,
-            seen: super::arrivals(),
-        }),
+        Some(w) => {
+            // Focus moved to another field: reuse the old path's buffer rather than a new one.
+            let mut buf = std::mem::take(&mut w.path);
+            path.clone_into(&mut buf);
+            *w = Watch::focused(buf, hash, range);
+            w
+        }
+        None => watch.insert(Watch::focused(path.to_owned(), hash, range)),
     };
     let event = if w.text != hash {
         Some(Event::Typed { caret: range.1, now })
@@ -164,4 +178,28 @@ pub fn tick(watch: &mut Option<Watch>, now: f64) -> (Option<f64>, bool) {
     let arrived = super::arrivals();
     let fresh = std::mem::replace(&mut w.seen, arrived) != arrived;
     (wake, redraw || fresh)
+}
+
+/// The caret byte waiting unmarked during an active typing pause on `path` with collapsed
+/// `range`, without mutating `watch`. Returns `None` when settled, on another field, or when
+/// `range` is non-empty.
+#[doc(hidden)]
+pub fn waiting_for(watch: Option<&Watch>, path: &str, range: (usize, usize)) -> Option<usize> {
+    if range.0 != range.1 {
+        return None;
+    }
+    let w = watch.filter(|w| w.path == path)?;
+    waiting(w.pause)
+}
+
+/// Compact O(1) signature of any active typing pause in `watch` (`0` when settled or absent),
+/// so accessibility stamps detect when the pause starts, moves, or expires.
+#[doc(hidden)]
+pub fn state_sig(watch: Option<&Watch>) -> u64 {
+    let Some(w) = watch else { return 0 };
+    let Some(caret) = waiting(w.pause) else { return 0 };
+    use std::hash::{Hash, Hasher};
+    let mut h = rune_core::fx::FxHasher::default();
+    (&w.path, caret).hash(&mut h);
+    h.finish().max(1)
 }

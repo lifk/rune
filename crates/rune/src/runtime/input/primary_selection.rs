@@ -78,7 +78,8 @@ impl RuntimeCore {
 
     /// Once per frame, after pointer releases and keyboard selection updates have landed:
     /// claims the primary selection for what's selected, if non-empty and changed.
-    pub(in crate::runtime) fn note_primary_selection(&mut self, app: &mut dyn AppDriver) {
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(in crate::runtime) fn note_primary_selection_impl(&mut self, app: &mut dyn AppDriver) {
         if !std::mem::take(&mut self.edit.primary.pending) { return; }
         let Some((key, offer)) = self.primary_offer(app) else { return };
         if self.edit.primary.claimed == Some(key) { return; }
@@ -166,7 +167,8 @@ impl RuntimeCore {
     }
 
     /// Builds the text the primary selection was asked for, from what's offered now.
-    pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::runtime) fn serve_primary_impl(&mut self, app: &mut dyn AppDriver) {
         if !std::mem::take(&mut self.edit.primary.wanted) { return; }
         let text = match self.edit.primary.offer.clone() {
             Offer::None => None,
@@ -181,7 +183,7 @@ impl RuntimeCore {
     /// Whether the focus is in, or under, a secure element.
     fn primary_focus_secure(&self) -> bool {
         self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| self.tree.nodes[k].is_secure())
         })
     }
 
@@ -193,7 +195,7 @@ impl RuntimeCore {
             if input.edit.is_secure() || self.primary_focus_secure() { return None; }
             let (a, b) = match input.access.clone() {
                 Some(access) => {
-                    let edit = access(app.states());
+                    let edit = access(app.states())?;
                     if edit.is_secure() { return None; }
                     edit.range()
                 }
@@ -225,7 +227,7 @@ impl RuntimeCore {
             Some((true, _, _)) => None,
             Some((_, _, _)) if focused_secure => None,
             Some((_, Some(access), pill_copy_text)) => {
-                let edit = access(app.states());
+                let edit = access(app.states())?;
                 if edit.is_secure() {
                     None
                 } else {
@@ -255,7 +257,7 @@ impl RuntimeCore {
             .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
             .and_then(|i| self.textbox_input(i))
         else { return false };
-        let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|k| {
+        let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
             let n = &self.tree.nodes[k];
             n.is_secure() || n.a11y.disabled || n.a11y.more.as_ref().is_some_and(|m| m.read_only)
         });
@@ -263,7 +265,7 @@ impl RuntimeCore {
         let takes = self.tree.nodes[i].input.as_ref().is_some_and(|input| input.access.is_some());
         if !takes { return false; }
         self.place_caret(i, x, y);
-        self.edit.primary.paste = Some(self.tree.nodes[i].path.clone());
+        self.edit.primary.paste = Some(self.tree.nodes[i].path.to_string());
         true
     }
 }

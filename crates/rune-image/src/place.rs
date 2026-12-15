@@ -9,8 +9,9 @@ pub enum Align {
     End,
 }
 
-/// How an aspect-ratio-preserving image or surface fits inside its element rectangle
-/// (`El::pixels_fit`, `El::native_surface`, `El::video`, `El::web_image_fit`).
+/// How an image or surface fits inside its element rectangle (`El::pixels_fit`,
+/// `El::native_surface`, `El::video`, `El::web_image_fit`): preserving its aspect ratio
+/// ([::Fit], [::Fill]) or stretching it to the rectangle ([::Stretch]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceFit {
     /// Scales uniformly so the whole image is visible, letterboxing or pillarboxing any spare
@@ -20,6 +21,9 @@ pub enum SurfaceFit {
     /// Scales uniformly so the entire element is covered, cropping any overflow
     /// (`object-fit: cover`).
     Fill,
+    /// Scales each axis independently so the whole image fills the element rectangle exactly,
+    /// ignoring its aspect ratio (`object-fit: fill`).
+    Stretch,
 }
 
 impl SurfaceFit {
@@ -54,6 +58,11 @@ impl SurfaceFit {
     /// together with the display scale factor `scale` (`Env::scale`, device pixels per logical
     /// point), snaps on the device-pixel grid, and returns the drawn rectangle in element-local
     /// logical points alongside the visible source crop fractions `[x0, y0, x1, y1]`.
+    ///
+    /// Because this helper takes only `element_size` (without the element's window-space origin),
+    /// exact device-pixel parity with `El::pixels_fit` holds when the element starts at window
+    /// origin `[0.0, 0.0]`; a non-zero window origin can shift edge-pair rounding and `grid(v, s)`
+    /// quantization by up to ±1 device pixel.
     ///
     /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
     /// [`Self::placement`].
@@ -156,6 +165,11 @@ impl SurfaceFit {
     /// (`Env::scale`, device pixels per logical point), applies whole-pixel snapping on the
     /// device-pixel grid (and one texel per device pixel when `place.unscaled` is `true`), and
     /// returns continuous source pixel coordinates `[sx, sy]`.
+    ///
+    /// Because this helper takes only `element_size` (without the element's window-space origin),
+    /// exact device-pixel parity with `El::pixels_fit` holds when the element starts at window
+    /// origin `[0.0, 0.0]`; a non-zero window origin can shift edge-pair rounding and `grid(v, s)`
+    /// quantization by up to ±1 device pixel.
     ///
     /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
     /// [`Self::source_point`].
@@ -293,10 +307,11 @@ impl SurfacePlace {
 }
 
 /// Where an image of `size` texels draws in `rect` ([x, y, w, h], device pixels) and which window
-/// of it shows, as fractions [x0, y0, x1, y1]. `None` stretches; `Fit` letterboxes (on whole
-/// pixels at unscaled rest, continuous while scaled); `Fill` keeps the rect and crops the
-/// overflow. Spare space and overflow split by `place`'s anchor (centred by default); an unscaled
-/// place draws one texel per pixel and crops or leaves the rest empty.
+/// of it shows, as fractions [x0, y0, x1, y1]. `None` and `Stretch` draw across the whole
+/// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled); `Fill`
+/// keeps the rect and crops the overflow. Spare space and overflow split by `place`'s anchor
+/// (centred by default); an unscaled place draws one texel per pixel and crops or leaves the rest
+/// empty.
 #[doc(hidden)]
 pub fn fit(
     fit: Option<SurfaceFit>,
@@ -312,6 +327,22 @@ pub fn fit_in(
     fit: Option<SurfaceFit>,
     place: SurfacePlace,
     rect: [f32; 4],
+    size: (u32, u32),
+    snap_weight: f32,
+) -> ([f32; 4], [f32; 4]) {
+    fit_in_exact(fit, place, rect, [rect[2], rect[3]], size, snap_weight)
+}
+
+/// Like [`fit_in`], taking the unsnapped layout size `exact_size` (`[w, h]`, device pixels) so
+/// `SurfaceFit::Fit` computes its scale from the exact box rather than the pixel-snapped `rect`.
+/// An axis whose exact letterbox margin is under one device pixel covers the snapped `rect` edge
+/// to edge, preventing 1 px slivers and jitter when a same-aspect box crosses fractional pixels.
+#[doc(hidden)]
+pub fn fit_in_exact(
+    fit: Option<SurfaceFit>,
+    place: SurfacePlace,
+    rect: [f32; 4],
+    exact_size: [f32; 2],
     size: (u32, u32),
     snap_weight: f32,
 ) -> ([f32; 4], [f32; 4]) {
@@ -344,15 +375,35 @@ pub fn fit_in(
         let snapped = [x + ((w - dw) * kx).round(), y + ((h - dh) * ky).round(), dw, dh];
         return (blend(exact, snapped), [x0, y0, x1, y1]);
     }
+    if fit == Some(SurfaceFit::Stretch) {
+        return (rect, whole);
+    }
     if fit == Some(SurfaceFit::Fit) {
-        let k = (w / iw).min(h / ih);
+        let (we, he) = if exact_size[0].is_finite()
+            && exact_size[1].is_finite()
+            && exact_size[0] > 0.0
+            && exact_size[1] > 0.0
+        {
+            (exact_size[0], exact_size[1])
+        } else {
+            (w, h)
+        };
+        let (we64, he64, iw64, ih64) = (f64::from(we), f64::from(he), f64::from(size.0), f64::from(size.1));
+        let (ew64, eh64) = if we64 * ih64 <= he64 * iw64 {
+            (we64, we64 * ih64 / iw64)
+        } else {
+            (he64 * iw64 / ih64, he64)
+        };
+        let (ew, eh) = (ew64 as f32, eh64 as f32);
         let (min_w, min_h) = (w.min(1.0), h.min(1.0));
-        let (dw, dh) = ((iw * k).clamp(min_w, w), (ih * k).clamp(min_h, h));
+        let dw = if we == w { ew } else { (f64::from(w) * (ew64 / we64)) as f32 }.clamp(min_w, w);
+        let dh = if he == h { eh } else { (f64::from(h) * (eh64 / he64)) as f32 }.clamp(min_h, h);
         let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
         if u <= 0.0 {
             return (exact, whole);
         }
-        let (sw, sh) = ((iw * k).round().clamp(min_w, w), (ih * k).round().clamp(min_h, h));
+        let sw = if we64 - ew64 < 1.0 { w } else { ew.round().clamp(min_w, w) };
+        let sh = if he64 - eh64 < 1.0 { h } else { eh.round().clamp(min_h, h) };
         let snapped = [x + ((w - sw) * kx).round(), y + ((h - sh) * ky).round(), sw, sh];
         return (blend(exact, snapped), whole);
     }
@@ -370,8 +421,53 @@ fn window(span: f32, share: f32) -> (f32, f32) {
     (a, a + span)
 }
 
+/// Quantizes a device-pixel extent onto the 1/64 px grid, matching the runtime's
+/// `pixel_snap::quantize_px` while leaving extreme magnitudes untouched to avoid `f32` overflow.
+#[inline]
+fn quantize_px(v: f32) -> f32 {
+    if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
+}
+
+/// Converts a logical extent `v_pt` to device pixels via the runtime's `grid(v, s) * s`
+/// 1/64 px round-trip (`paint/build.rs`), falling back to `v_pt * scale` on extreme magnitudes
+/// to avoid `f32` overflow.
+#[inline]
+fn grid_px(v_pt: f32, scale: f32) -> f32 {
+    let px = v_pt * scale;
+    if px.abs() < 131_072.0 {
+        let q = 64.0 * scale;
+        if q.is_finite() && q > 0.0 {
+            let v_q = (v_pt * q).round() / q;
+            if v_q.is_finite() {
+                return v_q * scale;
+            }
+        }
+    }
+    px
+}
+
+/// Snaps a single origin-aligned logical extent `(box_len, exact)` in device pixels identically
+/// to the runtime's `paint/build.rs` + `pixel_snap` edge snapper at rest (`snap_weight = 1.0`)
+/// or while easing.
+#[inline]
+fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
+    let raw = v_pt * scale;
+    let u = if snap_weight.is_nan() { 0.0 } else { snap_weight.clamp(0.0, 1.0) };
+    if u <= 0.0 {
+        return (raw, raw);
+    }
+    let exact = grid_px(v_pt, scale);
+    let rest = quantize_px(exact);
+    if rest < 0.5 {
+        return (exact, exact);
+    }
+    let snapped = (rest + 0.5).floor().max(1.0);
+    let box_len = if u >= 1.0 { snapped } else { rest + (snapped - rest) * u };
+    (box_len, exact)
+}
+
 /// Device-pixel placement `(rect, crop)` for `element_size` logical points at display scale
-/// `scale`, sharing [`fit_in`] directly with `El::pixels_fit` rendering.
+/// `scale`, sharing [`fit_in_exact`] directly with `El::pixels_fit` rendering.
 pub(crate) fn placement_px(
     fit: Option<SurfaceFit>,
     place: SurfacePlace,
@@ -391,7 +487,16 @@ pub(crate) fn placement_px(
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let (rect, crop) = fit_in(fit, place, [0.0, 0.0, w, h], image_size, snap_weight);
+    let (box_w, exact_w) = snap_box_axis(ew, scale, snap_weight);
+    let (box_h, exact_h) = snap_box_axis(eh, scale, snap_weight);
+    let (rect, crop) = fit_in_exact(
+        fit,
+        place,
+        [0.0, 0.0, box_w, box_h],
+        [exact_w, exact_h],
+        image_size,
+        snap_weight,
+    );
     if !rect.iter().all(|v| v.is_finite()) || !(rect[2] > 0.0 && rect[3] > 0.0) {
         return None;
     }
@@ -403,7 +508,7 @@ pub(crate) fn placement_px(
 
 /// Maps `point` (element-local logical points at display scale `scale`) onto continuous source
 /// pixel coordinates `[sx, sy]` in `[0.0, image_size.0] × [0.0, image_size.1]`, inverting
-/// [`fit_in`].
+/// [`fit_in_exact`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn source_point_for_fit(
     fit: Option<SurfaceFit>,
@@ -428,7 +533,10 @@ pub(crate) fn source_point_for_fit(
     if !rx.is_finite() || !ry.is_finite() {
         return None;
     }
-    if !clamp && (px < dx || px > rx || py < dy || py > ry) {
+    if !clamp
+        && (!in_axis(point[0], px, dx, dw, rx, scale)
+            || !in_axis(point[1], py, dy, dh, ry, scale))
+    {
         return None;
     }
     let tx = axis_fraction(px, dx, dw, rx);
@@ -439,6 +547,23 @@ pub(crate) fn source_point_for_fit(
     let sx = (lo_x + (hi_x - lo_x) * tx).clamp(lo_x, hi_x);
     let sy = (lo_y + (hi_y - lo_y) * ty).clamp(lo_y, hi_y);
     (sx.is_finite() && sy.is_finite()).then_some([sx, sy])
+}
+
+/// Checks whether `pt` lies within the exact logical span
+/// `[start_px / scale, start_px / scale + len_px / scale]` returned by
+/// `SurfaceFit::placement_scaled`, falling back to device pixels only if the logical bounds
+/// overflow. Comparing in logical space first accepts exact `placement_scaled` corners without
+/// 1-ULP multiplication rejection while strictly rejecting `f32::next_up` / `f32::next_down`
+/// points outside the logical rectangle.
+#[inline]
+fn in_axis(pt: f32, px: f32, start_px: f32, len_px: f32, end_px: f32, scale: f32) -> bool {
+    let lo = start_px / scale;
+    let hi = lo + len_px / scale;
+    if lo.is_finite() && hi.is_finite() {
+        pt >= lo && pt <= hi
+    } else {
+        px >= start_px && px <= end_px
+    }
 }
 
 #[inline]
@@ -463,6 +588,8 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
         match fit {
             SurfaceFit::Fit => a.min(b),
             SurfaceFit::Fill => a.max(b),
+            // Each axis reaches the node's edge: the rect is the node itself.
+            SurfaceFit::Stretch => return node,
         }
     };
     let [kx, ky] = place.share();

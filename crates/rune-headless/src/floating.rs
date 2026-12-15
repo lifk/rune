@@ -119,6 +119,13 @@ impl FloatingPlacement {
         self
     }
 
+    /// Updates the preferred [`Placement`] while preserving gap, margin, collision flags, fit,
+    /// rounding, and boundary.
+    pub(crate) fn set_placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
+    }
+
     /// Returns the configured preferred [`Placement`].
     pub const fn placement(&self) -> Placement {
         self.placement
@@ -127,6 +134,11 @@ impl FloatingPlacement {
     /// Returns the configured gap in points.
     pub const fn gap_points(&self) -> f32 {
         self.gap
+    }
+
+    /// Returns the configured viewport/boundary margin in points.
+    pub const fn margin_points(&self) -> f32 {
+        self.margin
     }
 
     /// Computes the floating rectangle against a window of `(width, height)`.
@@ -235,7 +247,8 @@ impl FloatingPlacement {
     }
 
     /// Attaches Rune's live anchor positioning ([`El::anchored_fit`] or [`El::anchored`],
-    /// optional [`El::anchored_round`], and optional [`El::anchored_in`]) to `content`.
+    /// [`El::anchored_margin`], optional [`El::anchored_round`], and optional
+    /// [`El::anchored_in`]) to `content`.
     pub fn apply(&self, content: El, anchor_key: &str) -> El {
         let (side, align) = self.placement.split();
         let mut el = if self.fit {
@@ -243,6 +256,7 @@ impl FloatingPlacement {
         } else {
             content.anchored(anchor_key, side, align, self.gap)
         };
+        el = el.anchored_margin(self.margin);
         if self.round {
             el = el.anchored_round();
         }
@@ -252,3 +266,7 @@ impl FloatingPlacement {
         el
     }
 }
+
+#[cfg(test)]
+#[path = "floating_tests.rs"]
+mod floating_tests;

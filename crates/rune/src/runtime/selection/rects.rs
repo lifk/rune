@@ -13,7 +13,7 @@ const FIELD_SELECTION: &str = "\u{1}field_selection:";
 
 /// The layout-read key `Cx::field_selection_rects(key)` is noted under.
 pub(crate) fn field_selection_key(key: &str) -> String {
-    format!("{FIELD_SELECTION}{key}")
+    [FIELD_SELECTION, key].concat()
 }
 
 /// The field key a `Cx::field_selection_rects` read key stands for, or `None` for other reads.
@@ -143,7 +143,7 @@ impl RuntimeCore {
     /// runs: reusing a `memo` moves its nodes out of the last commit's, leaving placeholders
     /// the selection can't be found in.
     pub(crate) fn selection_by_path(&self) -> Vec<SelectedRange> {
-        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.clone(), a, b)).collect()
+        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.to_string(), a, b)).collect()
     }
 
     /// The line boxes of `ranges` laid out in a measure's `nodes`, found there by path.
@@ -158,25 +158,25 @@ impl RuntimeCore {
     /// Pushes the line boxes of bytes `a..b` of node `j`'s text onto `out`.
     fn text_boxes(&self, nodes: &[Node], j: usize, a: usize, b: usize, out: &mut Vec<[f32; 4]>) {
         let n = &nodes[j];
-        let Some(spec) = n.text.as_ref() else { return };
+        let Some(spec) = n.text() else { return };
         if let Some(pt) = spec.positioned() {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));
             if a >= b { return; }
             let [x, y, w, h] = self.laid_out(nodes, j);
-            let tf = super::selection::positioned::PositionedTransform::from_window_box(n, pt, [x, y, x + w, y + h], 1.0);
+            let tf = super::selection::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, [x, y, x + w, y + h], 1.0);
             pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
             return;
         }
-        let Some(laid) = &n.text_layout else { return };
+        let Some(laid) = &n.text_layout() else { return };
         let flow = laid.view();
-        let len = spec.content.len();
+        let len = spec.display_str(n.input.as_deref()).len();
         let (a, b) = (a.min(len), b.min(len));
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let [x, y, w, h] = self.laid_out(nodes, j);
         let s = self.env.scale;
-        let [ox, oy] = links::origin(n, spec, flow, [x, y, x + w, y + h], s, 1.0);
+        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
             let (x0, y0) = (ox + bb.x0 as f32 / s, oy + bb.y0 as f32 / s);
             out.push([x0, y0, (bb.x1 - bb.x0) as f32 / s, (bb.y1 - bb.y0) as f32 / s]);
@@ -192,21 +192,22 @@ impl RuntimeCore {
         })?;
         let boxes = self.field_selection_boxes_of(nodes, i);
         if boxes.is_empty() { return None; }
-        Some((Rc::from(nodes[i].path.as_str()), boxes.into()))
+        Some((nodes[i].path.to_rc(), boxes.into()))
     }
 
     /// Selection line boxes of focused non-secure text field `i` in `nodes`.
     fn field_selection_boxes_of(&self, nodes: &[Node], i: usize) -> Vec<[f32; 4]> {
         let n = &nodes[i];
         if n.is_secure() { return Vec::new(); }
-        let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text.as_ref(), n.text_layout.as_ref()) else {
+        let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text(), n.text_layout()) else {
             return Vec::new();
         };
         if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let secondary = inp.edit.secondary_carets();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + secondary.size_hint().0);
         let (a, b) = inp.edit.range();
         if a != b { ranges.push((a, b)); }
-        for (sa, sf, _) in inp.edit.secondary_carets() {
+        for (sa, sf, _) in secondary {
             if sa != sf { ranges.push((sa.min(sf), sa.max(sf))); }
         }
         if ranges.is_empty() { return Vec::new(); }
@@ -214,7 +215,7 @@ impl RuntimeCore {
         let [ox, oy] = self.field_text_origin(nodes, i, inp, spec, laid);
         let flow = laid.view();
         let s = self.env.scale;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ranges.len());
         for (ra, rb) in ranges {
             let (da, db) = inp.edit.display_selection_range(ra, rb);
             if da >= db { continue; }

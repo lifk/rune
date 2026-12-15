@@ -30,6 +30,18 @@ impl RuntimeCore {
         families
     }
 
+    /// Registers static embedded font bytes (`&'static [u8]`) into the process-wide font
+    /// collection at runtime with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font)
+    /// slices, returning the registered family names in registration order, as
+    /// [`Tx::add_static_font`](crate::Tx::add_static_font) does from a handler.
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
+        if added {
+            self.follow_font_families();
+        }
+        families
+    }
+
     /// Sets or clears the opt-in preferred emoji font family across every runtime on this thread
     /// (and windows opened later), as `Tx::set_emoji_family` does from a handler. Passing `None`
     /// or an empty string restores default system emoji fallback. Asking for the value already
@@ -66,8 +78,46 @@ impl RuntimeCore {
         self.text.script_fallback(script)
     }
 
-    /// Whether `tx` switches the families, changes the preferred emoji family, or registers new
-    /// runtime font faces.
+    /// Sets (or clears when `css` parses to no features) the default OpenType features for
+    /// `family` across every runtime on this thread.
+    pub fn set_family_features(&mut self, family: impl AsRef<str>, css: impl AsRef<str>) {
+        crate::text::choose_family_features(family.as_ref(), Some(css.as_ref()));
+        self.follow_font_families();
+    }
+
+    /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
+    /// `family` across every runtime on this thread.
+    pub fn set_family_feature_list(
+        &mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) {
+        let feats = crate::text::normalize_feature_list(features);
+        crate::text::choose_family_feature_list(family.as_ref(), &feats);
+        self.follow_font_families();
+    }
+
+    /// Clears any default OpenType features registered for `family` across every runtime on this
+    /// thread.
+    pub fn clear_family_features(&mut self, family: impl AsRef<str>) {
+        crate::text::choose_family_feature_list(family.as_ref(), &[]);
+        self.follow_font_families();
+    }
+
+    /// Replaces the per-family default OpenType feature map across every runtime on this thread.
+    pub(crate) fn set_family_features_map(&mut self, map: crate::text::FamilyFeatureMap) {
+        crate::text::choose_all_family_features(map);
+        self.follow_font_families();
+    }
+
+    /// Registered default OpenType `(tag, value)` features for `family` on this runtime (empty
+    /// slice when none).
+    pub fn family_features(&self, family: impl AsRef<str>) -> &[([u8; 4], u16)] {
+        self.text.family_features(family)
+    }
+
+    /// Whether `tx` switches the families, changes the preferred emoji family, updates per-script
+    /// fallbacks or per-family OpenType defaults, or registers new runtime font faces.
     pub(super) fn changes_families(&self, tx: &Tx) -> bool {
         tx.cold().is_some_and(|cold| {
             cold.fonts_added
@@ -75,16 +125,10 @@ impl RuntimeCore {
                 || cold.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
                 || cold.script_fallbacks.as_ref().is_some_and(|map| self.text.script_fallbacks_map() != map)
                 || !cold.script_fallback_updates.is_empty()
+                || !cold.family_feature_updates.is_empty()
         })
     }
 
-    /// Takes up runtime-added faces (including a web app's fetched faces) and families chosen
-    /// since this runtime last looked. On a change, everything sized in the old fonts rebuilds on
-    /// the next commit: memoized subtrees and every measured leaf's layout result. The text system
-    /// has already dropped its caches and bumped its shaped epoch so stale `ParagraphLayout`s are
-    /// not reused, while the presented tree keeps its `text_layout`s intact until the commit
-    /// replaces them so pre-commit reads (`Tx::read_elements`, input, a11y, flights) stay
-    /// consistent. True when the next frame must build.
     /// Enables non-blocking background system fallback font loading for this live runtime,
     /// waking it through its live wake lane when uncached fallback faces arrive. Headless
     /// runtimes, snapshot captures, and tests never call this so layout stays synchronous and
@@ -101,11 +145,34 @@ impl RuntimeCore {
     /// Whether `self.text.text_epoch()` has moved past the epoch that laid out the committed
     /// tree (for example after synchronous cached fallback registration, `set_language`, or direct
     /// font updates on `TextSystem`).
+    /// Invalidates cached text layouts, memos, and Taffy leaf measurements after an external
+    /// [`TextMeasurer`](crate::text::TextMeasurer)'s metrics change (for example cell size or
+    /// zoom), scheduling a fresh layout pass on the next frame.
+    pub fn invalidate_text_measurements(&mut self) {
+        self.text.invalidate_measurements();
+        self.commit.clear_memo();
+        self.commit.layout.mark_all_dirty();
+        self.commit.dirty = true;
+        self.commit.relayout = true;
+    }
+
     #[inline]
     pub(in crate::runtime) fn text_epoch_behind(&self) -> bool {
         self.commit.commits > 0 && self.commit.text_epoch != self.text.text_epoch()
     }
 
+    /// Takes up runtime-added faces (including a web app's fetched faces), explicit family or
+    /// feature changes, and arrived async system fallback faces since this runtime last looked.
+    ///
+    /// Explicit `faces || chosen` updates set `commit.dirty = true` so the next commit runs
+    /// `view()` in addition to clearing memos, dirtying Taffy measurements, and scheduling
+    /// `commit.relayout = true`. Arrived async system fallbacks clear memos, dirty Taffy
+    /// measurements, and schedule `commit.relayout = true` without dirtying `commit.dirty`: the
+    /// presented tree keeps its `text_layout`s intact for pre-commit reads (`Tx::read_elements`,
+    /// input, a11y, flights), an idle arrival frame commits via `CommitKind::Relayout` without
+    /// rebuilding `view()` or re-allocating composing editor buffers, and `settle_layout_reads`
+    /// still re-runs `view()` in Pass 2 if a read layout box moved. Returns `true` when the next
+    /// frame must commit.
     pub(crate) fn follow_font_families(&mut self) -> bool {
         let faces = self.text.follow_full_faces();
         let chosen = self.text.follow_chosen();
@@ -113,7 +180,7 @@ impl RuntimeCore {
         if faces || chosen || fallbacks {
             self.commit.clear_memo();
             self.commit.layout.mark_all_dirty();
-            self.commit.dirty = true;
+            self.commit.dirty |= faces || chosen;
             self.commit.relayout = true;
             return true;
         }

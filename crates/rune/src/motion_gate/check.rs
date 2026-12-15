@@ -10,76 +10,50 @@
 //! [`super::Run`] drives a runtime and records it; [`super::gate`] runs and reports the cells.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::sync::Arc;
+use std::fmt::{self, Write as _};
 
-use crate::ElementInfo;
-
+mod anchors;
+pub mod codec;
 mod commits;
+mod contracts;
 mod evidence;
 pub(super) mod excursion;
+mod exits;
+mod folds;
 mod handovers;
+mod jitter;
 mod kicks;
 mod lifecycle;
 pub(super) mod loops;
 pub(super) mod overlap;
+mod ownership;
 pub mod paint;
 mod painted;
 pub mod raster;
+mod recording;
 mod regions;
+mod rules;
 mod scroll;
+mod seams;
 pub(super) mod series;
+mod viewport;
+pub mod witness;
 
+pub use codec::{RECORDING_VERSION, check_json};
 pub use evidence::dump;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-pub use evidence::sheet;
+#[cfg(feature = "png")]
+pub use evidence::{SheetImage, sheet};
 pub use handovers::Handover;
+pub(crate) use recording::NodeMotionProbe;
+pub use recording::{FrameMeta, LumaFrame, PoseSample, Recording, Snap, Track, semantic_id_of};
+pub use rules::{RULES, Rule, rule};
 pub use scroll::ScrollSample;
+pub use witness::{
+    ActionContract, AlphaWitness, AnchorExemption, AnchorWitness, EdgePortSpec, ExclusiveInkSpec,
+    ExpectedEffect, FoldWitness, RasterSeamSpec, RevealGateSpec, RevealPredicate, ViewportWitness,
+    WitnessSet,
+};
 use paint::Paint;
-
-/// One finding kind, its threshold and what it means. The checker reads its numbers from here.
-pub struct Rule {
-    pub kind: &'static str,
-    pub threshold: f32,
-    pub means: &'static str,
-}
-
-pub const RULES: &[Rule] = &[
-    Rule { kind: "pop-in", threshold: 0.5, means: "mounts at or above this opacity, at full size, with no fade, growth or scale (and no ancestor transitioning)" },
-    Rule { kind: "pop-out", threshold: 0.5, means: "unmounts at or above this opacity: it vanished instead of leaving" },
-    Rule { kind: "cut-exit", threshold: 0.05, means: "unmounts above this opacity, below pop-out's: a fade cut short" },
-    Rule { kind: "bad-handover", threshold: 2.0, means: "a recorded matched handover whose target was not born on the same frame, within this many pt of the source's last drawn rect, or at its opacity" },
-    Rule { kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)" },
-    Rule { kind: "step-snap", threshold: 3.0, means: "a visible edge steps at least this many pt in one frame from rest with no user input, even when followed by settle frames" },
-    Rule { kind: "excursion", threshold: 2.0, means: "a visible element's screen-space y travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)" },
-    Rule { kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves not sharing a MotionIntent::COMPOSITE ancestor overlap by more than this share of the smaller leaf" },
-    Rule { kind: "scroll-fight", threshold: 2.0, means: "a pinned scroll's offset moves against its content extent or reverses by at least this many pt within 0.5 s with no user scroll" },
-    Rule { kind: "transient-dwell", threshold: 0.12, means: "a visible element or its words appear and vanish or change again in under this many seconds with no user input" },
-    Rule { kind: "invariant", threshold: 0.0, means: "a declarative motion invariant supplied by the app failed on one or more frames" },
-    Rule { kind: "offset-jump", threshold: 2.0, means: "a jump of a scroll's content: every row in it moved by the same delta in one frame" },
-    Rule { kind: "appear-then-jump", threshold: 2.0, means: "mounts, then moves at least this many pt on its next frame" },
-    Rule { kind: "jerk", threshold: 10.0, means: "a moving edge's per-frame step changes by more than this many pt from one frame to the next" },
-    Rule { kind: "stop-start", threshold: 3.0, means: "a travelling edge rests (under 0.5 s) and sets off again the same way this many times in 2 s, with no input but data arriving: it moves in kicks, not one glide" },
-    Rule { kind: "reversal", threshold: 1.0, means: "a travelling edge heads this many pt the wrong way and turns back, with no input mid-flight (one monotonic path)" },
-    Rule { kind: "overshoot", threshold: 1.0, means: "passes where it comes to rest by this many pt (bounce 0)" },
-    Rule { kind: "jiggle", threshold: 1.0, means: "an edge reverses twice or more within one motion, over at least this many pt" },
-    Rule { kind: "text-swap", threshold: 0.5, means: "a text element's words change in one frame at or above this opacity, with no roll or crossfade (streaming text excepted)" },
-    Rule { kind: "fade-snap", threshold: 0.5, means: "a mounted element's opacity steps by at least this in one frame: it blinks on or off instead of fading" },
-    Rule { kind: "flicker", threshold: 0.3, means: "opacity dips by at least this much and comes back within 0.3 s, or an element vanishes and comes back at its place" },
-    Rule { kind: "faint", threshold: 0.25, means: "geometry checks skip frames fainter than this opacity: a row fading out can't be seen to lurch" },
-    Rule { kind: "load-motion", threshold: 1.0, means: "a row that loaded with the view moves or fades by more than this after its first frame (no animation on load)" },
-    Rule { kind: "never-settles", threshold: 0.05, means: "still changing by more than this in the last half second of the run, long after the last input (loops excepted)" },
-    Rule { kind: "loop-jump", threshold: 0.03, means: "a loop's phase steps this many periods off its usual step in one frame: it restarted or skipped (a remount, or a new loop where one was running)" },
-    Rule { kind: "wakes-after-end", threshold: 1.0, means: "still asking for frames this many seconds after the cell's motion ended (a run that finished)" },
-    Rule { kind: "lands-unseen", threshold: 40.0, means: "travels at least this many pt in plain view, then its clip cuts it from view in one frame where it rests: it flew somewhere you can't see" },
-    Rule { kind: "remount", threshold: 2.0, means: "words start leaving while the same words mount elsewhere within this many frames: one thing fades out at its old place as its copy fades in (its row lost its key)" },
-    Rule { kind: "unpinned", threshold: 2.0, means: "a scroll pinned to its end has its content's bottom this many pt below the viewport with no input since: it stopped following" },
-    Rule { kind: "scroll-commit", threshold: 0.25, means: "the app ran its view (its `poll`, a handler or a layout read) on 6 or more of a scroll's frames and at least this share of them: a scroll needs no commit, so each one is a frame's whole view rebuilt mid-gesture" },
-    Rule { kind: "snap", threshold: 1.0, means: "a painted property steps by at least this in one frame between frames that hold still, with no input, `Tx::instant` commit or mark asking for it: a colour by OKLab ΔE 0.08 (weighted by the area that shows and its opacity), a corner by 3 pt, a blur by 2 pt, a border by 1 pt, a new image, or two surfaces trading places (z-order). `(pixels)`: a region of the composited window, where no element changed" },
-    Rule { kind: "flash", threshold: 0.5, means: "a painted property (or a region of the window) steps out by at least this and comes at least halfway back within 0.4 s, or drifts out and snaps back: a surface that drops out for a frame, or blinks before what replaces it fades in" },
-    Rule { kind: "changes-twice", threshold: 0.25, means: "a painted property (or region) changes, rests from 2 frames to this many seconds, then carries on the same way with no input between: one change landed as two" },
-    Rule { kind: "twice", threshold: 0.0, means: "two siblings share one key (Rune's `#dup`), so one thing shows twice, as an optimistic copy beside the server's" },
-];
 
 /// Isolate controls draw no words: appending inside an isolate still grows the same text.
 fn starts_with_words(text: &str, prefix: &str) -> bool {
@@ -104,10 +78,6 @@ fn ticks(old: &str, new: &str) -> bool {
     shape(old) == shape(new)
 }
 
-pub fn rule(kind: &str) -> f32 {
-    RULES.iter().find(|r| r.kind == kind).map_or(f32::INFINITY, |r| r.threshold)
-}
-
 const EXITING: u8 = 1;
 const SCROLLING: u8 = 2;
 const GROWING: u8 = 4;
@@ -119,196 +89,38 @@ pub(super) const BUTTON: u8 = 64;
 /// that shows. Without it an opacity change draws nothing.
 pub(super) const INK: u8 = 128;
 
-#[derive(Clone, Copy, Debug)]
-pub struct Snap {
-    pub rect: [f32; 4],
-    pub vis: [f32; 4],
-    /// Tight laid-out ink bounds for text leaves, clipped to `vis`, when present.
-    pub text_rect: Option<[f32; 4]>,
-    pub op: f32,
-    pub scale: f32,
-    pub flags: u8,
-    /// A loop's phase (0 to 1); NaN without one.
-    pub phase: f32,
-    /// How far scrolling carries it, x and y ([`ElementInfo::scrolled`]).
-    pub scrolled: [f32; 2],
-}
-
-pub struct Track {
-    pub path: String,
-    pub parent: Option<usize>,
-    pub role: &'static str,
-    /// Frame index → presented state, for the frames it was mounted (sorted).
-    pub frames: Vec<(usize, Snap)>,
-    pub text: Option<String>,
-    /// Its words each time they changed, from the frame they showed.
-    pub words: Vec<(usize, String)>,
-    /// A field's own words each time they changed (typed, pasted, set or cleared), which
-    /// `words` leaves out.
-    pub edits: Vec<(usize, String)>,
-    /// What it painted on each of `frames` (empty when the recording has no paint).
-    pub paint: Vec<Option<Paint>>,
-}
-
-impl Track {
-    pub(super) fn at(&self, k: usize) -> Option<&Snap> {
-        self.frames.binary_search_by_key(&k, |f| f.0).ok().map(|i| &self.frames[i].1)
-    }
-
-    /// What it painted on frame `k`.
-    pub fn paint_at(&self, k: usize) -> Option<&Paint> {
-        let i = self.frames.binary_search_by_key(&k, |f| f.0).ok()?;
-        self.paint.get(i)?.as_ref()
+#[inline]
+pub(crate) fn safe_hz(hz: f64) -> f64 {
+    if hz.is_finite() && hz > 0.0 {
+        hz.clamp(1.0, 10_000.0)
+    } else {
+        60.0
     }
 }
 
 #[derive(Default)]
-pub struct Recording {
-    pub size: (f32, f32),
-    pub hz: f64,
-    pub tracks: Vec<Track>,
-    index: HashMap<String, usize>,
-    /// Frames an input or a scripted event landed on, with what it was. One named `event…` is
-    /// data arriving, not a hand on the app: it doesn't let a pinned scroll go (see `unpinned`).
-    pub inputs: Vec<(usize, String)>,
-    /// Frames sampled so far.
-    pub frames: usize,
-    /// Frames before this are the settled start: what's mounted there loaded with the view.
-    pub start: usize,
-    /// Frames at which the view loaded content that must arrive still (see `load-motion`).
-    pub loads: Vec<usize>,
-    /// Per frame: whether the runtime wanted another.
-    pub awake: Vec<bool>,
-    /// The frame the cell's motion ended on (see `wakes-after-end`).
-    pub quiet_from: Option<usize>,
-    /// The app rolls its live numbers, so a count or a clock ticking in place ("9s" → "10s") is
-    /// a `text-swap` too. By default a tick passes.
-    pub counts_roll: bool,
-    /// Per frame [`super::Run`] stepped: whether a viewport scrolled, and the app's reasons
-    /// for the view to run again (`CommitWhy` bits: its `poll`, a handler, a layout read).
-    scrolled: Vec<(bool, u16)>,
-    /// Per frame: a commit landed at once (`Tx::instant`), so what it changed steps by design.
-    pub instant: Vec<bool>,
-    /// Per frame: the composited window in cells ([`raster`]), shared while it's unchanged.
-    pub grids: Vec<Option<Arc<raster::Grid>>>,
-    /// Per frame: the box (x y w h, points) of the tooltip Rune drew for `El::help`, which
-    /// shows and hides at once after a rest, as AppKit's does.
-    pub tips: Vec<Option<[f32; 4]>>,
-    /// `El::matched` handovers recorded during the run.
-    pub handovers: Vec<Handover>,
-    /// Per frame: vertical scroll viewport snapshots.
-    pub scroll_tracks: Vec<Vec<ScrollSample>>,
-    /// Per frame: wall/CPU frame time in milliseconds (for `CellMetrics::hitch_ms_per_s`).
-    pub frame_cpu_ms: Vec<f32>,
+pub(super) struct FindingSpan {
+    start: Option<(usize, String, String)>,
+    last: usize,
 }
 
-impl Recording {
-    pub fn new(size: (f32, f32), hz: f64) -> Self {
-        Recording { size, hz, ..Default::default() }
-    }
-
-    /// The frame just run: `scrolling` while a viewport moved, `why` its commits' reasons.
-    pub(crate) fn commits(&mut self, scrolling: bool, why: u16) {
-        use crate::runtime::CommitWhy as W;
-        self.scrolled.push((scrolling, why & (W::POLL | W::INPUT | W::LAYOUT | W::READ)));
-        self.instant.push(why & W::INSTANT != 0);
-    }
-
-    /// The frame just sampled's composited window.
-    pub fn grid(&mut self, grid: Option<Arc<raster::Grid>>) {
-        self.grids.resize(self.frames.saturating_sub(1), None);
-        self.grids.push(grid);
-    }
-
-    /// Records the scroll viewport snapshots for the frame just sampled.
-    pub fn scroll_samples(&mut self, samples: Vec<ScrollSample>) {
-        self.scroll_tracks.resize_with(self.frames.saturating_sub(1), Vec::new);
-        self.scroll_tracks.push(samples);
-    }
-
-    fn track(&mut self, path: &str, parent: Option<usize>) -> usize {
-        if let Some(&i) = self.index.get(path) {
-            return i;
+impl FindingSpan {
+    pub(super) fn note(&mut self, frame: usize, make: impl FnOnce() -> (String, String)) {
+        if self.start.is_none() {
+            let (element, detail) = make();
+            self.start = Some((frame, element, detail));
         }
-        let i = self.tracks.len();
-        self.tracks.push(Track { path: path.to_owned(), parent, role: "group", frames: Vec::new(), text: None, words: Vec::new(), edits: Vec::new(), paint: Vec::new() });
-        self.index.insert(path.to_owned(), i);
-        i
+        self.last = frame;
     }
 
-    pub fn input(&mut self, what: impl Into<String>) {
-        self.inputs.push((self.frames, what.into()));
-    }
-
-    /// Takes one frame of the element tree.
-    pub fn sample(&mut self, els: &[ElementInfo]) {
-        self.sample_with(els, None);
-    }
-
-    /// Takes one frame of the element tree and what each element painted, by path and whether
-    /// it's leaving (`Runtime::paints`).
-    pub(crate) fn sample_with(&mut self, els: &[ElementInfo], paints: Option<&crate::runtime::HashMap<(String, bool), Paint>>) {
-        let k = self.frames;
-        self.frames += 1;
-        // An element exiting beside a live one at the same path (a key re-added mid-exit) is
-        // its own track.
-        let live: HashSet<&str> = els.iter().filter(|e| !e.exiting).map(|e| e.path.as_str()).collect();
-        let mut ids = vec![usize::MAX; els.len()];
-        // Children follow their parent, so one pass from the end carries ink up the tree.
-        let mut ink = vec![false; els.len()];
-        let mut parent_of = vec![false; els.len()];
-        for e in els {
-            if let Some(p) = e.parent.filter(|&p| p < els.len()) { parent_of[p] = true; }
-        }
-        for (i, e) in els.iter().enumerate().rev() {
-            let paints = e.fill.a > 0.01 || e.text.as_deref().is_some_and(|t| !t.is_empty()) || !parent_of[i];
-            ink[i] |= paints && e.opacity > 0.02;
-            if ink[i] && let Some(p) = e.parent.filter(|&p| p < els.len()) { ink[p] = true; }
-        }
-        for (i, e) in els.iter().enumerate() {
-            let path = if e.exiting && live.contains(e.path.as_str()) { format!("{} (leaving)", e.path) } else { e.path.clone() };
-            let parent = e.parent.and_then(|p| ids.get(p).copied()).filter(|&p| p != usize::MAX);
-            let t = self.track(&path, parent);
-            ids[i] = t;
-            let mut flags = 0;
-            if e.exiting { flags |= EXITING }
-            if e.scrolling { flags |= SCROLLING }
-            if e.in_growing_row || e.revealing { flags |= GROWING }
-            if e.live_intent != 0 { flags |= LIVE }
-            if e.virtual_extent { flags |= VIRTUAL }
-            if e.role == "text" { flags |= TEXT }
-            if e.role == "button" { flags |= BUTTON }
-            if ink[i] { flags |= INK }
-            let track = &mut self.tracks[t];
-            if track.frames.last().is_some_and(|f| f.0 == k) {
-                continue; // a duplicate path this frame: keep the first
-            }
-            track.parent = parent.or(track.parent);
-            track.role = e.role;
-            if track.text.is_none() { track.text = e.text.clone().filter(|t| !t.is_empty()); }
-            // A field's words change as they're typed (a link's words are its own).
-            if let Some(words) = e.text.as_deref().filter(|t| !t.is_empty() && (!e.focusable || e.role == "link"))
-                && track.words.last().is_none_or(|w| w.1 != words)
-            {
-                track.words.push((k, words.to_owned()));
-            }
-            if e.focusable && e.role != "link" {
-                let words = e.text.as_deref().unwrap_or("");
-                if track.edits.last().map_or(!words.is_empty(), |w| w.1 != words) { track.edits.push((k, words.to_owned())); }
-            }
-            let text_rect = e.text_size.and_then(|[tw, th]| {
-                if tw <= 0.0 || th <= 0.0 { return None; }
-                let iw = (e.rect[2] - e.inset[0] - e.inset[2]).max(0.0);
-                let ih = (e.rect[3] - e.inset[1] - e.inset[3]).max(0.0);
-                let raw = [e.rect[0] + e.inset[0], e.rect[1] + e.inset[1], tw.min(iw), th.min(ih)];
-                let clipped = painted::meet(&raw, &e.visible);
-                (area(&clipped) > 0.0).then_some(clipped)
-            });
-            track.frames.push((k, Snap { rect: e.rect, vis: e.visible, text_rect, op: e.opacity, scale: e.scale, flags, phase: e.loop_phase.map_or(f32::NAN, |p| p as f32), scrolled: e.scrolled }));
-            if let Some(paints) = paints {
-                track.paint.resize(track.frames.len() - 1, None);
-                track.paint.push(paints.get(&(e.path.clone(), e.exiting)).cloned());
-            }
+    pub(super) fn flush(&mut self, kind: &'static str, out: &mut Vec<Finding>) {
+        if let Some((fk, element, base)) = self.start.take() {
+            let detail = if self.last > fk {
+                format!("{base} (frames {fk}–{})", self.last)
+            } else {
+                base
+            };
+            out.push(Finding { kind, element, frame: fk, detail });
         }
     }
 }
@@ -329,11 +141,18 @@ impl fmt::Display for Finding {
 
 /// A readable name: its keyed segments from the row down (`row-3/bubble`).
 pub fn short(path: &str) -> String {
-    let segs: Vec<&str> = path.split('/').collect();
-    let keyed: Vec<usize> = (0..segs.len()).filter(|&i| !segs[i].starts_with('#')).collect();
-    let from = keyed.len().saturating_sub(2);
-    let start = keyed.get(from).copied().unwrap_or(0);
-    segs[start..].join("/")
+    let (mut found, mut start, mut end) = (0usize, 0usize, path.len());
+    for (idx, _) in path.rmatch_indices('/') {
+        let seg_start = idx + 1;
+        if !path[seg_start..end].starts_with('#') {
+            start = seg_start;
+            found += 1;
+            if found == 2 { return path[start..].to_owned(); }
+        }
+        end = idx;
+    }
+    if !path[..end].starts_with('#') { start = 0; }
+    path[start..].to_owned()
 }
 
 fn area(r: &[f32; 4]) -> f32 {
@@ -434,7 +253,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let paired = handovers::check(rec, &mut out);
     let mut left: HashMap<usize, Vec<(usize, Snap)>> = HashMap::new(); // frame → (track, last state) of pop-outs
     let mut ks: Vec<&usize> = deaths.keys().collect();
-    ks.sort();
+    ks.sort_unstable();
     for &k in ks {
         for i in outermost(&deaths[&k]) {
             if paired.deaths.contains(&(k, i)) { continue; }
@@ -462,7 +281,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         }
     }
     let mut ks: Vec<&usize> = births.keys().collect();
-    ks.sort();
+    ks.sort_unstable();
     for &k in ks {
         for i in outermost(&births[&k]) {
             if paired.births.contains(&(k, i)) { continue; }
@@ -476,7 +295,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 || (s.rect[2] - first.rect[2]).abs() > 0.5 || (s.rect[3] - first.rect[3]).abs() > 0.5
                 || (s.vis[2] - first.vis[2]).abs() > 0.5 || (s.vis[3] - first.vis[3]).abs() > 0.5)
                 // A row mounting under a point tall that grows open, however gently it starts.
-                || first.rect[3] < 1.0 && (k + 1..=k + (0.25 * rec.hz) as usize).filter_map(|j| t.at(j)).any(|s| s.rect[3] >= 1.0);
+                || first.rect[3] < 1.0 && (k + 1..=k.saturating_add((0.25 * safe_hz(rec.hz)) as usize).min(rec.frames)).filter_map(|j| t.at(j)).any(|s| s.rect[3] >= 1.0);
             if grows || transitioning(i, k, k + 2) {
                 continue;
             }
@@ -484,7 +303,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             let handoff = left.get(&k).and_then(|l| l.iter().find(|(j, _)| tr[*j].text.is_some() && tr[*j].text == t.text || last_seg(&tr[*j].path) == last_seg(&t.path)));
             let mut detail = format!("mounted at opacity {:.2}, {:.0}×{:.0} at ({:.0},{:.0}) with no transition", first.op, first.rect[2], first.rect[3], first.rect[0], first.rect[1]);
             if let Some((j, s)) = handoff {
-                detail += &format!("; replaces {} which vanished from ({:.0},{:.0}) this frame (identity lost)", short(&tr[*j].path), s.rect[0], s.rect[1]);
+                write!(detail, "; replaces {} which vanished from ({:.0},{:.0}) this frame (identity lost)", short(&tr[*j].path), s.rect[0], s.rect[1]).ok();
             }
             if moved >= rule("appear-then-jump") {
                 out.push(Finding { kind: "appear-then-jump", element: short(&t.path), frame: k, detail: format!("{detail}, then moved {moved:.0} pt") });
@@ -534,6 +353,9 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             entering && b.op >= rule("faint") && b.flags & INK != 0 && b.flags & (GROWING | EXITING) == 0
         }).count()
     };
+    // Witnessed anchor checks run before generic geometry heuristics and survive loads/intents/dedup.
+    let mut witnessed: Vec<Finding> = Vec::new();
+    anchors::check(rec, &mut witnessed);
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
     for (i, t) in tr.iter().enumerate() {
         if loops.contains(&i) || t.frames.len() < 3 { continue; }
@@ -596,8 +418,34 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 }
             }
             // Motion segments: frames that move this edge against its scroll, through the odd
-            // still frame at a turn (a spring's peak), until it rests three frames.
-            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| (fs[j].0 == fs[j - 1].0 + 1).then(|| own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))).collect();
+            // still frame at a turn (a spring's peak), until it rests three frames. A one-frame
+            // offscreen scroll rebase (a capped fold landing its lifted remainder into the
+            // pinned scroll offset while the element's screen edge stays continuous) starts a
+            // new coordinate origin rather than reversing the glide.
+            let scroll_step = |idx: usize| -> f32 {
+                if axis >= 2 || idx == 0 || fs[idx].0 != fs[idx - 1].0 + 1 { return 0.0; }
+                fs[idx].1.scrolled.get(axis).copied().unwrap_or(0.0) - fs[idx - 1].1.scrolled.get(axis).copied().unwrap_or(0.0)
+            };
+            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| {
+                if fs[j].0 != fs[j - 1].0 + 1 { return None; }
+                if axis < 2 {
+                    let (ds, prev_ds) = (scroll_step(j), scroll_step(j - 1));
+                    let next_ds = if j + 1 < fs.len() { scroll_step(j + 1) } else { 0.0 };
+                    let de = edge(&fs[j].1, axis) - edge(&fs[j - 1].1, axis);
+                    let prev_de = if j >= 2 && fs[j - 1].0 == fs[j - 2].0 + 1 {
+                        edge(&fs[j - 1].1, axis) - edge(&fs[j - 2].1, axis)
+                    } else {
+                        0.0
+                    };
+                    if (ds - prev_ds).abs() >= rule("offset-jump")
+                        && (ds - next_ds).abs() >= rule("offset-jump")
+                        && (de - prev_de).abs() < rule("jump")
+                    {
+                        return None;
+                    }
+                }
+                Some(own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))
+            }).collect();
             let moving = |j: usize| d[j - 1].is_some_and(|x| x.abs() > 0.01);
             let mut j = 1;
             while j < fs.len() {
@@ -627,7 +475,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                     }
                 }
                 let reversals = signs.len().saturating_sub(1);
-                if reversals == 0 { continue; }
+                if reversals == 0 || excursion::centered_rotation_aabb(seg) { continue; }
                 let dir = if travel.abs() > 0.5 { travel.signum() } else { signs[0] };
                 let past = vals.iter().map(|v| (v - rest) * dir).fold(0.0f32, f32::max);
                 let back = vals.iter().map(|v| (start - v) * dir).fold(0.0f32, f32::max);
@@ -652,7 +500,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         while j < fs.len() {
             let s = fs[j].1;
             if fs[j].0 <= rec.start || s.op < 0.6 || s.flags & EXITING != 0 || s.flags & INK == 0 || !seen(&s, size) { j += 1; continue; }
-            let horizon = fs[j].0 + (0.3 * rec.hz) as usize;
+            let horizon = fs[j].0.saturating_add((0.3 * safe_hz(rec.hz)) as usize);
             let mut low = s.op;
             let mut low_at = j;
             let mut back = None;
@@ -698,13 +546,14 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         }
     }
     excursion::check(rec, &loops, &mut geo);
+    scroll::pinned_tail_jitter(rec, &loops, &mut geo);
     // A child that rides its parent's motion is reported at the parent.
     let reported: HashSet<(usize, &str, usize)> = geo.iter().map(|(i, f)| (*i, f.kind, f.frame)).collect();
     for (i, f) in geo.iter() {
         let mut p = tr[*i].parent;
         let mut dup = false;
         while let Some(j) = p {
-            if ["reversal", "overshoot", "jiggle", "excursion", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"].contains(&f.kind) && (0..=2).any(|o| reported.contains(&(j, f.kind, f.frame.saturating_sub(o))) || reported.contains(&(j, f.kind, f.frame + o))) {
+            if ["reversal", "overshoot", "jiggle", "excursion", "pinned-tail-jitter", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"].contains(&f.kind) && (0..=2).any(|o| reported.contains(&(j, f.kind, f.frame.saturating_sub(o))) || reported.contains(&(j, f.kind, f.frame + o))) {
                 dup = true;
                 break;
             }
@@ -718,15 +567,32 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     commits::scroll_commits(rec, &mut out);
     scroll::check(rec, &mut out);
     scroll::unpinned(rec, &mut out);
+    scroll::fold_header_overlap(rec, &mut out);
     overlap::check(rec, &mut out);
     series::transient_dwell(rec, &loops, &parents, &mut out);
     kicks::kicks(rec, &loops, &mut out);
+    jitter::check(rec, &loops, &mut out);
     // A load swaps the page in on its frame: what mounts, unmounts or moves then is the swap.
     out.retain(|f| !(["pop-in", "pop-out", "jump", "step-snap", "offset-jump", "appear-then-jump", "fade-snap"].contains(&f.kind)
         && rec.loads.iter().any(|&l| f.frame >= l && f.frame <= l + 2)));
     painted::intended(rec, &mut out);
+    folds::check(rec, &loops, &mut witnessed);
+    viewport::check(rec, &mut witnessed);
+    exits::check(rec, &mut witnessed);
+    ownership::check(rec, &mut witnessed);
+    seams::check(rec, &mut witnessed);
+    contracts::check(rec, &mut witnessed);
+    out.extend(witnessed);
     let pixels = regions::regions(rec, &loops, &out);
     out.extend(pixels);
+    for (frame, element, detail, more) in &rec.invariants {
+        let detail = if *more > 0 {
+            format!("{detail} (and {more} later frames)")
+        } else {
+            detail.clone()
+        };
+        out.push(Finding { kind: "invariant", element: short(element), frame: *frame, detail });
+    }
     out.sort_by_key(|f| (f.frame, f.kind));
     out
 }
@@ -735,6 +601,8 @@ fn last_seg(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+#[cfg(test)]
+mod detectors_tests;
 #[cfg(test)]
 #[path = "check_tests.rs"]
 mod tests;

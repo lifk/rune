@@ -19,19 +19,29 @@ pub(crate) struct PendingIsland {
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) srgb_blend: bool,
+    pub(super) click_through_empty: bool,
+    pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
+    pub(super) confirm_leave: bool,
+    pub(super) ambient_period: Option<std::time::Duration>,
+    pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
+    pub(super) gpu: Option<crate::render::Gpu>,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
+    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
-    /// `App::on_frame_encoded` of an island made from its own `App`.
+    /// `App::on_frame_encoded` (independent `App` island) or `WebIsland::on_frame_encoded`
+    /// (shared-state sibling island).
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     pub(super) shared: Arc<SharedCore>,
     pub(super) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
     pub(super) control: Arc<IslandControl>,
-    pub(super) compositor_features: wgpu::Features,
+    pub(super) compositor_features: rune_gpu::Features,
     pub(super) extra_windows: Vec<PendingIsland>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
@@ -59,14 +69,20 @@ pub(crate) fn pending_from_app<S: 'static>(
     control: Arc<IslandControl>,
     independent_quit_unmounts: bool,
 ) -> Result<PendingIsland, String> {
-    IslandRegistry::validate_canvas_id(&canvas_id)?;
-    let shared_islands_unsupported = !app.web_islands.is_empty()
-        && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
-    super::super::app::PendingApp::check(
-        app.has_overlays,
-        !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
-        shared_islands_unsupported,
-    )?;
+    if let Err(err) = IslandRegistry::validate_canvas_id(&canvas_id) {
+        control.fail(err.clone());
+        return Err(err);
+    }
+    if !app.web_overlays.is_empty() {
+        let err = "web inline islands do not support overlays yet; attach overlays to the main App";
+        control.fail(err);
+        super::super::web_math::islands::fail_pending_web_islands(&mut app, err);
+        return Err(err.into());
+    }
+    if let Err(err) = super::super::app::PendingApp::check(&mut app) {
+        control.fail(err.clone());
+        return Err(err);
+    }
     let raw_windows = std::mem::take(&mut app.windows);
     let mut extra_windows = Vec::with_capacity(raw_windows.len());
     for window in raw_windows {
@@ -77,15 +93,24 @@ pub(crate) fn pending_from_app<S: 'static>(
     let size = app.spec.size;
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
+    let srgb_blend = app.runtime.srgb_blend;
+    let click_through_empty = app.click_through_empty;
+    let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
+    let confirm_leave = app.confirm_leave;
+    let ambient_period = app.ambient_period;
+    let unfocused_period = app.unfocused_period;
+    let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
+    let gpu = app.gpu.take();
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
+    let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
     let on_ready = app.on_ready.take();
     let on_frame_encoded = app.on_frame_encoded.take();
     let on_gpu_fallback = app.on_gpu_fallback.take();
     let shared = app.shared.core.clone();
-    let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
+    let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
     #[cfg(debug_assertions)]
     let dev_state_key = app
         .dev_state
@@ -109,10 +134,19 @@ pub(crate) fn pending_from_app<S: 'static>(
         size,
         fit_height,
         transparent,
+        srgb_blend,
+        click_through_empty,
+        preserve_host_focus,
         keep_awake,
+        confirm_leave,
+        ambient_period,
+        unfocused_period,
+        cpu_first,
         gpu_loss_policy,
+        gpu,
         font_urls,
         late_font_urls,
+        on_demand_fonts,
         on_ready,
         on_frame_encoded,
         on_gpu_fallback,
@@ -136,16 +170,34 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     shared: Arc<SharedCore>,
 ) -> PendingIsland {
     let (state, defaults) = parent.sibling_blueprint();
+    let shared_typed = parent.shared_handle();
     let canvas_id = island.canvas_id.clone();
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
+    let srgb_blend = defaults.srgb_blend;
+    let click_through_empty = island.click_through_empty;
+    let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
+    let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
+    let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
+        island.on_frame_drawn.take().map(|f| f as crate::frame::encoded::OnFrameDrawn<S>);
+    let on_frame_encoded = island.take_frame_encoded();
+    let redraw_key = island.redraw_key.take();
     let shared_for_app = shared.clone();
     let spec_fonts = defaults.fonts;
     let start: StartFn = Box::new(move |_fonts, viewport, env, wake, live_wake| {
-        let sibling = SharedIslandRuntime::new_sibling(state, defaults, &island, viewport, env, live_wake);
+        let (sibling, observability) = SharedIslandRuntime::start_sibling(
+            state,
+            defaults,
+            &mut island,
+            viewport,
+            env,
+            live_wake,
+            redraw_key,
+        );
+        let sibling = sibling.with_shared(shared_typed);
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);
@@ -154,11 +206,13 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
                 rt: sibling,
                 shared_core: shared_for_app,
                 initial_shared: Vec::new(),
+                on_frame_drawn,
             }),
             menus,
             shortcuts,
             fonts: spec_fonts,
-            observability: crate::frame::stage::HostObservability::new(Default::default(), None),
+            observability,
+            prewarm_shaders: Vec::new(),
         }
     });
     PendingIsland {
@@ -169,18 +223,27 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         size,
         fit_height,
         transparent,
+        srgb_blend,
+        click_through_empty,
+        preserve_host_focus,
         keep_awake,
+        confirm_leave: false,
+        ambient_period: None,
+        unfocused_period: None,
+        cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
+        gpu: None,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
+        on_demand_fonts: Vec::new(),
         on_ready,
-        on_frame_encoded: None,
+        on_frame_encoded,
         on_gpu_fallback: None,
         shared,
         independent_shared: false,
         independent_quit_unmounts: false,
         control: handle.inner,
-        compositor_features: wgpu::Features::empty(),
+        compositor_features: rune_gpu::Features::empty(),
         extra_windows: Vec::new(),
         #[cfg(debug_assertions)]
         dev_state_key: None,
@@ -198,18 +261,20 @@ pub fn mount_island<S: 'static>(
     canvas_id: impl Into<String>,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
-    console_error_panic_hook::set_once();
+    super::super::panic_hook::install();
     super::super::segmenter::install();
     let canvas_id = canvas_id.into();
     IslandRegistry::validate_canvas_id(&canvas_id)?;
     let app_handle = app.handle();
     let island_handle = IslandHandle::new(canvas_id.clone());
+    app_handle.shared.bind_web_island(&island_handle);
     app.canvas_id = Some(canvas_id.clone());
     app.full_viewport = false;
     app.web_document = false;
+    let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
     let pending = pending_from_app(
-        canvas_id.clone(),
         canvas_id,
+        window_key,
         app,
         island_handle.inner.clone(),
         true,

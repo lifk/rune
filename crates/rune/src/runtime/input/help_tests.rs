@@ -83,7 +83,7 @@ fn a_link_shows_its_own_help_under_its_glyphs() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, linked, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
         let boxes = rt.link_boxes(i, rt.drawn_box(i));
         let b = boxes.iter().find(|(j, _)| *j == 1).unwrap().1;
         let a = boxes.iter().find(|(j, _)| *j == 0).unwrap().1;
@@ -172,10 +172,10 @@ fn link_tooltip_lays_out_only_hovered_link() {
     let mut rt = Runtime::new(Doc { body, links }, view, (320.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).expect("text node");
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
     let drawn_boxes = rt.link_boxes(i, rt.drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.tree.nodes[i].text.as_ref().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();
@@ -280,13 +280,13 @@ fn link_help_hits_lay_out_only_links_with_help() {
     let plain_rect = rt.drawn_box(plain_i);
     let all_boxes = rt.link_boxes(doc_i, doc_rect);
 
-    let wrapped_k = rt.tree.nodes[doc_i].text.as_ref().unwrap().cold.links.iter()
+    let wrapped_k = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
         .position(|l| l.id == "wrapped").unwrap();
     let wrapped_boxes: Vec<[f32; 4]> = all_boxes.iter().filter(|(j, _)| *j == wrapped_k).map(|(_, r)| *r).collect();
     assert!(wrapped_boxes.len() >= 2, "expected wrapped link to span at least 2 line boxes, got {}", wrapped_boxes.len());
 
     // Expected help hits computed from laying out every link and filtering to those with help.
-    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text.as_ref().unwrap().cold.links.iter()
+    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
         .map(|l| l.help.is_some())
         .collect();
     let expected_for_clip = |clip: [f32; 4], seq: usize| -> Vec<(super::NodeId, [f32; 4], usize, Option<usize>)> {
@@ -705,7 +705,7 @@ fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
     assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 1);
 
     let update = rt.a11y_update().expect("a11y tree updated for tooltip");
-    let tip_node = update.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Tooltip).expect("Tooltip role in a11y tree");
+    let tip_node = update.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::Tooltip).expect("Tooltip role in a11y tree");
     let bounds = tip_node.1.bounds().expect("Tooltip bounds");
     assert!(bounds.y1 <= anchor[1] as f64, "a11y tooltip bounds reflect Top placement: {bounds:?}");
 }
@@ -727,7 +727,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, iconed, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
         let boxes = rt.core().inline_icon_boxes(i, rt.drawn_box(i));
         assert_eq!(boxes.len(), 1, "zoom {k}: one icon with help: {boxes:?}");
         let (pill, b) = boxes[0];
@@ -748,7 +748,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
 fn an_inline_icons_help_is_its_own_over_its_elements() {
     let mut rt = Runtime::new(-1.0, iconed, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
     let (b, e) = (rt.core().inline_icon_boxes(i, rt.drawn_box(i))[0].1, rt.drawn_box(i));
     let (text, _) = rest(&mut rt, (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5).expect("tip on the icon");
     assert_eq!(text, "From the terminal");
@@ -759,7 +759,7 @@ fn an_inline_icons_help_is_its_own_over_its_elements() {
 
 #[test]
 fn a_named_inline_icon_is_an_image_in_the_accessibility_tree_where_it_draws() {
-    use accesskit::Role;
+    use rune_a11y::Role;
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let font = crate::TextStyle::new(16.0, 400.0);
         crate::col().w_full().gap(8.0)

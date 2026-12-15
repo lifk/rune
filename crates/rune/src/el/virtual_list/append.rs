@@ -3,50 +3,105 @@
 use super::*;
 
 impl VirtualList {
-    /// Attempts the `El::virtual_rows_append_only` fast path when `count > self.keys.len()` and
-    /// `self.keys` is non-empty: checks the existing prefix with [`Self::mismatch_before_append`]
-    /// (warning once in debug builds on a broken promise), reads only `self.keys.len()..count`,
-    /// and delegates to [`Self::append_keys`]. Returns `None` to fall back to the full path.
-    pub(crate) fn try_append_rows<'a>(
+    /// Attempts the `El::virtual_rows_append_only` fast path when `count > logical_item_count()`
+    /// and `self.keys` is non-empty: checks the existing prefix (including captured Frame-0
+    /// bootstrap probes when unhydrated) with [`Self::mismatch_before_append`] (warning once in
+    /// debug builds on a broken promise), hydrates any unhydrated Frame-0 prefix before reading
+    /// `logical_item_count()..count`, and delegates to [`Self::append_row_keys`]. Returns `None`
+    /// to fall back to the full path.
+    pub(crate) fn try_append_rows(
         &mut self,
         path: &str,
-        count: usize,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
         commit: u64,
-        offset: Option<f32>,
-        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
-    ) -> Option<Option<(String, f32)>> {
-        if self.keys.is_empty() || count <= self.keys.len() {
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        let logical_len = self.logical_item_count();
+        if self.keys.is_empty() || rows.count <= logical_len {
             return None;
         }
-        if let Some((i, got)) = self.mismatch_before_append(&mut key_at) {
+        if self.keys.len() < logical_len
+            && self
+                .prefix_bootstrap
+                .as_ref()
+                .and_then(|p| p.append_probes.as_ref())
+                .is_none()
+        {
+            return None;
+        }
+        if let Some((i, expected, got)) = self.mismatch_before_append(rows, state) {
             #[cfg(debug_assertions)]
-            crate::tooling::perf_warn::virtual_rows_append_broken(path, self.append_source, i, &self.keys[i], &got);
-            let _ = (path, i, got);
+            crate::tooling::perf_warn::virtual_rows_append_broken(
+                path,
+                self.append_source,
+                i,
+                expected.as_str(),
+                &got,
+            );
+            let _ = (path, i, expected, got);
             return None;
         }
-        let new = (self.keys.len()..count).map(|i| key_at(i).into_owned()).collect();
-        self.append_keys(new, commit, offset)
+        if self.keys.len() < logical_len {
+            let prefix_born = self.born.front().copied().unwrap_or(commit);
+            let tail = rows.collect_keys_range(state, self.keys.len()..logical_len);
+            self.append_row_keys_inner(tail, prefix_born, offset, false)?;
+            self.prefix_bootstrap = None;
+        }
+        let new = rows.collect_keys_range(state, logical_len..rows.count);
+        self.append_row_keys_inner(new, commit, offset, true)
     }
 
-    /// Checks whether the existing rows still match `key_at` before taking the append-only fast
-    /// path. Always probes the start, midpoint and end of `self.keys` (at most 3 calls, O(1));
-    /// debug builds also check the currently mounted window (`self.range`). Returns the first
-    /// mismatched `(index, actual_key)`, or `None` when every checked row matches.
-    pub(crate) fn mismatch_before_append<'a>(
+    /// Checks whether the existing rows still match `rows` before taking the append-only fast
+    /// path. Always probes the start, midpoint and end of the logical row range (at most 3 calls,
+    /// O(1), using captured [`PrefixBootstrap::append_probes`] while prefix-bootstrapped); debug
+    /// builds also check the currently mounted window (`self.range`). Returns the first mismatched
+    /// `(index, expected_key, actual_key)`, or `None` when every checked row matches.
+    pub(crate) fn mismatch_before_append(
         &self,
-        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
-    ) -> Option<(usize, String)> {
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
+    ) -> Option<(usize, RowKey, String)> {
         let len = self.keys.len();
         if len == 0 {
+            return None;
+        }
+        let probes = self
+            .prefix_bootstrap
+            .as_ref()
+            .filter(|p| len < p.total_items)
+            .and_then(|p| p.append_probes.as_deref());
+        if let Some(probes) = probes {
+            if let Some(got) = rows.key_mismatch(state, 0, self.keys[0].as_str()) {
+                return Some((0, self.keys[0].clone(), got));
+            }
+            let mut prev = 0usize;
+            for (i, expected) in probes {
+                if *i == prev { continue; }
+                prev = *i;
+                if let Some(got) = rows.key_mismatch(state, *i, expected.as_str()) {
+                    return Some((*i, expected.clone(), got));
+                }
+            }
+            #[cfg(debug_assertions)]
+            {
+                let start = self.range.start.min(len);
+                let end = self.range.end.min(len);
+                for i in start..end {
+                    if i == 0 || i == probes[0].0 || i == probes[1].0 { continue; }
+                    if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                        return Some((i, self.keys[i].clone(), got));
+                    }
+                }
+            }
             return None;
         }
         let mut prev = usize::MAX;
         for i in [0, len / 2, len - 1] {
             if i == prev { continue; }
             prev = i;
-            let got = key_at(i);
-            if got.as_ref() != self.keys[i] {
-                return Some((i, got.into_owned()));
+            if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                return Some((i, self.keys[i].clone(), got));
             }
         }
         #[cfg(debug_assertions)]
@@ -55,30 +110,62 @@ impl VirtualList {
             let end = self.range.end.min(len);
             for i in start..end {
                 if i == 0 || i == len / 2 || i == len - 1 { continue; }
-                let got = key_at(i);
-                if got.as_ref() != self.keys[i] {
-                    return Some((i, got.into_owned()));
+                if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                    return Some((i, self.keys[i].clone(), got));
                 }
             }
         }
         None
     }
 
-    /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
-    /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
-    /// key duplicates an existing row or another new key (the caller then falls back to
-    /// [`Self::set_keys`]). Otherwise returns `Some(anchor)`, matching [`Self::set_keys`].
+    #[cfg(test)]
     pub fn append_keys(
         &mut self,
         new: Vec<String>,
         commit: u64,
-        offset: Option<f32>,
-    ) -> Option<Option<(String, f32)>> {
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        self.append_row_keys(new.into_iter().map(RowKey::from).collect(), commit, offset)
+    }
+
+    /// Extends a Frame-0 prefix-bootstrapped list's contiguous key prefix without flagging
+    /// `append_only_fast`. Returns `None` without mutating `self` if any key duplicates.
+    pub(crate) fn extend_prefix_keys(
+        &mut self,
+        new: Vec<RowKey>,
+        fallback_commit: u64,
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        let prefix_born = self.born.front().copied().unwrap_or(fallback_commit);
+        self.append_row_keys_inner(new, prefix_born, offset, false)
+    }
+
+    /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
+    /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
+    /// key duplicates an existing row or another new key (the caller then falls back to
+    /// [`Self::set_keys_deduping`]). Otherwise returns `Some(anchor)`.
+    pub(crate) fn append_row_keys(
+        &mut self,
+        new: Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        self.append_row_keys_inner(new, commit, offset, true)
+    }
+
+    fn append_row_keys_inner(
+        &mut self,
+        new: Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+        mark_append_only: bool,
+    ) -> Option<Option<(String, f64)>> {
+        let vp = f64::from(self.viewport);
         if new.is_empty() {
             return Some(
                 offset
                     .and_then(|o| self.first_visible(o, |_| true))
-                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport)),
+                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp)),
             );
         }
         if new.len() == 1 {
@@ -95,16 +182,24 @@ impl VirtualList {
         }
         let anchor = offset
             .and_then(|o| self.first_visible(o, |_| true))
-            .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport));
+            .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
         let prev_len = self.keys.len();
-        let prev_rows = self.row_heights.len();
+        let prev_rows = self.measured.len();
         let added = new.len();
-        let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
-        let sums_fresh = !partial_grid_row
-            && !self.sums_stale.get()
-            && self.sums.borrow().len() == prev_rows + 1;
-        let added_rows = if self.grid_cols > 0 {
+        places::assert_row_count_fits_u32(prev_len.saturating_add(added));
+        let partial_grid_row = self.grid_cols > 0
+            && prev_rows > 0
+            && !self.is_grid_full_row(prev_len - 1)
+            && self.row_item_range(prev_rows - 1).len() < self.grid_cols;
+        let new_row_map = if self.grid_cols > 0 && self.grid_full_rows.is_some() {
+            Some(GridRowMap::build(prev_len + added, self.grid_cols, self.grid_full_rows.as_deref()))
+        } else {
+            None
+        };
+        let added_rows = if let Some(ref map) = new_row_map {
+            map.row_count(prev_len + added, self.grid_cols).saturating_sub(prev_rows)
+        } else if self.grid_cols > 0 {
             (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
             added
@@ -119,89 +214,147 @@ impl VirtualList {
         if track_estimates { self.estimates.reserve(added_rows); }
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
-        self.row_heights.reserve(added_rows);
-        if sums_fresh {
-            let mut sums = self.sums.borrow_mut();
-            sums.reserve(added_rows);
-            let mut y = sums.last().copied().unwrap_or(0.0);
-            for _ in 0..added_rows {
-                y += self.estimate + self.gap;
-                sums.push(y);
-            }
-        } else {
-            self.sums_stale.set(true);
-        }
         for key in new {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
-            self.keys.push(key);
+            self.keys.push_back(key);
             if track_no_anchor { self.row_no_anchor.push(false); }
-            self.born.push(commit);
+            self.born.push_back(commit);
         }
         if partial_grid_row {
             let last_row = prev_rows - 1;
-            self.measured[last_row] = None;
-            self.row_heights[last_row] = self.fallback_height(last_row);
-            self.sums_stale.set(true);
+            self.set_measured_slot(last_row, None);
+            self.sync_row_extent(last_row);
             self.heights_cache.clear_stamp();
         }
-        for _ in 0..added_rows {
-            self.measured.push(None);
-            if track_known { self.known.push(None); }
-            if track_estimates { self.estimates.push(None); }
-            self.row_heights.push(self.estimate);
+        self.measured.resize(prev_rows + added_rows, OptExtent::NONE);
+        if track_known { self.known.resize(prev_rows + added_rows, OptExtent::NONE); }
+        if track_estimates { self.estimates.resize(prev_rows + added_rows, OptExtent::NONE); }
+        if let Some(map) = new_row_map {
+            self.grid_row_map = map;
         }
+        if self.extents.has_stale() {
+            self.extents.append_stale(added_rows);
+        } else {
+            self.extents.append_default(added_rows);
+        }
+        if self.grid_row_map.is_active() {
+            for r in prev_rows..prev_rows + added_rows {
+                if let Some(h) = self.grid_full_row_height(r) {
+                    self.extents.set_extent(r, f64::from(h));
+                }
+            }
+        }
+        self.keys_gen = self.keys_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
-        self.reported_visible = None;
+        self.clear_reported_visible();
         #[cfg(debug_assertions)]
-        { self.append_only_fast = true; }
+        if mark_append_only {
+            self.append_only_fast = true;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = mark_append_only;
         Some(anchor)
     }
 
     /// Debug-only: warns once if a newly mounted existing row's key no longer matches what the
     /// list recorded before an `El::virtual_rows_append_only` fast path.
     #[cfg(debug_assertions)]
-    pub(crate) fn check_append_row_key<'a>(
+    pub(crate) fn check_append_row_key(
         &self,
         path: &str,
         i: usize,
         commit: u64,
-        key_at: impl FnOnce(usize) -> std::borrow::Cow<'a, str>,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
     ) {
-        if !self.append_only_fast || self.born[i] >= commit || self.shown.contains(&self.keys[i]) {
+        if !self.append_only_fast || self.born[i] >= commit || self.shown.contains(self.keys[i].as_str()) {
             return;
         }
-        let actual = key_at(i);
-        if actual.as_ref() != self.keys[i] {
+        if let Some(actual) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
             crate::tooling::perf_warn::virtual_rows_append_broken(
-                path, self.append_source, i, &self.keys[i], actual.as_ref(),
+                path, self.append_source, i, &self.keys[i], &actual,
             );
         }
     }
 
     /// The list's own scroll offset, and whether its window is pinned to its end, for its
-    /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list
+    /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list, or a
+    /// shared-viewport list with trailing content below it (`!sole_scroll_child && tail > 0.0`),
     /// is never pinned itself: it stands where the viewport's end leaves it.
-    pub fn at(&self, scroll: f32, pinned: bool) -> (f32, bool) {
-        if !self.nested {
-            return ((scroll - self.top).max(0.0), pinned);
+    pub fn at(&self, scroll: f64, pinned: bool) -> (f64, bool) {
+        let top = self.top;
+        if !self.nested && (self.sole_scroll_child || self.tail <= 0.0) {
+            return ((scroll - top).max(0.0), pinned);
         }
-        let offset = if pinned { self.extent() + self.tail - self.viewport } else { scroll - self.top };
+        let offset = if pinned {
+            self.extent() + self.tail + f64::from(self.viewport_end_inset.max(0.0)) - f64::from(self.viewport)
+        } else {
+            scroll - top
+        };
         (offset.max(0.0), false)
     }
 
-    /// [`VirtualList::at`], noting whether a nested list lies wholly above the viewport's top
-    /// and so anchors nothing (`select`, `hold` and the commits that anchor the reader).
-    pub fn locate(&mut self, scroll: f32, pinned: bool) -> (f32, bool) {
+    /// [`VirtualList::at`], noting whether a nested or shared-viewport list lies wholly above the
+    /// viewport's top and so anchors nothing (`select`, `hold` and the commits that anchor the
+    /// reader).
+    pub fn locate(&mut self, scroll: f64, pinned: bool) -> (f64, bool) {
         let at = self.at(scroll, pinned);
-        self.passed = self.nested && at.0 >= self.extent();
+        self.passed = !at.1 && (self.nested || !self.sole_scroll_child) && at.0 >= self.extent();
         at
     }
 
-    /// Whether the list is nested and wholly above the viewport's top, so it anchors nothing
-    /// ([`VirtualList::locate`]).
+    /// Whether the list is nested or shares its viewport and lies wholly above the viewport's top,
+    /// so it anchors nothing and unmounts once scrolled past overscan ([`VirtualList::locate`]).
     pub fn passed(&self) -> bool {
         self.passed
+    }
+
+    #[inline]
+    pub(crate) fn set_passed(&mut self, passed: bool) {
+        self.passed = passed;
+    }
+
+    /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative
+    /// to `viewport_origin` in list coordinates, subtracting the origin in `f64` before casting to
+    /// local `f32` paint/layout coordinates so sub-pixel and `1 pt` spans stay distinct past 2^24.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn row_local_span(&self, row: usize, viewport_origin: f64) -> (f32, f32) {
+        let pad = f64::from(self.pad_start());
+        let start = (pad + self.prefix(row) - viewport_origin) as f32;
+        let end = (pad + self.row_end(row.saturating_add(1)) - viewport_origin) as f32;
+        (start, end)
+    }
+
+    /// Exact `f64` rounding residual lost when projecting `pad_start + before_f64` and
+    /// `pad_end + after_f64` to `f32` layout padding once cumulative offsets reach 2^24 pt
+    /// (`0.0` below 2^24 pt).
+    #[inline]
+    pub(crate) fn padding_rounding_residual(&self) -> f64 {
+        const F32_INT_LIMIT: f64 = 16_777_216.0;
+        let start_f64 = f64::from(self.pad_start()) + self.before_f64;
+        let end_f64 = f64::from(self.pad_end()) + self.after_f64;
+        if start_f64 < F32_INT_LIMIT && end_f64 < F32_INT_LIMIT {
+            return 0.0;
+        }
+        (start_f64 - f64::from(self.pad_start() + self.before))
+            + (end_f64 - f64::from(self.pad_end() + self.after))
+    }
+
+    /// First anchor-eligible visible item's raw key and viewport-relative offset
+    /// (`self.top + row_start - scroll_offset`, negative when partially scrolled off the start
+    /// edge) for a viewport scrolled to `scroll_offset` along this list's axis.
+    ///
+    /// Stops once rows start at or past `scroll_offset + self.viewport` and skips
+    /// `El::no_scroll_anchor` rows, matching [`Self::first_visible`].
+    pub(crate) fn scroll_anchor(&self, scroll_offset: f64) -> Option<(String, f32)> {
+        self.scroll_anchor_wide(scroll_offset)
+            .map(|a| {
+                let rel = a.viewport_relative_start() as f32;
+                (a.key, rel)
+            })
+            .filter(|(_, rel)| *rel < self.viewport)
     }
 }

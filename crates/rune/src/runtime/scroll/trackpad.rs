@@ -8,6 +8,8 @@
 //! motion coasts with exponential deceleration (`SCROLL_DECAY`), overshoots and rebounds cleanly
 //! at list ends, and stops dead when the fingers rest before lifting or under reduced motion.
 
+mod host;
+
 use super::*;
 use crate::machine::{Attempt, Effects};
 
@@ -25,58 +27,160 @@ const FLING_HOLD: f64 = 0.10;
 /// Minimum release speed (points per second) required to engage momentum coasting.
 const MIN_COAST_VELOCITY: f32 = 40.0;
 /// Maximum release speed (points per second), matching `TouchEffect::Fling`.
-const MAX_COAST_VELOCITY: f32 = 8000.0;
-/// Capacity of the fixed inline velocity sample buffer.
+pub(super) const MAX_COAST_VELOCITY: f32 = 8000.0;
+/// Minimum opposite-sign travel (points) from the running extremum required to trim prior
+/// history as a genuine reversal rather than finger-lift micro-jitter.
+const REVERSAL_HYSTERESIS: f32 = 6.0;
+/// Timestamps within this tolerance (seconds) coalesce into the latest sample slot.
+pub(super) const TIME_EPS: f64 = 1e-9;
+/// Minimum sample time span (seconds) required to compute a finite release velocity.
+const MIN_TIME_SPAN: f64 = 1e-6;
+/// Minimum centered time variance (seconds^2) required to divide in OLS regression.
+const MIN_TIME_VAR: f64 = 1e-13;
+/// Capacity of the fixed inline velocity ring buffer (power of two for mask indexing).
 const SAMPLES: usize = 16;
+
+const _: () = assert!(SAMPLES.is_power_of_two() && SAMPLES <= u8::MAX as usize);
+
+#[inline]
+fn delta_sign(delta: f32) -> i8 {
+    if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 }
+}
 
 #[cfg(test)]
 use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
 pub(in crate::runtime) use super::scroll_touch::inv_rubber_band;
 
-/// Fixed-capacity inline rolling history of `(time, cumulative_travel)` samples for touch and
-/// trackpad pans. Resets its anchor when travel reverses direction so a quick back-and-forth
-/// flings in the final direction.
+/// Fixed-capacity `Copy` ring buffer of `(time, cumulative_travel)` samples for touch,
+/// trackpad, and drag velocity tracking. Estimates release velocity with shifted-time ordinary
+/// least squares (OLS) linear regression and trims history to the turning point only once
+/// opposite-direction travel reaches `REVERSAL_HYSTERESIS`, so 1 px finger-lift jitter cannot
+/// cancel momentum.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::runtime) struct VelocityTrack {
-    buf: [(f64, f32); SAMPLES],
+    t: [f64; SAMPLES],
+    x: [f32; SAMPLES],
+    /// Extremum position reached along `dir`.
+    peak: f32,
+    /// Next slot index to write (`0..SAMPLES`).
+    head: u8,
+    /// Number of valid samples retained (`0..=SAMPLES`).
     len: u8,
+    /// Number of samples from the turning point `peak` through the newest sample (`0..=len`).
+    peak_age: u8,
+    /// Dominant travel sign (`-1`, `0`, or `+1`).
     dir: i8,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VelocityTrack>() == 200);
+
 impl VelocityTrack {
-    /// Starts a velocity history anchored at `(at, pos)`.
+    const EMPTY: Self = Self {
+        t: [0.0; SAMPLES],
+        x: [0.0; SAMPLES],
+        peak: 0.0,
+        head: 0,
+        len: 0,
+        peak_age: 0,
+        dir: 0,
+    };
+
+    /// Starts a velocity history anchored at `(at, pos)`. Non-finite inputs produce an empty
+    /// tracker that anchors on the first subsequent finite sample.
     pub(in crate::runtime) fn new(at: f64, pos: f32) -> Self {
-        let mut buf = [(0.0, 0.0); SAMPLES];
-        buf[0] = (at, pos);
-        Self { buf, len: 1, dir: 0 }
+        Self::anchored(at, pos, 0)
+    }
+
+    /// Starts a velocity history anchored at `(at, delta)` with initial direction from `delta`.
+    pub(super) fn seeded(at: f64, delta: f32) -> Self {
+        Self::anchored(at, delta, delta_sign(delta))
+    }
+
+    #[inline]
+    fn anchored(at: f64, pos: f32, dir: i8) -> Self {
+        if !at.is_finite() || !pos.is_finite() {
+            return Self::EMPTY;
+        }
+        let mut out = Self::EMPTY;
+        out.t[0] = at;
+        out.x[0] = pos;
+        out.peak = pos;
+        out.head = 1;
+        out.len = 1;
+        out.peak_age = u8::from(dir != 0);
+        out.dir = dir;
+        out
+    }
+
+    /// Ring-buffer slot index of the `offset`-th sample backwards from newest (`0` = newest).
+    #[inline]
+    fn back_idx(&self, offset: usize) -> usize {
+        (self.head as usize).wrapping_sub(1 + offset) & (SAMPLES - 1)
+    }
+
+    #[inline]
+    fn push_slot(&mut self, at: f64, pos: f32) {
+        let slot = self.head as usize;
+        self.t[slot] = at;
+        self.x[slot] = pos;
+        self.head = ((slot + 1) & (SAMPLES - 1)) as u8;
+        if (self.len as usize) < SAMPLES {
+            self.len += 1;
+        }
     }
 
     /// Records a movement of `delta` arriving at `at` reaching cumulative `pos`.
+    /// Non-finite and out-of-order samples are ignored without corrupting retained history.
     pub(in crate::runtime) fn record(&mut self, at: f64, delta: f32, pos: f32) {
-        let n = self.len as usize;
-        if n > 0 && at < self.buf[n - 1].0 - 1e-9 {
+        if !at.is_finite() || !delta.is_finite() || !pos.is_finite() {
             return;
         }
-        let sign = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-        if sign != 0 && self.dir != 0 && sign != self.dir && self.len > 0 {
-            let anchor = self.buf[self.len as usize - 1];
-            self.buf[0] = anchor;
-            self.len = 1;
-        }
-        if sign != 0 {
-            self.dir = sign;
-        }
-        let n = self.len as usize;
-        if n > 0 && (at - self.buf[n - 1].0).abs() <= 1e-9 {
-            self.buf[n - 1].1 = pos;
+        if self.len == 0 {
+            *self = Self::anchored(at, pos, delta_sign(delta));
             return;
         }
-        if n < SAMPLES {
-            self.buf[n] = (at, pos);
-            self.len += 1;
+        let last_idx = self.back_idx(0);
+        let last_t = self.t[last_idx];
+        if at < last_t - TIME_EPS {
+            return;
+        }
+        if at - last_t >= FLING_HOLD {
+            *self = Self::anchored(at, pos, delta_sign(delta));
+            return;
+        }
+        let same_ts = at - last_t <= TIME_EPS;
+        let mut pullback = false;
+        if self.dir == 0 {
+            let sign = delta_sign(delta);
+            if sign != 0 {
+                self.dir = sign;
+                self.peak = pos;
+                self.peak_age = 1;
+            }
         } else {
-            self.buf.copy_within(1.., 0);
-            self.buf[SAMPLES - 1] = (at, pos);
+            // Widen to f64 so extreme finite f32 positions never overflow subtraction.
+            let shift = (f64::from(pos) - f64::from(self.peak)) * f64::from(self.dir);
+            if shift >= 0.0 {
+                self.peak = pos;
+                self.peak_age = 1;
+            } else if -shift >= f64::from(REVERSAL_HYSTERESIS) {
+                // O(1) ring trim: retain only samples from the turning point onwards.
+                self.len = self.peak_age.clamp(1, self.len);
+                self.dir = -self.dir;
+                self.peak = pos;
+                self.peak_age = 1;
+            } else {
+                pullback = true;
+            }
+        }
+        if same_ts {
+            self.x[last_idx] = pos;
+        } else {
+            self.push_slot(at, pos);
+            if pullback {
+                self.peak_age = self.peak_age.saturating_add(1).min(self.len);
+            }
         }
     }
 
@@ -84,70 +188,115 @@ impl VelocityTrack {
     /// rested for at least `FLING_HOLD`, moved slower than `MIN_COAST_VELOCITY`, or had no
     /// measurable time span.
     pub(in crate::runtime) fn release_velocity(&self, now: f64) -> f32 {
-        let n = self.len as usize;
-        if n < 2 {
+        if !now.is_finite() || self.len < 2 {
             return 0.0;
         }
-        let newest = self.buf[n - 1];
-        if now - newest.0 >= FLING_HOLD {
+        let newest_idx = self.back_idx(0);
+        let t_last = self.t[newest_idx];
+        if now - t_last >= FLING_HOLD {
             return 0.0;
         }
-        let cutoff = newest.0 - VELOCITY_WINDOW;
-        let mut oldest_idx = n - 1;
-        while oldest_idx > 0 && self.buf[oldest_idx - 1].0 >= cutoff {
-            oldest_idx -= 1;
+        let len = self.len as usize;
+        let mut count = 1usize;
+        while count < len && t_last - self.t[self.back_idx(count)] <= VELOCITY_WINDOW {
+            count += 1;
         }
-        if oldest_idx == n - 1 {
+        if count < 2 {
             // Single slow interval between `VELOCITY_WINDOW` and `FLING_HOLD`.
-            if newest.0 - self.buf[n - 2].0 < FLING_HOLD {
-                oldest_idx = n - 2;
+            if t_last - self.t[self.back_idx(1)] < FLING_HOLD {
+                count = 2;
             } else {
                 return 0.0;
             }
         }
-        let oldest = self.buf[oldest_idx];
-        let dt = newest.0 - oldest.0;
-        if dt <= 1e-6 {
+        let span = t_last - self.t[self.back_idx(count - 1)];
+        if !span.is_finite() || span <= MIN_TIME_SPAN {
             return 0.0;
         }
-        let v = (newest.1 - oldest.1) / dt as f32;
-        if !v.is_finite() || v.abs() < MIN_COAST_VELOCITY {
+
+        // Shift both axes to the latest sample so large clock epochs (e.g. t = 1e6 s) and long
+        // cumulative travel retain full f64 precision in variance and covariance.
+        let x_last = f64::from(self.x[newest_idx]);
+        let mut sum_dt = 0.0_f64;
+        let mut sum_dx = 0.0_f64;
+        for k in 0..count {
+            let i = self.back_idx(k);
+            sum_dt += self.t[i] - t_last;
+            sum_dx += f64::from(self.x[i]) - x_last;
+        }
+        let inv_n = 1.0 / count as f64;
+        let mean_dt = sum_dt * inv_n;
+        let mean_dx = sum_dx * inv_n;
+
+        let mut var_t = 0.0_f64;
+        let mut cov_tx = 0.0_f64;
+        for k in 0..count {
+            let i = self.back_idx(k);
+            let dt = (self.t[i] - t_last) - mean_dt;
+            let dx = (f64::from(self.x[i]) - x_last) - mean_dx;
+            var_t += dt * dt;
+            cov_tx += dt * dx;
+        }
+        if !var_t.is_finite() || var_t <= MIN_TIME_VAR {
+            return 0.0;
+        }
+        let slope = cov_tx / var_t;
+        if !slope.is_finite() || slope.abs() < f64::from(MIN_COAST_VELOCITY) {
             0.0
         } else {
-            v.clamp(-MAX_COAST_VELOCITY, MAX_COAST_VELOCITY)
+            slope.clamp(f64::from(-MAX_COAST_VELOCITY), f64::from(MAX_COAST_VELOCITY)) as f32
         }
     }
 }
 
 /// Phase of a synthesized-momentum trackpad pan gesture.
-/// Kept `Copy` with `VelocityTrack` inline (one instance per runtime) to avoid allocating on pan start.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(in crate::runtime) enum State {
-    /// No trackpad pan is active.
+enum PanState {
     #[default]
     Idle,
-    /// `GesturePhase::Began` arrived at `at`, waiting for the first unclaimed non-zero delta
-    /// to pick the scroll viewport and axis.
     Armed { at: f64 },
-    /// Fingers are actively panning viewport `id` along `horizontal` with cumulative `travel`
-    /// and rolling velocity history `vel`.
-    Panning {
-        id: NodeId,
-        horizontal: bool,
-        travel: f32,
-        vel: VelocityTrack,
-    },
+    Panning { id: NodeId, horizontal: bool, travel: f32, vel: VelocityTrack },
+}
+
+/// Combined trackpad state: synthesized pan machine (Linux/BSD) plus host-momentum flag and
+/// macOS AppKit elastic overscroll state.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::runtime) struct State {
+    pan: PanState,
+    host_momentum: bool,
+    host: host::HostOverscroll,
 }
 
 impl State {
-    /// The viewport and axis currently being panned, while fingers are down.
+    #[allow(non_upper_case_globals)]
+    pub(in crate::runtime) const Idle: Self = Self { pan: PanState::Idle, host_momentum: false, host: host::HostOverscroll::IDLE };
+
+    #[inline]
     pub(in crate::runtime) fn panning(&self) -> Option<(NodeId, bool)> {
-        match *self {
-            State::Panning { id, horizontal, .. } => Some((id, horizontal)),
-            State::Idle | State::Armed { .. } => None,
-        }
+        match self.pan { PanState::Panning { id, horizontal, .. } => Some((id, horizontal)), _ => None }
     }
+    #[inline] pub(in crate::runtime) fn is_pan_idle(&self) -> bool { matches!(self.pan, PanState::Idle) }
+    #[inline] pub(in crate::runtime) fn is_active(&self) -> bool { !matches!(self.pan, PanState::Idle) || self.host.is_active() }
+    #[inline] pub(in crate::runtime) fn host_momentum(&self) -> bool { self.host_momentum }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline] pub(super) fn set_host_momentum(&mut self, yes: bool) { self.host_momentum = yes; }
+    #[inline] pub(super) fn host(&self) -> &host::HostOverscroll { &self.host }
+    #[inline] pub(super) fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
+    #[inline]
+    pub(in crate::runtime) fn holds_viewport(&self, id: NodeId, horizontal: bool, touch: Option<scroll_touch::TouchScroll>) -> bool {
+        let synth = match self.pan {
+            PanState::Panning { id: tp_id, horizontal: tp_h, .. } => tp_id == id && tp_h == horizontal,
+            PanState::Armed { .. } => matches!(touch, Some(scroll_touch::TouchScroll::Held { id: tid, horizontal: th, .. }) if tid == id && th == horizontal),
+            PanState::Idle => false,
+        };
+        synth || self.host.holds_viewport(id, horizontal, touch)
+    }
+}
+
+impl requests::ScrollTables {
+    #[inline]
+    pub(in crate::runtime) fn host_trackpad_momentum(&self) -> bool { self.trackpad_state().host_momentum() }
 }
 
 /// Events fed into the trackpad pan state machine.
@@ -180,56 +329,46 @@ pub(in crate::runtime) enum Effect {
 
 /// Pure transition function for trackpad pan, rubber-band, and momentum release.
 pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effect> {
-    match (*state, event) {
-        (State::Idle, Event::Began { now }) => {
-            *state = State::Armed { at: now };
+    match (state.pan, event) {
+        (PanState::Idle, Event::Began { now }) => {
+            state.pan = PanState::Armed { at: now };
             Effects::one(Effect::Catch)
         }
-        (State::Armed { at }, Event::Began { now }) => {
+        (PanState::Armed { at }, Event::Began { now }) => {
             if (now - at).abs() > 1e-9 {
-                *state = State::Armed { at: now };
+                state.pan = PanState::Armed { at: now };
             }
             Effects::none()
         }
-        (State::Panning { id, horizontal, .. }, Event::Began { now }) => {
-            *state = State::Armed { at: now };
+        (PanState::Panning { id, horizontal, .. }, Event::Began { now }) => {
+            state.pan = PanState::Armed { at: now };
             Effects::two(Effect::End { id, horizontal, velocity: 0.0 }, Effect::Catch)
         }
-        (State::Idle, Event::Delta { id, horizontal, delta, now }) => {
-            let mut vel = VelocityTrack::new(now, delta);
-            vel.dir = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-            *state = State::Panning { id, horizontal, travel: delta, vel };
-            Effects::two(
-                Effect::StartPan { id, horizontal },
-                Effect::Pan { id, horizontal, travel: delta },
-            )
+        (PanState::Idle, Event::Delta { id, horizontal, delta, now }) => {
+            let vel = VelocityTrack::seeded(now, delta);
+            state.pan = PanState::Panning { id, horizontal, travel: delta, vel };
+            Effects::two(Effect::StartPan { id, horizontal }, Effect::Pan { id, horizontal, travel: delta })
         }
-        (State::Armed { at }, Event::Delta { id, horizontal, delta, now }) => {
-            let vel = if (now - at).abs() > 1e-9 {
+        (PanState::Armed { at }, Event::Delta { id, horizontal, delta, now }) => {
+            let vel = if now - at > TIME_EPS {
                 let mut v = VelocityTrack::new(at, 0.0);
                 v.record(now, delta, delta);
                 v
             } else {
-                let mut v = VelocityTrack::new(now, delta);
-                v.dir = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-                v
+                VelocityTrack::seeded(now, delta)
             };
-            *state = State::Panning { id, horizontal, travel: delta, vel };
-            Effects::two(
-                Effect::StartPan { id, horizontal },
-                Effect::Pan { id, horizontal, travel: delta },
-            )
+            state.pan = PanState::Panning { id, horizontal, travel: delta, vel };
+            Effects::two(Effect::StartPan { id, horizontal }, Effect::Pan { id, horizontal, travel: delta })
         }
-        (State::Panning { id: cur, horizontal: cur_h, mut travel, mut vel }, Event::Delta { id, horizontal, delta, now }) => {
+        (PanState::Panning { id: cur, horizontal: cur_h, mut travel, mut vel }, Event::Delta { id, horizontal, delta, now }) => {
             if cur == id && cur_h == horizontal {
                 travel += delta;
                 vel.record(now, delta, travel);
-                *state = State::Panning { id: cur, horizontal: cur_h, travel, vel };
+                state.pan = PanState::Panning { id: cur, horizontal: cur_h, travel, vel };
                 Effects::one(Effect::Pan { id: cur, horizontal: cur_h, travel })
             } else {
-                let mut next_vel = VelocityTrack::new(now, delta);
-                next_vel.dir = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-                *state = State::Panning { id, horizontal, travel: delta, vel: next_vel };
+                let next_vel = VelocityTrack::seeded(now, delta);
+                state.pan = PanState::Panning { id, horizontal, travel: delta, vel: next_vel };
                 let mut effects = Effects::none();
                 effects.push(Effect::End { id: cur, horizontal: cur_h, velocity: 0.0 });
                 effects.push(Effect::StartPan { id, horizontal });
@@ -237,60 +376,82 @@ pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effec
                 effects
             }
         }
-        (State::Idle, Event::Ended { .. } | Event::Lost) => Effects::none(),
-        (State::Armed { .. }, Event::Ended { .. } | Event::Lost) => {
-            *state = State::Idle;
+        (PanState::Idle, Event::Ended { .. } | Event::Lost) => Effects::none(),
+        (PanState::Armed { .. }, Event::Ended { .. } | Event::Lost) => {
+            state.pan = PanState::Idle;
             Effects::one(Effect::ReleaseCatch)
         }
-        (State::Panning { id, horizontal, vel, .. }, Event::Ended { now }) => {
+        (PanState::Panning { id, horizontal, vel, .. }, Event::Ended { now }) => {
             let velocity = vel.release_velocity(now);
-            *state = State::Idle;
+            state.pan = PanState::Idle;
             Effects::one(Effect::End { id, horizontal, velocity })
         }
-        (State::Panning { id, horizontal, .. }, Event::Lost) => {
-            *state = State::Idle;
+        (PanState::Panning { id, horizontal, .. }, Event::Lost) => {
+            state.pan = PanState::Idle;
             Effects::one(Effect::End { id, horizontal, velocity: 0.0 })
         }
     }
 }
 
 impl RuntimeCore {
-    /// Fingers touched down for a phased trackpad gesture on a host without OS momentum.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn set_host_trackpad_momentum(&mut self, yes: bool) {
+        self.scroll.trackpad_mut().set_host_momentum(yes);
+    }
+    #[inline]
+    pub(in crate::runtime) fn host_trackpad_momentum(&self) -> bool { self.scroll.host_trackpad_momentum() }
+    #[inline]
+    pub(in crate::runtime) fn uses_host_trackpad(&self) -> bool {
+        self.scroll.trackpad_momentum() && self.host_trackpad_momentum()
+    }
+
     pub(in crate::runtime) fn trackpad_began(&mut self, now: f64) {
+        if self.host_trackpad_momentum() {
+            self.host_trackpad_began(self.input_clock(), self.scroll.wheel_momentum());
+            return;
+        }
         let effects = step(self.scroll.trackpad_mut(), Event::Began { now });
         self.apply_trackpad_effects(effects);
     }
 
-    /// Fingers lifted from a phased trackpad gesture on a host without OS momentum.
     pub(in crate::runtime) fn trackpad_ended(&mut self, now: f64) {
+        if self.scroll.host_trackpad_momentum() {
+            self.host_trackpad_ended(self.input_clock(), false, self.scroll.wheel_momentum());
+            return;
+        }
         let effects = step(self.scroll.trackpad_mut(), Event::Ended { now });
         self.apply_trackpad_effects(effects);
     }
 
-    /// Pointer left, focus was lost, or a phased trackpad gesture was cancelled mid-flight.
     pub(in crate::runtime) fn trackpad_lost(&mut self) {
+        if self.scroll.host_trackpad_momentum() {
+            self.host_trackpad_lost();
+            return;
+        }
         let effects = step(self.scroll.trackpad_mut(), Event::Lost);
         self.apply_trackpad_effects(effects);
     }
 
-    /// Whether a synthesized trackpad pan, held catch, or coast/rebound is currently active.
     #[inline]
     pub(in crate::runtime) fn has_active_trackpad_scroll(&self) -> bool {
-        !matches!(self.scroll.trackpad_state(), State::Idle) || self.pointer.touch_scroll().is_some()
+        self.scroll.trackpad_state().is_active() || self.pointer.touch_scroll().is_some()
     }
 
-    /// Cancels an active trackpad pan, held catch, or in-flight coast/rebound cleanly (clamping
-    /// any overscroll back into bounds) when reduced motion or trackpad momentum opt-out turns on.
+    /// Cancels an active trackpad pan, held catch, or coast/rebound (clamping overscroll).
     pub(in crate::runtime) fn cancel_trackpad_pan_clamped(&mut self) {
+        if self.scroll.host_trackpad_momentum() {
+            self.cancel_host_trackpad_clamped();
+        }
         if let Some((id, horizontal)) = self.scroll.trackpad_state().panning() {
-            *self.scroll.trackpad_mut() = State::Idle;
+            self.scroll.trackpad_mut().pan = PanState::Idle;
             self.interrupt_scroll_coast(Some((id, horizontal)));
-        } else if matches!(self.scroll.trackpad_state(), State::Armed { .. }) {
-            *self.scroll.trackpad_mut() = State::Idle;
+        } else if matches!(self.scroll.trackpad_state().pan, PanState::Armed { .. }) {
+            self.scroll.trackpad_mut().pan = PanState::Idle;
             if let Some(t) = self.pointer.touch_scroll() {
                 self.interrupt_scroll_coast(Some((t.id(), t.horizontal())));
             }
-        } else if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() {
+        } else if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal, .. }) = self.pointer.touch_scroll() {
             self.interrupt_scroll_coast(Some((id, horizontal)));
         }
     }
@@ -300,44 +461,107 @@ impl RuntimeCore {
     /// A pointer press over an overscrolled viewport zeroes momentum so the edge spring finishes
     /// returning to bounds without leaving the viewport stranded past its end.
     pub(in crate::runtime) fn interrupt_scroll_coast(&mut self, target: Option<(NodeId, bool)>) {
-        let Some(current) = self.pointer.touch_scroll() else { return };
         match target {
             None => {
-                if !matches!(current, scroll_touch::TouchScroll::Coasting { .. }) {
-                    return;
-                }
-                let (id, horizontal) = (current.id(), current.horizontal());
-                let in_bounds = if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                    if horizontal {
-                        st.x.motion = XMotion::Rest;
-                        st.x.offset >= 0.0 && st.x.offset <= st.x.max
+                if let Some(current) = self.pointer.touch_scroll()
+                    && matches!(current, scroll_touch::TouchScroll::Coasting { .. })
+                {
+                    let (id, horizontal) = (current.id(), current.horizontal());
+                    let in_bounds = if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                        if horizontal {
+                            st.x.motion = XMotion::Rest;
+                            st.x.offset >= 0.0 && st.x.offset <= st.x.max
+                        } else {
+                            st.halt();
+                            st.offset >= 0.0 && st.offset <= st.max
+                        }
                     } else {
-                        st.halt();
-                        st.offset >= 0.0 && st.offset <= st.max
+                        true
+                    };
+                    if in_bounds {
+                        *self.pointer.touch_scroll_mut() = None;
+                        self.paint.pixel_snap.settle_rigid(id);
                     }
-                } else {
-                    true
-                };
-                if in_bounds {
-                    *self.pointer.touch_scroll_mut() = None;
+                }
+                let mut settled_ids = Vec::new();
+                for (&id, st) in &mut self.scroll.scrolls {
+                    let mut settled = false;
+                    if st.coast_elastic[0] {
+                        st.x.motion = XMotion::Rest;
+                        st.coast_decel[0] = 0.0;
+                        if st.x.offset >= 0.0 && st.x.offset <= st.x.max {
+                            st.coast_elastic[0] = false;
+                            st.coast_keep_reduced[0] = false;
+                            settled = true;
+                        }
+                    } else if st.fling_snap[0] {
+                        st.fling_snap[0] = false;
+                        if matches!(st.x.motion, XMotion::Glide { snap: true, .. }) {
+                            st.x.motion = XMotion::Rest;
+                            settled = true;
+                        }
+                    }
+                    if st.coast_elastic[1] {
+                        st.halt();
+                        st.coast_decel[1] = 0.0;
+                        if st.offset >= 0.0 && st.offset <= st.max {
+                            st.coast_elastic[1] = false;
+                            st.coast_keep_reduced[1] = false;
+                            settled = true;
+                        }
+                    } else if st.fling_snap[1] {
+                        st.fling_snap[1] = false;
+                        if matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. }) {
+                            st.halt();
+                            settled = true;
+                        }
+                    }
+                    if settled {
+                        settled_ids.push(id);
+                    }
+                }
+                for id in settled_ids {
+                    self.paint.pixel_snap.settle_rigid(id);
                 }
             }
             Some((id, horizontal)) => {
-                if current.id() == id && current.horizontal() == horizontal {
-                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                        if horizontal {
-                            st.x.offset = st.x.offset.clamp(0.0, st.x.max);
-                            st.x.motion = XMotion::Rest;
-                        } else {
-                            st.offset = st.offset.clamp(0.0, st.max);
-                            st.halt();
-                        }
-                    }
+                let mut interrupted = false;
+                if let Some(current) = self.pointer.touch_scroll()
+                    && current.id() == id
+                    && current.horizontal() == horizontal
+                {
                     *self.pointer.touch_scroll_mut() = None;
+                    interrupted = true;
+                }
+                let axis = if horizontal { 0 } else { 1 };
+                if let Some(st) = self.scroll.scrolls.get_mut(&id)
+                    && (interrupted || st.coast_elastic[axis] || st.fling_snap[axis])
+                {
+                    if horizontal {
+                        st.x.offset = st.x.offset.clamp(0.0, st.x.max);
+                        st.x.motion = XMotion::Rest;
+                    } else {
+                        st.offset = st.offset.clamp(0.0, st.max);
+                        st.halt();
+                    }
+                    st.clear_fling_axis(axis);
+                    interrupted = true;
+                }
+                if interrupted {
+                    if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
+                        if horizontal {
+                            self.paint.pixel_snap.snap_rigid_x(id);
+                        } else {
+                            self.paint.pixel_snap.snap_rigid_y(id);
+                        }
+                    } else {
+                        self.paint.pixel_snap.settle_rigid(id);
+                    }
                 }
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {
-                    *self.scroll.trackpad_mut() = State::Idle;
+                    self.scroll.trackpad_mut().pan = PanState::Idle;
                 }
+                self.scroll.trackpad_mut().host_mut().on_interrupted(id, horizontal);
             }
         }
     }
@@ -361,7 +585,7 @@ impl RuntimeCore {
         if delta == 0.0 {
             return;
         }
-        self.scroll_input_begins();
+        self.wheel_input_begins();
         let now = self.now_clock();
         let live_id = |rt: &Self, id: NodeId, h: bool| {
             rt.tree.node_index.get(&id).is_some_and(|&i| rt.is_scroll_viewport(i, h))
@@ -395,7 +619,13 @@ impl RuntimeCore {
             };
             (id, held)
         };
+        if !horizontal { self.cancel_glide_reveal_for(id); }
 
+        let before_offset = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map(|s| (s.x.offset, s.offset));
         let effects = step(
             self.scroll.trackpad_mut(),
             Event::Delta { id, horizontal, delta, now },
@@ -406,6 +636,21 @@ impl RuntimeCore {
         } else {
             log_event!(self, "trackpad {dy:.1}");
             self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, true, true, held);
+        }
+        if let Some(st) = self.scroll.scrolls.get(&id) {
+            let (nx, ny, max_x, max_y) = (st.x.offset, st.offset, st.x.max, st.max);
+            let moved = before_offset.is_some_and(|(bx, by)| (nx - bx).abs() > 1e-6 || (ny - by).abs() > 1e-6);
+            let in_bounds = nx >= 0.0 && nx <= max_x && ny >= 0.0 && ny <= max_y;
+            if self.paint.has_active_retained_layers() {
+                if in_bounds {
+                    let residual = if horizontal { rune_motion::Vec2::new(-dx, 0.0) } else { rune_motion::Vec2::new(0.0, -dy) };
+                    let _ = self.route_wheel_to_retained_pose(id, rune_motion::Vec2::new(nx as f32, ny as f32), residual, moved);
+                } else {
+                    self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::OutsidePaintedCoverage);
+                }
+            } else if moved && in_bounds && self.paint.has_presenter() {
+                self.request_lazy_pose_arm_for_passthrough_wheel(id);
+            }
         }
     }
 
@@ -422,7 +667,7 @@ impl RuntimeCore {
     }
 
     fn trackpad_catch(&mut self) {
-        if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() {
+        if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal, .. }) = self.pointer.touch_scroll() {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 let origin = if horizontal {
                     st.x.motion = XMotion::Rest;
@@ -432,7 +677,7 @@ impl RuntimeCore {
                     st.halt();
                     inv_rubber_band(st.offset, st.max)
                 };
-                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Held { id, origin, horizontal });
+                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Held { id, origin, horizontal, curve: scroll_touch::StretchCurve::Touch });
             } else {
                 *self.pointer.touch_scroll_mut() = None;
             }
@@ -448,8 +693,13 @@ impl RuntimeCore {
                     st.offset < 0.0 || st.offset > st.max
                 }
             });
-            if overscrolled && self.scroll.trackpad_momentum() && !self.reduced_motion && !self.settled {
-                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal });
+            if overscrolled
+                && self.scroll.trackpad_momentum()
+                && self.allows_rubber_band(id, horizontal)
+                && !self.reduced_motion
+                && !self.settled
+            {
+                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal, touch_origin: false, curve: scroll_touch::StretchCurve::Touch });
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     if horizontal {
@@ -461,6 +711,7 @@ impl RuntimeCore {
                     }
                 }
                 *self.pointer.touch_scroll_mut() = None;
+                self.snap_at_rest(id, horizontal);
             }
         }
     }
@@ -490,12 +741,13 @@ impl RuntimeCore {
             st.mode = st.mode.to_rest();
             inv_rubber_band(st.offset, st.max)
         };
-        *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Dragging { id, origin, horizontal });
+        *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Dragging { id, origin, horizontal, curve: scroll_touch::StretchCurve::Touch });
     }
 
     fn trackpad_end_pan(&mut self, id: NodeId, horizontal: bool, velocity: f32) {
         if self.reduced_motion || self.settled {
             self.interrupt_scroll_coast(Some((id, horizontal)));
+            self.snap_at_rest(id, horizontal);
             return;
         }
         let overscrolled = self.scroll.scrolls.get(&id).is_some_and(|st| {
@@ -519,12 +771,21 @@ impl RuntimeCore {
             if self.pointer.touch_scroll().is_some_and(|t| t.id() == id && t.horizontal() == horizontal) {
                 *self.pointer.touch_scroll_mut() = None;
             }
+            self.snap_at_rest(id, horizontal);
             return;
         }
-        self.touch_scroll_end(Some(id), velocity);
+        self.trackpad_scroll_end(Some(id), velocity);
     }
 }
 
 #[cfg(test)]
 #[path = "trackpad_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "trackpad_velocity_tests.rs"]
+mod velocity_tests;
+
+#[cfg(test)]
+#[path = "trackpad_host_tests.rs"]
+mod host_tests;

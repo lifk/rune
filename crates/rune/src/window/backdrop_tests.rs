@@ -435,6 +435,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
     rt.set_window_backdrop(WindowBackdrop::Blur);
 
     let mut renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.core_mut().text.atlas, &[], size);
     let target = crate::render::Offscreen::new(&gpu.device, size.0, size.1);
     let render_once = |rt: &mut Runtime<&'static str>, renderer: &mut crate::render::Renderer| {
         rt.frame(0.0);
@@ -445,7 +446,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, clear);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
 
@@ -474,6 +475,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
     fresh_rt.core_mut().transparent = true;
     fresh_rt.set_window_backdrop(WindowBackdrop::Blur);
     let mut fresh_renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    fresh_renderer.prepare_ui(&gpu.device, &gpu.queue, &mut fresh_rt.core_mut().text.atlas, &[], size);
     let expected = render_once(&mut fresh_rt, &mut fresh_renderer);
 
     assert_ne!(frame1, frame2, "frame content should change");
@@ -500,6 +502,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
     partial_rt.core_mut().transparent = true;
     partial_rt.set_window_backdrop(WindowBackdrop::Blur);
     let mut partial_renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    partial_renderer.prepare_ui(&gpu.device, &gpu.queue, &mut partial_rt.core_mut().text.atlas, &[], size);
     let mut damage = crate::window::surface::damage::Damage::default();
     let render_partial = |rt: &mut Runtime<&'static str>, renderer: &mut crate::render::Renderer, damage: &mut crate::window::surface::damage::Damage, seed_whole: bool| {
         rt.frame(0.0);
@@ -507,7 +510,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
         assert_eq!(clear, [0.0; 4]);
         let core = rt.core_mut();
         let atlas = crate::window::surface::damage::GlyphAtlas::of(&core.text.atlas);
-        let plan = damage.plan(&core.instances, size, clear, 1, atlas, true);
+        let plan = damage.plan(renderer.last_instances(), &core.instances, size, clear, 1, atlas, core.fade_stops(), true);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, size);
         let rects = if seed_whole {
             vec![[0, 0, size.0, size.1]]
@@ -522,9 +525,10 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
         renderer.draw(&mut enc, &target.view, clear);
         let drawn = renderer.damage_drawn();
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         (target.read(&gpu.device), drawn)
     };
+    assert_eq!(render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true).1, Ok(crate::render::KeptDraw::Whole));
     let (_, d1) = render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true);
     assert_eq!(d1, Ok(crate::render::KeptDraw::Whole));
     partial_rt.update(|label, _| *label = "Second");

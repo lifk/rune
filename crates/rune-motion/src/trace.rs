@@ -38,7 +38,7 @@ impl TraceChannels {
             i
         };
         let channel = &mut self.channels[i];
-        if channel.kind != kind { channel.kind = kind.to_owned(); channel.described = false; }
+        if channel.kind != kind { kind.clone_into(&mut channel.kind); channel.described = false; }
         channel.value = Some((f64::from(value) * 1e4).round() / 1e4);
     }
 
@@ -56,31 +56,59 @@ impl TraceChannels {
 
     /// Appends optional `cm`, `c`, and `cg` fields to an open JSON object.
     pub fn write_json(&mut self, line: &mut String) {
+        if self.channels.is_empty() {
+            return;
+        }
         let mut metas = String::new();
         let mut values = String::new();
         let mut gone = String::new();
+        let len = self.channels.len();
         for (i, channel) in self.channels.iter_mut().enumerate() {
             let id = i + 1;
             if let Some(value) = channel.value {
                 if !channel.described {
-                    if !metas.is_empty() { metas.push(','); }
-                    write!(metas, r#"{{"id":{id},"name":{},"kind":{}"#, json_str(&channel.name), json_str(&channel.kind)).ok();
-                    if let Some((owner, unit)) = channel.owner { write!(metas, r#", "owner":{owner},"unit":{}"#, json_str(unit)).ok(); }
+                    if !metas.is_empty() {
+                        metas.push(',');
+                    }
+                    write!(
+                        metas,
+                        r#"{{"id":{id},"name":{},"kind":{}"#,
+                        JsonStr(&channel.name),
+                        JsonStr(&channel.kind)
+                    )
+                    .ok();
+                    if let Some((owner, unit)) = channel.owner {
+                        write!(metas, r#", "owner":{owner},"unit":{}"#, JsonStr(unit)).ok();
+                    }
                     metas.push('}');
                     channel.described = true;
                 }
                 if channel.previous != Some(value) {
-                    if !values.is_empty() { values.push(','); }
+                    if values.is_empty() {
+                        values.reserve((len - i).saturating_mul(16));
+                    } else {
+                        values.push(',');
+                    }
                     write!(values, "[{id},{value}]").ok();
                 }
             } else if channel.previous.is_some() {
-                if !gone.is_empty() { gone.push(','); }
+                if !gone.is_empty() {
+                    gone.push(',');
+                }
                 write!(gone, "{id}").ok();
             }
             channel.previous = channel.value;
         }
         for (key, values) in [("cm", metas), ("c", values), ("cg", gone)] {
-            if !values.is_empty() { write!(line, r#",{key:?}:[{values}]"#).ok(); }
+            if !values.is_empty() {
+                // `key` is a plain ASCII literal, so quoting it by hand matches `{key:?}`.
+                line.reserve(key.len() + values.len() + 6);
+                line.push_str(",\"");
+                line.push_str(key);
+                line.push_str("\":[");
+                line.push_str(&values);
+                line.push(']');
+            }
         }
     }
 }
@@ -125,7 +153,7 @@ impl Intent {
             x if x == prop::RADIUS.id => Self::SHAPE,
             x if x == prop::FILL.id => Self::CONTENTS,
             x if x == prop::MASK.id => Self::REVEAL,
-            x if x == prop::PRESENCE.id => Self::TRANSITION | Self::OPACITY,
+            x if x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => Self::TRANSITION | Self::OPACITY,
             _ => Self::CONTENTS,
         }
     }
@@ -187,7 +215,10 @@ pub struct MotionTrace {
     class: String,
     host: String,
     channels: TraceChannels,
-    events: Vec<String>,
+    /// Pending [`Self::event`] texts back to back in one buffer, ending at `event_ends`, so an
+    /// event costs no `String` of its own.
+    events: String,
+    event_ends: Vec<usize>,
 }
 
 impl MotionTrace {
@@ -196,7 +227,7 @@ impl MotionTrace {
         writeln!(
             out,
             r#"{{"type":"header","launch":{},"width":{},"height":{},"hz":{},"scale":{},"platform":"rune","units":"pt","clock":"virtual"}}"#,
-            json_str(&header.launch),
+            JsonStr(&header.launch),
             header.width,
             header.height,
             header.hz,
@@ -217,7 +248,8 @@ impl MotionTrace {
             class: "rune".into(),
             host: "scene".into(),
             channels: TraceChannels::default(),
-            events: Vec::new(),
+            events: String::new(),
+            event_ends: Vec::new(),
         })
     }
 
@@ -271,7 +303,11 @@ impl MotionTrace {
     pub fn remove_channel(&mut self, name: &str) { self.channels.remove(name); }
 
     /// Recorded once, on the next frame. `format_args!` avoids eager string allocation.
-    pub fn event(&mut self, event: impl std::fmt::Display) { self.events.push(event.to_string()); }
+    pub fn event(&mut self, event: impl std::fmt::Display) {
+        write!(self.events, "{event}")
+            .expect("a Display implementation returned an error unexpectedly");
+        self.event_ends.push(self.events.len());
+    }
 
     fn id(&mut self, node: NodeId) -> u32 {
         if let Some(&id) = self.ids.get(&node.0) {
@@ -298,29 +334,41 @@ impl MotionTrace {
         let mut line = std::mem::take(&mut self.line);
         line.clear();
         write!(line, r#"{{"t":{},"n":{},"sc":{}"#, r3(t_ms), n, self.time_scale).ok();
-        if !events.is_empty() || !self.events.is_empty() {
+        if !events.is_empty() || !self.event_ends.is_empty() {
             line.push_str(r#","ev":["#);
             for (k, e) in events.iter().enumerate() {
                 if k > 0 {
                     line.push(',');
                 }
-                let s = match *e {
-                    MotionEvent::Settled { node, prop, .. } => format!("settled {}:{}", node.0, prop.0),
-                    MotionEvent::Completed { token, finished, .. } => {
-                        format!("completed #{token}{}", if finished { "" } else { " (replaced)" })
+                match *e {
+                    MotionEvent::Settled { node, prop, .. } => {
+                        write!(line, r#""settled {}:{}""#, node.0, prop.0).ok();
                     }
-                };
-                line.push_str(&json_str(&s));
+                    MotionEvent::Completed { token, finished, .. } => {
+                        write!(
+                            line,
+                            r#""completed #{token}{}""#,
+                            if finished { "" } else { " (replaced)" }
+                        )
+                        .ok();
+                    }
+                }
             }
-            for (k, event) in self.events.drain(..).enumerate() {
-                if k > 0 || !events.is_empty() { line.push(','); }
-                line.push_str(&json_str(&event));
+            let mut start = 0;
+            for (k, &end) in self.event_ends.iter().enumerate() {
+                if k > 0 || !events.is_empty() {
+                    line.push(',');
+                }
+                write!(line, "{}", JsonStr(&self.events[start..end])).ok();
+                start = end;
             }
+            self.events.clear();
+            self.event_ends.clear();
             line.push(']');
         }
         let mut metas = String::new();
         let mut elems = String::new();
-        for p in presented {
+        for (idx, p) in presented.iter().enumerate() {
             let id = self.id(p.node);
             let name = self.names.get(&p.node.0).copied();
             let namespace = self.namespaces.get(&p.node.0).copied();
@@ -328,9 +376,17 @@ impl MotionTrace {
                 if !metas.is_empty() {
                     metas.push(',');
                 }
-                let name = name.map_or_else(|| p.node.0.to_string(), str::to_owned);
                 let (class, host) = namespace.unwrap_or((&self.class, &self.host));
-                write!(metas, r#"{{"id":{id},"cls":{},"nm":{},"host":{}"#, json_str(class), json_str(&name), json_str(host)).ok();
+                write!(metas, r#"{{"id":{id},"cls":{},"nm":"#, JsonStr(class)).ok();
+                match name {
+                    Some(name) => {
+                        write!(metas, "{}", JsonStr(name)).ok();
+                    }
+                    None => {
+                        write!(metas, r#""{}""#, p.node.0).ok();
+                    }
+                }
+                write!(metas, r#","host":{}"#, JsonStr(host)).ok();
                 if let Some(parent) = p.parent {
                     let pv = self.id(parent);
                     write!(metas, r#","pv":{pv}"#).ok();
@@ -351,7 +407,9 @@ impl MotionTrace {
                 continue;
             }
             self.states.insert(id, rounded);
-            if !elems.is_empty() {
+            if elems.is_empty() {
+                elems.reserve((presented.len() - idx).saturating_mul(48));
+            } else {
                 elems.push(',');
             }
             write!(
@@ -397,20 +455,23 @@ impl MotionTrace {
             write!(line, r#","e":[{elems}]"#).ok();
         }
         if !gone.is_empty() {
-            let mut removed = String::new();
+            let mut wrote = false;
             for node in gone {
                 self.described.remove(&node.0);
                 self.names.remove(&node.0);
                 self.namespaces.remove(&node.0);
                 let Some(id) = self.ids.remove(&node.0) else { continue };
                 self.states.remove(&id);
-                if !removed.is_empty() {
-                    removed.push(',');
+                if wrote {
+                    line.push(',');
+                } else {
+                    line.push_str(r#","g":["#);
+                    wrote = true;
                 }
-                write!(removed, "{id}").ok();
+                write!(line, "{id}").ok();
             }
-            if !removed.is_empty() {
-                write!(line, r#","g":[{removed}]"#).ok();
+            if wrote {
+                line.push(']');
             }
         }
         self.channels.write_json(&mut line);
@@ -442,22 +503,22 @@ fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c if (c as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", c as u32).ok();
+struct JsonStr<'a>(&'a str);
+
+impl std::fmt::Display for JsonStr<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            match c {
+                '"' => f.write_str("\\\"")?,
+                '\\' => f.write_str("\\\\")?,
+                '\n' => f.write_str("\\n")?,
+                c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+                c => f.write_char(c)?,
             }
-            c => out.push(c),
         }
+        f.write_char('"')
     }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

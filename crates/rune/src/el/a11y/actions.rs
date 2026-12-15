@@ -1,5 +1,7 @@
 //! Accessible shortcut hints, composite container actions and custom actions (`El::shortcut_hint`, `El::on_a11y_action`, `El::a11y_action`).
 
+use crate::accesskit;
+
 use super::*;
 
 impl El {
@@ -72,27 +74,47 @@ impl El {
     ///     .a11y_action("more", "More", |s: &mut State, _| s.more = true)
     ///     .child(text("Row one"));
     /// ```
+    #[inline]
     pub fn a11y_action<S: 'static>(
-        mut self,
+        self,
         id: impl Into<String>,
         label: impl Into<String>,
         f: impl Fn(&mut S, &mut crate::el::Tx) + 'static,
     ) -> Self {
-        let id = id.into();
-        let label = label.into();
-        if id.is_empty() || label.trim().is_empty() {
-            return self;
-        }
-        let handler: crate::el::PressFn = std::rc::Rc::new(move |s, tx| {
+        self.a11y_action_handler_inner(id.into(), label.into(), crate::el::TxHandler::new(f))
+    }
+
+    /// Handle iOS VoiceOver's Magic Tap gesture (two-finger double tap,
+    /// `accessibilityPerformMagicTap`) when VoiceOver focus is on this element or any of its
+    /// descendants.
+    ///
+    /// Use this on a screen or media-player container for its primary toggle action (such as
+    /// playing or pausing playback, or starting and stopping a recording). When VoiceOver
+    /// delivers a Magic Tap, Rune walks live, enabled, modal-allowed ancestors starting from the
+    /// focused element innermost-first and calls `f`. Return `true` to consume the gesture and
+    /// stop outer ancestors, [`App::on_magic_tap`](crate::App::on_magic_tap), and iOS's system
+    /// default from running; return `false` to decline and continue bubbling.
+    ///
+    /// No-op on Android, desktop, and web (where hosts never send Magic Tap); headless tests may
+    /// trigger it via [`Runtime::perform_magic_tap`](crate::Runtime::perform_magic_tap).
+    ///
+    /// ```
+    /// # use rune::{col, el, text};
+    /// # struct Player { playing: bool }
+    /// let _player = col().key("player")
+    ///     .on_magic_tap(|s: &mut Player, _| {
+    ///         s.playing = !s.playing;
+    ///         true
+    ///     })
+    ///     .child(el().key("title").child(text("Now Playing")));
+    /// ```
+    pub fn on_magic_tap<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &mut crate::el::Tx) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_magic_tap = Some(std::rc::Rc::new(move |s, tx| {
             f(crate::states::downcast::<S>(s), tx)
-        });
-        let actions = self.handlers.custom_a11y_actions.get_or_insert_with(Default::default);
-        if let Some(existing) = actions.iter_mut().find(|a| a.id == id) {
-            existing.label = label;
-            existing.handler = handler;
-        } else {
-            actions.push(crate::el::CustomA11yAction { id, label, handler });
-        }
+        }));
         self
     }
 }

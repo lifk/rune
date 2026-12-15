@@ -52,10 +52,17 @@ fn redacted_label_set_content_wipes_old_text_on_growth_shrink_and_clear() {
 
 #[test]
 fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
-    // 1. Spare capacity holding trailing bytes of a truncated secret string is also wiped.
+    // 1. Spare capacity holding trailing bytes of a truncated secret string is wiped both when
+    //    converting into `TextStr` and when the materialized redacted label is later replaced.
     let mut padded = String::from("head-and-hidden-spare-secret-tail");
     padded.truncate(4);
-    let mut label = text(padded).secure();
+    let (padded_ptr, padded_cap) = (padded.as_ptr(), padded.capacity());
+    let (mut label, shrink_check) = watch_release(padded_ptr, padded_cap, || text(padded).secure());
+    assert_eq!(
+        shrink_check,
+        ReleaseCheck::Zeroed,
+        "spare capacity in truncated String must be wiped when converted into TextStr",
+    );
     let (old_ptr, old_cap) = {
         let t = &label.text.as_ref().unwrap().content;
         (t.as_ptr(), t.capacity())
@@ -63,21 +70,21 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     let (_, check) = watch_release(old_ptr, old_cap, || {
         label.set_content("next");
     });
-    assert_eq!(check, ReleaseCheck::Zeroed, "spare capacity in redacted label must be wiped on replace");
+    assert_eq!(check, ReleaseCheck::Zeroed, "redacted label buffer must be wiped on replace");
 
     // 2. Authored `TextSpec::source` (from `apply_case` prior to `.secure()`) is wiped on `set_content`.
     let mut cased = text("cased-secret-value").text_case(TextCase::Uppercase);
     cased.text.as_mut().unwrap().apply_case();
     let mut cased = cased.secure();
     let (src_ptr, src_len) = {
-        let s = &cased.text.as_ref().unwrap().source.as_ref().unwrap().text;
+        let s = &cased.text.as_ref().unwrap().cold.source.as_ref().unwrap().text;
         (s.as_ptr(), s.len())
     };
     let (_, check) = watch_release(src_ptr, src_len, || {
         cased.set_content("replacement");
     });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted TextSpec::source must be wiped on set_content");
-    assert!(cased.text.as_ref().unwrap().source.is_none());
+    assert!(cased.text.as_ref().unwrap().cold.source.is_none());
 
     // 3. Links attached to a redacted label have id, label and help wiped on `set_content` and `conceal`.
     let make_linked = || {
@@ -164,4 +171,61 @@ fn template_view(_: &Template, _: &mut Cx<Template>) -> El {
 fn a_template_that_takes_new_words_commits_without_slicing_the_old_isolate() {
     let mut rt = Runtime::new(Template, template_view, (120.0, 40.0), Env::default());
     rt.frame(0.0);
+}
+
+#[test]
+fn single_line_input_enables_flex_shrink_and_zero_min_width_without_clobbering_overrides() {
+    use crate::runtime::Node;
+    use crate::{TextEdit, TextStyle, text_input};
+    use rune_taffy::prelude::length;
+
+    let edit = TextEdit::new("hello");
+    let style = TextStyle::new(14.0, 400.0);
+
+    let sl = text_input(&edit, style).single_line();
+    assert_eq!(sl.style.flex_shrink(), 1.0);
+    assert_eq!(sl.style.min_size().width, length(0.0));
+    assert!(sl.style.min_size().height.is_auto());
+
+    let min_first = text_input(&edit, style).min_w(120.0).single_line();
+    assert_eq!(min_first.style.flex_shrink(), 1.0);
+    assert_eq!(min_first.style.min_size().width, length(120.0));
+    assert!(min_first.style.min_size().height.is_auto());
+
+    let min_after = text_input(&edit, style).single_line().min_w(120.0);
+    assert_eq!(min_after.style.flex_shrink(), 1.0);
+    assert_eq!(min_after.style.min_size().width, length(120.0));
+    assert!(min_after.style.min_size().height.is_auto());
+
+    let grown_first = text_input(&edit, style).grow(1.0).single_line();
+    assert_eq!(grown_first.style.flex_grow(), 1.0);
+    assert_eq!(grown_first.style.flex_shrink(), 1.0);
+    assert_eq!(grown_first.style.min_size().width, length(0.0));
+
+    let grown_after = text_input(&edit, style).single_line().grow(1.0);
+    assert_eq!(grown_after.style.flex_grow(), 1.0);
+    assert_eq!(grown_after.style.flex_shrink(), 1.0);
+    assert_eq!(grown_after.style.min_size().width, length(0.0));
+
+    let shrink_first = text_input(&edit, style).shrink_by(2.5).single_line();
+    assert_eq!(shrink_first.style.flex_shrink(), 2.5);
+    assert_eq!(shrink_first.style.min_size().width, length(0.0));
+
+    let shrink_after = text_input(&edit, style).single_line().shrink_by(2.5);
+    assert_eq!(shrink_after.style.flex_shrink(), 2.5);
+    assert_eq!(shrink_after.style.min_size().width, length(0.0));
+
+    assert_eq!(text_input(&edit, style).shrink_by(0.0).single_line().style.flex_shrink(), 1.0);
+    assert_eq!(text_input(&edit, style).single_line().shrink_by(0.0).style.flex_shrink(), 0.0);
+
+    let static_txt = text("static").single_line();
+    assert_eq!(static_txt.style.flex_shrink(), 0.0);
+    assert!(static_txt.style.min_size().width.is_auto());
+    assert!(static_txt.style.min_size().height.is_auto());
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
+    }
 }

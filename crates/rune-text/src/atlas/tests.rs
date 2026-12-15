@@ -51,7 +51,7 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
 
     // Every earlier mask kept its exact pixels across all four resizes.
     for (g, want) in [(g0, 41u8), (g1, 82), (g2, 123), (g3, 164), (g4, 205)] {
-        let at = ((g.y + g.h / 2) * ATLAS_SIZE + g.x + g.w / 2) as usize;
+        let at = ((u32::from(g.y) + u32::from(g.h) / 2) * ATLAS_SIZE + u32::from(g.x) + u32::from(g.w) / 2) as usize;
         assert_eq!(atlas.data[at], want, "mask at y={} corrupted after growth", g.y);
     }
 
@@ -67,8 +67,8 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
     let p1_b = atlas.put(2000, 80, &vec![222u8; 2000 * 80], 0, 0).expect("page 1 second band");
     assert_eq!(p1_b.page, 1);
     assert_eq!(atlas.pages[0].data.len(), 256 * ATLAS_SIZE as usize, "secondary page grows to 512 KiB");
-    assert_eq!(atlas.pages[0].data[((p1_a.y + 40) * ATLAS_SIZE + p1_a.x + 10) as usize], 211);
-    assert_eq!(atlas.pages[0].data[((p1_b.y + 40) * ATLAS_SIZE + p1_b.x + 10) as usize], 222);
+    assert_eq!(atlas.pages[0].data[((u32::from(p1_a.y) + 40) * ATLAS_SIZE + u32::from(p1_a.x) + 10) as usize], 211);
+    assert_eq!(atlas.pages[0].data[((u32::from(p1_b.y) + 40) * ATLAS_SIZE + u32::from(p1_b.x) + 10) as usize], 222);
 
     // resend_rows() stays within each page's allocated CPU rows.
     atlas.resend_rows();
@@ -79,11 +79,11 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
 }
 
 fn key(glyph: u32) -> GlyphKey {
-    GlyphKey { font: 0, index: 0, glyph, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false }
+    GlyphKey::new(0, 0, glyph, 0, 0, 0, 0, 0, 0, 0, false)
 }
 
 fn fill() -> Fill {
-    Fill { record: 0, hint: 0, scale: 1.0, radius: 0.0, pen: [0.0; 2], coverage: 0 }
+    Fill { record: 1, hint: 0, scale: 1.0, radius: 0.0, pen: [0.0; 2], coverage: 0 }
 }
 
 fn blanks(atlas: &Atlas) -> usize {
@@ -96,7 +96,7 @@ fn page_evictions_bound_blank_entries() {
     assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
     let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
     assert_eq!(kept.page, 1);
-    atlas.map.insert(key(u32::MAX), Residency::Uploaded(kept));
+    atlas.map.insert(key(GlyphKey::MAX_GLYPH), Residency::Uploaded(kept));
     let per_round = MAX_BLANKS / 3;
     let mut next = 0;
     for round in 0..8 {
@@ -109,7 +109,7 @@ fn page_evictions_bound_blank_entries() {
             assert_eq!(blanks(&atlas), per_round, "under the bound, an eviction keeps blanks");
         }
         assert!(blanks(&atlas) <= MAX_BLANKS, "round {round}: {} blanks", blanks(&atlas));
-        assert!(matches!(atlas.map.get(&key(u32::MAX)), Some(Residency::Uploaded(g)) if g.page == 1), "another page's mask stays");
+        assert!(matches!(atlas.map.get(&key(GlyphKey::MAX_GLYPH)), Some(Residency::Uploaded(g)) if g.page == 1), "another page's mask stays");
     }
     assert!(next as usize > 2 * MAX_BLANKS);
 }
@@ -123,7 +123,7 @@ fn page_evictions_bound_empty_icon_entries() {
     let mut atlas = Atlas::new();
     assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
     let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
-    let ik = |icon, size| IconKey { icon, size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let ik = |icon, size| IconKey { icon: IconCacheKey::Static(icon), size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(ik(usize::MAX, 0), Some(kept));
     atlas.icons.insert(ik(usize::MAX, 1), None);
     let per_round = MAX_EMPTY_ICONS / 3;
@@ -198,19 +198,19 @@ fn a_page_zero_resend_refills_its_gpu_masks_and_leaves_other_pages_alone() {
 fn dirty_rects_track_the_written_columns_and_fall_back_to_full_rows() {
     let mut atlas = Atlas::new();
     let a = atlas.put(10, 6, &[1; 60], 0, 0).unwrap();
-    assert_eq!(atlas.take_dirty_rect(0), Some((a.x - 1, a.y - 1, a.x + a.w + 1, a.y + a.h + 1)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((u32::from(a.x) - 1, u32::from(a.y) - 1, u32::from(a.x + a.w) + 1, u32::from(a.y + a.h) + 1)));
     assert!(atlas.dirty.is_none() && atlas.take_dirty_rect(0).is_none());
 
     let b = atlas.put(20, 4, &[2; 80], 0, 0).unwrap();
     let c = atlas.put(6, 8, &[3; 48], 0, 0).unwrap();
     let rect = atlas.take_dirty_rect(0).expect("both masks");
-    assert_eq!((rect.0, rect.2), (b.x.min(c.x) - 1, (b.x + b.w).max(c.x + c.w) + 1), "the union's columns");
-    assert_eq!((rect.1, rect.3), (b.y.min(c.y) - 1, (b.y + b.h).max(c.y + c.h) + 1), "and rows");
+    assert_eq!((rect.0, rect.2), (u32::from(b.x.min(c.x)) - 1, u32::from((b.x + b.w).max(c.x + c.w)) + 1), "the union's columns");
+    assert_eq!((rect.1, rect.3), (u32::from(b.y.min(c.y)) - 1, u32::from((b.y + b.h).max(c.y + c.h)) + 1), "and rows");
 
     let (slot, _) = atlas.put_bordered(12, &[4; 144]).unwrap();
     assert_eq!(
         atlas.take_dirty_rect(0),
-        Some((slot.x - 1, slot.y - 1, slot.x + slot.w + 1, slot.y + slot.h + 1)),
+        Some((u32::from(slot.x) - 1, u32::from(slot.y) - 1, u32::from(slot.x + slot.w) + 1, u32::from(slot.y + slot.h) + 1)),
         "an icon slot marks its apron too",
     );
 
@@ -250,13 +250,14 @@ fn direct_dirty_mutation_widens_to_full_width_on_both_pages() {
 
     // Expanding dirty rows past a tracked put rect also widens to full width.
     let g = atlas.put(10, 6, &[3; 60], 0, 0).unwrap();
-    let p = g.page as usize;
+    let p = usize::from(g.page);
+    let hi = u32::from(g.y + g.h) + 20;
     if p == 0 {
-        atlas.dirty = Some((0, g.y + g.h + 20));
+        atlas.dirty = Some((0, hi));
     } else {
-        atlas.pages[p - 1].dirty = Some((0, g.y + g.h + 20));
+        atlas.pages[p - 1].dirty = Some((0, hi));
     }
-    assert_eq!(atlas.take_dirty_rect(p), Some((0, 0, ATLAS_SIZE, g.y + g.h + 20)));
+    assert_eq!(atlas.take_dirty_rect(p), Some((0, 0, ATLAS_SIZE, hi)));
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn mark_dirty_rect_tracks_columns_across_pages_and_clamps_bounds() {
     assert_eq!(g.page, 0);
     assert_eq!(
         atlas.take_dirty_rect(0),
-        Some(((g.x - 1).min(100), (g.y - 1).min(10), (g.x + g.w + 1).max(140), (g.y + g.h + 1).max(24))),
+        Some(((u32::from(g.x) - 1).min(100), (u32::from(g.y) - 1).min(10), (u32::from(g.x + g.w) + 1).max(140), (u32::from(g.y + g.h) + 1).max(24))),
     );
 
     // Clamps out-of-bounds coordinates to ATLAS_SIZE.
@@ -367,7 +368,7 @@ fn rectangle_uploads_leave_the_same_texels_as_full_width_rows() {
     let (mut rects, mut rows) = (Atlas::new(), Atlas::new());
     let (mut rect_shadow, mut row_shadow) = (Vec::new(), Vec::new());
     type AtlasOp = fn(&mut Atlas, &mut Option<(AtlasGlyph, u64)>);
-    let mut slot: Option<(AtlasGlyph, u64)> = None;
+    let (mut rect_slot, mut row_slot): (Option<(AtlasGlyph, u64)>, Option<(AtlasGlyph, u64)>) = (None, None);
     let ops: [AtlasOp; 8] = [
         |a, _| { a.put(9, 7, &[1; 63], 0, 0).unwrap(); },
         |a, _| { a.put(120, 5, &[2; 600], 0, 0).unwrap(); },
@@ -383,11 +384,9 @@ fn rectangle_uploads_leave_the_same_texels_as_full_width_rows() {
     ];
     for round in 0..2 {
         for (i, op) in ops.iter().enumerate() {
-            // Each side writes its own slot, allocated identically, then they stay in step.
-            let mut row_slot = slot;
-            op(&mut rects, &mut slot);
+            // Each side keeps its own slot and page generation so `write_bordered` matches.
+            op(&mut rects, &mut rect_slot);
             op(&mut rows, &mut row_slot);
-            slot = row_slot;
             for page in 0..rects.page_count() {
                 upload_rows(&mut rows, page, &mut row_shadow);
                 upload_rects(&mut rects, page, &mut rect_shadow);
@@ -400,6 +399,7 @@ fn rectangle_uploads_leave_the_same_texels_as_full_width_rows() {
 #[test]
 fn cpu_row_uploads_skip_the_scan_until_a_mask_is_gpu_filled() {
     let mut atlas = Atlas::new();
+    atlas.outlines = crate::outline::OutlineStore::from_texels(vec![[0; 4], [1, 0, 0, 0]]);
     let a = atlas.put(8, 8, &[7; 64], 0, 0).unwrap();
     atlas.map.insert(key(1), Residency::Uploaded(a));
     atlas.map.insert(key(2), Residency::Blank);
@@ -414,12 +414,12 @@ fn cpu_row_uploads_skip_the_scan_until_a_mask_is_gpu_filled() {
     assert_eq!(atlas.take_fills().len(), 1);
     assert!(matches!(atlas.map[&key(3)], Residency::Filled(..)));
     // Rows below it, or another page, leave it filled.
-    atlas.rows_uploaded(0, (g.y + g.h + 1, ATLAS_SIZE));
+    atlas.rows_uploaded(0, (u32::from(g.y + g.h) + 1, ATLAS_SIZE));
     atlas.rows_uploaded(1, (0, ATLAS_SIZE));
     assert!(!atlas.has_pending_fills());
     assert!(matches!(atlas.map[&key(3)], Residency::Filled(..)));
     // Rows over it bring the page's zeros back: it's filled again.
-    atlas.rows_uploaded(0, (g.y, g.y + 1));
+    atlas.rows_uploaded(0, (u32::from(g.y), u32::from(g.y) + 1));
     assert!(matches!(atlas.map[&key(3)], Residency::Pending(..)));
     assert!(atlas.fills[0] == [key(3)]);
     assert!(matches!(atlas.map[&key(1)], Residency::Uploaded(_)));
@@ -455,8 +455,20 @@ fn rows_uploaded_scanning(atlas: &mut Atlas, page: usize, rows: (u32, u32)) {
     atlas.upload_gen = atlas.upload_gen.wrapping_add(1).max(1);
     let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
     let mut queued = Vec::new();
+    let mut evicted = Vec::new();
     for (key, entry) in atlas.map.iter_mut() {
-        if entry.step(event).into_iter().any(|e| e == ResidencyEffect::Queue) { queued.push(*key); }
+        for effect in entry.step(event) {
+            match effect {
+                ResidencyEffect::Queue => queued.push(*key),
+                ResidencyEffect::Evict => evicted.push(*key),
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        for key in evicted {
+            atlas.map.remove(&key);
+        }
+        atlas.clock += 1;
     }
     for key in queued {
         if atlas.fills.len() <= page {
@@ -475,11 +487,12 @@ fn summary(atlas: &Atlas) -> Summary {
             Residency::Uploaded(g) => (1, Some(g)),
             Residency::Pending(g, _) => (2, Some(g)),
             Residency::Filled(g, _) => (3, Some(g)),
+            Residency::GpuMask(g) => (4, Some(g)),
         };
-        (k.glyph, tag, g.map_or([0; 3], |g| [g.page as u32, g.x, g.y]))
+        (k.glyph(), tag, g.map_or([0; 3], |g| [u32::from(g.page), u32::from(g.x), u32::from(g.y)]))
     }).collect();
     entries.sort_unstable();
-    let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph).collect()).collect();
+    let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph()).collect()).collect();
     (entries, fills, atlas.upload_gen)
 }
 
@@ -494,6 +507,7 @@ fn skipping_upload_scans_matches_scanning_every_upload() {
         // Zeroed by the allocator rather than grown a byte at a time in a debug build.
         for atlas in [&mut fast, &mut scan] {
             atlas.data = vec![0; (ATLAS_CPU_START_ROWS * ATLAS_SIZE) as usize];
+            atlas.outlines = crate::outline::OutlineStore::from_texels(vec![[0; 4], [1, 0, 0, 0]]);
         }
         let mut ops = Vec::new();
         for i in 0..LEN {
@@ -539,7 +553,7 @@ fn released_masks_free_every_page_and_no_old_slot_matches_again() {
     assert_eq!(fill0.page, 0);
     let (slot1, gen1) = atlas.put_bordered(12, &[9; 144]).expect("page 1 slot");
     assert_eq!(slot1.page, 1);
-    let ik = IconKey { icon: 1, size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let ik = IconKey { icon: IconCacheKey::Static(1), size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(ik, Some(slot1));
     assert_eq!(atlas.page_count(), 2);
     assert!(atlas.has_pending_fills());
@@ -699,7 +713,7 @@ fn explicit_dirty_rows_survive_invalidate_resend_rows_and_resend_page() {
     // 4. Explicit rows combined with shelf placement union cleanly (both above and inside shelf).
     let mut mixed = Atlas::new();
     let g = mixed.put(12, 10, &[9; 120], 0, 0).expect("shelf mask");
-    let shelf_hi = g.y + g.h + 1;
+    let shelf_hi = u32::from(g.y + g.h) + 1;
     assert_eq!(mixed.take_dirty_rect(0), Some((0, 0, 14, shelf_hi)));
 
     mixed.dirty = Some((300, 320));
@@ -810,7 +824,7 @@ fn out_of_range_empty_and_inverted_dirty_rows_are_clamped_or_dropped() {
 
     // With shelf placement, empty/inverted/past-end bands must not inflate dirty past shelf rows.
     let g = atlas.put(10, 8, &[3; 80], 0, 0).expect("mask");
-    let shelf_hi = g.y + g.h + 1;
+    let shelf_hi = u32::from(g.y + g.h) + 1;
     assert!(atlas.take_dirty_rect(0).is_some());
     for bad in [(50, 50), (80, 20), (ATLAS_SIZE + 5, ATLAS_SIZE + 40)] {
         atlas.dirty = Some(bad);
@@ -886,4 +900,98 @@ fn trim_unused_reclaims_empty_and_post_reset_cpu_atlas_pages_with_hysteresis() {
     atlas.trim_unused();
     assert_eq!(atlas.data.len(), full_bytes, "external write after eviction must stay intact");
     assert_eq!(atlas.data[10 * ATLAS_SIZE as usize + 3], 188);
+}
+
+#[test]
+fn text_system_release_hidden_frees_atlas_and_shaped_caches_and_reshapes_cleanly() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = text.layout_rich("Release hidden caches", &[], style, 2.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.atlas.data.capacity() > 0);
+    assert!(text.cached_layout_count() > 0);
+    assert!(!text.glyph_cache.is_empty());
+    let epoch_before = text.text_epoch();
+    drop(layout);
+
+    text.release_hidden();
+    assert_eq!(text.atlas.data.capacity(), 0);
+    assert_eq!(text.atlas.pages.capacity(), 0);
+    assert_eq!(text.atlas.map.capacity(), 0);
+    assert_eq!(text.atlas.icons.capacity(), 0);
+    assert_eq!(text.cached_layout_count(), 0);
+    assert_eq!(text.cached_elision_count(), 0);
+    assert!(text.glyph_cache.is_empty());
+    assert_ne!(text.text_epoch(), epoch_before);
+
+    let rebuilt = text.layout_rich("Release hidden caches", &[], style, 2.0, None);
+    let mut rebuilt_quads = Vec::new();
+    text.glyphs_in_band_cached(&rebuilt, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut rebuilt_quads);
+    assert_eq!(rebuilt_quads.len(), quads.len());
+}
+
+#[test]
+fn glyph_key_is_32b_roundtrips_all_fields_and_hashes_as_four_u64s() {
+    use std::hash::{Hash, Hasher};
+    assert_eq!(size_of::<GlyphKey>(), 32);
+
+    let full = GlyphKey::new(
+        0x1122_3344_5566_7788,
+        u32::from(u16::MAX),
+        GlyphKey::MAX_GLYPH,
+        0xDEAD_BEEF,
+        0x99AA_BBCC_DDEE_FF00,
+        GlyphKey::MAX_SUBPX,
+        GlyphKey::MAX_SUBPY,
+        0xCAFE_BABE,
+        0xE7,
+        GlyphKey::MAX_SKEW,
+        true,
+    );
+    assert_eq!(full.font, 0x1122_3344_5566_7788);
+    assert_eq!(full.coords, 0x99AA_BBCC_DDEE_FF00);
+    assert_eq!(full.size, 0xDEAD_BEEF);
+    assert_eq!(full.dilation, 0xCAFE_BABE);
+    assert_eq!(full.index(), u32::from(u16::MAX));
+    assert_eq!(full.glyph(), GlyphKey::MAX_GLYPH);
+    assert_eq!(full.subpx(), GlyphKey::MAX_SUBPX);
+    assert_eq!(full.subpy(), GlyphKey::MAX_SUBPY);
+    assert_eq!(full.apple(), 0xE7);
+    assert_eq!(full.skew(), GlyphKey::MAX_SKEW);
+    assert!(full.bold());
+
+    let color = full.for_color();
+    assert_eq!(color.font, full.font);
+    assert_eq!(color.coords, full.coords);
+    assert_eq!(color.size, full.size);
+    assert_eq!(color.index(), full.index());
+    assert_eq!(color.glyph(), full.glyph());
+    assert_eq!((color.dilation, color.subpx(), color.subpy(), color.apple(), color.skew(), color.bold()), (0, 0, 0, 0, 0, false));
+
+    let changed = full.with_glyph(42);
+    assert_eq!(changed.glyph(), 42);
+    assert_eq!((changed.index(), changed.subpx(), changed.subpy(), changed.apple(), changed.skew(), changed.bold()), (full.index(), full.subpx(), full.subpy(), full.apple(), full.skew(), full.bold()));
+
+    #[derive(Default)]
+    struct CountHasher { u64s: usize, bytes: usize, acc: u64 }
+    impl Hasher for CountHasher {
+        fn write(&mut self, bytes: &[u8]) { self.bytes += bytes.len(); }
+        fn write_u64(&mut self, i: u64) { self.u64s += 1; self.acc ^= i; }
+        fn finish(&self) -> u64 { self.acc }
+    }
+    let mut h = CountHasher::default();
+    full.hash(&mut h);
+    assert_eq!((h.u64s, h.bytes), (4, 0), "GlyphKey must hash in exactly 4 write_u64 calls");
+
+    let fx = |k: GlyphKey| { let mut f = rune_motion::Fx::default(); k.hash(&mut f); f.finish() };
+    let k0 = GlyphKey::new(1, 0, 42, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let k_subpx = GlyphKey::new(1, 0, 42, 16.0f32.to_bits(), 0, 15, 0, 0, 0, 0, false);
+    let k_subpy = GlyphKey::new(1, 0, 42, 16.0f32.to_bits(), 0, 0, 1, 0, 0, 0, false);
+    assert_ne!(fx(k0) & 0xFFFF, fx(k_subpx) & 0xFFFF, "subpx must diffuse into Fx low 16 bits");
+    assert_ne!(fx(k0) & 0xFFFF, fx(k_subpy) & 0xFFFF, "subpy must diffuse into Fx low 16 bits");
+
+    let (_, [subpx, subpy]) = crate::atlas::glyph_emit::place([1.0e7, 1.0e7], 16.0, [0.5, 0.5], true);
+    assert!(subpx <= GlyphKey::MAX_SUBPX && subpy <= GlyphKey::MAX_SUBPY);
 }

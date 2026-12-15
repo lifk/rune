@@ -22,6 +22,8 @@ mod pointer_lock_proof;
 #[cfg(target_arch = "wasm32")]
 mod popup_modal_proof;
 #[cfg(target_arch = "wasm32")]
+mod pose_proof;
+#[cfg(target_arch = "wasm32")]
 mod rtl_proof;
 #[cfg(target_arch = "wasm32")]
 mod textbox_mirror_proof;
@@ -62,9 +64,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_edit(|s: &mut State| &mut s.draft).on_submit(send);
     let send_button = el().key("send").role("button").disabled(state.draft.text.trim().is_empty())
         .h(48.0).px(16.0).center().radius(12.0).fill(t.control_off)
-        .child(text("Send").font(type_::LABEL).color(t.text)).on_press_tx(send);
+        .child(text("Send").font(type_::LABEL).color(t.text)).on_press(send);
     let copy = el().key("copy").role("button").h(44.0).px(8.0).center()
-        .child(text("Copy last").font(type_::LABEL).color(t.text_secondary)).on_press_tx(|s: &mut State, tx| {
+        .child(text("Copy last").font(type_::LABEL).color(t.text_secondary)).on_press(|s: &mut State, tx: &mut Tx| {
             if let Some(message) = s.messages.last() { tx.copy(message.clone()); }
         });
     let title = text("Messages").font(type_::TITLE).color(t.text).grow(1.0);
@@ -107,6 +109,8 @@ pub fn start() {
     if pointer_lock_proof::enabled() { pointer_lock_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]
     if popup_modal_proof::enabled() { popup_modal_proof::run(); return; }
+    #[cfg(target_arch = "wasm32")]
+    if pose_proof::enabled() { pose_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]
     if rtl_proof::enabled() { rtl_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]

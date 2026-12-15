@@ -22,11 +22,11 @@ pub(crate) struct PositionedTransform {
 impl PositionedTransform {
     /// Transform from `pt` source coordinates to window points for border box `rect`
     /// (`[x0, y0, x1, y1]`) drawn at scale `z` (pass `1.0` for layout-space queries).
-    pub(crate) fn from_window_box(n: &Node, pt: &PositionedText, rect: [f32; 4], z: f32) -> Self {
-        let ox = rect[0] + n.inset[0] * z;
-        let oy = rect[1] + n.inset[1] * z;
-        let cw = (rect[2] - rect[0] - (n.inset[0] + n.inset[2]) * z).max(0.0);
-        let ch = (rect[3] - rect[1] - (n.inset[1] + n.inset[3]) * z).max(0.0);
+    pub(crate) fn from_window_box(inset: [f32; 4], pt: &PositionedText, rect: [f32; 4], z: f32) -> Self {
+        let ox = rect[0] + inset[0] * z;
+        let oy = rect[1] + inset[1] * z;
+        let cw = (rect[2] - rect[0] - (inset[0] + inset[2]) * z).max(0.0);
+        let ch = (rect[3] - rect[1] - (inset[1] + inset[3]) * z).max(0.0);
         let [sx, sy] = match pt.view_box_size() {
             Some(_) => pt.scale_for(cw, ch),
             None => [z, z],
@@ -36,11 +36,11 @@ impl PositionedTransform {
 
     /// Transform from `pt` source coordinates to device pixels for device-pixel border box `zr`
     /// (`[x0, y0, x1, y1]`) at box scale `zk` and display scale `s`.
-    pub(crate) fn from_device_box(n: &Node, pt: &PositionedText, zr: [f32; 4], zk: f32, s: f32) -> Self {
-        let ox = zr[0] + n.inset[0] * zk * s;
-        let oy = zr[1] + n.inset[1] * zk * s;
-        let cw = (zr[2] - zr[0] - (n.inset[0] + n.inset[2]) * zk * s).max(0.0);
-        let ch = (zr[3] - zr[1] - (n.inset[1] + n.inset[3]) * zk * s).max(0.0);
+    pub(crate) fn from_device_box(inset: [f32; 4], pt: &PositionedText, zr: [f32; 4], zk: f32, s: f32) -> Self {
+        let ox = zr[0] + inset[0] * zk * s;
+        let oy = zr[1] + inset[1] * zk * s;
+        let cw = (zr[2] - zr[0] - (inset[0] + inset[2]) * zk * s).max(0.0);
+        let ch = (zr[3] - zr[1] - (inset[1] + inset[3]) * zk * s).max(0.0);
         let [sx, sy] = match pt.view_box_size() {
             Some(_) => pt.scale_for(cw, ch),
             None => [zk * s, zk * s],
@@ -82,13 +82,15 @@ impl PositionedTransform {
 
 impl RuntimeCore {
     /// Paints a glyph-less [`PositionedText`] leaf: zero glyph quads, only `El::text_highlight` /
-    /// `El::highlight_texts`, `Cx::mark_texts`, active selection highlights (merged per line
-    /// without `extend_run` column bridging), and collapsed `caret_browsing` carets.
+    /// `El::highlight_texts`, active link paints (`LinkPaint`), `Cx::mark_texts`, active selection
+    /// highlights (merged per line without `extend_run` column bridging), and collapsed
+    /// `caret_browsing` carets.
     pub(in crate::runtime) fn paint_positioned_text(
         &mut self,
         i: usize,
         b: &LeafBox,
         text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {
@@ -97,7 +99,7 @@ impl RuntimeCore {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend();
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else { return };
+        let Some(spec) = n.text_spec() else { return };
         let Some(pt) = spec.positioned() else { return };
         let (zk, zr) = match b.cover {
             Some((k, c)) => (
@@ -112,7 +114,7 @@ impl RuntimeCore {
             None => (b.sc, b.r),
         };
         let tk = if b.cover.is_some() { 1.0 } else { b.sc };
-        let tf = PositionedTransform::from_device_box(n, pt, zr, zk, s);
+        let tf = PositionedTransform::from_device_box(self.tree.tables.node_inset(n), pt, zr, zk, s);
         if tf.sx <= 1e-6 || tf.sy <= 1e-6 {
             return;
         }
@@ -120,6 +122,30 @@ impl RuntimeCore {
         for h in &spec.cold.highlights {
             if h.bg.a <= 0.0 { continue; }
             let fill = premul(h.bg, b.o, srgb);
+            if h.is_caret() {
+                if let Some([cx_s, cy_s, _, ch_s]) = pt.caret(h.start as usize) {
+                    let style = crate::runtime::paint::helpers::highlight_caret_style(h);
+                    let caret_w = crate::runtime::paint::helpers::caret_width_px(Some(style), tk, s);
+                    let half = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), caret_w);
+                    let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
+                    let cx = tf.ox + local_x;
+                    let caret_x = if (tk - 1.0).abs() <= 1e-5 {
+                        let gx = if b.gliding { crate::runtime::paint::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
+                        (cx - gx).round() + gx
+                    } else {
+                        cx
+                    };
+                    let cy = tf.oy + cy_s * tf.sy;
+                    let ch = (ch_s * tf.sy).max(1.0);
+                    let (caret_y, caret_h) = crate::runtime::paint::helpers::caret_vertical_span(cy, ch, tk, s, Some(style));
+                    let caret_rect = [caret_x, caret_y, caret_w, caret_h];
+                    if super::visibility::rect_in_clip(caret_rect, b.clip) && fill[3] > 0.0 {
+                        let radius = crate::runtime::paint::helpers::caret_radius_px(caret_rect, tk, s, Some(style));
+                        self.instances.push(rect_inst(caret_rect, fill, radius, b.clip, b.fade));
+                    }
+                }
+                continue;
+            }
             let radius = h.radius * s * tk;
             let pad = h.pad * s * tk;
             pt.for_each_range_box(h.start as usize, h.end as usize, |r| {
@@ -130,6 +156,47 @@ impl RuntimeCore {
             });
         }
 
+        if let Some(lfx) = link_fx && !lfx.is_empty() && b.o > 0.0 {
+            let base_ul_h = (s * tk).max(1.0);
+            let radius = 4.0 * s * tk;
+            for &(a, end, p, bg_pad, _) in &lfx.0 {
+                let has_bg = p.bg.is_some_and(|c| c.a > 0.0) || p.ring.is_some_and(|(c, w)| c.a > 0.0 && w > 0.0);
+                let ul = p.underline.filter(|c| c.a > 0.0);
+                if !has_bg && ul.is_none() { continue; }
+                let pad = bg_pad.max(0.0) * s * tk;
+                let bg_fill = has_bg.then(|| premul(p.bg.unwrap_or(Color::TRANSPARENT), b.o, srgb));
+                let ring = p.ring.filter(|&(c, w)| c.a > 0.0 && w > 0.0).map(|(c, w)| (premul(c, b.o, srgb), w * s * tk));
+                let ul_fill = ul.map(|c| premul(c, b.o, srgb));
+                pt.for_each_range_box(a as usize, end as usize, |r| {
+                    let pr = tf.pixel_rect(r);
+                    if pr[2] <= 0.0 || pr[3] <= 0.0 { return; }
+                    if let Some(fill) = bg_fill {
+                        let bg_rect = if pad > 0.0 {
+                            [pr[0] - pad, pr[1], pr[2] + 2.0 * pad, pr[3]]
+                        } else {
+                            pr
+                        };
+                        if super::visibility::rect_in_clip(bg_rect, b.clip) {
+                            let mut inst = rect_inst(bg_rect, fill, radius, b.clip, b.fade);
+                            if let Some((rc, rw)) = ring {
+                                inst.border = rc;
+                                inst.params[0] = rw;
+                                inst.params[3] = b.o;
+                            }
+                            self.instances.push(inst);
+                        }
+                    }
+                    if let Some(fill) = ul_fill {
+                        let ul_h = base_ul_h.min(pr[3]);
+                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h, pr[2], ul_h];
+                        if super::visibility::rect_in_clip(ul_rect, b.clip) {
+                            self.instances.push(rect_inst(ul_rect, fill, 0.0, b.clip, b.fade));
+                        }
+                    }
+                });
+            }
+        }
+
         if !spec.selectable || n.input.is_some() {
             return;
         }
@@ -137,11 +204,16 @@ impl RuntimeCore {
         if !mark_ranges.is_empty() {
             let highlight = spec.cold.selection_style.map_or(spec.cold.selection, |st| st.pick(true).0);
             let fill = premul(highlight, b.o, srgb);
+            let (instances, sel_rects) = (&mut self.instances, &mut self.paint.selection_rect_indices);
             for &(_, a, end) in mark_ranges.iter().filter(|m| m.0 == i) {
                 pt.for_each_range_box(a, end, |r| {
-                    let pr = tf.pixel_rect(r);
+                    let mut pr = tf.pixel_rect(r);
                     if !super::visibility::rect_in_clip(pr, b.clip) { return; }
-                    self.instances.push(rect_inst(pr, fill, 0.0, b.clip, b.fade));
+                    selectable::clamp_vertical_overlap(instances, sel_rects, &mut pr, fill, b.clip);
+                    if pr[3] <= 0.0 { return; }
+                    let idx = instances.len();
+                    instances.push(rect_inst(pr, fill, 0.0, b.clip, b.fade));
+                    sel_rects.push(idx);
                 });
             }
         }
@@ -150,21 +222,21 @@ impl RuntimeCore {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;
+            let (instances, sel_rects) = (&mut self.instances, &mut self.paint.selection_rect_indices);
             pt.for_each_range_box(a, end, |r| {
-                let pr = tf.pixel_rect(r);
+                let mut pr = tf.pixel_rect(r);
                 if !super::visibility::rect_in_clip(pr, b.clip) { return; }
-                self.instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
+                selectable::clamp_vertical_overlap(instances, sel_rects, &mut pr, fill, b.clip);
+                if pr[3] <= 0.0 { return; }
+                let idx = instances.len();
+                instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
+                sel_rects.push(idx);
             });
         } else if let Some((byte, aff)) = collapsed
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)
         {
             let style = spec.cold.caret_style;
-            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-            let caret_w = if (tk - 1.0).abs() <= 1e-5 {
-                (width_pt * s).round().max(1.0)
-            } else {
-                (width_pt * s * tk).max(1.0)
-            };
+            let caret_w = crate::runtime::paint::helpers::caret_width_px(style, tk, s);
             let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
             let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
             let cx = tf.ox + local_x;

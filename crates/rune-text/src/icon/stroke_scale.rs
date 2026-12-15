@@ -71,8 +71,14 @@ pub(super) fn scale_svg_strokes(doc: &str, scale: f32) -> String {
             i = end;
             continue;
         }
+        if rem.starts_with("<!DOCTYPE") {
+            let end = super::view_box::skip_doctype(doc, i).unwrap_or(bytes.len());
+            out.push_str(&doc[i..end]);
+            i = end;
+            continue;
+        }
         if rem.starts_with("<!") {
-            let end = rem.find('>').map_or(bytes.len(), |p| i + p + 1);
+            let end = super::view_box::skip_markup_decl(bytes, i + 2).unwrap_or(bytes.len());
             out.push_str(&doc[i..end]);
             i = end;
             continue;
@@ -608,8 +614,8 @@ fn fmt_f64(v: f64) -> String {
         s.pop();
     }
     if s.is_empty() || s == "-0" {
-        "0".to_owned()
-    } else {
-        s
+        s.clear();
+        s.push('0');
     }
+    s
 }

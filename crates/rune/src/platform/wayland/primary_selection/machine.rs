@@ -7,9 +7,11 @@
 //! `MAX_PENDING_OFFERS` eviction, writer cap, latest-wins read cancellation, and
 //! `needs_wake_on_read` idle invariants) is unit-tested on every host.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
+
+use rune_core::fx::FxHashMap;
 
 use crate::clipboard::mime;
 use crate::machine::{Attempt, Seq};
@@ -131,7 +133,21 @@ pub(crate) fn decode_text(bytes: Vec<u8>, encoding: TextEncoding) -> Option<Stri
     let text = match encoding {
         TextEncoding::Utf8 => String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        TextEncoding::Latin1 => bytes.into_iter().map(char::from).collect(),
+        TextEncoding::Latin1 => {
+            if bytes.is_ascii() {
+                match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
+                }
+            } else {
+                let extra = bytes.iter().filter(|&&b| !b.is_ascii()).count();
+                let mut s = String::with_capacity(bytes.len() + extra);
+                for b in bytes {
+                    s.push(char::from(b));
+                }
+                s
+            }
+        }
     };
     (!text.is_empty()).then_some(text)
 }
@@ -221,7 +237,7 @@ struct ActiveRead {
 #[derive(Clone, Debug)]
 pub(crate) struct State {
     availability: Availability,
-    seats: HashMap<SeatId, SeatState>,
+    seats: FxHashMap<SeatId, SeatState>,
     next_selection_order: u64,
     next_source_id: SourceId,
     active_source: Option<OwnedSource>,
@@ -235,7 +251,7 @@ impl State {
     pub(crate) fn new(availability: Availability) -> Self {
         Self {
             availability,
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             next_selection_order: 0,
             next_source_id: 1,
             active_source: None,
@@ -468,7 +484,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                     .iter()
                     .position(|o| o.id == id)
                     .and_then(|pos| info.pending_offers.remove(pos))
-                    .unwrap_or(OfferEntry { id, mimes: Vec::new() });
+                    .unwrap_or_else(|| OfferEntry { id, mimes: Vec::new() });
                 state.next_selection_order = state.next_selection_order.wrapping_add(1);
                 info.selection = Some(entry);
                 info.selection_order = state.next_selection_order;

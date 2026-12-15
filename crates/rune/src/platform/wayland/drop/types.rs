@@ -2,9 +2,12 @@
 //! `WindowMap` routing queue shared by [`super::machine`] and Wayland drop wire drivers.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use rune_core::fx::FxHashMap;
 
 use super::text::{TextEncoding, TextMime, record_text_mime};
 use crate::drag_out::{DragOperation, DragOperations};
@@ -80,6 +83,7 @@ pub(crate) fn wayland_bit_from_operation(op: DragOperation) -> u32 {
         DragOperation::Move => DND_ACTION_MOVE,
         DragOperation::Ask => DND_ACTION_ASK,
         DragOperation::Link => DND_ACTION_NONE,
+        _ => DND_ACTION_NONE,
     }
 }
 
@@ -194,15 +198,19 @@ pub(crate) enum ReadKind {
 /// not yet been claimed by `enter` or `selection`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OfferSet {
-    pending: Vec<OfferInfo>,
+    pending: VecDeque<OfferInfo>,
 }
 
 impl OfferSet {
     /// Records a newly announced offer. If the table is already at `MAX_PENDING_OFFERS`, evicts
     /// and returns the oldest unclaimed offer ID so the caller can destroy it.
     pub(crate) fn insert(&mut self, id: OfferId, version: u32) -> Option<OfferId> {
-        let evicted = (self.pending.len() >= MAX_PENDING_OFFERS).then(|| self.pending.remove(0).id);
-        self.pending.push(OfferInfo {
+        let evicted = if self.pending.len() >= MAX_PENDING_OFFERS {
+            self.pending.pop_front().map(|o| o.id)
+        } else {
+            None
+        };
+        self.pending.push_back(OfferInfo {
             id,
             version,
             has_uri_list: false,
@@ -241,7 +249,7 @@ impl OfferSet {
     /// Removes and returns a pending offer by ID.
     pub(crate) fn take(&mut self, id: OfferId) -> Option<OfferInfo> {
         let idx = self.pending.iter().position(|o| o.id == id)?;
-        Some(self.pending.remove(idx))
+        self.pending.remove(idx)
     }
 
     /// Drains all unclaimed pending offer IDs for teardown.
@@ -255,7 +263,7 @@ impl OfferSet {
 #[derive(Default)]
 pub(crate) struct WindowMap {
     next_token: u64,
-    windows: HashMap<SurfaceId, WindowEntry>,
+    windows: FxHashMap<SurfaceId, WindowEntry>,
 }
 
 struct WindowEntry {
@@ -276,11 +284,12 @@ impl WindowMap {
     /// Removes `surface` only if its current token still matches `token`, so an older guard
     /// dropping late cannot remove a newer window reusing the same surface ID.
     pub(crate) fn unregister(&mut self, surface: SurfaceId, token: WindowToken) -> bool {
-        if self.windows.get(&surface).is_some_and(|w| w.token == token) {
-            self.windows.remove(&surface);
-            true
-        } else {
-            false
+        match self.windows.entry(surface) {
+            Entry::Occupied(entry) if entry.get().token == token => {
+                entry.remove();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -311,5 +320,40 @@ impl WindowMap {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.windows.is_empty()
+    }
+
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn has_pending_steps(&self) -> bool {
+        self.windows.values().any(|w| !w.steps.is_empty())
+    }
+}
+
+/// Stack-first snapshot of Wayland `wl_seat` global names so multi-seat iteration avoids a heap
+/// `Vec` allocation on the common 1–4 seat desktop path.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(super) enum SeatKeys {
+    Inline { buf: [u32; 4], len: usize },
+    Heap(Vec<u32>),
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl SeatKeys {
+    pub(super) fn from_map<V>(map: &FxHashMap<u32, V>) -> Self {
+        if map.len() <= 4 {
+            let mut buf = [0u32; 4];
+            for (slot, &k) in buf.iter_mut().zip(map.keys()) {
+                *slot = k;
+            }
+            Self::Inline { buf, len: map.len() }
+        } else {
+            Self::Heap(map.keys().copied().collect())
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v,
+        }
     }
 }

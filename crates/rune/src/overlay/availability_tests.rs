@@ -276,8 +276,22 @@ fn a_show_whose_display_went_before_its_surface_was_made_reads_no_failure() {
 #[test]
 fn resolve_wayland_output_returns_gone_for_disconnected_targets() {
     use super::lifetime::{WaylandOutputTarget, resolve_wayland_output};
-    use crate::{DisplayTarget, NativeDisplayId};
+    use crate::{DisplayId, DisplayTarget, NativeDisplayId};
 
+    // Explicit DisplayId -> Output(id) when present, Gone when absent (including synthetic IDs).
+    assert_eq!(
+        resolve_wayland_output(
+            &DisplayTarget::Id(DisplayId::from_raw(7)),
+            |id| id.raw().and_then(|n| u32::try_from(n).ok()),
+            |_| false,
+            None,
+        ),
+        WaylandOutputTarget::Output(7),
+    );
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::Id(DisplayId::from_raw(7)), |_| None, |id| id == 7, Some(7)),
+        WaylandOutputTarget::Gone,
+    );
     // Connected Wayland native ID -> Output(id); disconnected -> Gone (never Any).
     assert_eq!(
         resolve_wayland_output(&DisplayTarget::Native(NativeDisplayId::Wayland(7)), |_| None, |id| id == 7, None),
@@ -305,4 +319,32 @@ fn resolve_wayland_output_returns_gone_for_disconnected_targets() {
         resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |id| id == 7, Some(9)),
         WaylandOutputTarget::Any,
     );
+}
+
+#[test]
+fn overlay_fail_emits_overlay_unavailable_diagnostic_with_overlay_name() {
+    use std::sync::Mutex;
+    use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            crate::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    let (mut overlay, _handle) = watch_overlay(None);
+    overlay.ready(true);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.surface_refused("compositor rejected layer".into());
+
+    let list = crate::sync::lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Overlay);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), DiagnosticCode::OverlayUnavailable);
+    assert_eq!(list[0].window(), Some("avail"));
+    assert!(list[0].message().contains("compositor rejected layer"));
 }

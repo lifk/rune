@@ -1,6 +1,6 @@
 //! The accessibility tree the runtime builds, and the actions it runs.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
 use serde_json::Value;
 
 use crate::{Cx, El, Env, GrowthSpec, LiveRegion, Runtime, ScrollSpec, TextEdit, col, row, text, text_input};
@@ -186,9 +186,7 @@ fn a_reopened_surface_gets_the_whole_tree() {
 }
 
 #[derive(Default)]
-struct List {
-    rows: usize,
-}
+struct List { rows: usize }
 
 fn list(s: &List, _: &mut Cx<List>) -> El {
     col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -245,11 +243,12 @@ fn list_items_are_named_from_their_content_only_when_they_take_focus() {
 
 #[test]
 fn scrolling_changes_only_the_viewport_node() {
-    let mut rt = Runtime::new(List { rows: 200 }, list, (300.0, 200.0), Env::new(true, 1.0));
+    // 20 rows (400 pt) fit within initial overscan so scroll-only delta stays free of overscan churn.
+    let mut rt = Runtime::new(List { rows: 20 }, list, (300.0, 200.0), Env::new(true, 1.0));
     for _ in 0..4 { rt.frame(0.0); }
     rt.a11y_activate("List");
     rt.a11y_update();
-    let down = request(&rt, "scroller", Ak::SetScrollOffset, Some(ActionData::SetScrollOffset(accesskit::Point { x: 0.0, y: 40.0 })));
+    let down = request(&rt, "scroller", Ak::SetScrollOffset, Some(ActionData::SetScrollOffset(rune_a11y::Point { x: 0.0, y: 40.0 })));
     rt.a11y_action(&down);
     rt.frame(0.0);
     let update = rt.a11y_update().expect("scrolled");
@@ -288,9 +287,9 @@ fn text_fields_expose_lines_caret_and_selection() {
     // A reader moves the caret to the end of "world".
     let request = ActionRequest {
         action: Ak::SetTextSelection, target_tree: TreeId::ROOT, target_node: tree.nodes.iter().find(|(_, n)| n.author_id() == Some("note")).unwrap().0,
-        data: Some(ActionData::SetTextSelection(accesskit::TextSelection {
-            anchor: accesskit::TextPosition { node: runs[0].0, character_index: 11 },
-            focus: accesskit::TextPosition { node: runs[0].0, character_index: 11 },
+        data: Some(ActionData::SetTextSelection(rune_a11y::TextSelection {
+            anchor: rune_a11y::TextPosition { node: runs[0].0, character_index: 11 },
+            focus: rune_a11y::TextPosition { node: runs[0].0, character_index: 11 },
         })),
     };
     assert!(rt.a11y_action(&request));
@@ -315,7 +314,7 @@ fn secure_fields_never_expose_their_text() {
 /// Every selection end in `tree` that AccessKit's AT-SPI adapter would read names a `TextRun`
 /// in it: the adapter unwraps that and takes the app down otherwise.
 #[cfg(target_os = "linux")]
-fn assert_selections_on_runs(tree: &accesskit::TreeUpdate) {
+fn assert_selections_on_runs(tree: &rune_a11y::TreeUpdate) {
     let role = |id| tree.nodes.iter().find(|(n, _)| *n == id).map(|(_, n)| n.role());
     for (_, n) in &tree.nodes {
         if let Some(sel) = n.text_selection() {
@@ -351,12 +350,16 @@ fn an_empty_field_answers_as_a_short_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_long_field_marks_no_selection_on_itself_on_linux() {
+fn a_long_field_marks_selection_on_itself_on_linux() {
     let mut edit = TextEdit::new("word ".repeat(14_000));
     edit.focused = true;
+    edit.set_selection(20, 5);
     let mut rt = Runtime::new(Field { edit }, field, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_selections_on_runs(&rt.accessibility_tree());
+    let tree = rt.accessibility_tree();
+    let (id, note) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("note")).unwrap();
+    let s = note.text_selection().expect("long field selection");
+    assert_eq!((s.anchor.node, s.anchor.character_index, s.focus.node, s.focus.character_index), (*id, 20, *id, 5));
 }
 
 #[derive(Default)]
@@ -477,7 +480,7 @@ fn help_describes_unless_it_repeats_the_name_and_rows_point_at_their_active_desc
     let field_parent_is_root = tree["children"].as_array().unwrap().iter().any(|c| c["key"] == "field");
     assert!(field_parent_is_root, "{tree}");
     let (_, bad) = whole.nodes.iter().find(|(_, n)| n.author_id() == Some("bad")).unwrap();
-    assert_eq!(bad.invalid(), Some(accesskit::Invalid::True));
+    assert_eq!(bad.invalid(), Some(rune_a11y::Invalid::True));
 }
 
 #[test]
@@ -574,18 +577,18 @@ fn rtl_a11y_scroll_left_and_right_step_in_visual_direction() {
     let mut rt = Runtime::new((), view, (200.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rtl_x")).unwrap().id;
-    assert_eq!(rt.scroll.scrolls[&id].x.offset, 0.0);
+    assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset, 0.0);
 
     // In RTL, content overflows to the left: ScrollLeft reveals it (offset increases).
-    assert!(rt.accessibility_action("rtl_x", accesskit::Action::ScrollLeft, Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item))));
+    assert!(rt.accessibility_action("rtl_x", rune_a11y::Action::ScrollLeft, Some(rune_a11y::ActionData::ScrollUnit(rune_a11y::ScrollUnit::Item))));
     rt.frame(0.0);
-    let after_left = rt.scroll.scrolls[&id].x.offset;
+    let after_left = rt.core().semantic_view().scroll_state(id).unwrap().x.offset;
     assert!(after_left > 20.0, "RTL ScrollLeft must increase offset toward left content, got {after_left}");
 
     // ScrollRight returns toward the right start edge (offset decreases).
-    assert!(rt.accessibility_action("rtl_x", accesskit::Action::ScrollRight, Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item))));
+    assert!(rt.accessibility_action("rtl_x", rune_a11y::Action::ScrollRight, Some(rune_a11y::ActionData::ScrollUnit(rune_a11y::ScrollUnit::Item))));
     rt.frame(0.0);
-    assert!(rt.scroll.scrolls[&id].x.offset < after_left - 20.0, "RTL ScrollRight must decrease offset: {after_left} -> {}", rt.scroll.scrolls[&id].x.offset);
+    assert!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset < after_left - 20.0, "RTL ScrollRight must decrease offset: {after_left} -> {}", rt.core().semantic_view().scroll_state(id).unwrap().x.offset);
 }
 
 #[test]
@@ -702,10 +705,10 @@ fn live_region_off_sets_explicit_off_on_accesskit_node() {
     let live_of = |key: &str| {
         tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).unwrap().1.live()
     };
-    assert_eq!(live_of("status"), Some(accesskit::Live::Polite));
+    assert_eq!(live_of("status"), Some(rune_a11y::Live::Polite));
     assert_eq!(live_of("words"), None, "unset child inherits its parent's live region");
-    assert_eq!(live_of("when"), Some(accesskit::Live::Off), "explicit LiveRegion::Off must stop inheritance from a live parent");
-    assert_eq!(live_of("muted-alert"), Some(accesskit::Live::Off), "explicit LiveRegion::Off overrides a live role default");
+    assert_eq!(live_of("when"), Some(rune_a11y::Live::Off), "explicit LiveRegion::Off must stop inheritance from a live parent");
+    assert_eq!(live_of("muted-alert"), Some(rune_a11y::Live::Off), "explicit LiveRegion::Off overrides a live role default");
 
     // Incremental update: toggling LiveRegion::Off emits an updated node with Live::Off.
     let mut rt = Runtime::new(false, view, (400.0, 200.0), Env::new(true, 1.0));
@@ -716,7 +719,7 @@ fn live_region_off_sets_explicit_off_on_accesskit_node() {
     rt.frame(1.0 / 60.0);
     let update = rt.a11y_update().expect("toggling LiveRegion::Off emits an update");
     let (_, when) = update.nodes.iter().find(|(_, n)| n.author_id() == Some("when")).expect("updated when node");
-    assert_eq!(when.live(), Some(accesskit::Live::Off));
+    assert_eq!(when.live(), Some(rune_a11y::Live::Off));
 }
 
 #[test]
@@ -756,13 +759,13 @@ fn sibling_keys_with_slashes_or_indices_produce_distinct_node_and_a11y_ids() {
     // Unambiguous paths stay identical.
     let plain = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ancestor:a")).unwrap();
     assert_eq!(plain.path, "#0/ancestor:a");
-    let plain_child = rt.tree.nodes.iter().find(|n| n.text.as_ref().is_some_and(|t| t.content == "A")).unwrap();
+    let plain_child = rt.tree.nodes.iter().find(|n| n.text().is_some_and(|t| t.content == "A")).unwrap();
     assert_eq!(plain_child.path, "#0/ancestor:a/#0");
     let pct = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ancestor:a%2F#0")).unwrap();
     assert_eq!(pct.path, "#0/ancestor:a%2F#0");
 }
 
-fn assert_secure_tree_clean(update: &accesskit::TreeUpdate, secrets: &[&str]) {
+fn assert_secure_tree_clean(update: &rune_a11y::TreeUpdate, secrets: &[&str]) {
     for (_, node) in &update.nodes {
         assert_ne!(node.role(), Role::TextRun, "secure scene must emit no TextRun");
         assert!(
@@ -837,9 +840,9 @@ line-two-secret"; // 31 chars
                 action: Ak::SetTextSelection,
                 target_tree: TreeId::ROOT,
                 target_node: *id,
-                data: Some(ActionData::SetTextSelection(accesskit::TextSelection {
-                    anchor: accesskit::TextPosition { node: *id, character_index: 0 },
-                    focus: accesskit::TextPosition { node: *id, character_index: 3 },
+                data: Some(ActionData::SetTextSelection(rune_a11y::TextSelection {
+                    anchor: rune_a11y::TextPosition { node: *id, character_index: 0 },
+                    focus: rune_a11y::TextPosition { node: *id, character_index: 3 },
                 })),
             };
             assert!(!rt.a11y_action(&sel_req), "{key} must refuse SetTextSelection");
@@ -942,11 +945,11 @@ fn a11y_show_context_menu_on_link_lays_out_only_that_link() {
     let mut rt = Runtime::new(Doc { body, links, menus: Vec::new() }, view, (180.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).expect("text node");
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
     let node_id = rt.tree.nodes[i].id;
     let drawn_boxes = rt.core().link_boxes(i, rt.core().drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.core().tree.nodes[i].text.as_ref().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.core().tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();

@@ -35,8 +35,8 @@ fn style() -> TextStyle {
 
 #[test]
 fn size_invariants_and_zero_cold_alloc_when_single_column() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 224);
+    assert_eq!(std::mem::size_of::<El>(), 160);
+    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let default_one = text("plain").text_columns(1, 24.0);
@@ -85,8 +85,8 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
     let h1 = node_by_key(&rt, "single").local.h;
     let c2_node = node_by_key(&rt, "cols2");
     let c3_node = node_by_key(&rt, "cols3");
-    let cl2 = c2_node.text_layout.as_ref().unwrap().columns().expect("2-col layout");
-    let cl3 = c3_node.text_layout.as_ref().unwrap().columns().expect("3-col layout");
+    let cl2 = c2_node.text_layout().unwrap().columns().expect("2-col layout");
+    let cl3 = c3_node.text_layout().unwrap().columns().expect("3-col layout");
 
     assert_eq!(cl2.column_count(), 2);
     assert_eq!(cl3.column_count(), 3);
@@ -96,7 +96,7 @@ fn balanced_columns_reduce_height_and_preserve_shrink_to_fit_fixed_point() {
 
     // Shrink-to-fit element matches its laid-out column height (no re-wrap mismatch between measure and layout).
     let s2_node = node_by_key(&rt, "shrink2");
-    let s2_laid = s2_node.text_layout.as_ref().unwrap();
+    let s2_laid = s2_node.text_layout().unwrap();
     let scl2 = s2_laid.columns().expect("shrink 2-col layout");
     assert_eq!(scl2.column_count(), 2);
     let s2_h = s2_laid.view().height();
@@ -138,15 +138,15 @@ fn sequential_columns_fill_to_explicit_height_and_stay_single_when_unconstrained
     let mut rt = Runtime::new((), view, (500.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let fixed = node_by_key(&rt, "seq_fixed").text_layout.as_ref().unwrap().columns().unwrap();
+    let fixed = node_by_key(&rt, "seq_fixed").text_layout().unwrap().columns().unwrap();
     assert_eq!(fixed.column_count(), 2);
     assert!(fixed.columns[0].height <= 60.5, "col 0 must stop at 60pt cap, got {}", fixed.columns[0].height);
     assert!(fixed.columns[1].lines.len() >= fixed.columns[0].lines.len());
 
-    let tall = node_by_key(&rt, "seq_tall").text_layout.as_ref().unwrap().columns().unwrap();
+    let tall = node_by_key(&rt, "seq_tall").text_layout().unwrap().columns().unwrap();
     assert_eq!(tall.column_count(), 1, "generous sequential height keeps all lines in col 0");
 
-    let auto = node_by_key(&rt, "seq_auto").text_layout.as_ref().unwrap().columns().unwrap();
+    let auto = node_by_key(&rt, "seq_auto").text_layout().unwrap().columns().unwrap();
     assert_eq!(auto.column_count(), 1, "unconstrained sequential height keeps all lines in col 0");
 }
 
@@ -176,7 +176,7 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
 
     let idx = node_index_by_key(&rt, "mc");
     let rect = rt.core().drawn_box(idx);
-    let cl = rt.tree.nodes[idx].text_layout.as_ref().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
     assert_eq!(cl.column_count(), 2);
     let c0 = &cl.columns[0];
     let c1 = &cl.columns[1];
@@ -280,7 +280,7 @@ fn link_spanning_column_break_keeps_single_identity_and_ignores_gutter() {
 
     // Pick a byte range strictly spanning the column 0 -> column 1 break.
     let idx = node_index_by_key(&rt, "mc");
-    let cl = rt.tree.nodes[idx].text_layout.as_ref().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
     let break_byte = cl.columns[1].byte_range.start;
     let a = ARTICLE.floor_char_boundary(break_byte.saturating_sub(12));
     let b = ARTICLE.ceil_char_boundary((break_byte + 12).min(ARTICLE.len()));
@@ -289,7 +289,7 @@ fn link_spanning_column_break_keeps_single_identity_and_ignores_gutter() {
 
     let idx = node_index_by_key(&rt, "mc");
     let rect = rt.core().drawn_box(idx);
-    let cl = rt.tree.nodes[idx].text_layout.as_ref().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
     let gutter_lo = rect[0] + cl.columns[0].x + cl.columns[0].col_width;
     let gutter_hi = rect[0] + cl.columns[1].x;
     let gutter_mid = (gutter_lo + gutter_hi) * 0.5;
@@ -371,9 +371,9 @@ fn a11y_exposes_single_text_node_with_per_column_run_bounds() {
         .children()
         .iter()
         .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
-        .filter(|n| n.role() == accesskit::Role::TextRun)
+        .filter(|n| n.role() == rune_a11y::Role::TextRun)
         .collect();
-    let cl = node_by_key(&rt, "editorial").text_layout.as_ref().unwrap().columns().unwrap();
+    let cl = node_by_key(&rt, "editorial").text_layout().unwrap().columns().unwrap();
     assert_eq!(runs.len(), cl.layout.len(), "one TextRun per visual line across columns");
 
     let first_bounds = runs[0].bounds().expect("col 0 run bounds");
@@ -442,14 +442,14 @@ fn live_text_conflict_drops_live_binding_and_resize_rebreaks_without_reshaping()
     rt.frame(0.0);
 
     // live_text conflict strips `live` cleanly so multi-column text renders statically.
-    assert!(node_by_key(&rt, "conflict").text.as_ref().unwrap().cold.live.is_none());
+    assert!(node_by_key(&rt, "conflict").text().unwrap().cold.live.is_none());
 
     // RTL places column 0 on the right.
-    let rtl = node_by_key(&rt, "rtl_cols").text_layout.as_ref().unwrap().columns().unwrap();
+    let rtl = node_by_key(&rt, "rtl_cols").text_layout().unwrap().columns().unwrap();
     assert!(rtl.columns[0].x > rtl.columns[1].x);
 
     // max_lines(4) clamps across columns (2 lines in col 0, 2 lines in col 1).
-    let clamped = node_by_key(&rt, "clamped").text_layout.as_ref().unwrap().columns().unwrap();
+    let clamped = node_by_key(&rt, "clamped").text_layout().unwrap().columns().unwrap();
     assert_eq!(clamped.layout.len(), 4);
     assert_eq!(clamped.column_count(), 2);
     assert_eq!(clamped.columns[0].lines, 0..2);
@@ -488,4 +488,59 @@ fn live_check_and_keep_epoch_detect_text_columns_change() {
         let diff = print_before.first_difference(&rt.core().view_print());
         assert!(diff.is_some(), "live_check must detect text_columns change");
     }
+}
+
+#[test]
+fn toggling_orphans_and_widows_updates_intrinsic_height_in_taffy_cache() {
+    fn view(cols: &TextColumns, _: &mut Cx<TextColumns>) -> El {
+        let mut el = text(ARTICLE)
+            .key("mc")
+            .font(style())
+            .w(340.0)
+            .max_lines(3);
+        el.set_text_columns(*cols);
+        col().size(400.0, 300.0).child(el)
+    }
+
+    let unconstrained = TextColumns::new(2, 20.0);
+    let constrained = unconstrained.orphans(2).widows(2);
+
+    let mut rt = Runtime::new(unconstrained, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let node0 = node_by_key(&rt, "mc");
+    let h0 = node0.local.h;
+    let cl0 = node0.text_layout().unwrap().columns().expect("unconstrained 2-col layout");
+    assert_eq!(cl0.column_count(), 2);
+    assert_eq!(cl0.columns[0].lines, 0..2);
+    assert_eq!(cl0.columns[1].lines, 2..3);
+
+    // Toggling only orphans/widows on unchanged text must invalidate Taffy's measure cache and
+    // grow intrinsic height from 2 lines (~40px) to 3 lines (~60px) as the 3-line paragraph stays whole.
+    rt.update(|cols, _| *cols = constrained);
+    rt.frame(1.0 / 60.0);
+
+    let node1 = node_by_key(&rt, "mc");
+    let h1 = node1.local.h;
+    let cl1 = node1.text_layout().unwrap().columns().expect("constrained layout");
+    assert_eq!(cl1.column_count(), 1);
+    assert_eq!(cl1.columns[0].lines, 0..3);
+    assert!(
+        h1 > h0 + 15.0,
+        "enabling orphans(2).widows(2) must increase measured height ({h0} -> {h1})"
+    );
+
+    // Toggling back restores the 2-column balanced split and original intrinsic height.
+    rt.update(|cols, _| *cols = unconstrained);
+    rt.frame(2.0 / 60.0);
+
+    let node2 = node_by_key(&rt, "mc");
+    let cl2 = node2.text_layout().unwrap().columns().expect("restored 2-col layout");
+    assert_eq!(cl2.column_count(), 2);
+    assert_eq!(cl2.columns[0].lines, 0..2);
+    assert!(
+        (node2.local.h - h0).abs() <= 1.0,
+        "restoring unconstrained columns must restore measured height ({h0} vs {})",
+        node2.local.h
+    );
 }

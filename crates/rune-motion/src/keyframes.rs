@@ -119,7 +119,8 @@ impl AnimationStore {
         let first = kf.frames[0].value();
         let start = if self.has(node, prop) { self.sample(node, prop).unwrap() } else { first };
         let init = lanes(&start);
-        let t = self.ensure(node, prop.id, prop.class, &init[..T::LANES]) as usize;
+        let (t, created) = self.ensure(node, prop.id, prop.class, &init[..T::LANES]);
+        let t = t as usize;
         let n = T::LANES;
         if self.reduced_motion() && prop.class.reduce(Curve::Spring(Spring::SMOOTH)) != Curve::Spring(Spring::SMOOTH) {
             let target = lanes(&last);
@@ -135,8 +136,13 @@ impl AnimationStore {
                 if total > 0.0 { Curve::ease_in_out(total) } else { Curve::Instant }
             };
             let anim = crate::Anim { delay: kf.delay, ..crate::Anim::new(curve) };
-            self.animate_raw(t, &target[..n], anim, None);
-            return Some(self.id_of(t));
+            let changed = self.animate_raw(t, &target[..n], anim, None);
+            if created && !changed {
+                self.mark_set_touched(t);
+            }
+            let id = self.id_of(t);
+            self.set_scene_owned(id, false);
+            return Some(id);
         }
         self.cancel_track_pending(t);
         let mut at = self.time_of(t) + kf.delay as f64;
@@ -146,6 +152,17 @@ impl AnimationStore {
             for (k, frame) in frames.iter().enumerate() {
                 let v = lanes(&frame.value());
                 let dur = frame.duration();
+                // Catmull-Rom: the next keyframe's lanes and duration when this one and the next are
+                // both cubic. Resolved once per keyframe, not once per lane.
+                let next_cubic = match *frame {
+                    Keyframe::Cubic { .. } => {
+                        match frames.get(k + 1).or_else(|| if kf.repeat > 1 { frames.first() } else { None }) {
+                            Some(Keyframe::Cubic { value, duration: d2 }) => Some((lanes(value), *d2)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 for i in 0..n {
                     let (curve, vel) = match *frame {
                         Keyframe::Linear { duration, easing, .. } => (Curve::Tween { duration, easing }, Some(0.0)),
@@ -153,14 +170,7 @@ impl AnimationStore {
                         Keyframe::Move { .. } => (Curve::Instant, None),
                         Keyframe::Cubic { duration, .. } => {
                             // Catmull-Rom tangent at this keyframe's end, if the next one is cubic too.
-                            let next = frames.get(k + 1).or(if kf.repeat > 1 { frames.first() } else { None });
-                            let m = match next {
-                                Some(Keyframe::Cubic { value, duration: d2 }) => {
-                                    let nv = lanes(value);
-                                    (nv[i] - prev[i]) / (duration + d2).max(1e-6)
-                                }
-                                _ => 0.0,
-                            };
+                            let m = next_cubic.as_ref().map_or(0.0, |(nv, d2)| (nv[i] - prev[i]) / (duration + d2).max(1e-6));
                             (Curve::Hermite { duration, end_velocity: m }, None)
                         }
                     };
@@ -172,6 +182,8 @@ impl AnimationStore {
         }
         // Final segment: a spring keyframe may not have arrived when its slot ends; let it finish.
         self.commit_scheduled(t, at, 0);
-        Some(self.id_of(t))
+        let id = self.id_of(t);
+        self.set_scene_owned(id, false);
+        Some(id)
     }
 }

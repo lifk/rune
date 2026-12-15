@@ -2,12 +2,23 @@
 
 use crate::*;
 
+mod boxes;
+mod decoration;
 mod link;
+mod proof;
 mod style;
 
+pub use boxes::{INLINE_BOX, InlineAlign, InlineBox, InlineBoxRun, LineWidgetHeight, LineWidgetRun, SpanBox, SpanBoxRun};
+pub(crate) use boxes::SPAN_BOX;
+pub use decoration::{DecorationLine, DecorationStyle, TextDecoration};
 pub use link::{Link, LinkPaint};
+pub use proof::{
+    CertifiedSpans, SpanProof, SpanProofStats, record_spans_converted, reset_span_proof_stats,
+    span_proof_stats,
+};
+pub(crate) use proof::{is_slice_sorted_disjoint, record_spans_scanned, resolve_layout_spans};
 pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
-pub(crate) use style::{flatten_span_styles, merge_parley_features};
+pub(crate) use style::{FeatureCache, LIGATURES_OFF, LIGATURES_ON, flatten_span_styles, merge_parley_features};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.
@@ -104,6 +115,83 @@ impl Span {
         self.underline = Some(color);
         self
     }
+}
+
+/// Compact 24-byte paint-only span carrying a UTF-8 byte range `start..end` and glyph [`Color`].
+///
+/// Guaranteed paint-only by construction (never alters font family, weight, size, italics,
+/// background, or underline), cutting heap memory by 73.9% compared to 92-byte [`Span`] for
+/// colour-only syntax highlighting and token streams.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorSpan {
+    pub start: u32,
+    pub end: u32,
+    pub color: Color,
+}
+
+const _: () = assert!(std::mem::size_of::<ColorSpan>() == 24);
+
+impl ColorSpan {
+    /// Creates a paint-only colour span covering UTF-8 byte range `start..end`.
+    #[inline]
+    pub const fn new(start: u32, end: u32, color: Color) -> Self {
+        Self { start, end, color }
+    }
+
+    /// Expands this compact colour span into a full 92-byte [`Span`].
+    #[inline]
+    pub const fn to_span(self) -> Span {
+        Span {
+            start: self.start,
+            end: self.end,
+            weight: None,
+            mono: false,
+            size: None,
+            color: Some(self.color),
+            bg: None,
+            bg_pad: 0.0,
+            underline: None,
+            italic: false,
+        }
+    }
+}
+
+impl From<ColorSpan> for Span {
+    #[inline]
+    fn from(span: ColorSpan) -> Self {
+        span.to_span()
+    }
+}
+
+/// Flattens unsorted, overlapping, or empty [`ColorSpan`]s into sorted, non-overlapping,
+/// non-empty ranges where later entries win on overlap, matching [`flatten_spans`].
+#[doc(hidden)]
+pub fn flatten_color_spans(spans: &[ColorSpan]) -> Vec<ColorSpan> {
+    let mut input: Vec<(u32, u32, usize)> = Vec::with_capacity(spans.len());
+    for (i, s) in spans.iter().enumerate() {
+        if s.start < s.end {
+            input.push((s.start, s.end, i));
+        }
+    }
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut flat: Vec<(u32, u32, usize)> = Vec::with_capacity(input.len());
+    super::span_map::flatten_into(&input, &mut flat);
+    let mut out: Vec<ColorSpan> = Vec::with_capacity(flat.len());
+    for (start, end, idx) in flat {
+        let color = spans[idx].color;
+        if let Some(last) = out.last_mut()
+            && last.end == start
+            && last.color == color
+        {
+            last.end = end;
+        } else {
+            out.push(ColorSpan::new(start, end, color));
+        }
+    }
+    out
 }
 
 /// Non-empty spans in `spans` that change shaping, line metrics or painted decorations.
@@ -245,288 +333,8 @@ pub const fn replaced_pill_index(id: u64) -> Option<usize> {
     }
 }
 
-/// Tags the inline boxes around padded [`SpanBox`] ranges: the rest of the id is the box's index
-/// shifted left once, with the low bit set on the trailing spacer.
-pub(crate) const SPAN_BOX: u64 = 1 << 61;
-
-/// Tags in-flow element [`InlineBox`] slots: the lower bits carry the index into the slice of
-/// [`InlineBoxRun`]s passed to shaping.
-#[doc(hidden)]
-pub const INLINE_BOX: u64 = 1 << 60;
-
-/// Vertical alignment of an [`InlineBox`] within its text line.
-///
-/// Follows CSS Inline Layout Level 3 `vertical-align` for [`Baseline`](Self::Baseline),
-/// [`Middle`](Self::Middle), [`TextTop`](Self::TextTop), and [`TextBottom`](Self::TextBottom),
-/// with [`TextCenter`](Self::TextCenter) centring the box on the font's ascent/descent box so
-/// taller boxes grow line height symmetrically.
-///
-/// ```
-/// use rune_text::{InlineAlign, InlineBox};
-///
-/// let slot = InlineBox::new(72.0, 18.0).align(InlineAlign::TextCenter);
-/// assert_eq!(slot, InlineBox::new(72.0, 18.0).align(InlineAlign::TextCenter));
-/// ```
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum InlineAlign {
-    /// Aligns the box's baseline (its bottom edge, or [`InlineBox::baseline`] points below its
-    /// top) with the text line's baseline (CSS `vertical-align: baseline`).
-    #[default]
-    Baseline,
-    /// Centres the box vertically between the primary font's ascent and descent so boxes taller
-    /// than the line grow line height symmetrically above and below the text.
-    TextCenter,
-    /// Aligns the box's vertical midpoint with the baseline plus half the parent font's x-height
-    /// (CSS `vertical-align: middle`).
-    Middle,
-    /// Aligns the box's top edge with the parent font's ascent (CSS `vertical-align: text-top`).
-    TextTop,
-    /// Aligns the box's bottom edge with the parent font's descent (CSS `vertical-align: text-bottom`).
-    TextBottom,
-}
-
-/// Fixed-size room reserved inline in a text run (an atomic CSS `display: inline-block` slot).
-///
-/// Pass to `El::inline` to lay out a child element inside wrapped text lines, or to
-/// [`measure_inline`](crate::measure_inline) / [`measure_inline_with`](crate::measure_inline_with)
-/// to measure the resulting paragraph width and height ahead of layout.
-///
-/// ```
-/// use rune_text::{InlineAlign, InlineBox};
-///
-/// let badge = InlineBox::new(72.0, 18.0).align(InlineAlign::TextCenter);
-/// let math = InlineBox::new(24.0, 16.0).baseline(12.0);
-/// assert_ne!(badge, math);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct InlineBox {
-    width: f32,
-    height: f32,
-    align: InlineAlign,
-    baseline: Option<f32>,
-}
-
-impl InlineBox {
-    /// Reserves a `width` by `height` box in points, aligned on the [`InlineAlign::Baseline`].
-    /// Negative or non-finite dimensions clamp to `0.0`.
-    pub const fn new(width: f32, height: f32) -> Self {
-        Self {
-            width: nonneg_pt(width),
-            height: nonneg_pt(height),
-            align: InlineAlign::Baseline,
-            baseline: None,
-        }
-    }
-
-    /// Sets how the box aligns vertically within its line ([`InlineAlign::Baseline`] by default).
-    pub const fn align(mut self, align: InlineAlign) -> Self {
-        self.align = align;
-        self
-    }
-
-    /// Places the box's baseline `points` below its top edge when aligned with
-    /// [`InlineAlign::Baseline`] (defaults to the box's bottom edge). Negative or non-finite
-    /// values clamp to `0.0`.
-    pub const fn baseline(mut self, points: f32) -> Self {
-        self.baseline = Some(nonneg_pt(points));
-        self
-    }
-
-    #[doc(hidden)]
-    pub const fn width(&self) -> f32 {
-        self.width
-    }
-
-    #[doc(hidden)]
-    pub const fn height(&self) -> f32 {
-        self.height
-    }
-
-    #[doc(hidden)]
-    pub const fn alignment(&self) -> InlineAlign {
-        self.align
-    }
-
-    #[doc(hidden)]
-    pub const fn baseline_offset(&self) -> Option<f32> {
-        self.baseline
-    }
-}
-
-/// An [`InlineBox`] attached before UTF-8 byte offset `at` of a text element, bound to child
-/// ordinal `child`.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct InlineBoxRun {
-    pub at: u32,
-    pub slot: InlineBox,
-    pub child: u32,
-}
-
-/// A full-width block widget reserved below the visual line holding UTF-8 byte offset `at` of a
-/// text field, bound to direct child ordinal `child` (`El::line_widget`).
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LineWidgetRun {
-    pub at: u32,
-    pub height: f32,
-    pub child: u32,
-}
-
 const fn nonneg_pt(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
-}
-
-/// Style for a padded inline box drawn around a UTF-8 byte range of static text via
-/// `El::span_box` or `El::span_boxes`.
-///
-/// Unlike [`Span::bg`], horizontal padding (`pad` / `pad_x`) reserves layout room in the line so
-/// adjacent inline chips (such as a search filter's `from:` key and `ada` value) meet without
-/// overlapping, and [`Self::corners`] sets per-corner radii `[top_left, top_right, bottom_right,
-/// bottom_left]` in CSS `border-radius` order (matching `El::corners`).
-///
-/// ```
-/// use rune_core::color::Color;
-/// use rune_text::SpanBox;
-///
-/// let key = SpanBox::new()
-///     .bg(Color { r: 0.2, g: 0.2, b: 0.25, a: 1.0 })
-///     .pad_x(6.0, 4.0)
-///     .corners([4.0, 0.0, 0.0, 4.0]);
-/// let val = SpanBox::new()
-///     .bg(Color { r: 0.15, g: 0.35, b: 0.65, a: 1.0 })
-///     .pad_x(4.0, 6.0)
-///     .corners([0.0, 4.0, 4.0, 0.0])
-///     .border(Color { r: 0.4, g: 0.6, b: 1.0, a: 0.8 }, 1.0);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpanBox {
-    bg: Option<Color>,
-    pad_left: f32,
-    pad_right: f32,
-    corners: [f32; 4],
-    border: Option<(Color, f32)>,
-}
-
-impl Default for SpanBox {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SpanBox {
-    /// An empty box with no fill, no border, zero horizontal padding, and the default
-    /// [`SPAN_RADIUS`](crate::SPAN_RADIUS) corner radius on all four corners.
-    pub const fn new() -> Self {
-        Self {
-            bg: None,
-            pad_left: 0.0,
-            pad_right: 0.0,
-            corners: [crate::SPAN_RADIUS; 4],
-            border: None,
-        }
-    }
-
-    /// Fill colour drawn behind the range and its horizontal padding.
-    pub const fn bg(mut self, color: Color) -> Self {
-        self.bg = Some(color);
-        self
-    }
-
-    /// Symmetric layout-affecting horizontal padding in points on both sides of the range.
-    /// Negative or non-finite values become `0.0`.
-    pub const fn pad(mut self, pad: f32) -> Self {
-        let p = nonneg_pt(pad);
-        self.pad_left = p;
-        self.pad_right = p;
-        self
-    }
-
-    /// Asymmetric layout-affecting horizontal padding in points: `left` at the range's start and
-    /// `right` at its end (in RTL text, leading and trailing inline padding). Negative or
-    /// non-finite values become `0.0`.
-    pub const fn pad_x(mut self, left: f32, right: f32) -> Self {
-        self.pad_left = nonneg_pt(left);
-        self.pad_right = nonneg_pt(right);
-        self
-    }
-
-    /// Uniform corner radius in points for all four corners. Negative or non-finite values become
-    /// `0.0`. Clamped to half the box's shorter side at paint time.
-    pub const fn radius(mut self, radius: f32) -> Self {
-        let r = nonneg_pt(radius);
-        self.corners = [r; 4];
-        self
-    }
-
-    /// Per-corner radii in points: `[top_left, top_right, bottom_right, bottom_left]`, matching
-    /// CSS `border-radius` order and `El::corners`. Negative or non-finite values become `0.0`.
-    pub const fn corners(mut self, corners: [f32; 4]) -> Self {
-        self.corners = [
-            nonneg_pt(corners[0]),
-            nonneg_pt(corners[1]),
-            nonneg_pt(corners[2]),
-            nonneg_pt(corners[3]),
-        ];
-        self
-    }
-
-    /// Inset border ring `width` points wide inside the box edges (ignored when `width` is not
-    /// finite and positive).
-    pub const fn border(mut self, color: Color, width: f32) -> Self {
-        self.border = if width > 0.0 && width.is_finite() { Some((color, width)) } else { None };
-        self
-    }
-
-    #[doc(hidden)]
-    pub const fn bg_color(&self) -> Option<Color> {
-        self.bg
-    }
-
-    #[doc(hidden)]
-    pub const fn pad_left(&self) -> f32 {
-        self.pad_left
-    }
-
-    #[doc(hidden)]
-    pub const fn pad_right(&self) -> f32 {
-        self.pad_right
-    }
-
-    #[doc(hidden)]
-    pub const fn corner_radii(&self) -> [f32; 4] {
-        self.corners
-    }
-
-    #[doc(hidden)]
-    pub const fn border_ring(&self) -> Option<(Color, f32)> {
-        self.border
-    }
-
-    #[doc(hidden)]
-    pub const fn has_padding(&self) -> bool {
-        self.pad_left > 0.0 || self.pad_right > 0.0
-    }
-
-    #[doc(hidden)]
-    pub const fn is_painted(&self) -> bool {
-        self.bg.is_some() || self.border.is_some()
-    }
-
-    #[doc(hidden)]
-    pub const fn has_effect(&self) -> bool {
-        self.is_painted() || self.has_padding()
-    }
-}
-
-/// A [`SpanBox`] attached to UTF-8 byte range `start..end`.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpanBoxRun {
-    pub start: u32,
-    pub end: u32,
-    pub style: SpanBox,
 }
 
 /// Flattens overlapping [`Span`]s into non-overlapping elementary intervals so that Parley's
@@ -534,12 +342,22 @@ pub struct SpanBoxRun {
 /// weight, italic, and monospace attributes of all overlapping spans.
 #[doc(hidden)]
 pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
-    if spans.len() <= 1
-        || spans
-            .windows(2)
-            .all(|w| w[0].start < w[0].end && w[0].end <= w[1].start)
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    if spans.len() == 1 {
+        return if spans[0].start < spans[0].end { vec![spans[0].clone()] } else { Vec::new() };
+    }
+    if spans
+        .windows(2)
+        .all(|w| w[0].start < w[0].end && w[0].end <= w[1].start)
     {
-        return spans.iter().filter(|s| s.start < s.end).cloned().collect();
+        let valid_len = if spans.last().is_some_and(|s| s.start < s.end) {
+            spans.len()
+        } else {
+            spans.len() - 1
+        };
+        return spans[..valid_len].to_vec();
     }
     let mut bounds = Vec::with_capacity(spans.len() * 2);
     let mut order: Vec<usize> = Vec::with_capacity(spans.len());
@@ -552,7 +370,8 @@ pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
     }
     bounds.sort_unstable();
     bounds.dedup();
-    order.sort_by_key(|&i| spans[i].start);
+    // `order` holds unique indices, so `(start, i)` is the stable order with no merge scratch.
+    order.sort_unstable_by_key(|&i| (spans[i].start, i));
     // Sweep the elementary intervals, keeping the spans that cover the current one in input
     // order so later spans still win, without rescanning every span per interval.
     let mut active: Vec<usize> = Vec::new();
@@ -611,16 +430,21 @@ pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
     out
 }
 
-/// A paint-only highlight over `start..end` UTF-8 bytes of a `text` element.
+/// A paint-only highlight over `start..end` UTF-8 bytes of a `text` element, or a non-editing
+/// collapsed caret bar at a single UTF-8 byte offset (via [`TextHighlight::caret`]).
 ///
-/// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or
-/// clearing highlights never reshapes text or shifts line breaks.
+/// Drawn from the shaped layout's glyph or cursor boxes without splitting runs, so adding, moving
+/// or clearing highlights never reshapes text or shifts line breaks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextHighlight {
     #[doc(hidden)]
     pub start: u32,
     #[doc(hidden)]
     pub end: u32,
+    #[doc(hidden)]
+    pub authored_start: u32,
+    #[doc(hidden)]
+    pub authored_end: u32,
     #[doc(hidden)]
     pub bg: Color,
     #[doc(hidden)]
@@ -635,14 +459,33 @@ pub struct TextHighlight {
     pub vpad: f32,
     #[doc(hidden)]
     pub key: Option<String>,
+    #[doc(hidden)]
+    pub caret_width: f32,
+    #[doc(hidden)]
+    pub caret_inset: f32,
+    #[doc(hidden)]
+    pub caret_upstream: bool,
 }
 
 impl TextHighlight {
+    /// Default bar width in logical points for [`TextHighlight::caret`] (`2.0` pt).
+    pub const DEFAULT_CARET_WIDTH: f32 = 2.0;
+    /// Minimum sanitized caret bar width in logical points (`0.5` pt).
+    pub const MIN_CARET_WIDTH: f32 = 0.5;
+    /// Maximum sanitized caret bar width in logical points (`64.0` pt).
+    pub const MAX_CARET_WIDTH: f32 = 64.0;
+    /// Maximum sanitized vertical caret inset in logical points (`1024.0` pt).
+    pub const MAX_CARET_INSET: f32 = 1024.0;
+
     /// Bytes `range` of the text, painted with a rounded `bg` fill behind each line's glyphs.
     pub fn new(range: std::ops::Range<usize>, bg: Color) -> TextHighlight {
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
         TextHighlight {
-            start: range.start.min(u32::MAX as usize) as u32,
-            end: range.end.min(u32::MAX as usize) as u32,
+            start,
+            end,
+            authored_start: start,
+            authored_end: end,
             bg,
             fg: None,
             ring: None,
@@ -650,6 +493,83 @@ impl TextHighlight {
             radius: 4.0,
             vpad: 1.0,
             key: None,
+            caret_width: 0.0,
+            caret_inset: 0.0,
+            caret_upstream: false,
+        }
+    }
+    /// Collapsed non-editing caret bar at UTF-8 byte offset `at`, painted in `color` above glyphs
+    /// (for remote collaborator cursors or passive position markers) without reshaping text.
+    ///
+    /// Defaults to [`Self::DEFAULT_CARET_WIDTH`] (`2.0` pt), sharp corners (`radius: 0.0`), and
+    /// downstream soft-wrap affinity. Use [`Self::caret_width`], [`Self::caret_inset`],
+    /// [`Self::radius`], [`Self::upstream`], and [`Self::key`] to customize its bar geometry or
+    /// query its laid-out rect through `Tx::read_layout` and `Tx::read_highlights_after_layout`.
+    pub fn caret(at: usize, color: Color) -> TextHighlight {
+        let at = at.min(u32::MAX as usize) as u32;
+        TextHighlight {
+            start: at,
+            end: at,
+            authored_start: at,
+            authored_end: at,
+            bg: color,
+            fg: None,
+            ring: None,
+            pad: 0.0,
+            radius: 0.0,
+            vpad: 0.0,
+            key: None,
+            caret_width: Self::DEFAULT_CARET_WIDTH,
+            caret_inset: 0.0,
+            caret_upstream: false,
+        }
+    }
+    /// Whether this highlight is a collapsed (`start == end`) caret marker.
+    #[inline]
+    pub fn is_caret(&self) -> bool {
+        self.start == self.end && self.caret_width > 0.0
+    }
+    /// Width of a collapsed caret bar in logical points (default `2.0`, clamped to `0.5..=64.0`).
+    ///
+    /// Calling this on a collapsed `start == end` highlight also enables caret-bar rendering.
+    pub fn caret_width(mut self, width: f32) -> Self {
+        self.caret_width = if width.is_finite() {
+            width.clamp(Self::MIN_CARET_WIDTH, Self::MAX_CARET_WIDTH)
+        } else {
+            Self::DEFAULT_CARET_WIDTH
+        };
+        self
+    }
+    /// Additional vertical inset in logical points from both top and bottom of a collapsed caret
+    /// bar (default `0.0`, preserving the built-in 10% top/bottom line-box margin).
+    pub fn caret_inset(mut self, inset: f32) -> Self {
+        self.caret_inset = if !inset.is_finite() || inset <= 0.0 {
+            0.0
+        } else {
+            inset.min(Self::MAX_CARET_INSET)
+        };
+        self
+    }
+    /// At a soft-wrap boundary byte, places a collapsed caret bar at the end of the preceding line
+    /// instead of the start of the following line.
+    pub fn upstream(mut self) -> Self {
+        self.caret_upstream = true;
+        self
+    }
+    /// At a soft-wrap boundary byte, places a collapsed caret bar at the start of the following
+    /// line (the default).
+    pub fn downstream(mut self) -> Self {
+        self.caret_upstream = false;
+        self
+    }
+    /// Parley line-boundary affinity for a collapsed caret bar.
+    #[doc(hidden)]
+    #[inline]
+    pub fn caret_affinity(&self) -> parley::layout::Affinity {
+        if self.caret_upstream {
+            parley::layout::Affinity::Upstream
+        } else {
+            parley::layout::Affinity::Downstream
         }
     }
     /// Glyph colour over the highlighted range.
@@ -667,9 +587,10 @@ impl TextHighlight {
         self.pad = pad;
         self
     }
-    /// Corner radius of each line's background, in points (`4.0` by default; `0.0` for CSS `::highlight`).
+    /// Corner radius of each line's background or caret bar, in points (`4.0` by default for range
+    /// highlights; `0.0` for [`Self::caret`] and CSS `::highlight`).
     pub fn radius(mut self, radius: f32) -> Self {
-        self.radius = radius.max(0.0);
+        self.radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
         self
     }
     /// Vertical padding above ascent and below descent on each line, in points (`1.0` by default).
@@ -677,7 +598,8 @@ impl TextHighlight {
         self.vpad = vpad.max(0.0);
         self
     }
-    /// Optional key for `Tx::scroll_into_view`, `Cx::layout` and `Runtime::find`.
+    /// Optional key for `Tx::scroll_into_view`, `Tx::read_layout`,
+    /// `Tx::read_highlights_after_layout`, `Cx::layout` and `Runtime::find`.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
@@ -686,10 +608,22 @@ impl TextHighlight {
     pub fn range(&self) -> std::ops::Range<usize> {
         self.start as usize..self.end as usize
     }
+    /// The original authored UTF-8 byte range of this highlight before display remapping
+    /// (`El::conceal`, `El::replace_range`, `El::text_case`, `El::isolate`, or `text_input`
+    /// preedit/display transforms).
+    #[doc(hidden)]
+    #[inline]
+    pub fn authored_range(&self) -> std::ops::Range<usize> {
+        self.authored_start as usize..self.authored_end as usize
+    }
     /// Returns this highlight with its UTF-8 byte range replaced by `range`.
     pub fn with_range(mut self, range: std::ops::Range<usize>) -> Self {
-        self.start = range.start.min(u32::MAX as usize) as u32;
-        self.end = range.end.min(u32::MAX as usize) as u32;
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
+        self.start = start;
+        self.end = end;
+        self.authored_start = start;
+        self.authored_end = end;
         self
     }
 }

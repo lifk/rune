@@ -9,17 +9,15 @@
 //! the typed [`crate::DragPayload`] remains solely in the UI-thread `APP_DRAG` slot.
 
 #![cfg_attr(
-    not(any(
-        test,
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-    )),
+    not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))),
     allow(dead_code)
 )]
 
-use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{Entry, RandomState};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune_core::fx::FxHashMap;
 
 use super::machine::{
     DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, OfferId, SelectedAction, SurfaceId,
@@ -597,7 +595,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 /// issued by `WindowMap` so a late guard drop cannot remove a recycled surface ID.
 #[derive(Default)]
 pub(crate) struct AppDragStepMap {
-    entries: HashMap<SurfaceId, (WindowToken, Vec<AppDragStep>)>,
+    entries: FxHashMap<SurfaceId, (WindowToken, Vec<AppDragStep>)>,
 }
 
 impl AppDragStepMap {
@@ -609,11 +607,9 @@ impl AppDragStepMap {
     /// Removes `surface` if its token still matches, returning any unconsumed `Drop` drag IDs so
     /// the caller can fail-safe finish the originating window's drag if a target closed mid-drop.
     pub(crate) fn unregister(&mut self, surface: SurfaceId, token: WindowToken) -> Vec<AppDragId> {
-        if !self.entries.get(&surface).is_some_and(|(t, _)| *t == token) {
-            return Vec::new();
-        }
-        let Some((_, steps)) = self.entries.remove(&surface) else {
-            return Vec::new();
+        let steps = match self.entries.entry(surface) {
+            Entry::Occupied(entry) if entry.get().0 == token => entry.remove().1,
+            _ => return Vec::new(),
         };
         steps
             .into_iter()
@@ -649,6 +645,11 @@ impl AppDragStepMap {
             .get_mut(&surface)
             .map(|(_, steps)| std::mem::take(steps))
             .unwrap_or_default()
+    }
+
+    /// True if any registered window surface has unconsumed [`AppDragStep`]s waiting to drain.
+    pub(crate) fn has_pending_steps(&self) -> bool {
+        self.entries.values().any(|(_, steps)| !steps.is_empty())
     }
 }
 

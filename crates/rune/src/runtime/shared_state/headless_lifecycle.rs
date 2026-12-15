@@ -320,6 +320,7 @@ impl<S: 'static> Runtime<S> {
                 lifecycle.cleanup_wake.clone(),
             )
         };
+        self.close_headless_shared_window_queue();
         let Some(cleanup_hook) = cleanup_hook else {
             with_scoped_quit(ScopedQuit::Quitting(reason), || {
                 if let Some(f) = on_quit {
@@ -469,6 +470,7 @@ impl<S: 'static> Runtime<S> {
         }
         let handle = crate::WindowHandle::new(self.core().window_key().unwrap_or("main"));
         if self.core().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ready(&handle);
             })) {
@@ -499,6 +501,7 @@ impl<S: 'static> Runtime<S> {
             lifecycle.on_ready = None;
             lifecycle.on_close
         };
+        self.close_headless_shared_window_queue();
         if let Some(f) = on_close {
             self.update(f);
         }
@@ -520,6 +523,3 @@ mod on_ready_tests;
 #[cfg(test)]
 #[path = "headless_quit_cleanup_tests.rs"]
 mod quit_cleanup_tests;
-#[cfg(test)]
-#[path = "headless_lifecycle_tests.rs"]
-mod tests;

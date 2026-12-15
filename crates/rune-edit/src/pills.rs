@@ -15,6 +15,11 @@ impl TextEdit {
 
     /// Replace the selection with `label` as one [`Mark::Pill`] carrying `id`, and put the
     /// caret after it: one undo step. Line breaks in `label` become spaces.
+    ///
+    /// Under a [`BudgetScope::AllEdits`] [`InputBudget`], the pill is atomic: if the sanitized
+    /// `label` would exceed the budget, the call is rejected whole without mutating text,
+    /// selections, carets, or undo/redo history. [`BudgetScope::UserInputOnly`] leaves this
+    /// unrestricted.
     pub fn insert_pill(&mut self, id: impl Into<String>, label: &str) {
         let (a, b) = self.range();
         self.replace_with_pill(a..b, id, label);
@@ -24,10 +29,33 @@ impl TextEdit {
     /// the user typed, say), and put the caret after it: one undo step. The range grows to
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
+    ///
+    /// Under a [`BudgetScope::AllEdits`] [`InputBudget`], the pill is atomic: if the sanitized
+    /// `label` would exceed the budget after expanding `range` to cover intersected pills, the
+    /// call is rejected whole without mutating text, selections, carets, or undo/redo history.
+    /// [`BudgetScope::UserInputOnly`] leaves this unrestricted.
+    #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
-        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
         if self.secure || label.is_empty() {
             return;
+        }
+        self.replace_with_pill_inner(range, id.into(), label);
+    }
+
+    fn replace_with_pill_inner(&mut self, range: Range<usize>, id: String, label: &str) {
+        // A replacement space is never longer than the char it replaces, so `label.len()` is
+        // an exact or upper-bound capacity.
+        let mut clean = String::with_capacity(label.len());
+        let flat = |c: char| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c };
+        clean.extend(label.chars().map(flat));
+        let label = clean;
+        if let Some(budget) = self.active_budget(EditOrigin::Programmatic) {
+            let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
+            let b = Self::clamp_char_boundary(&self.text, range.end.max(range.start));
+            let (a, b) = self.cover_pills_read_only(a, b);
+            if !self.fits_all(budget, a, b, &label) {
+                return;
+            }
         }
         self.sync_invariants();
         // The pill replaces one range: extra carets would be left pointing into it.
@@ -40,13 +68,63 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.
-        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
+        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id) });
         self.normalize_marks();
         self.record_change_with_shifts(
             before,
             EditKind::Other,
             &[crate::display_map::TransformShift { at: a, del: b - a, ins: label.len() }],
         );
+    }
+
+    /// Read-only equivalent of `cover_pills` after `normalize_marks`: clamps pill mark bounds to
+    /// valid char boundaries in `self.text` and filters pills that normalization would drop
+    /// (disallowed, empty, newline-spanning, on `Block::Code` lines, or overlapping an earlier
+    /// pill) without mutating `self`.
+    fn cover_pills_read_only(&self, a: usize, b: usize) -> (usize, usize) {
+        if !self.marks.iter().any(|m| m.mark.is_pill())
+            || !self.allows_mark(&Mark::Pill(String::new()))
+        {
+            return (a, b);
+        }
+        let strip_code =
+            self.allows_block(Block::Code) && self.blocks.any(|blk| blk == Block::Code);
+        let mut pills: Vec<(usize, usize)> = self
+            .marks
+            .iter()
+            .filter(|m| m.mark.is_pill())
+            .filter_map(|m| {
+                let s = Self::clamp_char_boundary(&self.text, m.start);
+                let e = Self::clamp_char_boundary(&self.text, m.end);
+                (s < e && !self.text.as_bytes()[s..e].contains(&b'\n')).then_some((s, e))
+            })
+            .filter(|&(s, _)| !strip_code || self.blocks.get(self.line_of_byte(s)) != Block::Code)
+            .collect();
+        if pills.is_empty() {
+            return (a, b);
+        }
+        pills.sort_unstable();
+        let mut end = 0;
+        pills.retain(|&(s, e)| {
+            if s >= end {
+                end = e;
+                true
+            } else {
+                false
+            }
+        });
+        let out_of = |i: usize, forward: bool| {
+            pills
+                .iter()
+                .find(|&&(s, e)| s < i && i < e)
+                .map_or(i, |&(s, e)| if forward { e } else { s })
+        };
+        if a == b {
+            let i = out_of(a, true);
+            (i, i)
+        } else {
+            (out_of(a, false), out_of(b, true))
+        }
     }
 
     /// The pill strictly containing byte `i` (`start < i < end`).
@@ -104,7 +182,13 @@ impl TextEdit {
     /// let plain = edit.selected_with_pills(|id| Some(id.to_owned()));
     /// assert_eq!(plain, "See https://example.com/1 today");
     /// ```
+    #[inline]
     pub fn selected_with_pills(&self, mut pill_text: impl FnMut(&str) -> Option<String>) -> String {
+        self.selected_with_pills_dyn(&mut pill_text)
+    }
+
+    /// The body of [`Self::selected_with_pills`], compiled once instead of per closure type.
+    fn selected_with_pills_dyn(&self, pill_text: &mut dyn FnMut(&str) -> Option<String>) -> String {
         let (a, b) = self.range();
         if a == b || self.secure {
             return String::new();

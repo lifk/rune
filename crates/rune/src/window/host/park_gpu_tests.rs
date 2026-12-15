@@ -88,7 +88,7 @@ fn frame_idle_wait_polls_device_at_most_once_across_all_four_gates() {
         wait.wait_live(
             || {
                 polls.set(polls.get() + 1);
-                Ok(wgpu::PollStatus::QueueEmpty)
+                Ok(rune_gpu::PollStatus::QueueEmpty)
             },
             || lost,
         )
@@ -124,11 +124,11 @@ fn evict_stale_gpu_pool_clears_matching_and_lost_entries_and_preserves_healthy_r
         return;
     }
     let old_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("old display wgpu device"),
     );
     let new_gpu = Arc::new(
-        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("new display wgpu device"),
     );
 
@@ -147,7 +147,7 @@ fn evict_stale_gpu_pool_clears_matching_and_lost_entries_and_preserves_healthy_r
 
     // 3. Pool holds a lost GPU with old_gpu == None: must be cleared.
     old_gpu.device.destroy();
-    rune_gpu::health::poll(&old_gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&old_gpu.device, rune_gpu::PollType::Poll).ok();
     assert!(old_gpu.is_lost());
     *pool.borrow_mut() = Arc::downgrade(&old_gpu);
     assert!(evict_stale_gpu_pool(&pool, None));
@@ -180,15 +180,15 @@ fn clear_for_park_drops_surface_textures_while_preserving_renderer_for_reopen() 
     let original_key = renderer.device_key();
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 16));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-    renderer.arm_damage(
-        &gpu.device,
-        &gpu.queue,
-        &[[0, 0, 16, 16]],
-        [0.0, 0.0, 0.0, 0.0],
-        (16, 16),
-        OFFSCREEN_FORMAT,
-        true,
-    );
+    // First armed frame primes without allocating; second consecutive armed frame allocates retained damage.
+    renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, 16, 16]], [0.0; 4], (16, 16), OFFSCREEN_FORMAT, true);
+    assert!(!renderer.has_retained_damage(), "first armed frame defers retained damage allocation");
+    let prime_target = Offscreen::new(&gpu.device, 16, 16);
+    let mut prime_enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut prime_enc, &prime_target.view, [0.0; 4]);
+    assert_eq!(renderer.damage_drawn(), Ok(crate::render::KeptDraw::Whole));
+    renderer.submit(&gpu.queue, prime_enc);
+    renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, 16, 16]], [0.0; 4], (16, 16), OFFSCREEN_FORMAT, true);
     assert!(renderer.has_images());
     assert!(renderer.has_retained_damage());
 

@@ -17,14 +17,14 @@ impl Primitive {
             fill: p.fill,
             // A layer has no border paint; preserve its signed per-corner rounded-clip radii here,
             // and its turn in `turn`.
-            border: if p.params[1] == 8.0 { rune::render::unpack_clip_radii(p.fade[3]) } else { p.border },
+            border: if p.params[1] == 8.0 && !matches!(p.params[3], 3.0 | 5.0) { rune::render::unpack_clip_radii(p.fade[3]) } else { p.border },
             params: p.params,
             uv: p.uv,
             clip: p.clip,
             fade,
             fade_origin: Some(std::array::from_fn(|e| p.clip[e] + offset[e] * fade[e].abs() * if e < 2 { -1.0 } else { 1.0 })),
-            turn: (p.params[1] == 8.0 && p.border[1] != 0.0).then_some([p.border[1], p.border[2], p.border[3]]),
-            clip_radii: (p.params[1] != 8.0 && p.fade[3] != 0).then(|| rune::render::unpack_clip_radii(p.fade[3])),
+            turn: (p.params[1] == 8.0 && !matches!(p.params[3], 3.0 | 5.0) && p.border[1] != 0.0).then_some([p.border[1], p.border[2], p.border[3]]),
+            clip_radii: ((p.params[1] != 8.0 || matches!(p.params[3], 3.0 | 5.0)) && p.fade[3] != 0).then(|| rune::render::unpack_clip_radii(p.fade[3])),
         }
     }
 }
@@ -38,7 +38,7 @@ impl From<&Primitive> for Instance {
             // `outline_glyph`, `lcd_mask`, or secondary atlas pages.
             radii: if p.params[1] == 2.0 { [0.0; 4] } else { p.radii },
             fill: p.fill,
-            border: if p.params[1] == 8.0 {
+            border: if p.params[1] == 8.0 && !matches!(p.params[3], 3.0 | 5.0) {
                 let [a, x, y] = p.turn.unwrap_or([0.0; 3]);
                 [0.0, a, x, y]
             } else {
@@ -49,8 +49,10 @@ impl From<&Primitive> for Instance {
             clip: p.clip,
             fade: rune::render::pack_fade(p.fade, p.fade_origin.unwrap_or(p.clip), p.clip),
         };
-        if p.params[1] == 8.0 {
+        if p.params[1] == 8.0 && !matches!(p.params[3], 3.0 | 5.0) {
             instance.fade[3] = rune::render::pack_clip_radii(p.clip, p.clip_radii.unwrap_or(p.border));
+        } else if p.params[1] == 8.0 {
+            instance.fade[3] = rune::render::pack_clip_radii(p.clip, p.clip_radii.unwrap_or([0.0; 4]));
         } else if let Some(radii) = p.clip_radii {
             instance.fade[3] = rune::render::pack_clip_radii(p.clip, radii);
         }
@@ -69,12 +71,12 @@ pub const DEFAULT_TOLERANCE: u8 = 2;
 /// draws into `Rgba8UnormSrgb` accumulate up to 3 LSB against the CPU oracle, whereas AMD Radeon
 /// DX12, WARP DX12, and Apple M4 Pro / Metal stay within 2 LSB. Single draws stay within 2 LSB on
 /// every measured adapter. NVIDIA under Vulkan is not measured and stays at 2 until measured.
-const MEASURED_COMPOSITE_TOLERANCE: [(wgpu::Backend, u32, u8); 1] =
-    [(wgpu::Backend::Dx12, 0x10DE, 3)];
+const MEASURED_COMPOSITE_TOLERANCE: [(rune_gpu::Backend, u32, u8); 1] =
+    [(rune_gpu::Backend::Dx12, 0x10DE, 3)];
 
 /// Composite per-channel tolerance for `info`: 3 for NVIDIA under DX12 (vendor `0x10DE`), and 2
 /// everywhere else. Single-primitive checks always stay at [`DEFAULT_TOLERANCE`] (2).
-pub fn composite_tolerance(info: &wgpu::AdapterInfo) -> u8 {
+pub fn composite_tolerance(info: &rune_gpu::AdapterInfo) -> u8 {
     MEASURED_COMPOSITE_TOLERANCE
         .iter()
         .find(|&&(backend, vendor, _)| backend == info.backend && vendor == info.vendor)
@@ -129,7 +131,7 @@ impl GpuRenderer {
         Gpu::test_headless().map(Self::from_gpu)
     }
 
-    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+    pub fn adapter_info(&self) -> rune_gpu::AdapterInfo {
         self.gpu.adapter.get_info()
     }
 
@@ -202,18 +204,25 @@ pub fn text_run(scene: &mut Scene, seed: u64) {
     if text.atlas.data.len() < need_bytes {
         text.atlas.data.resize(need_bytes, 0);
     }
+    let cols = scene.atlas.width.min(32) as usize;
+    let src_stride = scene.atlas.width as usize;
     for y in 0..copy_rows {
-        let n = scene.atlas.width.min(32) as usize;
         let start = (y + 960) * ATLAS_SIZE as usize + 960;
-        text.atlas.data[start..start + n].copy_from_slice(
-            &scene.atlas.data[y * scene.atlas.width as usize..y * scene.atlas.width as usize + n],
-        );
+        let src = y * src_stride;
+        text.atlas.data[start..start + cols].copy_from_slice(&scene.atlas.data[src..src + cols]);
     }
     let first = scene.primitives.len() as u32 + 1;
+    scene.primitives.reserve(quads.len());
+    // The run's shared `text/<seed>/byte-` prefix is formatted once; each glyph appends its byte.
+    let prefix = format!("text/{seed}/byte-");
     for (n, q) in quads.iter().enumerate() {
+        use std::fmt::Write as _;
+        let mut source = String::with_capacity(prefix.len() + 4);
+        source.push_str(&prefix);
+        write!(source, "{}", q.byte).ok();
         scene.primitives.push(Primitive {
             node: first + n as u32,
-            source: format!("text/{seed}/byte-{}", q.byte),
+            source,
             rect: q.rect,
             radii: [0.0; 4],
             fill: [0.7, 0.6, 0.5, 0.8],

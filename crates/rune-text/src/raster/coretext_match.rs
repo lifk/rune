@@ -81,7 +81,7 @@ impl Default for FontSmoothing {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 mod web_platform {
     use wasm_bindgen::prelude::*;
 
@@ -113,7 +113,7 @@ impl FontSmoothing {
         } else if cfg!(target_os = "windows") {
             FontSmoothing::DirectWrite
         } else {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             if let Some(platform) = web_platform::browser_platform() {
                 return browser_default(&platform.0, platform.1);
             }
@@ -125,7 +125,7 @@ impl FontSmoothing {
 /// What a browser's page text draws like, from its `navigator` platform and touch points:
 /// Safari, Chrome and Firefox on a Mac draw with font smoothing unless a page turns it off.
 /// iPhones and iPads never smooth, and an iPad reports itself as a Mac with a touch screen.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test))]
 pub(crate) fn browser_default(platform: &str, touch_points: u32) -> FontSmoothing {
     let mac = platform.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("mac"));
     if mac && touch_points <= 1 { FontSmoothing::On } else { FontSmoothing::Off }
@@ -251,9 +251,12 @@ pub(crate) struct Look {
 pub(crate) enum Coverage {
     Box = 0,
     Slug = 1,
-    /// The box over each subpixel: three coverages a pixel. A mask's fill takes 3, one subpixel
-    /// a texel.
+    /// The box over each subpixel in RGB order: three coverages a pixel. A mask's fill takes 3,
+    /// one subpixel a texel.
     Rgb = 2,
+    /// The box over each subpixel in BGR order: three coverages a pixel with flipped horizontal
+    /// subpixel offsets (`+1/3, 0, -1/3`).
+    Bgr = 4,
 }
 
 /// What moves an outline onto the pixel grid before its coverage.
@@ -313,18 +316,18 @@ const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
 /// browser reports, not the WASM target OS, nor the smoothing default (an iPad's is Off, and it
 /// still draws as is). Cached: this runs during glyph placement.
 pub(crate) fn apple_coverage() -> bool {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         thread_local! { static APPLE: bool = web_platform::browser_platform().is_some_and(|p| apple_platform(&p.0)); }
         APPLE.with(|apple| *apple)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
     { cfg!(any(target_os = "macos", target_os = "ios")) }
 }
 
 /// Whether a browser's `navigator` platform is an Apple one: `MacIntel`, `iPhone`, `iPad`,
 /// `iPod` (an iPad in desktop mode says `MacIntel`), or `macOS` from `userAgentData`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) fn apple_platform(platform: &str) -> bool {
     ["mac", "iphone", "ipad", "ipod"].iter().any(|p| platform.get(..p.len()).is_some_and(|q| q.eq_ignore_ascii_case(p)))
 }
@@ -332,12 +335,12 @@ pub(crate) fn apple_platform(platform: &str) -> bool {
 /// Whether text takes Windows' Chromium gamma rather than Linux's: on Windows, and in a browser
 /// on Windows, whose platform name the page reads once.
 pub(crate) fn windows_gamma() -> bool {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         thread_local! { static WIN: bool = web_platform::browser_platform().is_some_and(|p| p.0.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("win"))); }
         WIN.with(|win| *win)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
     { cfg!(target_os = "windows") }
 }
 

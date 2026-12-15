@@ -4,23 +4,41 @@
 //! document coordinates and the mirror carries the page's scroll, selection and anchors.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::Value;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use super::*;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use crate::a11y::roles;
 
+mod helpers;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 mod actions;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod focus;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) mod patch;
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod schedule;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod sync;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 mod text;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 mod tree;
 
-pub(crate) use text::clean_slice;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use sync::CopyRevision;
+pub(crate) use helpers::{anchor_id, sanitize_font_family, text_transform_name};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+pub(crate) use helpers::clean_slice;
+#[cfg(test)]
+pub(crate) use helpers::takes_pointer;
 
 /// Per-frame scroll/commit snapshot used to detect whether scroll or virtual-window movement
 /// happened on the current frame rather than comparing against the last flushed mirror.
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrameStamp {
     commits: u64,
@@ -28,15 +46,26 @@ struct FrameStamp {
     scroll_digest: u64,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct A11yMirror {
     commits: u64,
     non_virtual_commits: u64,
     live_text_gen: u64,
+    live_layout_gen: u64,
     viewport: (u32, u32),
     zoom: u32,
     scroll_digest: u64,
     positioned_digest: u64,
+    /// Commit/tree stamp for `positioned_nodes` and `loop_nodes` so per-rAF checks stay O(1) when empty.
+    positioned_nodes_stamp: Option<(u64, u64, usize)>,
+    positioned_nodes: Vec<usize>,
+    loop_nodes: Vec<usize>,
+    /// Last observed `Scene::mutation_gen()` and monotonic counter bumped when a direct spatial
+    /// scene property (e.g. zero-spring `live_offset`, `live_rect`, `live_scale`) is touched.
+    scene_mutation_gen: u64,
+    spatial_rev: u64,
+    built_spatial_rev: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.
@@ -49,11 +78,13 @@ pub(crate) struct A11yMirror {
     json: String,
     patch: patch::PatchState,
     patch_json: String,
-    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, focus and caret selection digest it was read at.
-    focus_at: (u64, u64, String, Option<usize>, u64),
+    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, focus,
+    /// inline-link index, caret selection digest, and quantized CSS-pixel bounds bits it was read at.
+    focus_at: (u64, u64, String, Option<usize>, u64, [u32; 4]),
     focus_json: String,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yItem {
     pub kind: &'static str,
@@ -105,7 +136,8 @@ pub(crate) struct A11yItem {
     /// App-mode scroll viewport offset `[tx, ty]` in CSS pixels (`translate3d(-tx, -ty, 0)`).
     pub scroll: Option<[f32; 2]>,
     /// Extra WAI-ARIA states and relations (`aria-haspopup`, `aria-orientation`,
-    /// `aria-autocomplete`, `aria-multiselectable`, `aria-required`, `aria-controls`, `aria-owns`).
+    /// `aria-autocomplete`, `aria-multiselectable`, `aria-required`, `aria-controls`, `aria-owns`,
+    /// `aria-sort`, `aria-keyshortcuts`, `aria-rowspan`, `aria-colspan`).
     pub aria: MirrorAria,
     /// Explicit HTML `dir` (`"rtl"` or `"ltr"`) when this item's resolved `Flow` flips from its
     /// mirror parent's; `None` when inherited.
@@ -118,30 +150,125 @@ pub(crate) struct A11yItem {
     pub secure: bool,
 }
 
+/// Bit-packed WAI-ARIA boolean flags stored on [`MirrorAria`].
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MirrorAriaFlags(u8);
+
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+impl MirrorAriaFlags {
+    pub(crate) const MULTISELECTABLE: u8 = 1 << 0;
+    pub(crate) const REQUIRED: u8 = 1 << 1;
+    pub(crate) const MULTILINE: u8 = 1 << 2;
+    pub(crate) const READ_ONLY: u8 = 1 << 3;
+    pub(crate) const INVALID: u8 = 1 << 4;
+
+    #[inline]
+    pub(crate) const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, bit: u8, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
 /// Extra WAI-ARIA states and relations mirrored onto a web DOM item.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MirrorAria {
-    pub multiselectable: bool,
-    pub required: bool,
-    pub multiline: bool,
-    pub read_only: bool,
-    pub invalid: bool,
+    pub flags: MirrorAriaFlags,
+    pub sorted: Option<bool>,
+    pub has_popup: Option<crate::HasPopup>,
+    pub orientation: Option<crate::Orientation>,
+    pub auto_complete: Option<crate::AutoComplete>,
+    pub current: Option<crate::Current>,
     pub role_description: Option<String>,
     pub placeholder: Option<String>,
-    pub has_popup: Option<&'static str>,
-    pub orientation: Option<&'static str>,
-    pub auto_complete: Option<&'static str>,
-    pub current: Option<&'static str>,
+    pub shortcut: Option<String>,
     pub controls: Option<String>,
     pub owns: Option<String>,
-    pub row_count: Option<usize>,
-    pub column_count: Option<usize>,
-    pub row_index: Option<usize>,
-    pub column_index: Option<usize>,
+    pub row_count: Option<u32>,
+    pub column_count: Option<u32>,
+    pub row_index: Option<u32>,
+    pub column_index: Option<u32>,
+    pub row_span: Option<std::num::NonZeroU32>,
+    pub column_span: Option<std::num::NonZeroU32>,
     /// Starting ordinal for an ordered `<ol>` when `start != 1` (HTML `start` attribute).
     pub list_start: Option<u64>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+impl MirrorAria {
+    #[inline]
+    pub(crate) const fn multiselectable(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::MULTISELECTABLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_multiselectable(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::MULTISELECTABLE, on);
+    }
+
+    #[inline]
+    pub(crate) const fn required(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::REQUIRED)
+    }
+
+    #[inline]
+    pub(crate) fn set_required(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::REQUIRED, on);
+    }
+
+    #[inline]
+    pub(crate) const fn multiline(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::MULTILINE)
+    }
+
+    #[inline]
+    pub(crate) fn set_multiline(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::MULTILINE, on);
+    }
+
+    #[inline]
+    pub(crate) const fn read_only(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::READ_ONLY)
+    }
+
+    #[inline]
+    pub(crate) fn set_read_only(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::READ_ONLY, on);
+    }
+
+    #[inline]
+    pub(crate) const fn invalid(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::INVALID)
+    }
+
+    #[inline]
+    pub(crate) fn set_invalid(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::INVALID, on);
+    }
+
+    #[inline]
+    pub(crate) const fn sorted_aria(&self) -> Option<&'static str> {
+        match self.sorted {
+            Some(true) => Some("ascending"),
+            Some(false) => Some("descending"),
+            None => None,
+        }
+    }
+}
+
+#[cfg(all(target_pointer_width = "64", any(feature = "json", target_arch = "wasm32", test)))]
+const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
+
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yFont {
     /// `"sans"`, `"mono"` or a family name.
@@ -156,13 +283,7 @@ pub(crate) struct A11yFont {
     pub text_transform: Option<&'static str>,
 }
 
-pub(crate) fn text_transform_name(case: Option<crate::TextCase>) -> Option<&'static str> {
-    match case? {
-        crate::TextCase::Uppercase => Some("uppercase"),
-        crate::TextCase::Lowercase => Some("lowercase"),
-    }
-}
-
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yRun {
     pub text: String,
@@ -175,6 +296,7 @@ pub(crate) struct A11yRun {
     pub rect: Option<[f32; 4]>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl A11yRun {
     fn plain(text: String) -> Self {
         A11yRun { text, href: None, path: None, link: None, description: None, rect: None }
@@ -185,6 +307,7 @@ impl A11yRun {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
@@ -197,25 +320,7 @@ impl A11yItem {
     }
 }
 
-/// An element id from a key, for anchors: non-empty ASCII letters, digits, `-` and `_`.
-/// Leading digits are valid HTML5 ids (fragment links match verbatim; CSS selectors escape them).
-pub(crate) fn anchor_id(key: Option<&str>) -> Option<String> {
-    let key = key?;
-    let ok = !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then(|| key.to_owned())
-}
-
-/// Strips control characters and CSS/HTML syntax characters from a font family name so it
-/// stays inside a CSS double-quoted string and cannot break out of `<style>` or `cssText`.
-pub(crate) fn sanitize_font_family(name: &str) -> String {
-    name.chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | '\\' | ';' | '{' | '}' | '<' | '>'))
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn family_name(family: crate::tok::Family) -> String {
     match family {
         crate::tok::Family::Sans => "sans".into(),
@@ -227,6 +332,7 @@ pub(crate) fn family_name(family: crate::tok::Family) -> String {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn align_name(align: crate::el::Align) -> &'static str {
     match align {
         crate::el::Align::Center => "center",
@@ -235,6 +341,7 @@ pub(crate) fn align_name(align: crate::el::Align) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn flow_name(flow: crate::el::Flow) -> &'static str {
     match flow {
         crate::el::Flow::Ltr => "ltr",
@@ -242,22 +349,12 @@ fn flow_name(flow: crate::el::Flow) -> &'static str {
     }
 }
 
-/// Node `n` takes the pointer: a press, drag, gesture or pointer handler, a control, or a field.
-/// Hover alone doesn't count; the page's mirror forwards hover to the canvas.
-pub(crate) fn takes_pointer(n: &Node) -> bool {
-    let h = &n.handlers;
-    h.on_press.is_some() || h.on_double_press.is_some() || h.on_secondary_press.is_some() || h.on_middle_press.is_some()
-        || h.on_pointer_move.is_some() || h.on_drag.is_some() || h.drag_out.is_some() || h.on_drag_start.is_some()
-        || h.gestures.as_ref().is_some_and(|g| g.takes_pointer_gestures())
-        || n.input.is_some() || matches!(n.window_drag, crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_))
-        || n.a11y.more.as_ref().is_some_and(|m| m.href.is_some())
-        || roles::takes_pointer(n.role)
-}
-
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckedAttr { Pressed, Checked, Selected }
 
 /// Which ARIA state attribute carries `El::checked` for `aria_role` (`None` is an HTML `<button>`).
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn checked_attr(aria_role: Option<&str>) -> Option<CheckedAttr> {
     match aria_role {
         None | Some("button") => Some(CheckedAttr::Pressed),
@@ -267,10 +364,12 @@ fn checked_attr(aria_role: Option<&str>) -> Option<CheckedAttr> {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn checked_str(c: crate::el::Checked) -> &'static str {
     match c { crate::el::Checked::True => "true", crate::el::Checked::False => "false", crate::el::Checked::Mixed => "mixed" }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn live_str(live: crate::LiveRegion) -> &'static str {
     match live {
         crate::LiveRegion::Off => "off",
@@ -279,17 +378,21 @@ fn live_str(live: crate::LiveRegion) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn effective_live(n: &Node) -> Option<&'static str> {
-    n.a11y.live.or_else(|| roles::default_live(n.role)).map(live_str)
+    n.a11y.live.or_else(|| roles::default_live(n.role())).map(live_str)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn finite_range(n: &Node) -> Option<[f64; 3]> {
     let r = n.a11y.more.as_deref()?.range?;
     (r.min.is_finite() && r.max.is_finite() && r.value.is_finite()).then_some([r.min, r.max, r.value])
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl RuntimeCore {
     /// Collect semantic DOM items for the current laid-out scene.
     pub fn a11y_json(&self) -> String {
@@ -322,3 +425,6 @@ mod automation_tests;
 #[cfg(test)]
 #[path = "a11y/positioned_tests.rs"]
 mod positioned_tests;
+#[cfg(test)]
+#[path = "a11y/focus_tests.rs"]
+mod focus_tests;

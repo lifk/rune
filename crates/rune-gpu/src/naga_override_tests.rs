@@ -2,6 +2,21 @@
 //! whose `let`-bound composites or overrides constant-fold to earlier expression handles during
 //! override resolution (`vendor/naga.patch`).
 
+#[cfg(all(
+    target_vendor = "apple",
+    feature = "metal-wgsl-compiler",
+    not(feature = "wgpu-metal-fallback"),
+))]
+use ::naga::{
+    self,
+    back::pipeline_constants::process_overrides,
+    valid::{Capabilities, ValidationFlags, Validator},
+};
+#[cfg(not(all(
+    target_vendor = "apple",
+    feature = "metal-wgsl-compiler",
+    not(feature = "wgpu-metal-fallback"),
+)))]
 use wgpu::naga::{
     self,
     back::pipeline_constants::process_overrides,
@@ -155,7 +170,7 @@ fn helper(p: vec2f, bias: f32) -> vec2f {
 
 #[test]
 fn rune_layer_blur_overrides_pass_across_all_modes() {
-    let wgsl = include_str!("../../rune/src/shaders/layer_blur.wgsl");
+    let wgsl = include_str!("../../rune-render/src/shaders/layer_blur.wgsl");
     resolve_overrides(wgsl, naga::ShaderStage::Vertex, "vs", &[]);
     resolve_overrides(wgsl, naga::ShaderStage::Fragment, "fs", &[]);
     for &(mode, additive) in &[(0.0, 0.0), (0.0, 1.0), (2.0, 0.0), (2.0, 1.0), (3.0, 0.0)] {

@@ -19,13 +19,15 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::OnceLock;
 
-use parley::fontique::{Attributes, Blob, Collection, FamilyId};
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::{FamilyId, FontCollection as Collection};
+use crate::fonts::locale::Attributes;
 
 use crate::TextSystem;
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::fallback;
 
-use super::async_load::{FallbackJob, PreloadedFont, WINDOWS_TEXT_SYMBOLS};
+use super::async_load::{CjkJob, FallbackJob, MissingCharsJob, PreloadedFont, WINDOWS_TEXT_SYMBOLS};
 use super::blobs;
 use super::coverage::FamilyCoverage;
 use super::load_preloaded;
@@ -113,7 +115,7 @@ pub(super) fn needs_windows_text_symbols(chars: &[char]) -> bool {
 /// `msyh*.ttc` blob) so duplicate TTC faces (`Microsoft YaHei UI`) are not added to CJK fallback
 /// lists.
 pub(super) fn select_msyh_cjk_family(
-    collection: &mut Collection,
+    collection: &Collection,
     aliases: &FamilyAliases,
     added: &[FamilyId],
 ) -> Vec<FamilyId> {
@@ -177,7 +179,7 @@ fn resolve_entries_in<F>(
     mut probe: F,
 ) -> Option<Vec<PreloadedFont>>
 where
-    F: FnMut(&Path) -> Option<Option<Blob<u8>>>,
+    F: FnMut(&Path) -> Option<Option<Blob>>,
 {
     if requested == 0 {
         return Some(Vec::new());
@@ -361,13 +363,13 @@ impl TextSystem {
         let mut cjk_changed = false;
         if !entries.is_empty() {
             let added = load_preloaded(
-                &mut self.font_cx.collection,
+                &mut self.fonts,
                 &mut self.family_aliases,
                 &mut self.font_files,
                 entries,
             );
             let selected =
-                select_msyh_cjk_family(&mut self.font_cx.collection, &self.family_aliases, &added);
+                select_msyh_cjk_family(&self.fonts, &self.family_aliases, &added);
             if !selected.is_empty() {
                 registered_yahei = true;
                 cjk_changed |= self.record_system_cjk_ids(selected);
@@ -388,7 +390,7 @@ impl TextSystem {
     pub(super) fn filter_covered_system_cjk(&mut self, chars: &mut Vec<char>, attributes: Attributes) {
         if !chars.is_empty() && !self.fallbacks.system_cjk.is_empty() {
             let mut cov = FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes);
-            chars.retain(|&ch| !cov.covers(&mut self.font_cx, ch));
+            chars.retain(|&ch| !cov.covers(&self.fonts, ch));
         }
     }
 
@@ -400,7 +402,7 @@ impl TextSystem {
         attributes: Attributes,
     ) {
         if self.register_msyh_entries(entries, weights) {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         self.filter_covered_system_cjk(chars, attributes);
     }
@@ -417,7 +419,7 @@ impl TextSystem {
             Vec::new()
         } else {
             let ids = load_preloaded(
-                &mut self.font_cx.collection,
+                &mut self.fonts,
                 &mut self.family_aliases,
                 &mut self.font_files,
                 entries,
@@ -450,11 +452,11 @@ impl TextSystem {
     ) {
         let (changed, added) = self.register_segoe_entries(entries, styles, false);
         if changed {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         if !missing.is_empty() && !added.is_empty() {
             let mut cov = FamilyCoverage::from_ids(added, attributes);
-            missing.retain(|&ch| !cov.covers(&mut self.font_cx, ch));
+            missing.retain(|&ch| !cov.covers(&self.fonts, ch));
         }
     }
 
@@ -485,7 +487,8 @@ impl TextSystem {
                 .symbol_families
                 .drain(..)
                 .partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
-            text.sort_by_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
+            // Stable and keyed once per family, not once per comparison.
+            text.sort_by_cached_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
             self.symbol_families = text.into_iter().chain(rest).collect();
         }
         if !entries.is_empty() {
@@ -505,23 +508,23 @@ impl TextSystem {
         };
         if let Some(entries) = try_cached_msyh_entries_in(&fonts_dir, needed) {
             if self.register_msyh_entries(entries, needed) {
-                self.drop_shaped();
+                self.invalidate_for_system_fallback();
             }
             return;
         }
         if self.fallbacks.async_load.is_enabled() {
             step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(needed));
-            self.fallbacks.async_load.enqueue(FallbackJob::Cjk {
+            self.fallbacks.async_load.enqueue(FallbackJob::Cjk(Box::new(CjkJob {
                 chars: Vec::new(),
                 locale: None,
                 msyh_weights: needed,
                 windows_fonts_dir: Some(fonts_dir),
-            });
+            })));
             return;
         }
         let entries = load_msyh_entries_in(&fonts_dir, needed);
         if self.register_msyh_entries(entries, needed) {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
     }
 
@@ -544,7 +547,7 @@ impl TextSystem {
         };
         if let Some(entries) = try_cached_segoe_entries_in(&fonts_dir, needed) {
             if self.register_segoe_entries(entries, needed, false).0 {
-                self.drop_shaped();
+                self.invalidate_for_system_fallback();
             }
             return;
         }
@@ -553,18 +556,18 @@ impl TextSystem {
                 &mut self.fallbacks.windows_fast.segoe,
                 SegoeEvent::Enqueue { styles: needed, with_text_symbols: false },
             );
-            self.fallbacks.async_load.enqueue(FallbackJob::MissingChars {
+            self.fallbacks.async_load.enqueue(FallbackJob::MissingChars(Box::new(MissingCharsJob {
                 chars: Vec::new(),
                 locale: None,
                 windows_text_symbols: false,
                 windows_segoe_styles: needed,
                 windows_fonts_dir: Some(fonts_dir),
-            });
+            })));
             return;
         }
         let entries = load_segoe_entries_in(&fonts_dir, needed);
         if self.register_segoe_entries(entries, needed, false).0 {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
     }
 

@@ -16,14 +16,38 @@
 pub mod app_icons;
 pub mod file_icons;
 pub mod icons;
+mod pack;
 pub mod provider_icons;
 pub mod tree_icons;
+
+pub use file_icons::register_file_icons_json;
+pub use provider_icons::register_provider_icons_json;
 
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle, Theme};
-use rune_kit::{Elevation, Glyphs, Kit, Motion, Palette, Radius, StateColors, Type, css, glyphs};
+use rune_kit_core::{
+    Elevation, Glyphs, Kit, KitExtensions, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
+};
 use serde_json::Value;
+
+/// Error returned when a runtime icon pack JSON payload is malformed or references an unknown icon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IconPackError(Box<str>);
+
+impl IconPackError {
+    pub(crate) fn new(message: impl Into<Box<str>>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for IconPackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IconPackError {}
 
 /// The theme as data: palette, light and dark tokens, computed shadows and numbers.
 pub const THEME: &str = include_str!("../assets/theme.json");
@@ -73,14 +97,52 @@ pub fn ember(dark: bool, step: u8) -> Color {
 #[track_caller]
 pub fn scale(name: &str, dark: bool, step: u8) -> Color {
     assert!((1..=12).contains(&step), "colour scale steps run 1 to 12, got {step}");
-    theme(dark).color(&format!("{name}-{}-{step}", if dark { "dark" } else { "light" }))
+    let mode = if dark { "dark" } else { "light" };
+    let needed = name.len() + 1 + mode.len() + 1 + if step >= 10 { 2 } else { 1 };
+    let mut stack = [0u8; 48];
+    if needed <= stack.len() {
+        let mut at = 0;
+        let mut push = |bytes: &[u8]| {
+            stack[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
+        push(name.as_bytes());
+        push(b"-");
+        push(mode.as_bytes());
+        push(b"-");
+        if step >= 10 {
+            push(&[b'0' + step / 10, b'0' + step % 10]);
+        } else {
+            push(&[b'0' + step]);
+        }
+        if let Ok(token) = std::str::from_utf8(&stack[..at]) {
+            return theme(dark).color(token);
+        }
+    }
+    theme(dark).color(&format!("{name}-{mode}-{step}"))
 }
 
 /// Token `name` as the theme authors it, without sRGB re-solving: translucent tokens keep their
 /// authored alpha.
 #[track_caller]
 fn authored(dark: bool, name: &str) -> Color {
-    theme(dark).authored(name).unwrap_or_else(|| panic!("theme.json has no {name:?}"))
+    match theme(dark).authored(name) {
+        Some(color) => color,
+        None => missing_token(name),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn missing_token(name: &str) -> ! {
+    panic!("theme.json has no {name:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn missing_shadow(mode: &str, name: &str) -> ! {
+    panic!("theme.json has no {mode} shadow {name:?}")
 }
 
 /// The kit tokens for one appearance, resolved for the blend mode of the window building the
@@ -111,12 +173,13 @@ pub const GLYPHS: Glyphs = Glyphs {
 fn build(dark: bool) -> Kit {
     let t = theme(dark);
     let c = |n: &str| t.color(n);
-    let v = |n: &str| t.color(&format!("v2-{n}"));
-    let raw = |n: &str| authored(dark, &format!("v2-{n}"));
+    let v = |n: &str| t.color(&["v2-", n].concat());
+    let raw = |n: &str| authored(dark, &["v2-", n].concat());
+    // Each state token is built in one exact-size allocation, not a `state-*` name and then a `v2-` one.
     let state = |n: &str, icon: Color| StateColors {
-        bg: v(&format!("state-bg-{n}")),
-        fg: v(&format!("state-fg-{n}")),
-        border: v(&format!("state-border-{n}")),
+        bg: t.color(&["v2-state-bg-", n].concat()),
+        fg: t.color(&["v2-state-fg-", n].concat()),
+        border: t.color(&["v2-state-border-", n].concat()),
         icon,
     };
     let blend = v("background-bg-base");
@@ -124,7 +187,7 @@ fn build(dark: bool) -> Kit {
     let data = document();
     let mode = if dark { "dark" } else { "light" };
     let sh = |n: &str| {
-        let src = data["shadows"][mode][n].as_str().unwrap_or_else(|| panic!("theme.json has no {mode} shadow {n:?}"));
+        let Some(src) = data["shadows"][mode][n].as_str() else { missing_shadow(mode, n) };
         css::box_shadows(src, solve)
     };
     let opaque = |n: &str| t.color(n).alpha(1.0);
@@ -212,7 +275,8 @@ fn build(dark: bool) -> Kit {
     elevation.switch_on = sh("v2-elevation-switch-on");
     elevation.md = sh("shadow-md");
     // switch.css, standard appearance: rgba(19, 16, 16, .04/.06/.08).
-    elevation.knob = css::box_shadows("#1310100a 0px 1px 2px -1px, #1310100f 0px 1px 2px 0px, #13101014 0px 1px 3px 0px", solve);
+    elevation.knob =
+        css::box_shadows("#1310100a 0px 1px 2px -1px, #1310100f 0px 1px 2px 0px, #13101014 0px 1px 3px 0px", solve);
     // `line-height-large` is 150%; the older text styles derive their line from it.
     let ty = Type {
         ui: inter(13.0, 440.0, 20.0, -0.04),
@@ -248,8 +312,9 @@ fn build(dark: bool) -> Kit {
         segments_fit_labels: false,
         popover_escape: false,
         forced: None,
-        metrics: rune_kit::Metrics::default(),
-        roles: rune_kit::TextRoles::default(),
+        metrics: Metrics::default(),
+        roles: TextRoles::default(),
+        extensions: KitExtensions::default(),
     }
 }
 
@@ -294,7 +359,8 @@ mod tests {
             assert!(std::ptr::eq(super::kit(dark), srgb), "windows blend in sRGB by default");
             // Shadows too: light's floating elevation is `#0000001f 0px 0px 0px 0.5px, #00000014 …`.
             if !dark {
-                let alphas: Vec<u8> = srgb.elevation.floating.iter().map(|s| (s.color.a * 255.0).round() as u8).collect();
+                let alphas: Vec<u8> =
+                    srgb.elevation.floating.iter().map(|s| (s.color.a * 255.0).round() as u8).collect();
                 assert_eq!(alphas[..3], [0x1f, 0x14, 0x0a], "sRGB blending paints the authored shadow alpha");
             }
         }
@@ -308,15 +374,32 @@ mod tests {
         for dark in [false, true] {
             let k = rune::theme::with_blend(true, || super::kit(dark));
             let e = &k.elevation;
-            let outer = [("raised", &e.raised), ("floating", &e.floating), ("overlay", &e.overlay), ("button_neutral", &e.button_neutral)];
+            let outer = [
+                ("raised", &e.raised),
+                ("floating", &e.floating),
+                ("overlay", &e.overlay),
+                ("button_neutral", &e.button_neutral),
+            ];
             for (name, layers) in outer {
-                let ring = layers.iter().position(|s| s.blur == 0.0 && s.spread == 0.5).unwrap_or_else(|| panic!("{name} has a ring"));
+                let ring = layers
+                    .iter()
+                    .position(|s| s.blur == 0.0 && s.spread == 0.5)
+                    .unwrap_or_else(|| panic!("{name} has a ring"));
                 let drops: Vec<usize> = (0..layers.len()).filter(|&i| layers[i].blur > 0.0).collect();
-                assert!(drops.iter().all(|&i| i > ring), "{name} (dark {dark}): the ring paints over the drops: {layers:?}");
+                assert!(
+                    drops.iter().all(|&i| i > ring),
+                    "{name} (dark {dark}): the ring paints over the drops: {layers:?}"
+                );
                 assert!(drops.windows(2).all(|w| layers[w[0]].blur <= layers[w[1]].blur), "{name}: nearest drop first");
                 if dark {
-                    assert!(layers[0].y == -0.5 && layers[0].color.r > 0.9, "{name}: the top light line is first: {layers:?}");
-                    assert!(layers[ring].color.r > 0.9 && layers[drops[0]].color.r < 0.1, "{name}: a light ring over dark drops");
+                    assert!(
+                        layers[0].y == -0.5 && layers[0].color.r > 0.9,
+                        "{name}: the top light line is first: {layers:?}"
+                    );
+                    assert!(
+                        layers[ring].color.r > 0.9 && layers[drops[0]].color.r < 0.1,
+                        "{name}: a light ring over dark drops"
+                    );
                 }
             }
             // The contrast button: the lower inset before the upper one, both before the ring, the drop last.

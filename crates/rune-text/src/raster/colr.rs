@@ -27,6 +27,33 @@ pub(crate) fn rasterize(
     Some((pixels, at))
 }
 
+/// Y-up pixel bounding box of COLR v1/v0 `glyph` at `size` px, or `None` when `font` has no
+/// COLR entry (or no clip box / outline layers) for it.
+pub(crate) fn bounds(
+    font: &skrifa::FontRef<'_>,
+    glyph: u32,
+    size: f32,
+    location: LocationRef<'_>,
+) -> Option<BoundingBox> {
+    let color = font.color_glyphs().get(GlyphId::new(glyph))?;
+    let upem = font.head().ok()?.units_per_em() as f32;
+    if upem <= 0.0 || !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let scale = size / upem;
+    let outlines = font.outline_glyphs();
+    color.bounding_box(location, Size::new(size)).or_else(|| {
+        let mut bp = BoundsPainter {
+            location,
+            outlines,
+            transforms: vec![Transform { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }],
+            bounds: None,
+        };
+        color.paint(location, &mut bp).ok()?;
+        bp.bounds
+    })
+}
+
 /// Glyph `glyph` of `font` as COLR v1 or v0 RGBA8 bytes at `size` px.
 pub(crate) fn rasterize_rgba(
     font: &skrifa::FontRef<'_>,
@@ -43,18 +70,7 @@ pub(crate) fn rasterize_rgba(
     }
     let scale = size / upem;
     let outlines = font.outline_glyphs();
-    let bounds = color
-        .bounding_box(location, Size::new(size))
-        .or_else(|| {
-            let mut bp = BoundsPainter {
-                location,
-                outlines: outlines.clone(),
-                transforms: vec![Transform { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }],
-                bounds: None,
-            };
-            color.paint(location, &mut bp).ok()?;
-            bp.bounds
-        })
+    let bounds = bounds(font, glyph, size, location)
         .or_else(|| {
             // No clip box and no outline layers: fall back to the em square across the advance.
             let advance = font.glyph_metrics(Size::new(size), location).advance_width(GlyphId::new(glyph))?;
@@ -97,7 +113,7 @@ struct BoundsPainter<'a> {
 }
 
 impl BoundsPainter<'_> {
-    fn transform(&self) -> Transform { *self.transforms.last().unwrap_or(&Transform::default()) }
+    fn transform(&self) -> Transform { self.transforms.last().copied().unwrap_or_default() }
 
     fn include_point(&mut self, x: f32, y: f32) {
         self.bounds = Some(match self.bounds {
@@ -283,7 +299,7 @@ impl OutlinePen for Pen<'_> {
 }
 
 impl Painter<'_> {
-    fn transform(&self) -> Transform { *self.transforms.last().unwrap_or(&Transform::default()) }
+    fn transform(&self) -> Transform { self.transforms.last().copied().unwrap_or_default() }
 
     /// Glyph `glyph`'s outline in image pixels, through the current transform.
     fn glyph_path(&self, glyph: GlyphId) -> Vec<Command> {
@@ -455,14 +471,20 @@ fn composite(mode: CompositeMode, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
         CompositeMode::DestIn => dst.map(|c| c * sa),
         CompositeMode::SrcOut => src.map(|c| c * (1.0 - da)),
         CompositeMode::DestOut => dst.map(|c| c * (1.0 - sa)),
-        CompositeMode::SrcAtop => { let mut o = [0, 1, 2].map(|i| src[i] * da + dst[i] * (1.0 - sa)).to_vec(); o.push(da); [o[0], o[1], o[2], o[3]] }
-        CompositeMode::DestAtop => { let mut o = [0, 1, 2].map(|i| dst[i] * sa + src[i] * (1.0 - da)).to_vec(); o.push(sa); [o[0], o[1], o[2], o[3]] }
+        // Per pixel: the result is built on the stack (no heap `Vec` per composited pixel).
+        CompositeMode::SrcAtop => {
+            let c = |i: usize| src[i] * da + dst[i] * (1.0 - sa);
+            [c(0), c(1), c(2), da]
+        }
+        CompositeMode::DestAtop => {
+            let c = |i: usize| dst[i] * sa + src[i] * (1.0 - da);
+            [c(0), c(1), c(2), sa]
+        }
         CompositeMode::Xor => [0, 1, 2, 3].map(|i| src[i] * (1.0 - da) + dst[i] * (1.0 - sa)),
         CompositeMode::Plus => [0, 1, 2, 3].map(|i| (src[i] + dst[i]).min(1.0)),
         CompositeMode::Multiply => {
-            let mut o = [0, 1, 2].map(|i| src[i] * dst[i] + src[i] * (1.0 - da) + dst[i] * (1.0 - sa)).to_vec();
-            o.push(sa + da - sa * da);
-            [o[0], o[1], o[2], o[3]]
+            let c = |i: usize| src[i] * dst[i] + src[i] * (1.0 - da) + dst[i] * (1.0 - sa);
+            [c(0), c(1), c(2), sa + da - sa * da]
         }
         CompositeMode::Screen => [0, 1, 2, 3].map(|i| src[i] + dst[i] - src[i] * dst[i]),
         // The rest of the separable and non-separable blend modes are rare in emoji fonts:

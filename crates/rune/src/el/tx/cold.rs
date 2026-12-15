@@ -4,21 +4,23 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
+use crate::el::{CopyImageCallback, PendingClipboardRead, PickRead};
 
-use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
+use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
+
+type SharedWindowPayload = (Box<dyn std::any::Any>, crate::WindowHandle);
 
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
-pub(crate) struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
+pub(crate) struct SharedWindowRequest(Rc<Cell<Option<SharedWindowPayload>>>);
 
 impl SharedWindowRequest {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new<S: 'static>(spec: crate::SharedWindowSpec<S>, handle: crate::WindowHandle) -> Self {
-        Self(Rc::new(Cell::new(Some(Box::new((spec, handle))))))
+        Self(Rc::new(Cell::new(Some((Box::new(spec), handle)))))
     }
 
-    pub(crate) fn take(&self) -> Option<Box<dyn std::any::Any>> {
+    pub(crate) fn take(&self) -> Option<(Box<dyn std::any::Any>, crate::WindowHandle)> {
         self.0.take()
     }
 }
@@ -151,6 +153,8 @@ tx_cold_fields! {
             scroll_pages: Vec<(String, i32, crate::ScrollSource)>,
             /// Scroll viewports to move to offsets (`Tx::scroll_to` and kin).
             scroll_offsets: Vec<crate::runtime::ScrollRequest>,
+            /// Scroll viewports to release into decaying momentum (`Tx::fling` / `Tx::fling_with`): (key, velocity, options).
+            scroll_flings: Vec<(String, [f32; 2], crate::el::ScrollFling)>,
             /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
             scroll_stops: Vec<String>,
             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
@@ -164,19 +168,25 @@ tx_cold_fields! {
             /// `Tx::grow_visible_tail_from`: (stack, row, panel).
             tail_rooms: Vec<(String, String, String)>,
             pick_reads: Vec<PickRead>,
+            /// `Tx::read_gpu_resources`: on-demand renderer GPU byte breakdown callbacks.
+            gpu_resource_reads: Vec<GpuResourcesRead>,
+            /// `Tx::prewarm_shader` / `Tx::prewarm_shaders`: custom element shaders to compile
+            /// asynchronously on the window's or overlay's GPU renderer.
+            prewarm_shaders: Vec<crate::ShaderSpec>,
             /// Batched post-layout highlight reads (`Tx::read_highlights_after_layout*`).
             highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
             subtree_captures: Vec<SubtreeCaptureRequest>,
-            clipboard_reads: Vec<ClipboardRead>,
-            primary_selection_reads: Vec<PrimarySelectionRead>,
-            clipboard_formats_reads: Vec<ClipboardFormatsRead>,
-            clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
-            primary_format_reads: Vec<(String, ClipboardFormatRead)>,
+            /// Pending general clipboard and primary-selection read requests in FIFO call order.
+            clipboard_reads: Vec<PendingClipboardRead>,
             frame_captures: Vec<crate::frame::capture::CaptureRequest>,
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
+            /// One-shot `Tx::on_anim_complete(token, f)` callbacks latched into `MotionState`.
+            anim_completions: Vec<crate::runtime::AnimCompleteRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
+            /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
+            retained_invalidations: Vec<crate::memo::retained::RegionToken>,
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
@@ -184,25 +194,38 @@ tx_cold_fields! {
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,
+            /// `Tx::dispatch_action`, in order.
+            dispatch_actions: Vec<String>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
+            /// `Tx::push_url` / `Tx::replace_url`, in call order.
+            history_urls: Vec<crate::open_url::HistoryRequest>,
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
-            /// `AppHandle::register_url_scheme`: schemes to claim with the system.
-            url_schemes: Vec<crate::open_url::scheme::Claim>,
+            /// `Tx::look_up`, in call order.
+            look_ups: Vec<crate::look_up::PendingLookUp>,
+            /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
+            url_schemes: Vec<crate::open_url::scheme::Request>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
             /// [`Tx::recheck_held_drag`]: element selectors whose active held drag should hear a
             /// post-layout recheck tick on the next frame.
             recheck_held_drag: Vec<String>,
+            /// `Tx::announce`: screen-reader announcements queued during this handler, in call order.
+            announcements: Vec<(String, crate::LiveRegion)>,
+            /// Unkeyed wall-clock wake deadlines (nanoseconds since `UNIX_EPOCH`) queued via
+            /// `Tx::wake_at_wall_time` or `Tx::wake_at_unix`.
+            wall_wakes: Vec<i128>,
         }
 
         or {
             /// `Tx::unclipped_flights`.
             unclipped_flights: bool,
-            paste: bool,
+            /// Mount the full virtual overscan window in one commit without deferring offscreen
+            /// overscan (`OverscanFill::Deferred`), used by instant programmatic reveals.
+            full_virtual_window: bool,
             /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
             urgent_frame: bool,
             /// User-initiated close request (macOS unhandled ⌘W / Window › Close, assistive activation of
@@ -211,12 +234,20 @@ tx_cold_fields! {
             user_close_request: bool,
             /// `Tx::toggle_maximized`.
             toggle_maximized: bool,
+            /// `Tx::drag_window`: start an interactive OS/compositor window move.
+            drag_window: bool,
             /// `Tx::add_font`: new font bytes were registered during this handler.
             fonts_added: bool,
             /// `Tx::cancel_pointer`.
             cancel_pointer: bool,
+            /// `Tx::cancel_pending_key_sequence`.
+            cancel_pending_key_sequence: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
+            /// `Tx::release_damage_copy`: drops the retained full-window partial-damage texture.
+            release_damage_copy: bool,
+            /// `Tx::request_cold_trim`: runs one post-frame cold-cache trim after closing a heavy view.
+            cold_trim: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
             register_remote_notifications: bool,
         }
@@ -226,6 +257,10 @@ tx_cold_fields! {
             srgb_blend: Option<bool>,
             /// `Tx::set_hdr`: the window's HDR preference from the next frame.
             hdr: Option<crate::window::Hdr>,
+            /// `Tx::set_wide_color_depth`.
+            wide_color_depth: Option<crate::WideColorDepth>,
+            /// `Tx::set_animated_images_paused`.
+            animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.
             font_smoothing: Option<crate::text::FontSmoothing>,
             /// `Tx::set_wheel_glide`.
@@ -246,31 +281,41 @@ tx_cold_fields! {
             window_backdrop: Option<crate::WindowBackdrop>,
             /// `Tx::set_window_transparent`: toggles native window transparency at runtime.
             window_transparent: Option<bool>,
+            /// `Tx::set_window_opacity`: target opacity clamped to `0.0..=1.0` (last call wins).
+            window_opacity: Option<f32>,
             resize_anchor: Option<crate::ResizeAnchor>,
             window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
             /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
             window_aspect_ratio: Option<Option<(f32, f32)>>,
             /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
             keep_awake: Option<bool>,
+            /// `Tx::set_system_chrome`: updates mobile system chrome (orientations, status bar, home indicator).
+            system_chrome: Option<crate::SystemChrome>,
             /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.
             document_edited: Option<bool>,
-            /// `Tx::announce`: what a screen reader says after this handler.
-            announce: Option<(String, crate::LiveRegion)>,
+            /// `Tx::set_confirm_leave`: opts in or out of the web `beforeunload` dirty guard.
+            confirm_leave: Option<bool>,
             font_families: Option<(String, String)>,
             /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
             emoji_family: Option<Option<String>>,
             /// `Tx::record_rewind`.
             rewind: Option<Option<crate::rewind::Rewind>>,
-            /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
-            focus_to: Option<(String, bool, FocusAsk)>,
+            /// `Tx::focus*` and `Tx::return_focus`: optional ancestor scope key, target key, whether its ring shows, and which asked.
+            focus_to: Option<(Option<String>, String, bool, FocusAsk)>,
             /// `Tx::set_keyboard_cues`: latch or clear menu access-key underline cues.
             keyboard_cues: Option<bool>,
             /// `Tx::save_menu_return_focus` / `restore_menu_return_focus` / `clear_menu_return_focus`.
             menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
+            /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
+            cursor_override: Option<Option<crate::Cursor>>,
+            /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
+            keymap_op: Option<super::KeymapTxOp>,
+            /// `Tx::handoff_drag_out`: explicitly hand off the active in-app payload drag to an OS `drag_out` session.
+            handoff_drag_out: Option<crate::DragItem>,
         }
 
         custom {
@@ -295,15 +340,20 @@ tx_cold_fields! {
             /// `Tx::resolve_popup_menu`: `Some(Some(id))` picks an item, `Some(None)` dismisses.
             popup_menu_resolution: Option<Option<String>>,
             window_frame: Option<crate::window::frame::FrameRequest>,
+            /// Number of `Tx::request_paste` calls queued in this transaction (saturating).
+            paste: u8,
             clear_secret: bool,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
             shell: Option<Shell>,
+            quit_consent: Option<crate::quit::QuitConsentTx>,
             minimize_order: Option<std::num::NonZeroU64>,
             /// `Tx::set_script_fallbacks`: full replacement of the per-script fallback map.
             script_fallbacks: Option<crate::text::ScriptFallbackMap>,
             /// `Tx::set_script_fallback`: pending `(script, Option<family>)` updates in order.
             script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
+            /// `Tx::set_family_features` / `clear_family_features`: pending `(family, features)` updates in order.
+            family_feature_updates: Vec<(String, Vec<([u8; 4], u16)>)>,
             /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
             select: Option<SelectRequest>,
             /// `select` came from an `El::on_selection_change` handler, so applying it must not queue
@@ -318,6 +368,12 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::defer_hover_enter`: re-arms a delayed `on_hover_change(true)` enter while
+            /// the pointer stays inside the element.
+            defer_hover_enter: Option<std::time::Duration>,
+            /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
+            /// consumed immediately after the `on_wheel` handler returns.
+            wheel_route: Option<crate::input::canvas_input::WheelRoute>,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
@@ -329,6 +385,12 @@ tx_cold_fields! {
             /// `El::virtual_document_copy`) for `Tx::virtual_document_selection` and
             /// `Tx::text_selection`.
             virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
+            /// Active focus chain's keymap snapshot during handler execution.
+            keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
+            /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
+            retained_only: bool,
+            /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
+            copy_writes: u32,
         }
     }
 
@@ -350,13 +412,16 @@ impl TxCold {
             popup_menu_opened,
             popup_menu_resolution,
             window_frame,
+            paste,
             clear_secret,
             copy,
             copy_image_callback,
             shell,
+            quit_consent,
             minimize_order,
             script_fallbacks,
             script_fallback_updates,
+            family_feature_updates,
             select,
             select_from_change,
         } = one;
@@ -385,6 +450,7 @@ impl TxCold {
         if let Some(request) = window_frame {
             self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
         }
+        self.paste = self.paste.saturating_add(paste);
         if clear_secret && self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
         self.clear_secret |= clear_secret;
         if copy.is_some() {
@@ -394,12 +460,19 @@ impl TxCold {
             self.copy_image_callback = copy_image_callback;
         }
         self.shell = self.shell.max(shell);
+        if let Some(next) = quit_consent {
+            self.quit_consent = Some(match self.quit_consent {
+                Some(prev) => prev.merge(next),
+                None => next,
+            });
+        }
         self.minimize_order = self.minimize_order.max(minimize_order);
         if script_fallbacks.is_some() {
             self.script_fallbacks = script_fallbacks;
             self.script_fallback_updates.clear();
         }
         self.script_fallback_updates.extend(script_fallback_updates);
+        self.family_feature_updates.extend(family_feature_updates);
         if select.is_some() {
             self.select = select;
             self.select_from_change = select_from_change;
@@ -426,14 +499,44 @@ impl TxCold {
         }
     }
 
-    /// Whether a scroll request moves a viewport: a reveal, an end, a page or an offset (a stop
-    /// or a hold doesn't).
+    /// Whether a scroll request moves a viewport: a reveal, an end, a page, an offset or a fling
+    /// (a stop or a hold doesn't).
     pub(crate) fn scroll_requested(&self) -> bool {
-        !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty()
+        !self.scroll_to.is_empty()
+            || !self.scroll_bottom.is_empty()
+            || !self.scroll_pages.is_empty()
+            || !self.scroll_offsets.is_empty()
+            || !self.scroll_flings.is_empty()
     }
 
     /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
     pub(crate) fn scrolls(&self) -> bool {
         self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
+    }
+
+    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
+    /// can stay zero-commit while still committing any other queued frame work.
+    pub(crate) fn non_reveal_frame_work(&self) -> bool {
+        !self.scroll_bottom.is_empty()
+            || !self.scroll_pages.is_empty()
+            || !self.scroll_offsets.is_empty()
+            || !self.scroll_flings.is_empty()
+            || !self.scroll_stops.is_empty()
+            || !self.scroll_releases.is_empty()
+            || !self.keep_on_screen.is_empty()
+            || !self.text_flights.is_empty()
+            || !self.launches.is_empty()
+            || !self.pick_reads.is_empty()
+            || !self.highlight_reads.is_empty()
+            || !self.subtree_captures.is_empty()
+            || !self.haptics.is_empty()
+            || !self.frame_captures.is_empty()
+            || !self.after_presented.is_empty()
+            || self.select.is_some()
+            || self.field_menu_resolution.is_some()
+            || self.popup_menu_resolution.is_some()
+            || !self.drop_finishes.is_empty()
+            || self.recover_panic
+            || !self.retained_invalidations.is_empty()
     }
 }

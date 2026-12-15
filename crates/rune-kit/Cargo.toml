@@ -7,58 +7,44 @@ description = "Generic, themable components for Rune. Components read only seman
 autotests = false
 
 [dependencies]
-rune = { workspace = true }
-rune-headless = { workspace = true }
-# The built-in syntax highlighter: Desktop's own lexers (syntax).
-rune-highlights = { workspace = true, optional = true }
-rune-mermaid = { workspace = true, optional = true }
-rune-motion = { workspace = true }
-# Search's accent folding (`search`): NFD, the data Parley already links.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-unicode-segmentation = { workspace = true }
-pulldown-cmark = { version = "0.13", default-features = false, optional = true }
-miniz_oxide = { workspace = true, optional = true }
-skrifa = { workspace = true, optional = true }
-tiny-skia = { workspace = true, optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wasmi = { workspace = true, optional = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "ErrorEvent", "MessageEvent", "Url", "Window", "Worker"] }
+rune-kit-core = { workspace = true }
 
 [features]
-default = ["syntax"]
+default = ["syntax", "studio"]
 # Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
-syntax = ["dep:rune-highlights"]
+syntax = ["rune-kit-core/syntax"]
 # `Markdown` and `MarkdownStyle`. Built-in code fence highlighting comes from the default
 # `syntax` feature; with `default-features = false, features = ["markdown"]`, fenced code blocks
 # draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
 # the built-in `rune-highlights` lexers.
-markdown = ["dep:pulldown-cmark"]
+markdown = ["rune-kit-core/markdown"]
 # Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
-mermaid = ["markdown", "dep:rune-mermaid"]
+mermaid = ["markdown", "rune-kit-core/mermaid"]
 # Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
 # runs `ratex-math.wasm` inside `wasmi` with hard fuel and 16 MiB linear-memory caps on a lazy
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
-math = [
-    "markdown",
-    "dep:miniz_oxide",
-    "dep:skrifa",
-    "dep:tiny-skia",
-    "dep:wasmi",
-    "dep:js-sys",
-    "dep:wasm-bindgen",
-    "dep:web-sys",
-]
+math = ["markdown", "rune-kit-core/math"]
 # Optional `serde` serialization for headless state models such as `DockLayout`.
-serde = ["rune-headless/serde"]
+serde = ["rune-kit-core/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
-frame-profile = ["rune/frame-profile"]
+frame-profile = ["rune-kit-core/frame-profile"]
+# Authoring and studio components. Enabled by default on `rune-kit` for backward compatibility;
+# disable with `default-features = false` (and opt back into `syntax` or individual studio
+# features as needed) to avoid compiling unused studio widgets.
+studio = ["rune-kit-core/studio"]
+ansi-log = ["rune-kit-core/ansi-log"]
+chart = ["rune-kit-core/chart"]
+code-editor = ["rune-kit-core/code-editor"]
+media-viewer = ["rune-kit-core/media-viewer"]
+node-graph = ["rune-kit-core/node-graph"]
+number-pad = ["rune-kit-core/number-pad"]
+sortable = ["rune-kit-core/sortable"]
+swipe-row = ["rune-kit-core/swipe-row"]
+timeline = ["rune-kit-core/timeline"]
+wheel-picker = ["rune-kit-core/wheel-picker"]
+zoom-pan = ["rune-kit-core/zoom-pan"]
 
 [[example]]
 name = "scroll_x"
@@ -89,23 +75,26 @@ name = "markdown_large_bench"
 required-features = ["markdown"]
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true }
 procwatch = { workspace = true }
-# The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).
-serde_json = { workspace = true }
 # Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).
 resvg = { workspace = true }
+rune = { workspace = true, default-features = true }
 # The fixture goldens render with the OpenCode theme's tokens and fonts (tests/mermaid/markdown_fixture.rs).
 rune-theme-opencode = { workspace = true }
+# The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).
+serde_json = { workspace = true }
 
 [[test]]
 name = "a11y"
+required-features = ["studio"]
 
 [[test]]
 name = "integration"
+required-features = ["studio"]
 
 [[test]]
 name = "labels"
+required-features = ["studio"]
 
 [[test]]
 name = "markdown"
@@ -116,8 +105,16 @@ name = "rest_memory"
 required-features = ["markdown"]
 
 [[test]]
+name = "code_editor_gutter_scratch"
+required-features = ["code-editor"]
+
+[[test]]
 name = "mermaid"
 required-features = ["markdown", "mermaid"]
+
+[[test]]
+name = "runtime_markdown_renderers"
+required-features = ["markdown"]
 
 [lints]
 workspace = true

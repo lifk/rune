@@ -8,7 +8,7 @@ use super::layered::{GCluster, GEdge, Graph, Spacing, layout};
 use super::route::Ctx;
 use crate::canvas::parts::{Kind, Part};
 use crate::canvas::shape;
-pub(crate) use crate::canvas::shape::{NodeShape, boundary, node_size, outline};
+pub(crate) use crate::canvas::shape::{NodeShape, RECT_RADIUS, boundary, node_size, outline, outline_with_radius};
 use crate::canvas::{Canvas, Measured, Scene, ellipse, measure_balanced, measure_wrap, over_color, room, rounded_rect};
 use crate::chart::{bold, small};
 use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle};
@@ -88,6 +88,33 @@ pub(crate) struct ClusterSpec {
     pub parent: Option<usize>,
 }
 
+pub(crate) struct ClassBoxNode {
+    pub(crate) stereo: Option<Measured>,
+    pub(crate) name: Measured,
+    pub(crate) fields: Vec<Measured>,
+    pub(crate) methods: Vec<Measured>,
+    pub(crate) size: [f32; 2],
+    pub(crate) cluster: Option<usize>,
+    pub(crate) style: NodeStyle,
+}
+
+pub(crate) struct EntityNode {
+    pub(crate) name: Measured,
+    pub(crate) rows: Vec<Vec<Measured>>,
+    pub(crate) cols: Vec<f32>,
+    pub(crate) size: [f32; 2],
+    pub(crate) style: NodeStyle,
+}
+
+pub(crate) struct CardNode {
+    pub(crate) shape: NodeShape,
+    pub(crate) lines: Vec<(Measured, TextStyle)>,
+    pub(crate) size: [f32; 2],
+    pub(crate) cluster: Option<usize>,
+    pub(crate) colors: [Color; 3],
+    pub(crate) person: bool,
+}
+
 pub(crate) enum DrawNode {
     Shape {
         shape: NodeShape,
@@ -105,39 +132,24 @@ pub(crate) enum DrawNode {
     Bar {
         cluster: Option<usize>,
     },
-    ClassBox {
-        stereo: Option<Measured>,
-        name: Measured,
-        fields: Vec<Measured>,
-        methods: Vec<Measured>,
-        size: [f32; 2],
-        cluster: Option<usize>,
-        style: NodeStyle,
-    },
+    ClassBox(Box<ClassBoxNode>),
     /// An entity: its name over a table of attributes, one row each, in columns `cols` wide.
-    Entity {
-        name: Measured,
-        rows: Vec<Vec<Measured>>,
-        cols: Vec<f32>,
-        size: [f32; 2],
-        style: NodeStyle,
-    },
+    Entity(Box<EntityNode>),
     /// Lines of text, each in its own font, down a filled shape in `[fill, border, text]` (C4
     /// elements), under a person glyph when `person`.
-    Card {
-        shape: NodeShape,
-        lines: Vec<(Measured, TextStyle)>,
-        size: [f32; 2],
-        cluster: Option<usize>,
-        colors: [Color; 3],
-        person: bool,
-    },
+    Card(Box<CardNode>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<DrawNode>() <= 176);
 
 impl DrawNode {
     fn size(&self) -> [f32; 2] {
         match self {
-            DrawNode::Shape { size, .. } | DrawNode::ClassBox { size, .. } | DrawNode::Entity { size, .. } | DrawNode::Card { size, .. } => *size,
+            DrawNode::Shape { size, .. } => *size,
+            DrawNode::ClassBox(node) => node.size,
+            DrawNode::Entity(node) => node.size,
+            DrawNode::Card(node) => node.size,
             DrawNode::Start { .. } => [18.0, 18.0],
             DrawNode::End { .. } => [22.0, 22.0],
             DrawNode::Bar { .. } => [64.0, 8.0],
@@ -146,9 +158,10 @@ impl DrawNode {
 
     fn shape(&self) -> NodeShape {
         match self {
-            DrawNode::Shape { shape, .. } | DrawNode::Card { shape, .. } => *shape,
+            DrawNode::Shape { shape, .. } => *shape,
+            DrawNode::Card(node) => node.shape,
             DrawNode::Start { .. } | DrawNode::End { .. } => NodeShape::Circle,
-            DrawNode::Bar { .. } | DrawNode::ClassBox { .. } | DrawNode::Entity { .. } => NodeShape::Rect,
+            DrawNode::Bar { .. } | DrawNode::ClassBox(_) | DrawNode::Entity(_) => NodeShape::Rect,
         }
     }
 
@@ -157,10 +170,10 @@ impl DrawNode {
             DrawNode::Shape { cluster, .. }
             | DrawNode::Start { cluster }
             | DrawNode::End { cluster }
-            | DrawNode::Bar { cluster }
-            | DrawNode::ClassBox { cluster, .. }
-            | DrawNode::Card { cluster, .. } => *cluster,
-            DrawNode::Entity { .. } => None,
+            | DrawNode::Bar { cluster } => *cluster,
+            DrawNode::ClassBox(node) => node.cluster,
+            DrawNode::Card(node) => node.cluster,
+            DrawNode::Entity(_) => None,
         }
     }
 }
@@ -191,18 +204,33 @@ pub(crate) fn layered_canvas(
     paint: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> Option<Canvas> {
+    layered_canvas_with_rect_radius(dir, nodes, ids, edges, clusters, spacing, paint, hover, RECT_RADIUS)
+}
+
+#[allow(clippy::too_many_arguments, reason = "one layered diagram's whole drawing")]
+pub(crate) fn layered_canvas_with_rect_radius(
+    dir: Dir,
+    nodes: &[DrawNode],
+    ids: &[String],
+    edges: &[Edge],
+    clusters: &[ClusterSpec],
+    spacing: &Spacing,
+    paint: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    rect_radius: f32,
+) -> Option<Canvas> {
     let edge_font = small(paint);
     let title_font = bold(edge_font);
     let labels: Vec<Option<Measured>> = edges.iter().map(|e| e.label.as_ref().map(|l| measure_balanced(l, edge_font))).collect();
     let titles: Vec<Measured> = clusters.iter().map(|c| measure_wrap(&c.title, title_font, TITLE_WRAP)).collect();
-    let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover };
-    let mut canvas = draw_in(dir, &parts)?;
+    let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover, rect_radius };
+    let mut canvas = draw_in(dir, &parts, false)?;
     // The turn: a horizontal diagram that would shrink below `TURN_BELOW` of its size to fit
     // the card is drawn top-down instead, when that comes out narrower.
     // A diagram streaming in that has turned stays turned.
     let stay = super::steady::turned();
     if (stay || canvas.width() > room(paint) / TURN_BELOW) && matches!(dir, Dir::Right | Dir::Left) {
-        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts)?;
+        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts, true)?;
         if stay || down.width() < canvas.width() {
             canvas = down;
             canvas.turned = true;
@@ -224,10 +252,11 @@ struct Parts<'a> {
     spacing: &'a Spacing,
     paint: &'a DiagramStyle,
     hover: Option<(Hover, Color)>,
+    rect_radius: f32,
 }
 
-fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
-    let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover } = *p;
+fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
+    let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover, rect_radius } = *p;
     let across = matches!(dir, Dir::Right | Dir::Left);
     let ax = |s: [f32; 2]| if across { [s[1], s[0]] } else { s };
     let flip = matches!(dir, Dir::Up | Dir::Left);
@@ -258,6 +287,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
             .collect(),
         ids: ids.to_vec(),
         across,
+        turned,
     };
     let placed = layout(&graph, spacing)?;
     let pt = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
@@ -277,9 +307,20 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     };
     let cluster_border = crate::canvas::group_border(paint);
     let paths: Vec<Vec<[f32; 2]>> = placed.paths.iter().map(|p| p.iter().map(|&q| pt(q)).collect()).collect();
-    let mut title_boxes = Vec::new();
+    let depth_of = |mut c_opt: Option<usize>| {
+        let mut d = 0;
+        while let Some(i) = c_opt {
+            if d > clusters.len() {
+                break;
+            }
+            d += 1;
+            c_opt = clusters[i].parent;
+        }
+        d
+    };
+    let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| chain_of(Some(i)).len());
+    order.sort_by_key(|&i| depth_of(Some(i)));
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {
@@ -302,7 +343,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     let ends = edges.iter().map(|e| (e.from, e.to)).collect();
     let boxes = labels.iter().map(|l| l.as_ref().map(|m| ax(label_box(m)))).collect();
     let on_cluster: Vec<[Option<usize>; 2]> = edges.iter().map(|e| e.on_cluster).collect();
-    let ctx = Ctx::new(&placed, &sizes, nodes.iter().map(DrawNode::shape).collect(), boxes, across, ends)
+    let ctx = Ctx::new(&placed, &sizes, nodes.iter().map(DrawNode::shape).collect(), boxes, across, ends, rect_radius)
         .titles(title_boxes.iter().copied())
         .cluster_ends(&on_cluster)
         .homes(nodes.iter().map(|n| chain_of(n.cluster())), &(0..clusters.len()).map(|c| chain_of(Some(c))).collect::<Vec<_>>())
@@ -319,9 +360,9 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     connector::edges(&mut c, &ctx, edges, labels, &backs, &title_boxes, flip, edge_font, paint);
 
     for (i, n) in nodes.iter().enumerate() {
-        c.region(i, outline(n.shape(), centers[i], n.size()));
+        c.region(i, outline_with_radius(n.shape(), centers[i], n.size(), rect_radius));
         c.part(Some(Part::Index(Kind::Node, i)));
-        draw_node(&mut c, n, centers[i], paint);
+        draw_node(&mut c, n, centers[i], paint, rect_radius);
     }
     c.part(None);
     Some(c)
@@ -336,7 +377,7 @@ fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
         .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
         .filter(|x| (x0..=x1).contains(x))
         .collect();
-    xs.sort_by(f32::total_cmp);
+    xs.sort_unstable_by(f32::total_cmp);
     xs
 }
 
@@ -349,7 +390,7 @@ pub(crate) fn title_x(x0: f32, x1: f32, w: f32, edges: &[f32]) -> f32 {
     std::iter::once(lo).chain(edges.iter().map(|&e| e + AIR + 1.0)).chain([hi]).filter(|&x| x >= lo - 0.5 && x <= hi + 0.5).find(|&x| free(x)).unwrap_or(lo)
 }
 
-fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle) {
+fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle, rect_radius: f32) {
     match node {
         DrawNode::Start { .. } => c.fill(ellipse(ctr, 8.0, 8.0), paint.line),
         DrawNode::End { .. } => {
@@ -363,7 +404,7 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
         DrawNode::Shape { shape, label, size, style, .. } => {
             let (fill, border, text_color) = style.resolve(paint);
             let start = c.ops.len();
-            shape::draw(c, *shape, label, ctr, *size, [fill, border, text_color], paint);
+            shape::draw_with_radius(c, *shape, label, ctr, *size, [fill, border, text_color], paint, rect_radius);
             // `stroke-width` sets the outline, which every shape draws 1 pt wide.
             if let Some(w) = style.width {
                 for op in &mut c.ops[start..] {
@@ -373,7 +414,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
                 }
             }
         }
-        DrawNode::ClassBox { stereo, name, fields, methods, size, style, .. } => {
+        DrawNode::ClassBox(node) => {
+            let ClassBoxNode { stereo, name, fields, methods, size, style, .. } = &**node;
             let (fill, border, text_color) = style.resolve(paint);
             let (x0, y0, x1, y1) = (ctr[0] - size[0] / 2.0, ctr[1] - size[1] / 2.0, ctr[0] + size[0] / 2.0, ctr[1] + size[1] / 2.0);
             c.shape(rounded_rect(x0, y0, x1, y1, 4.0), fill, border, 1.0);
@@ -398,7 +440,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
                 y += 3.0;
             }
         }
-        DrawNode::Card { shape, lines, size, colors, person, .. } => {
+        DrawNode::Card(node) => {
+            let CardNode { shape, lines, size, colors, person, .. } = &**node;
             shape::draw(c, *shape, &Measured::default(), ctr, *size, *colors, paint);
             let cap = if *shape == NodeShape::Cylinder { shape::rim(size[0]) } else { 0.0 };
             let glyph = if *person { PERSON } else { 0.0 };
@@ -414,7 +457,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
                 y += m.size[1] + 3.0;
             }
         }
-        DrawNode::Entity { name, rows, cols, size, style } => {
+        DrawNode::Entity(node) => {
+            let EntityNode { name, rows, cols, size, style } = &**node;
             let (fill, border, text_color) = style.resolve(paint);
             let (x0, y0, x1, y1) = (ctr[0] - size[0] / 2.0, ctr[1] - size[1] / 2.0, ctr[0] + size[0] / 2.0, ctr[1] + size[1] / 2.0);
             let head_font = bold(paint.font);
@@ -454,7 +498,7 @@ fn class_fonts(paint: &DiagramStyle) -> (TextStyle, TextStyle, TextStyle) {
 /// A box of a stereotype, a name and two sections of rows (class members, requirement fields).
 pub(crate) fn class_box(stereo: Option<&str>, name: &str, fields: &[String], methods: &[String], cluster: Option<usize>, style: NodeStyle, paint: &DiagramStyle) -> DrawNode {
     let (head_font, mem_font, stereo_font) = class_fonts(paint);
-    let stereo = stereo.map(|s| measure_wrap(&format!("«{s}»"), stereo_font, 240.0));
+    let stereo = stereo.map(|s| measure_wrap(&["«", s, "»"].concat(), stereo_font, 240.0));
     let name = measure_wrap(name, head_font, 240.0);
     let fields: Vec<Measured> = fields.iter().map(|f| measure_wrap(f, mem_font, 240.0)).collect();
     let methods: Vec<Measured> = methods.iter().map(|m| measure_wrap(m, mem_font, 240.0)).collect();
@@ -469,7 +513,7 @@ pub(crate) fn class_box(stereo: Option<&str>, name: &str, fields: &[String], met
             h += 9.0 + sec.iter().map(|m| m.size[1] + 3.0).sum::<f32>();
         }
     }
-    DrawNode::ClassBox { stereo, name, fields, methods, size: [w, h.max(38.0)], cluster, style }
+    DrawNode::ClassBox(Box::new(ClassBoxNode { stereo, name, fields, methods, size: [w, h.max(38.0)], cluster, style }))
 }
 
 /// An entity's padding inside each cell: `[across, down]`.

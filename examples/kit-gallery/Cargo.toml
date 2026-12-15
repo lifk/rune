@@ -11,13 +11,14 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
 rune-kit = { workspace = true, default-features = true, features = ["markdown", "mermaid"] }
+rune-knobs = { workspace = true, features = ["panel"] }
 rune-theme-opencode = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
 
 [dev-dependencies]
-wgpu = { workspace = true }
+rune-gpu = { workspace = true }
 
 [lints]
 workspace = true

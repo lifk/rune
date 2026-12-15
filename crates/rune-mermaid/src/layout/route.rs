@@ -6,12 +6,17 @@
 //! Everything here works in the layout's own axes (ranks run down `y`); callers map points to
 //! the screen with [`Ctx::screen`].
 
+mod curve;
+mod lanes;
+
 use std::collections::HashMap;
 
-use super::draw::{NodeShape, boundary, outline};
+use super::draw::{NodeShape, boundary, outline, outline_with_radius};
+use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
-use crate::canvas::{bezier, contains_polygon as inside, dist, lerp};
+use curve::{along, anchor_slopes, curve_with_slopes, samples_ok, seg_dist};
+use crate::canvas::contains_polygon as inside;
 
 /// Clearance between an edge and nodes it passes.
 const NODE_GAP: f32 = 5.0;
@@ -21,7 +26,7 @@ const CLUSTER_GAP: f32 = 2.0;
 const LABEL_GAP: f32 = 2.0;
 /// The least distance between two edges' ends on the same side of a node: an arrowhead's width
 /// and a little air, so heads arriving together sit side by side instead of on one point.
-const PORT_GAP: f32 = 14.0;
+pub(super) const PORT_GAP: f32 = 14.0;
 
 /// The drawing an edge routes through.
 pub(crate) struct Ctx<'a> {
@@ -77,9 +82,9 @@ pub(crate) struct Route {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>) -> Self {
+    pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>, rect_radius: f32) -> Self {
         let swap = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
-        let outlines = (0..sizes.len()).map(|v| outline(shapes[v], swap(placed.centers[v]), sizes[v]).into_iter().map(swap).collect()).collect();
+        let outlines = (0..sizes.len()).map(|v| outline_with_radius(shapes[v], swap(placed.centers[v]), sizes[v], rect_radius).into_iter().map(swap).collect()).collect();
         let centers = placed.centers.clone();
         let twins = compute_twins(&ends);
         let node_boxes: Vec<[f32; 4]> = (0..sizes.len())
@@ -175,37 +180,51 @@ impl<'a> Ctx<'a> {
     /// closer than [`PORT_GAP`] spread apart, in the order of where the edges come from, so they
     /// don't cross. Call last: it routes every edge once to find where each would meet its nodes.
     pub(crate) fn fanned(mut self, flip: bool) -> Self {
-        // (node, side, port x, adjacent anchor's x, edge, which end) for every end.
-        let mut ends: Vec<(usize, i8, f32, f32, usize, usize)> = Vec::new();
-        let mut cached: Vec<Option<CachedRoute>> = vec![None; self.ends.len()];
-        for (i, slot) in cached.iter_mut().enumerate() {
-            let (from, to) = self.ends[i];
-            if from == to || self.placed.paths.get(i).is_none_or(|p| p.len() < 2) {
-                continue;
+        let count = self.ends.len();
+        let mut natural = vec![[0.0f32; 2]; count];
+        let mut sides = vec![[0i8; 2]; count];
+        let mut cached: Vec<Option<CachedRoute>> = vec![None; count];
+        self.slots = vec![[None; 2]; count];
+        // Second pass re-orders a face if fanning one end forced an edge onto a different bypass
+        // lane, keeping pass-0 natural ports as run anchors so groups do not drift.
+        for pass in 0..2 {
+            let mut ends: Vec<FanEnd> = Vec::with_capacity(count * 2);
+            for (i, slot) in cached.iter_mut().enumerate() {
+                let (from, to) = self.ends[i];
+                if from == to || self.placed.paths.get(i).is_none_or(|p| p.len() < 2) {
+                    continue;
+                }
+                let (anchors, _) = slot.get_or_insert_with(|| self.route_anchors(i, flip));
+                let n = anchors.len();
+                if pass == 0 {
+                    // `dir_start` in layout axes is `[0, -s0]`, `dir_end` is `[0, s1]`.
+                    let side = |dy: f32| if dy > 0.0 { -1 } else { 1 };
+                    let s0 = (anchors[1][1] - anchors[0][1]).signum();
+                    let s1 = (anchors[n - 1][1] - anchors[n - 2][1]).signum();
+                    sides[i] = [side(-s0), side(s1)];
+                    natural[i] = [anchors[0][0], anchors[n - 1][0]];
+                }
+                ends.push((from, sides[i][0], natural[i][0], departure(anchors, true), i, 0));
+                ends.push((to, sides[i][1], natural[i][1], departure(anchors, false), i, 1));
             }
-            let (anchors, at) = self.route_anchors(i, flip);
-            let n = anchors.len();
-            let s0 = (anchors[1][1] - anchors[0][1]).signum();
-            let s1 = (anchors[n - 1][1] - anchors[n - 2][1]).signum();
-            let (a, b) = (anchors[0], anchors[n - 1]);
-            // `dir_start` in layout axes is `[0, -s0]`, `dir_end` is `[0, s1]`.
-            let side = |dy: f32| if dy > 0.0 { -1 } else { 1 };
-            ends.push((from, side(-s0), a[0], anchors[1][0], i, 0));
-            ends.push((to, side(s1), b[0], anchors[n - 2][0], i, 1));
-            *slot = Some((anchors, at));
-        }
-        ends.sort_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
-        self.slots = vec![[None; 2]; self.ends.len()];
-        for group in ends.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
-            let (c, reach) = (self.centers[group[0].0][0], self.fan_reach(group[0].0));
-            for (x, &(_, _, natural, _, i, k)) in spread(group, c, reach).into_iter().zip(group) {
-                let moved = (x - natural).abs() > 0.5;
-                if group.len() > 1 || moved {
-                    self.slots[i][k] = Some(x);
+            ends.sort_unstable_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
+            let mut changed = false;
+            for group in ends.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
+                let (c, reach) = (self.centers[group[0].0][0], self.fan_reach(group[0].0));
+                for (x, &(_, _, nat, _, i, k)) in spread(group, c, reach).into_iter().zip(group) {
+                    let prev = self.slots[i][k].unwrap_or(nat);
+                    let moved = (x - prev).abs() > 0.5;
+                    if group.len() > 1 || (x - nat).abs() > 0.5 {
+                        self.slots[i][k] = Some(x);
+                    }
+                    if moved {
+                        cached[i] = None;
+                        changed = true;
+                    }
                 }
-                if moved {
-                    cached[i] = None;
-                }
+            }
+            if !changed {
+                break;
             }
         }
         self.cached_flip = flip;
@@ -288,6 +307,25 @@ impl<'a> Ctx<'a> {
                 self.screen(t)
             }
         }
+    }
+
+    /// Right-most `x` on node `v`'s screen-space outline at screen coordinate `y`,
+    /// falling back to its bounding-box right edge if no segment crosses `y`.
+    pub(crate) fn right_outline_x(&self, v: usize, y: f32) -> f32 {
+        let poly = &self.outlines[v];
+        let mut best: Option<f32> = None;
+        for i in 0..poly.len() {
+            let a = self.screen(poly[i]);
+            let b = self.screen(poly[(i + 1) % poly.len()]);
+            if (a[1] - y) * (b[1] - y) > 0.0 || (a[1] - b[1]).abs() < 1e-4 {
+                continue;
+            }
+            let x = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+            if best.is_none_or(|x0| x > x0) {
+                best = Some(x);
+            }
+        }
+        best.unwrap_or_else(|| self.screen(self.centers[v])[0] + self.sizes[v][0] / 2.0)
     }
 
     /// Whether `p` keeps `gap` away from node `v`.
@@ -475,11 +513,12 @@ impl<'a> Ctx<'a> {
         pts[n - 1] = end;
 
         // Greedy: from each kept point, jump to the farthest point the curve reaches cleanly.
-        let mut kept = vec![0];
+        let mut kept = Vec::with_capacity(n);
+        kept.push(0);
         let mut k = 0;
         while k < n - 1 {
             let stop = (k + 1..n).find(|&j| j == n - 1 || keep(j)).unwrap_or(n - 1);
-            let next = (k + 1..=stop).rev().find(|&j| j == k + 1 || self.clear(i, pts[k], pts[j], ends)).unwrap_or(k + 1);
+            let next = (k + 1..=stop).rfind(|&j| j == k + 1 || self.clear(i, pts[k], pts[j], ends)).unwrap_or(k + 1);
             kept.push(next);
             k = next;
         }
@@ -488,8 +527,12 @@ impl<'a> Ctx<'a> {
         let near = |v: usize, toward: [f32; 2], s: f32, slotted: Option<f32>| {
             let (c, r) = (self.centers[v][0], self.port_reach(v));
             let (span, aim) = if r > 0.0 { (r, toward[0]) } else { (self.shape_reach(v), c) };
-            let mut xs: Vec<f32> = (0..=8).map(|k| c - span + 2.0 * span * k as f32 / 8.0).chain([aim.clamp(c - span, c + span)]).collect();
-            xs.sort_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()));
+            let mut xs = [0.0f32; 10];
+            for (k, slot) in xs[..9].iter_mut().enumerate() {
+                *slot = c - span + 2.0 * span * k as f32 / 8.0;
+            }
+            xs[9] = aim.clamp(c - span, c + span);
+            xs.sort_unstable_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()).then_with(|| a.total_cmp(b)));
             slotted.into_iter().chain(xs).map(|x| self.port_within(v, x, s)).find(|&p| self.clear(i, p, toward, ends))
         };
         if let Some(a) = near(from, out[1], s0, slot[0]) {
@@ -500,155 +543,6 @@ impl<'a> Ctx<'a> {
         }
         out
     }
-
-    /// Routes `a` → `b` along one rank-parallel lane `x`: either a straight extension from one
-    /// port plus a single S-curve into the other, or balanced entry/exit S-curves into a level
-    /// bypass channel at `path`'s detour depth.
-    fn single_lane(&self, i: usize, path: &[[f32; 2]], a: [f32; 2], b: [f32; 2], s: f32) -> Option<Vec<[f32; 2]>> {
-        let span = (b[1] - a[1]) * s;
-        if span < 24.0 || path.len() < 3 {
-            return None;
-        }
-        let ends = self.ends[i];
-        // Head insets in `route` pull the curve's start/end inward by up to ~8 pt; checking both
-        // the port and its inset keeps the final curve clear of corners too.
-        let ok_ramp = |p: [f32; 2], dir: f32, q: [f32; 2]| self.clear(i, p, q, ends) && self.clear(i, [p[0], p[1] + dir * 6.0], q, ends);
-        let ramp = |p: [f32; 2], x: f32, dir: f32, cap: f32| -> Option<f32> {
-            let dx = (x - p[0]).abs();
-            let (lo, hi) = ((0.75 * dx).max(20.0).min(cap), (2.8 * dx).max(52.0).min(cap));
-            (hi >= lo - 1e-3).then_some(())?;
-            let step = (0..12).rev().find(|&k| ok_ramp(p, dir, [x, p[1] + dir * (lo + (hi - lo) * k as f32 / 11.0)]))?;
-            let d = lo + (hi - lo) * step as f32 / 11.0;
-            let eased = (d * 0.92).max(lo);
-            Some(if step < 11 && ok_ramp(p, dir, [x, p[1] + dir * eased]) { eased } else { d })
-        };
-
-        if (b[0] - a[0]).abs() >= 0.5 {
-            let g0 = ramp(b, a[0], -s, span - 4.0).and_then(|d| {
-                let p = [a[0], b[1] - s * d];
-                self.clear(i, a, p, ends).then(|| (d, vec![a, p, b]))
-            });
-            let g1 = ramp(a, b[0], s, span - 4.0).and_then(|d| {
-                let p = [b[0], a[1] + s * d];
-                self.clear(i, p, b, ends).then(|| (d, vec![a, p, b]))
-            });
-            if let Some((_, best)) = [g0, g1].into_iter().flatten().max_by(|p, q| p.0.total_cmp(&q.0)) {
-                return Some(best);
-            }
-        }
-
-        let mut lanes: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
-        lanes.sort_by(|x, y| ((x - a[0]).abs() + (x - b[0]).abs()).total_cmp(&((y - a[0]).abs() + (y - b[0]).abs())));
-        lanes.dedup_by(|x, y| (*x - *y).abs() < 1.0);
-        for x in lanes {
-            if (x - a[0]).abs() < 0.5 || (x - b[0]).abs() < 0.5 {
-                continue;
-            }
-            let mut u_range = (f32::MAX, f32::MIN);
-            for p in &path[1..path.len() - 1] {
-                if (p[0] - x).abs() < 2.0 {
-                    let u = ((p[1] - a[1]) * s).clamp(0.0, span);
-                    u_range = (u_range.0.min(u), u_range.1.max(u));
-                }
-            }
-            let mid_u = if u_range.0 <= u_range.1 { (u_range.0 + u_range.1) * 0.5 } else { span * 0.5 };
-            let (Some(mut d1), Some(mut d2)) = (
-                ramp(a, x, s, mid_u.max(24.0).min(span * 0.8)),
-                ramp(b, x, -s, (span - mid_u).max(24.0).min(span * 0.8)),
-            ) else {
-                continue;
-            };
-            if d1 + d2 > span {
-                let k = span / (d1 + d2);
-                (d1, d2) = (d1 * k, d2 * k);
-            }
-            let (p1, p2) = ([x, a[1] + s * d1], [x, b[1] - s * d2]);
-            if ok_ramp(a, s, p1) && ok_ramp(b, -s, p2) && self.clear(i, p1, p2, ends) {
-                return Some(if (p2[1] - p1[1]).abs() < 1.0 { vec![a, p1, b] } else { vec![a, p1, p2, b] });
-            }
-        }
-        None
-    }
-
-    /// One curve straight from node to node, as straight as the nodes allow: the ports'
-    /// offsets come from the layout's bend points and the nodes' own reach, and the pair with
-    /// the least sideways travel that stays clear wins.
-    fn direct(&self, i: usize, path: &[[f32; 2]], s0: f32, s1: f32) -> Option<[[f32; 2]; 2]> {
-        const TRIES: usize = 16;
-        let (from, to) = self.ends[i];
-        let (c0, c1) = (self.centers[from][0], self.centers[to][0]);
-        let (r0, r1) = (self.port_reach(from), self.port_reach(to));
-        let mut xs: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
-        xs.extend([c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1]);
-        let mut xa: Vec<f32> = Vec::with_capacity(xs.len().min(16));
-        let mut xb: Vec<f32> = Vec::with_capacity(xs.len().min(16));
-        for &x in &xs {
-            let a = x.clamp(c0 - r0, c0 + r0);
-            if !xa.iter().any(|&v| v.to_bits() == a.to_bits()) {
-                xa.push(a);
-            }
-            let b = x.clamp(c1 - r1, c1 + r1);
-            if !xb.iter().any(|&v| v.to_bits() == b.to_bits()) {
-                xb.push(b);
-            }
-        }
-        let pairs: Vec<(f32, f32)> = xa.iter().flat_map(|&a| xb.iter().map(move |&b| (a, b))).collect();
-        let cost = |&(a, b): &(f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
-        let best = |mut pairs: Vec<(f32, f32)>| {
-            pairs.sort_by(|p, q| cost(p).total_cmp(&cost(q)));
-            pairs.dedup_by(|p, q| (p.0 - q.0).abs() < 0.5 && (p.1 - q.1).abs() < 0.5);
-            pairs.into_iter().take(TRIES).find_map(|(x0, x1)| {
-                let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
-                self.clear(i, a, b, (from, to)).then_some([a, b])
-            })
-        };
-        // Fanned ends first, at their slots; where those can't stay clear, the free choice.
-        let slot = self.slot(i);
-        let fanned = (slot != [None, None]).then(|| best(pairs.iter().map(|&(a, b)| (slot[0].unwrap_or(a), slot[1].unwrap_or(b))).collect())).flatten();
-        fanned.or_else(|| best(pairs))
-    }
-
-    /// Whether edge `i`'s label, centred at `p`, keeps clear of every node and other label.
-    fn label_fits(&self, i: usize, p: [f32; 2], size: [f32; 2]) -> bool {
-        let (hw, hh) = (size[0] / 2.0 + LABEL_GAP, size[1] / 2.0 + LABEL_GAP);
-        let corners = [[p[0] - hw, p[1] - hh], [p[0] + hw, p[1] - hh], [p[0] + hw, p[1] + hh], [p[0] - hw, p[1] + hh], p];
-        let rect = [p[0] - hw, p[1] - hh, p[0] + hw, p[1] + hh];
-        let mut nodes_ok = true;
-        self.node_grid.query(rect, |v| {
-            if !nodes_ok {
-                return;
-            }
-            let (c, s) = (self.centers[v], self.size(v));
-            let apart = (p[0] - c[0]).abs() > hw + s[0] / 2.0 || (p[1] - c[1]).abs() > hh + s[1] / 2.0;
-            if !apart
-                && !(corners.iter().all(|&q| !inside(&self.outlines[v], q))
-                    && self.outlines[v].iter().all(|q| (q[0] - p[0]).abs() > hw || (q[1] - p[1]).abs() > hh))
-            {
-                nodes_ok = false;
-            }
-        });
-        if !nodes_ok {
-            return false;
-        }
-        let mut borders_ok = true;
-        self.cluster_grid.query(rect, |idx| {
-            let (c, _) = self.cluster_rects[idx];
-            if borders_ok && straddles(rect, self.placed.clusters[c]) {
-                borders_ok = false;
-            }
-        });
-        if !borders_ok {
-            return false;
-        }
-        let mut labels_ok = true;
-        self.label_grid.query(rect, |idx| {
-            let (j, r) = self.label_rects[idx];
-            if labels_ok && j != i && !(p[0] + hw < r[0] || p[0] - hw > r[2] || p[1] + hh < r[1] || p[1] - hh > r[3]) {
-                labels_ok = false;
-            }
-        });
-        labels_ok
-    }
 }
 
 fn compute_twins(ends: &[(usize, usize)]) -> Vec<bool> {
@@ -657,141 +551,6 @@ fn compute_twins(ends: &[(usize, usize)]) -> Vec<bool> {
         *counts.entry((a.min(b), a.max(b))).or_insert(0) += 1;
     }
     ends.iter().map(|&(a, b)| counts[&(a.min(b), a.max(b))] > 1).collect()
-}
-
-/// Controls and sample count for the cubic from `a` to `b` with endpoint slopes `m0`, `m1`;
-/// `None` when aligned straight along the rank axis.
-fn controls(a: [f32; 2], b: [f32; 2], m0: f32, m1: f32) -> Option<([f32; 2], [f32; 2], usize)> {
-    let dy = b[1] - a[1];
-    let (c1, c2) = if m0 == 0.0 && m1 == 0.0 {
-        if (b[0] - a[0]).abs() < 0.25 {
-            return None;
-        }
-        ([a[0], a[1] + dy * 0.5], [b[0], b[1] - dy * 0.5])
-    } else {
-        ([a[0] + m0 * dy / 3.0, a[1] + dy / 3.0], [b[0] - m1 * dy / 3.0, b[1] - dy / 3.0])
-    };
-    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
-    Some((c1, c2, (len / 3.0).ceil().clamp(8.0, 96.0) as usize))
-}
-
-/// Tests every 3-point sample along a cubic/Hermite segment from `a` to `b` (ending at `b`).
-fn samples_ok(a: [f32; 2], b: [f32; 2], m0: f32, m1: f32, mut ok: impl FnMut([f32; 2]) -> bool) -> bool {
-    let seg_ok = |w0: [f32; 2], w1: [f32; 2], ok: &mut dyn FnMut([f32; 2]) -> bool| -> bool {
-        let steps = (dist(w0, w1) / 3.0).ceil().max(1.0) as usize;
-        (0..steps).all(|k| ok(lerp(w0, w1, k as f32 / steps as f32)))
-    };
-    let Some((c1, c2, steps)) = controls(a, b, m0, m1) else {
-        return seg_ok(a, b, &mut ok) && ok(b);
-    };
-    let mut prev = a;
-    for s in 1..=steps {
-        let cur = bezier(a, c1, c2, b, s as f32 / steps as f32);
-        if !seg_ok(prev, cur, &mut ok) {
-            return false;
-        }
-        prev = cur;
-    }
-    ok(b)
-}
-
-/// Monotone cubic Hermite (Fritsch–Carlson) slopes `dx/dy` at each anchor: zero at both ends
-/// (leaving and arriving square along the rank axis) and at extrema/flats, and weighted harmonic
-/// mean at monotonic pass-through bends so multi-segment curves sweep cleanly without shelves.
-fn anchor_slopes(anchors: &[[f32; 2]]) -> Vec<f32> {
-    let n = anchors.len();
-    let mut slopes = vec![0.0; n];
-    let seg = |w: &[[f32; 2]]| {
-        let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
-        (dy, if dx.abs() < 0.25 || dy.abs() < 1e-4 { 0.0 } else { dx / dy })
-    };
-    for k in 1..n.saturating_sub(1) {
-        let ((dy0, d0), (dy1, d1)) = (seg(&anchors[k - 1..=k]), seg(&anchors[k..=k + 1]));
-        if dy0 * dy1 > 0.0 && d0 * d1 > 0.0 {
-            let (h0, h1) = (dy0.abs(), dy1.abs());
-            let (w1, w2) = (2.0 * h1 + h0, h1 + 2.0 * h0);
-            slopes[k] = (w1 + w2) / (w1 / d0 + w2 / d1);
-        }
-    }
-    slopes
-}
-
-fn curve_with_slopes(anchors: &[[f32; 2]], slopes: &[f32]) -> Vec<[f32; 2]> {
-    let mut out = vec![anchors[0]];
-    for k in 0..anchors.len().saturating_sub(1) {
-        let (a, b) = (anchors[k], anchors[k + 1]);
-        match controls(a, b, slopes[k], slopes[k + 1]) {
-            None => out.push(b),
-            Some((c1, c2, steps)) => out.extend((1..=steps).map(|s| bezier(a, c1, c2, b, s as f32 / steps as f32))),
-        }
-    }
-    out
-}
-
-/// Port offsets for the ends on one side of a node, `(.., port x, other end's x, ..)` sorted by
-/// port: runs closer than [`PORT_GAP`] spread about their middle, ordered by where their edges
-/// come from, then everything is pushed apart left to right and kept within `c ± reach`.
-fn spread(group: &[(usize, i8, f32, f32, usize, usize)], c: f32, reach: f32) -> Vec<f32> {
-    let mut order: Vec<usize> = (0..group.len()).collect();
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-    for k in 0..group.len() {
-        match runs.last_mut() {
-            Some(r) if group[k].2 - group[k - 1].2 < PORT_GAP => r.end = k + 1,
-            _ => runs.push(k..k + 1),
-        }
-    }
-    let mut xs = vec![0.0; group.len()];
-    for r in &runs {
-        order[r.clone()].sort_by(|&a, &b| group[a].3.total_cmp(&group[b].3).then(group[a].4.cmp(&group[b].4)));
-        let mid = group[r.clone()].iter().map(|e| e.2).sum::<f32>() / r.len() as f32;
-        for (n, k) in r.clone().enumerate() {
-            xs[k] = mid + (n as f32 - (r.len() - 1) as f32 / 2.0) * PORT_GAP;
-        }
-    }
-    for k in 1..xs.len() {
-        xs[k] = xs[k].max(xs[k - 1] + PORT_GAP);
-    }
-    let (lo, hi) = (c - reach, c + reach);
-    let span = xs[xs.len() - 1] - xs[0];
-    if span > hi - lo {
-        let n = (xs.len() - 1).max(1) as f32;
-        xs.iter_mut().enumerate().for_each(|(k, x)| *x = lo + (hi - lo) * k as f32 / n);
-    } else {
-        let shift = (lo - xs[0]).max(0.0) + (hi - xs[xs.len() - 1]).min(0.0);
-        xs.iter_mut().for_each(|x| *x += shift);
-    }
-    // Back in the group's order: `xs[k]` is the slot of `group[order[k]]`.
-    let mut out = vec![0.0; group.len()];
-    for (k, &g) in order.iter().enumerate() {
-        out[g] = xs[k];
-    }
-    out
-}
-
-/// Where `pts` crosses the rank coordinate `y`.
-fn along(pts: &[[f32; 2]], y: f32) -> Option<f32> {
-    pts.windows(2).find_map(|w| {
-        let (a, b) = (w[0], w[1]);
-        if (a[1] - y) * (b[1] - y) > 0.0 || (a[1] - b[1]).abs() < 1e-5 {
-            return None;
-        }
-        Some(a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]))
-    })
-}
-
-/// Whether rect `r` lies partly inside and partly outside rect `c` (both `[x0, y0, x1, y1]`).
-fn straddles(r: [f32; 4], c: [f32; 4]) -> bool {
-    let overlaps = r[0] < c[2] && r[2] > c[0] && r[1] < c[3] && r[3] > c[1];
-    let within = r[0] >= c[0] && r[2] <= c[2] && r[1] >= c[1] && r[3] <= c[3];
-    overlaps && !within
-}
-
-
-fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let l = dx * dx + dy * dy;
-    let t = if l < 1e-6 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0.0, 1.0) };
-    dist(p, [a[0] + dx * t, a[1] + dy * t])
 }
 
 #[cfg(test)]

@@ -1,0 +1,470 @@
+//! GStreamer `playbin3` / `playbin` + `appsink` pipeline builder and live playback worker thread.
+//!
+//! Contains zero `unsafe` code: all FFI calls and GObject / `GstMiniObject` reference counts are
+//! managed by RAII wrappers in [`super::ffi`].
+
+mod worker;
+
+use super::super::phases::Item;
+use super::super::{Kind, Meta, Shared};
+use super::abi::{GstApi, gst_api};
+use super::caps::build_appsink_caps;
+use super::ffi::{GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
+use super::gpu::prefers_custom_decoder_order;
+use super::lifecycle::DmabufLifecycle;
+use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, sanitize_time};
+use crate::lock::lock;
+use crate::native_surface::linux as ns_linux;
+use rune_core::time::Instant;
+use std::ffi::CString;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Poll slice for active playback / preroll (16 ms in GStreamer nanoseconds).
+pub(super) const POLL_NS: u64 = 16_000_000;
+
+/// Owns a GStreamer `playbin`/`playbin3` pipeline and guarantees `GST_STATE_NULL` transition
+/// before any element, bus, or quarantined dmabuf sample reference is released.
+pub(super) struct GstPipeline {
+    pub(super) appsink: Option<GstElementRef>,
+    pub(super) bus: GstBusRef,
+    pub(super) playbin: GstElementRef,
+    /// Explicit `(fourcc, modifier)` pairs advertised for zero-copy dmabuf import on this
+    /// pipeline (empty for headless, audio-only, software renderer, downgraded playback, or
+    /// missing `libgstallocators`).
+    pub(super) import_formats: Vec<(u32, u64)>,
+    pub(super) dmabuf_disabled: bool,
+    pub(super) dmabuf_lifecycle: Arc<DmabufLifecycle<GstSampleRef>>,
+}
+
+impl Drop for GstPipeline {
+    fn drop(&mut self) {
+        // Transition to NULL synchronously BEFORE releasing quarantined `GstSampleRef`s and
+        // dropping `appsink`/`bus`/`playbin` so hardware decoders stop first and cannot overwrite
+        // any timed-out GPU dmabuf while live.
+        self.playbin.set_null();
+        self.dmabuf_lifecycle.mark_pipeline_stopped();
+    }
+}
+
+impl GstPipeline {
+    pub(super) fn build(
+        api: GstApi,
+        source: &ResolvedSource,
+        headers: &[(String, String)],
+        kind: Kind,
+        headless: bool,
+    ) -> Result<Self, String> {
+        Self::build_with_dmabuf(api, source, headers, kind, headless, !headless)
+    }
+
+    pub(super) fn build_with_dmabuf(
+        api: GstApi,
+        source: &ResolvedSource,
+        headers: &[(String, String)],
+        kind: Kind,
+        headless: bool,
+        allow_dmabuf_hint: bool,
+    ) -> Result<Self, String> {
+        let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
+        // Prefer `playbin` (`uridecodebin` / `decodebin`, which exposes per-pipeline
+        // `autoplug-sort` across all GStreamer 1.x versions) on recognized NVIDIA/Intel/AMD GPUs
+        // so decoder preference stays scoped strictly to this pipeline with zero global rank edits.
+        let playbin = if prefers_custom_decoder_order(gpu.as_ref()) {
+            GstElementRef::make(api, c"playbin")
+                .or_else(|_| GstElementRef::make(api, c"playbin3"))?
+        } else {
+            GstElementRef::make(api, c"playbin3")
+                .or_else(|_| GstElementRef::make(api, c"playbin"))?
+        };
+        if let Some(gpu) = gpu {
+            playbin.connect_gpu_decoder_sort(gpu);
+        }
+
+        match source {
+            ResolvedSource::Uri(uri) => {
+                let c_uri = CString::new(uri.as_str())
+                    .map_err(|_| "media URI contains a NUL byte".to_owned())?;
+                playbin.set_string_prop(c"uri", &c_uri);
+                if !headers.is_empty() {
+                    playbin.connect_source_setup_headers(headers.to_vec());
+                }
+            }
+            ResolvedSource::AppSrc(stream) => {
+                playbin.set_string_prop(c"uri", c"appsrc://");
+                playbin.connect_source_setup_stream(stream.clone());
+            }
+        }
+
+        let mut import_formats = Vec::new();
+        let mut dmabuf_disabled = !allow_dmabuf_hint;
+        let appsink = match kind {
+            Kind::Video => {
+                let sink = GstElementRef::make(api, c"appsink")?;
+                let allow_dmabuf = !headless
+                    && allow_dmabuf_hint
+                    && api.supports_dmabuf()
+                    && ns_linux::import_target().is_some();
+                if allow_dmabuf {
+                    import_formats = ns_linux::import_formats();
+                }
+                if import_formats.is_empty() {
+                    dmabuf_disabled = true;
+                }
+                let caps_str = build_appsink_caps(&import_formats, allow_dmabuf);
+                let c_caps = CString::new(caps_str)
+                    .map_err(|_| "invalid appsink caps literal".to_owned())?;
+                let caps = GstCapsRef::from_str(api, &c_caps)?;
+                let max_buffers = if headless { 1 } else { 2 };
+                sink.appsink_configure(&caps, !headless, !headless, max_buffers);
+                playbin.set_element_prop(c"video-sink", &sink);
+                Some(sink)
+            }
+            Kind::Audio => {
+                let fake_video = GstElementRef::make(api, c"fakesink")?;
+                fake_video.set_bool_prop(c"sync", false);
+                playbin.set_element_prop(c"video-sink", &fake_video);
+                None
+            }
+        };
+
+        if headless {
+            let fake_audio = GstElementRef::make(api, c"fakesink")?;
+            fake_audio.set_bool_prop(c"sync", false);
+            playbin.set_element_prop(c"audio-sink", &fake_audio);
+        }
+
+        let flags = match (kind, headless) {
+            (Kind::Video, false) => c"video+audio+soft-volume",
+            (Kind::Video, true) => c"video",
+            (Kind::Audio, false) => c"audio+soft-volume",
+            (Kind::Audio, true) => c"audio",
+        };
+        playbin.set_arg(c"flags", flags);
+
+        let bus = playbin
+            .bus()
+            .ok_or_else(|| "GStreamer pipeline did not provide a message bus".to_owned())?;
+
+        Ok(Self {
+            appsink,
+            bus,
+            playbin,
+            import_formats,
+            dmabuf_disabled,
+            dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
+        })
+    }
+
+    /// Disables dmabuf negotiation on this pipeline instance, switches `appsink` to system-memory
+    /// `VIDEO_APPSINK_CAPS`, and pushes upstream `GST_EVENT_RECONFIGURE`. Idempotent.
+    pub(super) fn downgrade_dmabuf(&mut self) {
+        if self.dmabuf_disabled {
+            return;
+        }
+        self.dmabuf_disabled = true;
+        self.import_formats.clear();
+        self.dmabuf_lifecycle.request_downgrade();
+        if let Some(sink) = &self.appsink {
+            sink.appsink_downgrade_to_system_memory();
+        }
+    }
+
+    /// Applies any deferred downgrade requested by Vulkan dmabuf import failure or quarantine
+    /// pressure; returns `true` when dmabuf is disabled on this pipeline.
+    pub(super) fn sync_dmabuf_downgrade(&mut self) -> bool {
+        if !self.dmabuf_disabled && self.dmabuf_lifecycle.is_downgrade_requested() {
+            self.downgrade_dmabuf();
+        }
+        self.dmabuf_disabled
+    }
+
+    pub(super) fn detect_has_audio(&self, kind: Kind, stream_has_audio: Option<bool>) -> bool {
+        if kind == Kind::Audio {
+            return true;
+        }
+        if let Some(has) = stream_has_audio {
+            return has;
+        }
+        if let Some(n_audio) = self.playbin.get_int_prop(c"n-audio") {
+            return n_audio > 0;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SeekCmd {
+    at: f64,
+    exact: bool,
+    rate: f32,
+    restart: bool,
+}
+
+struct WorkerState {
+    // UI -> worker commands
+    stop: bool,
+    cmd_gen: u64,
+    want_playing: bool,
+    want_rate: f32,
+    want_muted: bool,
+    want_volume: f32,
+    pending_seek: Option<SeekCmd>,
+    last_pulled_at: Instant,
+
+    // Worker -> UI telemetry
+    ready: bool,
+    meta: Option<Meta>,
+    error: Option<String>,
+    eos: bool,
+    seeking: bool,
+    parked: bool,
+    undrawn_paused: bool,
+    undrawn_suppressed: bool,
+    first_frame_hold: FirstFrameLatch,
+    position: f64,
+    position_at: Option<Instant>,
+    latest_frame: Option<(DecodedFrame, f64)>,
+}
+
+struct WorkerChannel {
+    state: Mutex<WorkerState>,
+    cv: Condvar,
+}
+
+impl WorkerChannel {
+    fn new(kind: Kind, muted: bool, volume: f32) -> Self {
+        Self {
+            state: Mutex::new(WorkerState {
+                stop: false,
+                cmd_gen: 0,
+                want_playing: false,
+                want_rate: 1.0,
+                want_muted: muted,
+                want_volume: volume,
+                pending_seek: None,
+                last_pulled_at: rune_core::time::now(),
+                ready: false,
+                meta: None,
+                error: None,
+                eos: false,
+                seeking: false,
+                parked: false,
+                undrawn_paused: false,
+                undrawn_suppressed: false,
+                first_frame_hold: FirstFrameLatch::new(kind),
+                position: 0.0,
+                position_at: None,
+                latest_frame: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn edit(&self, f: impl FnOnce(&mut WorkerState)) {
+        let mut s = lock(&self.state);
+        f(&mut s);
+        s.cmd_gen = s.cmd_gen.wrapping_add(1);
+        drop(s);
+        self.cv.notify_all();
+    }
+}
+
+/// Handle to one live GStreamer playback worker thread. Dropping it signals the worker to stop,
+/// transition its pipeline to `GST_STATE_NULL`, and release all GStreamer objects.
+pub(super) struct WorkerHandle {
+    channel: Arc<WorkerChannel>,
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.channel.edit(|s| s.stop = true);
+    }
+}
+
+impl WorkerHandle {
+    pub(super) fn spawn(
+        shared: &Arc<Shared>,
+        source: ResolvedSource,
+        headers: Vec<(String, String)>,
+        kind: Kind,
+        muted: bool,
+        volume: f32,
+    ) -> Result<Self, String> {
+        let api = gst_api()?;
+        let channel = Arc::new(WorkerChannel::new(kind, muted, volume));
+        let worker_ch = Arc::clone(&channel);
+        let weak_shared = Arc::downgrade(shared);
+        std::thread::Builder::new()
+            .name("rune-gst-player".into())
+            .spawn(move || {
+                worker::run_worker(api, worker_ch, weak_shared, source, headers, kind, muted, volume);
+            })
+            .map_err(|e| format!("could not spawn GStreamer playback thread: {e}"))?;
+        Ok(Self { channel })
+    }
+
+    pub(super) fn item(&self) -> Item {
+        let s = lock(&self.channel.state);
+        if let Some(err) = &s.error {
+            Item::Failed(err.clone())
+        } else if s.ready {
+            Item::Ready
+        } else {
+            Item::Loading
+        }
+    }
+
+    pub(super) fn meta(&self) -> Option<Meta> {
+        lock(&self.channel.state).meta
+    }
+
+    pub(super) fn set_muted(&self, muted: bool) {
+        self.channel.edit(|s| s.want_muted = muted);
+    }
+
+    pub(super) fn set_volume(&self, volume: f32) {
+        self.channel.edit(|s| s.want_volume = volume);
+    }
+
+    pub(super) fn set_rate(&self, rate: f32) {
+        let now = rune_core::time::now();
+        self.channel.edit(|s| {
+            if rate > 0.0 {
+                if !s.want_playing {
+                    // Grant a fresh draw grace window so a visible clip paused for >250 ms is
+                    // not misclassified as undrawn before its first post-resume frame pulls.
+                    s.last_pulled_at = now;
+                }
+                s.want_playing = true;
+                s.want_rate = rate;
+            } else {
+                s.want_playing = false;
+                s.position_at = None;
+            }
+        });
+    }
+
+    pub(super) fn seek_to(&self, at: f64, exact: bool, rate: f32) {
+        let now = rune_core::time::now();
+        let clean_at = sanitize_time(at);
+        self.channel.edit(|s| {
+            s.pending_seek =
+                Some(SeekCmd { at: clean_at, exact, rate: rate.max(0.01), restart: false });
+            s.seeking = true;
+            s.eos = false;
+            s.position = clean_at;
+            s.position_at = None;
+            s.latest_frame = None;
+            s.last_pulled_at = now;
+            s.first_frame_hold.on_seek(clean_at, false);
+        });
+    }
+
+    pub(super) fn restart(&self, rate: f32) {
+        let rate = rate.max(0.01);
+        let now = rune_core::time::now();
+        self.channel.edit(|s| {
+            s.want_playing = true;
+            s.want_rate = rate;
+            s.pending_seek = Some(SeekCmd { at: 0.0, exact: true, rate, restart: true });
+            s.seeking = true;
+            s.eos = false;
+            s.position = 0.0;
+            s.position_at = None;
+            s.latest_frame = None;
+            s.last_pulled_at = now;
+            s.first_frame_hold.on_seek(0.0, true);
+        });
+    }
+
+    pub(super) fn current_time(&self) -> f64 {
+        let s = lock(&self.channel.state);
+        if s.want_playing
+            && !s.seeking
+            && !s.eos
+            && !s.undrawn_paused
+            && !s.parked
+            && !s.first_frame_hold.is_holding()
+            && let Some(at) = s.position_at
+        {
+            let delta = rune_core::time::now()
+                .saturating_duration_since(at)
+                .as_secs_f64()
+                .min(0.25);
+            return sanitize_time(s.position + delta * f64::from(s.want_rate));
+        }
+        sanitize_time(s.position)
+    }
+
+    pub(super) fn seeking(&self) -> bool {
+        lock(&self.channel.state).seeking
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        lock(&self.channel.state).eos
+    }
+
+    pub(super) fn note_pulled(&self, now: Instant) {
+        let wake = {
+            let mut s = lock(&self.channel.state);
+            s.last_pulled_at = now;
+            if s.undrawn_suppressed || s.undrawn_paused || (s.parked && s.want_playing) {
+                s.undrawn_suppressed = false;
+                s.cmd_gen = s.cmd_gen.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if wake {
+            self.channel.cv.notify_all();
+        }
+    }
+
+    /// Releases `hold_first_frame` once `SurfaceRenderer::submit` has actually submitted the
+    /// held `pts == 0` frame to the GPU.
+    pub(super) fn note_frame_submitted(&self, frame_id: u64) {
+        let wake = {
+            let mut s = lock(&self.channel.state);
+            if s.first_frame_hold.on_frame_submitted(frame_id) {
+                s.cmd_gen = s.cmd_gen.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if wake {
+            self.channel.cv.notify_all();
+        }
+    }
+
+    /// Pops the latest decoded frame and, when holding the `pts == 0` first frame, atomically
+    /// records its assigned `frame_id` in `held_frame_id` under the same mutex lock so the
+    /// worker thread can never observe a gap between `latest_frame` and `held_frame_id`.
+    pub(super) fn take_frame(
+        &self,
+        alloc_id: &mut dyn FnMut() -> u64,
+    ) -> Option<(DecodedFrame, f64, u64)> {
+        let now = rune_core::time::now();
+        let (frame, wake) = {
+            let mut s = lock(&self.channel.state);
+            s.last_pulled_at = now;
+            let frame = s.latest_frame.take().map(|(decoded, pts)| {
+                let id = alloc_id();
+                s.first_frame_hold.on_frame_taken(id, now);
+                (decoded, pts, id)
+            });
+            let mut wake = false;
+            if s.undrawn_suppressed || s.undrawn_paused {
+                s.undrawn_suppressed = false;
+                s.cmd_gen = s.cmd_gen.wrapping_add(1);
+                wake = true;
+            }
+            (frame, wake)
+        };
+        if wake {
+            self.channel.cv.notify_all();
+        }
+        frame
+    }
+}

@@ -7,17 +7,146 @@
 //! element, move a lone last word down with the one before it.
 
 use std::ops::Range;
+use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use icu_segmenter::LineSegmenter;
 use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use parley::{BreakReason, Layout, Line, PositionedLayoutItem};
-
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::Ink;
 
 static PRETTY: AtomicBool = AtomicBool::new(false);
+static LINE_SEGMENTER: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
+#[cfg(test)]
+static SEGMENTER_INITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the process-wide cached `LineSegmenterBorrowed<'static>` used by pretty wrapping.
+///
+/// Mirrors `parley_engine`'s `line_segmenter_impl`: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
+/// line dictionaries on every target where `rune-text` enables `parley/complex-scripts` (Android,
+/// non-browser wasm32, other non-delegated targets, or `feature = "segmenter-dictionaries"`), and
+/// the rule-based non-complex segmenter on Windows, Apple (macOS/iOS), Linux, and browser wasm32
+/// without `segmenter-dictionaries`.
+fn line_segmenter() -> LineSegmenterBorrowed<'static> {
+    *LINE_SEGMENTER.get_or_init(|| {
+        #[cfg(test)]
+        SEGMENTER_INITS.fetch_add(1, Ordering::Relaxed);
+        build_line_segmenter()
+    })
+}
+
+#[cfg(any(
+    feature = "segmenter-dictionaries",
+    not(any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_vendor = "apple",
+        target_os = "windows",
+        target_os = "linux",
+    )),
+))]
+fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
+    LineSegmenter::new_dictionary(LineBreakOptions::default())
+}
+
+#[cfg(all(
+    any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_vendor = "apple",
+        target_os = "windows",
+        target_os = "linux",
+    ),
+    not(feature = "segmenter-dictionaries"),
+))]
+fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
+    LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default())
+}
+
+/// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
+/// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), and Linux (`libicuuc.so`)
+/// without linking ICU4X's compiled line dictionaries. ASCII and non-SEA spans return immediately
+/// with zero allocations.
+#[cfg(all(
+    any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+    not(feature = "segmenter-dictionaries"),
+))]
+fn merge_os_sea_line_breaks(
+    slice: &str,
+    span_start: usize,
+    span_end: usize,
+    no_wrap_ranges: &[(usize, usize)],
+    breaks: &mut Vec<usize>,
+) {
+    if slice.is_ascii() {
+        return;
+    }
+    let sea_runs: Vec<(usize, usize)> = crate::segmenter::complex_script_runs(slice)
+        .into_iter()
+        .filter_map(|(s, e, lang)| {
+            (matches!(lang, "th" | "lo" | "km" | "my") && slice[s..e].chars().nth(1).is_some())
+                .then_some((s, e))
+        })
+        .collect();
+    if sea_runs.is_empty() {
+        return;
+    }
+    crate::segmenter::install();
+    let before = breaks.len();
+    let mut analyzer = parley_engine::Analyzer::new();
+    let mut analysis = parley_engine::Analysis::new();
+    let options = parley_engine::AnalysisOptions::default();
+    for (rs, re) in sea_runs {
+        let run = &slice[rs..re];
+        analyzer.analyze(run, &options, &mut analysis);
+        for ((rel, _), info) in run.char_indices().zip(analysis.char_info()) {
+            if rel > 0 && info.is_soft_wrap_opportunity() {
+                let b = span_start + rs + rel;
+                if b > span_start
+                    && b < span_end
+                    && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e)
+                {
+                    breaks.push(b);
+                }
+            }
+        }
+    }
+    if breaks.len() > before {
+        breaks.sort_unstable();
+        breaks.dedup();
+    }
+}
+
+/// Interior soft-break byte offsets in `text[span]`, excluding any inside `no_wrap_ranges`.
+///
+/// On Windows, Apple (macOS/iOS), and Linux without `segmenter-dictionaries`, merges OS-delegated
+/// Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities into the rule-based
+/// break list so pretty wrapping retains full Thai/Lao/Khmer/Burmese parity with Parley without
+/// linking ICU4X's compiled line dictionaries.
+fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]) -> Vec<usize> {
+    let slice = &text[span.clone()];
+    let breaks: Vec<usize> = line_segmenter()
+        .segment_str(slice)
+        .map(|b| span.start + b)
+        .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e))
+        .collect();
+    #[cfg(all(
+        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+        not(feature = "segmenter-dictionaries"),
+    ))]
+    {
+        let mut breaks = breaks;
+        merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap_ranges, &mut breaks);
+        breaks
+    }
+    #[cfg(not(all(
+        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
+        not(feature = "segmenter-dictionaries"),
+    )))]
+    breaks
+}
 
 /// Wraps the app's text as `text-wrap-style: pretty` does in Chromium: a paragraph that would end
 /// on a lone short word takes a word or more down with it, pills and inline boxes included. Text
@@ -63,10 +192,10 @@ struct Candidate {
 pub(super) fn caps(layout: &Layout<Ink>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
     let lines: Vec<Line<'_, Ink>> = layout.lines().collect();
     // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's byte, by id.
-    let boxes: HashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
-        HashMap::new()
+    let boxes: FxHashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
+        FxHashMap::default()
     } else {
-        let mut map = HashMap::new();
+        let mut map = FxHashMap::default();
         for b in layout.inline_boxes() {
             map.entry(b.id).or_insert(b.index);
         }
@@ -95,7 +224,7 @@ fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The line breaks one paragraph's lines take instead, as (line in the paragraph, room).
-fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
+fn paragraph(lines: &[Line<'_, Ink>], boxes: &FxHashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
     let n = lines.len();
     // A line that holds no text (only an inline box) reports an empty range at `usize::MAX`:
     // nothing here can slice such a line, so keep the greedy breaks.
@@ -131,12 +260,7 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, n
     let window = &lines[first..];
     let span = window[0].text_range().start..trimmed(text, last.text_range()).end;
     let last_words = trimmed(text, last.text_range());
-    let segmenter = LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default());
-    let breaks: Vec<usize> = segmenter
-        .segment_str(&text[span.clone()])
-        .map(|b| span.start + b)
-        .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e))
-        .collect();
+    let breaks = line_breaks(text, span.clone(), no_wrap_ranges);
     if breaks.iter().any(|&b| b > last_words.start && b < last_words.end) {
         return None;
     }
@@ -163,7 +287,7 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, n
         }
     }
     // Where a line ending before cluster `i` ends: after the last cluster that isn't a space.
-    let end_before = |i: usize| clusters[..i].iter().rev().find(|c| !c.3).map_or(0.0, |c| c.1 + c.2);
+    let end_before = |i: usize| clusters[..i].iter().rfind(|c| !c.3).map_or(0.0, |c| c.1 + c.2);
     let css = |px: f32| px / scale;
     let mut cands = vec![Candidate { at: span.start, no_break: 0.0, if_break: 0.0, penalty: 0.0 }];
     for b in breaks {
@@ -267,7 +391,8 @@ fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, cont_indent: f32, l
         }
         scores.push((best + cands[end].penalty + line_penalty, best_prev, scores[best_prev].2 + 1));
     }
-    let mut out = Vec::new();
+    // `scores[i].2` counts the lines on the path back to candidate 0: exactly the pushes below.
+    let mut out = Vec::with_capacity(scores[cands.len() - 1].2);
     let mut i = cands.len() - 1;
     while i > 0 {
         out.push(i);
@@ -276,3 +401,7 @@ fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, cont_indent: f32, l
     out.reverse();
     out
 }
+
+#[cfg(test)]
+#[path = "pretty_tests.rs"]
+mod tests;

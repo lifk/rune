@@ -605,3 +605,376 @@ fn clipboard_keep_alive_defaults_to_none_and_updates_worker() {
     let _app = App::new(spec()).clipboard_keep_alive(None);
     assert_eq!(crate::clipboard::keep_alive(), None);
 }
+
+#[test]
+fn closure_init_moves_non_copy_handle_into_runtime_state() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    // Non-Copy, non-Default handle paired with a pre-launch gate and log, mirroring
+    // pre-App::run() instrumentation handles moved directly into initial state S.
+    struct Handle {
+        label: String,
+        events: Arc<Mutex<Vec<String>>>,
+        gate: crate::FrameGate,
+    }
+    struct State {
+        handle: Handle,
+        bonus: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::el::row().child(el().key("panel").size(10.0 + s.bonus as f32, 10.0))
+    }
+
+    fn setup(s: &mut State, _: crate::Waker) {
+        s.handle.events.lock().unwrap().push(format!("setup:{}", s.handle.label));
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let gate = crate::FrameGate::new(true);
+    let handle = Handle {
+        label: "perf".to_owned(),
+        events: Arc::clone(&events),
+        gate: gate.clone(),
+    };
+    let invoked = Arc::new(AtomicBool::new(false));
+    let invoked_init = Arc::clone(&invoked);
+
+    let spec = AppSpec::<State> {
+        scenes: &[("boost", |s| s.bonus += 5)],
+        setup: Some(setup),
+        ..AppSpec::without_init("ClosureInit", (200.0, 120.0), view)
+    };
+
+    let app = spec
+        .with_init(move || {
+            invoked_init.store(true, Ordering::SeqCst);
+            State { handle, bonus: 3 }
+        })
+        .on_frame_observation_when(gate, |_| {});
+
+    assert!(!invoked.load(Ordering::SeqCst), "init closure must wait until runtime startup");
+
+    let mut rt = app.headless_runtime((200.0, 120.0), Env::default());
+    assert!(invoked.load(Ordering::SeqCst), "headless_runtime must invoke the init closure");
+    assert_eq!(rt.state.handle.label, "perf");
+    assert!(rt.state.handle.gate.enabled());
+    assert_eq!(events.lock().unwrap().as_slice(), ["setup:perf"]);
+
+    rt.frame(0.0);
+    let panel = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("panel"))
+        .expect("panel element rendered");
+    assert_eq!(panel.rect[2], 13.0);
+
+    // Invalid --scene fails before invoking the init closure; valid --scene applies on top.
+    let err_invoked = Arc::new(AtomicBool::new(false));
+    let err_flag = Arc::clone(&err_invoked);
+    let err_spec = AppSpec::<State> {
+        scenes: &[("boost", |s| s.bonus += 5)],
+        ..AppSpec::without_init("ClosureErr", (200.0, 120.0), view)
+    };
+    let err = App::new_with(err_spec, move || {
+        err_flag.store(true, Ordering::SeqCst);
+        State {
+            handle: Handle {
+                label: "unused".to_owned(),
+                events: Arc::new(Mutex::new(Vec::new())),
+                gate: crate::FrameGate::new(false),
+            },
+            bonus: 0,
+        }
+    })
+    .try_into_parts(Some("missing"));
+    assert!(err.is_err());
+    assert!(!err_invoked.load(Ordering::SeqCst), "invalid --scene must fail before invoking init");
+
+    let ok_spec = AppSpec::<State> {
+        scenes: &[("boost", |s| s.bonus += 5)],
+        ..AppSpec::without_init("ClosureScene", (200.0, 120.0), view)
+    };
+    let moved_handle = Handle {
+        label: "scene".to_owned(),
+        events: Arc::new(Mutex::new(Vec::new())),
+        gate: crate::FrameGate::new(true),
+    };
+    let (_, state, _, _) = App::new_with(ok_spec, move || State { handle: moved_handle, bonus: 4 })
+        .try_into_parts(Some("boost"))
+        .expect("valid scene resolves");
+    assert_eq!(state.handle.label, "scene");
+    assert_eq!(state.bonus, 9);
+}
+
+#[test]
+fn with_state_and_window_spec_init_move_non_copy_state_and_apply_scenes() {
+    use std::sync::atomic::AtomicBool;
+
+    struct Token(String);
+
+    let spec_from_spec = AppSpec::<Token> {
+        scenes: &[("tag", |t| t.0.push_str("-scene"))],
+        ..AppSpec::without_init("WithState", (120.0, 80.0), |_: &Token, _: &mut Cx<Token>| el())
+    };
+    let (_, state, _, _) = spec_from_spec
+        .with_state(Token("owned".to_owned()))
+        .into_parts(Some("tag"));
+    assert_eq!(state.0, "owned-scene");
+
+    let spec_from_app = AppSpec::<Token> {
+        scenes: &[("tag", |t| t.0.push_str("-app"))],
+        ..AppSpec::without_init("AppWithState", (120.0, 80.0), |_: &Token, _: &mut Cx<Token>| el())
+    };
+    let (_, app_state, _, _) = App::new(spec_from_app)
+        .with_state(Token("seeded".to_owned()))
+        .into_parts(Some("tag"));
+    assert_eq!(app_state.0, "seeded-app");
+
+    let invoked = Arc::new(AtomicBool::new(false));
+    let invoked_win = Arc::clone(&invoked);
+    let token = Token("window-handle".to_owned());
+    let win = crate::WindowSpec::new(
+        "panel",
+        AppSpec::<Token> {
+            scenes: &[("tag", |t| t.0.push_str("-win"))],
+            ..AppSpec::without_init("WindowInit", (120.0, 80.0), |_: &Token, _: &mut Cx<Token>| el())
+        },
+    )
+    .init(move || {
+        invoked_win.store(true, Ordering::SeqCst);
+        token
+    });
+    assert!(!invoked.load(Ordering::SeqCst), "WindowSpec::init must stay lazy until startup");
+    let (_, win_state, _, _) = win.app.into_parts(Some("tag"));
+    assert!(invoked.load(Ordering::SeqCst));
+    assert_eq!(win_state.0, "window-handle-win");
+}
+
+#[test]
+fn app_spec_struct_literals_and_fn_pointer_init_remain_compatible() {
+    fn make_state() -> u32 { 11 }
+    fn view(_: &u32, _: &mut Cx<u32>) -> El { el() }
+
+    let full = AppSpec {
+        title: "Literal",
+        size: (320.0, 200.0),
+        min_size: Some((160.0, 120.0)),
+        init: make_state,
+        view,
+        scenes: &[("plus", |n| *n += 31)],
+        fonts: &[],
+        families: ("Inter", "ui-monospace"),
+        setup: None,
+        poll: None,
+        on_key: None,
+    };
+    assert_eq!((full.init)(), 11);
+    assert_eq!(crate::tooling::initial_state(&full, Some("plus")), 42);
+    let (_, state, _, _) = App::new(full).into_parts(Some("plus"));
+    assert_eq!(*state, 42);
+
+    let updated = AppSpec {
+        scenes: &[("plus", |n| *n += 4)],
+        ..AppSpec::new("Update", (200.0, 100.0), || 6u32, view)
+    };
+    let (_, state, _, _) = App::new(updated).into_parts(Some("plus"));
+    assert_eq!(*state, 10);
+}
+
+#[test]
+#[should_panic(expected = "AppSpec::without_init requires a state initializer")]
+fn without_init_panics_with_guidance_when_launched_without_initializer() {
+    let spec = AppSpec::<u32>::without_init("Missing", (100.0, 100.0), |_: &u32, _: &mut Cx<u32>| el());
+    let _ = App::new(spec).into_parts(None);
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn init_send_overlaps_on_worker_thread_and_assembles_non_send_state_on_main_thread() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+
+    struct NonSendState {
+        prewarmed_len: usize,
+        worker_name: Option<String>,
+        worker_tid: std::thread::ThreadId,
+        finish_tid: std::thread::ThreadId,
+        local_rc: Rc<RefCell<usize>>,
+        bonus: usize,
+    }
+
+    let main_tid = std::thread::current().id();
+    let local_rc = Rc::new(RefCell::new(7usize));
+    let local_rc_finish = Rc::clone(&local_rc);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let spec = AppSpec::<NonSendState> {
+        scenes: &[("boost", |s| s.bonus += 10)],
+        ..AppSpec::without_init("InitSendOverlap", (200.0, 120.0), |_: &NonSendState, _: &mut Cx<NonSendState>| el())
+    };
+    let mut app = App::new(spec).init_send(
+        move || {
+            let cur = std::thread::current();
+            started_tx.send(()).expect("signal worker started");
+            release_rx.recv().expect("wait for main thread overlap check");
+            (vec![1u8; 64], cur.name().map(str::to_owned), cur.id())
+        },
+        move |(buf, worker_name, worker_tid)| NonSendState {
+            prewarmed_len: buf.len(),
+            worker_name,
+            worker_tid,
+            finish_tid: std::thread::current().id(),
+            local_rc: local_rc_finish,
+            bonus: 5,
+        },
+    );
+
+    assert!(!app.prewarm_init_is_running(), "init_send must start Cold before start_prewarm_init");
+    app.start_prewarm_init();
+    assert!(app.prewarm_init_is_running(), "start_prewarm_init must move state to Running");
+    // Second call is idempotent.
+    app.start_prewarm_init();
+    assert!(app.prewarm_init_is_running());
+
+    // Confirm the worker is actively executing in parallel with the main thread.
+    started_rx.recv().expect("worker ran before try_into_parts");
+    release_tx.send(()).expect("allow worker to finish");
+
+    let (_, state, _, _) = app.try_into_parts(Some("boost")).expect("valid scene resolves");
+    assert_eq!(state.prewarmed_len, 64);
+    assert_eq!(state.worker_name.as_deref(), Some("rune-app-init"));
+    assert_ne!(state.worker_tid, main_tid, "prewarm must execute on worker thread");
+    assert_eq!(state.finish_tid, main_tid, "finish must execute on main thread");
+    assert_eq!(*state.local_rc.borrow(), 7);
+    assert_eq!(state.bonus, 15, "--scene must apply after finish");
+}
+
+#[test]
+fn init_send_cold_stays_lazy_and_discards_before_join_on_invalid_scene() {
+    use std::sync::atomic::AtomicBool;
+
+    let prewarm_ran = Arc::new(AtomicBool::new(false));
+    let finish_ran = Arc::new(AtomicBool::new(false));
+    let p_flag = Arc::clone(&prewarm_ran);
+    let f_flag = Arc::clone(&finish_ran);
+
+    let spec = AppSpec::<u32>::without_init("ColdInvalid", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let err = App::new(spec)
+        .init_send(
+            move || {
+                p_flag.store(true, Ordering::SeqCst);
+                42u32
+            },
+            move |v| {
+                f_flag.store(true, Ordering::SeqCst);
+                v
+            },
+        )
+        .try_into_parts(Some("missing"));
+    assert!(err.is_err());
+    assert!(!prewarm_ran.load(Ordering::SeqCst), "Cold init_send must not run on invalid --scene");
+    assert!(!finish_ran.load(Ordering::SeqCst), "finish must not run on invalid --scene");
+
+    // Cold init_send with valid scene runs synchronously (headless / wasm32 path).
+    let spec_ok = AppSpec::<u32> {
+        scenes: &[("bump", |n| *n += 1)],
+        ..AppSpec::without_init("ColdValid", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el())
+    };
+    let (_, state, _, _) = App::new(spec_ok)
+        .init_send(|| 41u32, |v| v)
+        .try_into_parts(Some("bump"))
+        .expect("cold init_send runs synchronously");
+    assert_eq!(*state, 42);
+
+    // Started (Running) init_send whose prewarm panics must be discarded cleanly on invalid --scene
+    // without joining or unwinding, and without invoking finish.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let running_finish = Arc::new(AtomicBool::new(false));
+        let rf = Arc::clone(&running_finish);
+        let spec_run = AppSpec::<u32>::without_init("RunningInvalid", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+        let mut app = App::new(spec_run).init_send(
+            || -> u32 { panic!("prewarm panic must not be joined on invalid scene") },
+            move |v| {
+                rf.store(true, Ordering::SeqCst);
+                v
+            },
+        );
+        app.start_prewarm_init();
+        assert!(app.prewarm_init_is_running());
+        let err = app.try_into_parts(Some("missing"));
+        assert!(err.is_err());
+        assert!(!running_finish.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn init_send_propagates_prewarm_panic_on_join() {
+    use std::sync::atomic::AtomicBool;
+
+    let finish_ran = Arc::new(AtomicBool::new(false));
+    let f_flag = Arc::clone(&finish_ran);
+    let spec = AppSpec::<u32>::without_init("PanicProp", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let mut app = App::new(spec).init_send(
+        || -> u32 { panic!("prewarm boom") },
+        move |v| {
+            f_flag.store(true, Ordering::SeqCst);
+            v
+        },
+    );
+    app.start_prewarm_init();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.try_into_parts(None)));
+    let payload = match caught {
+        Ok(_) => panic!("prewarm panic must propagate via resume_unwind"),
+        Err(payload) => payload,
+    };
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(msg.contains("prewarm boom"), "unexpected panic payload: {msg:?}");
+    assert!(!finish_ran.load(Ordering::SeqCst), "finish must not run when prewarm panics");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn init_send_drop_reaps_running_worker_without_leaking_or_double_panicking() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let f_worker = Arc::clone(&finished);
+    let (started_tx, started_rx) = mpsc::channel();
+    let spec = AppSpec::<u32>::without_init("DropReap", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let mut app = App::new(spec).init_send(
+        move || {
+            started_tx.send(()).expect("signal started");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            f_worker.store(true, Ordering::SeqCst);
+            7u32
+        },
+        |v| v,
+    );
+    app.start_prewarm_init();
+    started_rx.recv().expect("worker started");
+    drop(app);
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "dropping App with Running init_send must join and reap the worker before returning",
+    );
+
+    // Dropping a Running panicking worker during an unwind must not double-panic.
+    let spec_p = AppSpec::<u32>::without_init("DropPanic", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let mut panicking_app = App::new(spec_p).init_send(|| -> u32 { panic!("worker fail") }, |v| v);
+    panicking_app.start_prewarm_init();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = panicking_app;
+        panic!("startup unwind");
+    }));
+    assert!(unwind.is_err(), "outer unwind must complete without aborting from double-panic");
+}

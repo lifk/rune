@@ -4,6 +4,9 @@
 use super::*;
 use crate::machine::Effects;
 
+#[path = "surface/attach.rs"]
+mod attach;
+
 /// What the overlay holds of its native window. On macOS, and for a Wayland layer or XWayland
 /// surface, the window is made with its GPU surface; elsewhere it waits `Parked` for one, as it
 /// does on X11 once a hidden overlay gives its GPU back.
@@ -17,7 +20,13 @@ pub(super) enum Surface<L = Live, B = Backing> {
     /// The native window without a GPU surface.
     Parked { backing: B, announced: bool },
     /// The native window and its GPU surface.
-    Live { live: L, announced: bool },
+    Live {
+        live: L,
+        announced: bool,
+        /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC).
+        #[cfg(target_os = "macos")]
+        copy_src: crate::window::MetalCopySrc,
+    },
 }
 
 impl<L, B> Default for Surface<L, B> {
@@ -55,7 +64,12 @@ impl<L, B> Surface<L, B> {
         match event {
             SurfaceEvent::Made(live) => {
                 debug_assert!(matches!(self, Surface::None { .. }), "an overlay makes a window only while it holds none");
-                *self = Surface::Live { live, announced };
+                *self = Surface::Live {
+                    live,
+                    announced,
+                    #[cfg(target_os = "macos")]
+                    copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+                };
             }
             SurfaceEvent::Park(backing) => {
                 debug_assert!(matches!(self, Surface::None { .. }), "an overlay parks a window only while it holds none");
@@ -92,6 +106,22 @@ impl<L, B> Surface<L, B> {
     pub(super) fn live_mut(&mut self) -> Option<&mut L> {
         match self {
             Surface::Live { live, .. } => Some(live),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_src(&self) -> Option<crate::window::MetalCopySrc> {
+        match self {
+            Surface::Live { copy_src, .. } => Some(*copy_src),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn live_and_copy_src_mut(&mut self) -> Option<(&mut L, &mut crate::window::MetalCopySrc)> {
+        match self {
+            Surface::Live { live, copy_src, .. } => Some((live, copy_src)),
             _ => None,
         }
     }
@@ -147,414 +177,19 @@ impl Surface {
 }
 
 impl OverlayCore {
-    /// Creates the wgpu surface (and the GPU device, if this is the first surface).
-    #[allow(unsafe_code)]
-    pub(super) fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
-        if self.poll_terminal_gpu_loss(app) { return None; }
-        app.rt_mut().a11y_deactivate();
-        // First, before the surface binds the view (macOS may observe it).
-        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-        let a11y = wake.and_then(|wake| match &backing {
-            Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
-            #[cfg(x11)]
-            Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
-        });
-        #[cfg(target_os = "macos")]
-        let moved = self.panel.as_ref().map(|p| p.raw_handles());
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        let handover = match &backing {
-            Backing::Window(w) if matches!(Gpu::dx12_swapchain_kind(), wgpu::Dx12SwapchainKind::DxgiFromVisual) => {
-                crate::platform::win32::hwnd(w)
-                    .and_then(|hwnd| crate::platform::win32::dcomp_handover::Handover::new(hwnd as isize).ok())
-            }
-            _ => None,
-        };
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        let dcomp_visual = handover.as_ref().map(|h| h.visual());
-        let make = |instance: &wgpu::Instance| -> Option<wgpu::Surface<'static>> {
-            match &backing {
-                Backing::Window(w) => {
-                    #[cfg(target_os = "macos")]
-                    if let Some((display, window)) = moved {
-                        // SAFETY: the panel keeps the view (and its layer) alive while the
-                        // overlay holds this surface; AppKit's display handle carries nothing.
-                        return unsafe {
-                            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                                raw_display_handle: Some(display),
-                                raw_window_handle: window,
-                            })
-                        }
-                        .ok();
-                    }
-                    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-                    if let Some(visual) = dcomp_visual {
-                        // SAFETY: `handover` lives in `Live` and drops strictly after `surface`.
-                        return unsafe {
-                            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual))
-                        }
-                        .ok();
-                    }
-                    instance.create_surface(w.clone()).ok()
-                }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                Backing::Layer(layer) => {
-                    let (display, window) = layer.raw_handles();
-                    // SAFETY: the layer surface outlives this wgpu surface (`Live` drops the
-                    // surface first), and winit keeps the display alive.
-                    unsafe {
-                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                            raw_display_handle: Some(display),
-                            raw_window_handle: window,
-                        })
-                    }
-                    .ok()
-                }
-                #[cfg(x11)]
-                Backing::Xwayland(surface) => {
-                    let (display, window) = surface.raw_handles()?;
-                    // SAFETY: the X window and its connection outlive this wgpu surface (`Live`
-                    // drops the surface first).
-                    unsafe {
-                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                            raw_display_handle: Some(display),
-                            raw_window_handle: window,
-                        })
-                    }
-                    .ok()
-                }
-            }
-        };
-        let features = app.compositor_features();
-        // Re-poll any retained GPU and check the terminal latch right after `Compositor::features()`
-        // so a device lost or destroyed inside that callback never falls through to replacement.
-        if self.poll_device_for_terminal_loss(app) {
-            return None;
-        }
-        // A device that died while the overlay was hidden (a driver reset, a resume from
-        // Modern Standby) can configure nothing: the next surface gets a new one.
-        if self.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
-            if self.is_terminal_gpu_policy() {
-                self.latch_terminal_loss_latch(app, crate::render::loss_latch::GpuFailureKind::DeviceLost, "its GPU device was lost");
-                return None;
-            }
-            self.gpu = None;
-            self.renderer = None;
-            app.release_compositor_gpu();
-        }
-        // The overlay's own device was already the best for its surface, translucent or not; a
-        // device shared from another overlay must composite this one's translucent pixels.
-        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| {
-            self.gpu_pool.borrow().upgrade()
-                .filter(|gpu| !gpu.is_lost())
-                .or_else(crate::render::live_surface_gpu)
-                .filter(|gpu| gpu.device.features().contains(features & gpu.adapter.features()))
-                .map(|gpu| (gpu, true))
-        });
-        let reused = pooled.and_then(|(gpu, translucent)| make(&gpu.instance).filter(|s| crate::render::translucency::serves(&gpu, s, features, translucent)).map(|s| (gpu, s)));
-        let logical = self.at.size;
-        let srgb_blend = app.rt().srgb_blend();
-        // Layer-shell overlays gate every present on `wl_surface.frame` (`layer.request_frame()`
-        // + `Turn::AwaitingFrame`). Window-backed overlays (including Wayland toplevel fallbacks)
-        // and XWayland surfaces draw through `about_to_wait` and rely on `AutoVsync`.
-        let frame_callback_paced = {
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            { matches!(backing, Backing::Layer(_)) }
-            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            { false }
-        };
-        let params = crate::window::SurfaceParams {
-            srgb_blend,
-            frame_callback_paced,
-            wide_color: self.wide_color,
-            vsync: self.vsync,
-            hdr: crate::window::Hdr::Off,
-            frame_latency: crate::window::frame_latency(self.frame_latency),
-            prewarm_effects: self.prewarm_effects,
-        };
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let layer_scale = match &backing {
-            Backing::Layer(layer) => Some(layer.current_scale()),
-            _ => None,
-        };
-        let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
-        let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
-            let max_dim = crate::window::max_surface_dim(Some(gpu));
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let size = match layer_scale {
-                Some(s) => s.buffer_size(logical, max_dim),
-                None => overlay_surface_size(logical, scale, max_dim),
-            };
-            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let size = overlay_surface_size(logical, scale, max_dim);
-            let (config, opaque_fallback) = crate::window::configure_surface(
-                gpu, surface, size, &params, "the GPU adapter can't present to this overlay",
-                |config, translucent| {
-                    match translucent {
-                        Some(mode) => config.alpha_mode = mode,
-                        // Windows composites an overlay's pixels only through DirectComposition;
-                        // drawn opaque on its window they never show.
-                        None if cfg!(target_os = "windows") => {
-                            let info = gpu.adapter.get_info();
-                            return Err(crate::render::SurfaceSetupError::unsupported(format!(
-                                "{:?} on {} can't composite transparent pixels; Windows overlays need DX12 with DirectComposition",
-                                info.backend, info.name
-                            )));
-                        }
-                        None => {}
-                    }
-                    Ok(translucent.is_none())
-                },
-                // A surface the driver refuses costs this overlay alone, never the app's other
-                // windows. On a live device with an automatic pick, the fallback chain
-                // tries the next adapter before giving up.
-                || {
-                    let info = gpu.adapter.get_info();
-                    format!("could not configure its GPU surface on {:?} {}", info.backend, info.name)
-                },
-            )?;
-            let renderer = crate::window::build_renderer(gpu, &config, existing, &params, false)?;
-            Ok((config, opaque_fallback, renderer))
-        };
-        let (surface, (config, opaque_fallback, mut renderer), reused_renderer) = match reused {
-            Some((gpu, surface)) => {
-                let already_own = self.gpu.as_ref().is_some_and(|own| Arc::ptr_eq(own, &gpu));
-                if !already_own {
-                    self.attach_terminal_gpu_latch(&gpu);
-                }
-                let own_renderer = already_own
-                    .then(|| self.renderer.take())
-                    .flatten();
-                let had_own = own_renderer.is_some();
-                match setup_surface(&gpu, &surface, own_renderer) {
-                    Ok(configured) => {
-                        if self.poll_device_for_terminal_loss(app) {
-                            drop((surface, configured));
-                            if !already_own {
-                                self.terminal_loss.detach_gpu(&gpu);
-                            }
-                            return None;
-                        }
-                        *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
-                        crate::render::surface_gpu(&gpu);
-                        self.gpu = Some(gpu);
-                        (surface, configured, had_own)
-                    }
-                    Err(err) => {
-                        if self.is_terminal_gpu_policy() {
-                            let lost = err.kind == crate::gpu::fallback::Failure::DeviceLost || gpu.is_lost();
-                            self.terminal_loss.detach_gpu(&gpu);
-                            if lost && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
-                                *self.gpu_pool.borrow_mut() = Weak::default();
-                            }
-                            drop((surface, gpu));
-                            let kind = if lost {
-                                crate::render::loss_latch::GpuFailureKind::DeviceLost
-                            } else {
-                                crate::render::loss_latch::GpuFailureKind::SurfaceFailed
-                            };
-                            self.latch_terminal_loss_latch(app, kind, err.message);
-                            return None;
-                        }
-                        if crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind)
-                            != crate::gpu::fallback::Decision::MoveOn
-                        {
-                            if err.kind == crate::gpu::fallback::Failure::DeviceLost {
-                                // Only evict the shared pool's entry when it is this failed GPU;
-                                // another overlay may have published a healthy one since.
-                                if self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
-                                    *self.gpu_pool.borrow_mut() = Weak::default();
-                                }
-                                self.gpu = None;
-                                self.renderer = None;
-                                app.release_compositor_gpu();
-                            }
-                            self.fail(app, err.message);
-                            return None;
-                        }
-                        let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
-                        let first_info = gpu.adapter.get_info();
-                        let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
-                        let pool_holds = self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu));
-                        drop((surface, gpu));
-                        self.gpu = None;
-                        self.renderer = None;
-                        app.release_compositor_gpu();
-                        if pool_holds {
-                            *self.gpu_pool.borrow_mut() = Weak::default();
-                        }
-                        let (gpu, surface, configured) = match Gpu::for_surface_setup_excluding(
-                            instance, excluded, first_info, err.kind, err.message, features, true, make_surface,
-                            |gpu, surface| setup_surface(gpu, surface, None),
-                        ) {
-                            Ok(made) => made,
-                            Err(err) => {
-                                self.fail(app, err.message);
-                                return None;
-                            }
-                        };
-                        let gpu = Arc::new(gpu);
-                        *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
-                        crate::render::surface_gpu(&gpu);
-                        self.gpu = Some(gpu);
-                        (surface, configured, false)
-                    }
-                }
-            }
-            None => {
-                if self.is_terminal_gpu_policy() && self.gpu.is_some() {
-                    // Never discard an existing Terminal overlay device to make a replacement.
-                    self.latch_terminal_loss_latch(
-                        app,
-                        crate::render::loss_latch::GpuFailureKind::SurfaceFailed,
-                        "could not create a surface on the overlay's GPU device",
-                    );
-                    return None;
-                }
-                if self.gpu.is_some() {
-                    self.gpu = None;
-                    self.renderer = None;
-                    app.release_compositor_gpu();
-                }
-                let made = Gpu::for_surface_setup_with_latch(
-                    self.terminal_loss.latch(),
-                    features,
-                    true,
-                    make_surface,
-                    setup_surface,
-                );
-                let (gpu, surface, configured) = match made {
-                    Ok(made) => made,
-                    Err(err) => {
-                        if self.is_terminal_gpu_policy() {
-                            self.latch_terminal_loss_latch(app, crate::render::loss_latch::GpuFailureKind::InitFailed, err.message);
-                        } else {
-                            self.fail(app, err.message);
-                        }
-                        return None;
-                    }
-                };
-                // The old renderer's buffers live on the old device; a new one was built above.
-                self.renderer = None;
-                let gpu = Arc::new(gpu);
-                self.attach_terminal_gpu_latch(&gpu);
-                *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
-                crate::render::surface_gpu(&gpu);
-                self.gpu = Some(gpu);
-                if self.poll_device_for_terminal_loss(app) {
-                    drop((surface, configured));
-                    return None;
-                }
-                (surface, configured, false)
-            }
-        };
-        self.meter.configured();
-        let gpu = self.gpu.clone()?;
-        let rt = app.rt_mut();
-        if opaque_fallback {
-            eprintln!("transparency unavailable for overlay {}; drawing it opaque", self.name);
-        }
-        let info = gpu.adapter.get_info();
-        *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
-        let wide_active = crate::window::is_wide_color_config(&config);
-        if wide_active {
-            rt.set_srgb_blend(false);
-        }
-        #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, wide_active);
-        let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
-        crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
-        self.renderer = Some(renderer);
-        if !reused_renderer {
-            rt.text.atlas.invalidate();
-            rt.images.invalidate();
-        }
-        // Core Animation composites premultiplied pixels even in wgpu's PostMultiplied mode;
-        // other straight-alpha surfaces get the conversion pass.
-        let alpha = crate::window::alpha_pass(&gpu, true, &config, target_format);
-        rt.transparent = true;
-        rt.set_renderer_kind(crate::RendererKind::Gpu);
-        rt.set_viewport(self.at.size, scale);
-        let os_drag = match &backing {
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
-            #[cfg(x11)]
-            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
-            Backing::Window(window) => {
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                let is_wayland_toplevel = super::toplevel::is_toplevel(window);
-                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-                let is_wayland_toplevel = { let _ = window; false };
-                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
-            }
-        };
-        rt.set_os_drag(os_drag);
-        #[cfg(target_os = "macos")]
-        let pacing = self.frame_wake.clone().and_then(|wake| {
-            let Backing::Window(window) = &backing;
-            crate::platform::display_link::DisplayLink::new(window, wake)
-        });
-        #[cfg(target_os = "macos")]
-        let fn_key = match &backing {
-            Backing::Window(window) if rt.modifier_keys() => crate::input::fn_key::FnKey::new(window),
-            _ => None,
-        };
-        #[cfg(target_os = "macos")]
-        let media_keys = match &backing {
-            Backing::Window(window) if rt.media_keys() => {
-                let shared = self.shared.clone();
-                crate::input::media_keys::MediaKeys::new(window, Arc::new(move || shared.wake()))
-            }
-            _ => None,
-        };
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        if let Some(h) = &handover && let Err(error) = h.commit() {
-            eprintln!("rune: overlay {} DirectComposition commit failed: {error}", self.name);
-        }
-        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-        let present_damage = crate::window::damage::overlay_present_damage(
-            matches!(backing, Backing::Layer(_)),
-            crate::window::damage::vulkan_present::presents_rects(&surface),
-        );
-        Some(Live {
-            #[cfg(target_os = "macos")]
-            pacing,
-            #[cfg(target_os = "macos")]
-            materials: crate::system_material::macos::Materials::new(),
-            #[cfg(target_os = "macos")]
-            fn_key,
-            #[cfg(target_os = "macos")]
-            media_keys,
-            #[cfg(target_os = "macos")]
-            present: None,
-            #[cfg(target_os = "macos")]
-            hidden_drawable: crate::window::HiddenDrawable::Full,
-            #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-            materials: crate::system_material::windows::Materials::new(),
-            #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-            handover,
-            // A new swap chain holds none of ours, and its waitable object is its own.
-            #[cfg(target_os = "windows")]
-            slot: Slot::default(),
-            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            poll_pace: crate::window::poll_pace::PollPace::default(),
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            wayland_backdrop: None,
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            wayland_present: None,
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            wayland_present_probed: false,
-            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-            present_damage,
-            a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
-        })
-    }
-
     pub(super) fn rescale(&mut self, app: &mut dyn OverlayApp, gpu: &Gpu, scale: f32) {
         self.assert_no_live_frame_texture();
         let Some(live) = self.surface.live_mut() else { return };
         if (live.scale - scale).abs() < f32::EPSILON {
+            #[cfg(target_os = "windows")]
+            if let Some(w) = live.backing.window() {
+                let hz = w
+                    .current_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| mhz as f64 / 1000.0);
+                let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
+                live.compositor_pace.on_display_changed(hz, monitor);
+            }
             return;
         }
         live.scale = scale;
@@ -576,6 +211,12 @@ impl OverlayCore {
         {
             (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
         }
+        #[cfg(target_os = "macos")]
+        if self.frame_latency.is_none()
+            && let Some(latency) = live.backing.window().and_then(|w| crate::window::window_frame_latency_if_known(w))
+        {
+            live.config.desired_maximum_frame_latency = latency;
+        }
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; on failure `surface_refused` -> `release` resets the slot.
@@ -593,6 +234,23 @@ impl OverlayCore {
         {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
             crate::platform::macos::sync_contents_scale(&live.surface, scale);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let hz = live
+                .backing
+                .window()
+                .and_then(|w| w.current_monitor())
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map(|mhz| mhz as f64 / 1000.0);
+            let monitor = live
+                .backing
+                .window()
+                .map_or(
+                    crate::platform::win32::vblank_clock::MonitorKey::PRIMARY,
+                    |w| crate::platform::win32::vblank_clock::monitor_key_for_window(w),
+                );
+            live.compositor_pace.on_surface_reconfigured(hz, monitor);
         }
         live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
@@ -619,6 +277,29 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
     (clamp(size.0), clamp(size.1))
 }
 
+/// Records an overlay's settled GPU `RendererKind` and `RenderTier` from its attached adapter.
+pub(in crate::overlay) fn apply_attached_gpu_renderer(
+    rt: &mut RuntimeCore,
+    info: &rune_gpu::AdapterInfo,
+) {
+    rt.set_renderer_kind(crate::RendererKind::Gpu);
+    rt.set_render_tier(Some(crate::render::render_tier_for_adapter(info)));
+}
+
+/// Records an overlay's settled Windows CPU layered `RendererKind` and `RenderTier`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(in crate::overlay) fn apply_attached_cpu_renderer(rt: &mut RuntimeCore) {
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+}
+
+/// Clears an overlay's settled `RenderTier` and custom element shader statuses once its native
+/// surface or GPU renderer detaches, parks, fails, or closes.
+pub(in crate::overlay) fn clear_detached_render_tier(rt: &mut RuntimeCore) {
+    rt.set_render_tier(None);
+    rt.reset_shader_statuses();
+}
+
 impl Drop for OverlayCore {
     fn drop(&mut self) {
         self.terminal_loss.disconnect_wake();
@@ -639,7 +320,7 @@ impl Drop for OverlayCore {
         let shared = self.gpu.take().filter(|gpu| Arc::strong_count(gpu) > 1)
             .or_else(|| self.retire.take_gpu());
         if let Some(gpu) = shared && !gpu.is_lost() {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
     }
 }
@@ -671,12 +352,54 @@ impl OverlayCore {
         self.drain_tokens_none();
         self.hide(app);
         self.discard_after_presented_on_hide(app);
+        self.fail_after_committed(app);
         self.release();
+        clear_detached_render_tier(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         app.rt_mut().clear_wayland_backdrop();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.fail(app, reason);
+    }
+
+    /// Drops a Windows overlay swap chain whose waitable semaphore permanently lost a signal and
+    /// immediately attaches a fresh swap chain + semaphore on the same backing window.
+    #[cfg(target_os = "windows")]
+    pub(super) fn recreate_stalled_surface(&mut self, app: &mut dyn OverlayApp) {
+        self.assert_no_live_frame_texture();
+        let (window, scale) = {
+            let Some(mut live) = self.surface.take_live() else { return };
+            #[cfg(feature = "windows-system-material")]
+            live.materials.teardown(live.handover.as_mut());
+            live.compositor_pace.stop();
+            live.slot.reset();
+            let scale = live.scale;
+            // Drop every owner of the old surface before leaving this block (including `a11y` so
+            // its HWND subclass unhooks cleanly before `attach` installs the new one, and
+            // `surface` before `handover`).
+            let Live {
+                #[cfg(feature = "windows-system-material")]
+                materials,
+                #[cfg(feature = "windows-system-material")]
+                handover,
+                alpha,
+                surface,
+                backing: Backing::Window(window),
+                ..
+            } = live;
+            #[cfg(feature = "windows-system-material")]
+            drop(materials);
+            drop(alpha);
+            drop(surface);
+            #[cfg(feature = "windows-system-material")]
+            drop(handover);
+            (window, scale)
+        };
+        if let Some(fresh) = self.attach(app, Backing::Window(window.clone()), scale) {
+            self.surface.made(fresh);
+        } else {
+            self.surface.park(Backing::Window(window));
+        }
     }
 
     /// Drops the surface and every native owner of its window; the next show makes new ones.
@@ -686,16 +409,16 @@ impl OverlayCore {
         // The surface must disappear before returning the adopted view or removing subclasses.
         // Keep winit's Window alive until after those native owners have unwound, too.
         let backing = match self.surface.release() {
-            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_mut))]
             Some(SurfaceEffect::Live(mut live)) => {
                 // The present worker joins, and the display link stops, before the surface goes.
                 #[cfg(target_os = "macos")]
                 { live.present.take(); live.pacing.take(); }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 live.materials.teardown(live.handover.as_mut());
-                // The wait for the swap chain's room is unregistered before the surface drops.
+                // The compositor-clock subscription and swap-chain wait stop before the surface drops.
                 #[cfg(target_os = "windows")]
-                live.slot.reset();
+                { live.compositor_pace.stop(); live.slot.reset(); }
                 let Live {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_backdrop,

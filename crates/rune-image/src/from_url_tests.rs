@@ -48,7 +48,16 @@ fn native_urls_name_files_and_refuse_the_network() {
         assert_eq!(file_path("FILE://localhost/tmp/x.png").unwrap(), std::path::PathBuf::from("/tmp/x.png"));
     }
     assert_eq!(file_path(r"C:\art\x.png").unwrap(), std::path::PathBuf::from(r"C:\art\x.png"), "a drive letter isn't a scheme");
-    for url in ["https://example.com/a.png", "data:image/png;base64,AAAA", "file:relative.png", "file:///bad%zz.png"] {
+    for url in [
+        "https://example.com/a.png",
+        "data:image/png;base64,AAAA",
+        "file:relative.png",
+        "file:///bad%zz.png",
+        r"\\host\share\a.png",
+        "file:////host/share/a.png",
+        r"\\.\NUL",
+        r"\\?\C:\a.png",
+    ] {
         assert!(file_path(url).is_err(), "{url}");
     }
 }
@@ -91,21 +100,29 @@ fn a_source_set_loads_the_narrowest_wide_enough_and_keeps_every_size() {
 fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let image_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-image/Cargo.toml");
+    let image_default = feature_list(&image_manifest, "default")
+        .expect("rune-image manifest must declare a default feature");
     assert!(
-        image_manifest.contains(r#"default = ["png", "svg"]"#),
-        "rune-image must enable png by default"
+        image_default.contains(&"png")
+            && image_default.contains(&"icc")
+            && image_default.contains(&"svg"),
+        "rune-image must enable png, icc, and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms", "dep:png"]"#),
-        "rune-image png feature must gate optional wasm32 image, moxcms, and png dependencies"
+        image_manifest.contains(r#"png = ["dep:png"]"#),
+        "rune-image png feature must wire directly to dep:png without dep:image"
     );
     assert!(
-        image_manifest.contains(r#"image = { workspace = true, features = ["png"], optional = true }"#),
-        "rune-image wasm32 image dependency must be optional"
+        image_manifest.contains(r#"icc = ["dep:moxcms"]"#),
+        "rune-image icc feature must gate optional moxcms dependency"
     );
     assert!(
-        image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),
-        "rune-image wasm32 moxcms dependency must be optional"
+        image_manifest.contains(r#"image = { workspace = true, optional = true }"#),
+        "rune-image image dependency (opt-in exr only) must be optional"
+    );
+    assert!(
+        image_manifest.lines().any(|l| l.trim_start().starts_with("moxcms = {") && l.contains("optional = true")),
+        "rune-image moxcms dependency must be optional"
     );
     assert!(
         image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
@@ -115,12 +132,16 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let png_feature = feature_list(&rune_manifest, "png").expect("rune manifest must declare a png feature");
-    for forwarded in ["rune-image/png", "rune-text/png", "dep:image", "dep:png"] {
+    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"] {
         assert!(
             png_feature.contains(&forwarded),
             "rune png feature must forward {forwarded}, got {png_feature:?}"
         );
     }
+    assert!(
+        !png_feature.contains(&"dep:image"),
+        "rune png feature must not pull in dep:image, got {png_feature:?}"
+    );
     assert!(
         rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
         "rune wasm32 png dependency must be optional"
@@ -233,7 +254,7 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     use crate::pixels::{ImageAtlas, Pixels};
 
     let solid = |rgba: [u8; 4]| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips;
-    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).materialized_bytes();
 
     // Infinite loop: frame 0 has 10 ms delay (clamped to 100 ms), frame 1 has 250 ms delay.
     let mut builder = BrowserAnimationBuilder::new(2, f64::INFINITY, ImageLimits::new(), None);
@@ -253,17 +274,17 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     let (p0, next0) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.0)).unwrap();
     assert!((next0.unwrap() - 0.1).abs() < 1e-6, "10 ms delay clamps to 100 ms: {next0:?}");
     let page = &atlas.pages[p0.page];
-    let px0 = &page.data[0..4];
+    let px0 = &page.data()[0..4];
     assert_eq!(px0, &[255, 0, 0, 255], "t=0 draws frame 0 (red)");
 
     let (p1, next1) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.1)).unwrap();
     assert!((next1.unwrap() - 0.35).abs() < 1e-6, "frame 1 ends at 0.35 s: {next1:?}");
-    let px1 = &atlas.pages[p1.page].data[0..4];
+    let px1 = &atlas.pages[p1.page].data()[0..4];
     assert_eq!(px1, &[0, 0, 255, 255], "t=0.1 draws frame 1 (blue)");
 
     let (p2, next2) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.35)).unwrap();
     assert!((next2.unwrap() - 0.45).abs() < 1e-6, "infinite loop wraps back to frame 0");
-    assert_eq!(&atlas.pages[p2.page].data[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&atlas.pages[p2.page].data()[0..4], &[255, 0, 0, 255]);
 
     // Finite repetitionCount = 0.0 plays once and stops on frame 1 with next == None.
     let mut once = BrowserAnimationBuilder::new(2, 0.0, ImageLimits::new(), None);
@@ -279,7 +300,7 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     assert!(n0.is_some());
     let (done, n_done) = once_atlas.place_at(&once_pixels, [4.0, 4.0], Some(0.2)).unwrap();
     assert_eq!(n_done, None, "repetitionCount = 0 must stop after 1 play");
-    assert_eq!(&once_atlas.pages[done.page].data[0..4], &[0, 0, 255, 255]);
+    assert_eq!(&once_atlas.pages[done.page].data()[0..4], &[0, 0, 255, 255]);
 }
 
 #[test]
@@ -291,7 +312,7 @@ fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consi
 
     // Tight max_alloc fits frame 0 (16*8*4 = 512) but not 2 frames (2 * 16*8*16/3 = 1365).
     let tight = ImageLimits::new().with_max_alloc(1024);
-    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).materialized_bytes();
     let mut capped = BrowserAnimationBuilder::new(3, f64::INFINITY, tight, None);
     assert_eq!(capped.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
     assert_eq!(capped.push_frame(100_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::FallBackToStill);

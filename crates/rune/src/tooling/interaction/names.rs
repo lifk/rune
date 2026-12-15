@@ -7,7 +7,7 @@
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rune_core::fx::{FxHashMap, FxHasher};
 
 /// Segments a control name keeps, from the end.
 const CONTROL_SEGMENTS: usize = 4;
@@ -107,8 +107,9 @@ fn word(w: &str, out: &mut String) {
         star(out);
         return;
     }
-    for c in w.chars() {
-        if c.is_ascii_digit() { star(out) } else { out.push(c) }
+    // `w` is an ASCII alphanumeric run (see `segment`), so bytes are its chars.
+    for b in w.bytes() {
+        if b.is_ascii_digit() { star(out) } else { out.push(char::from(b)) }
     }
 }
 

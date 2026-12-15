@@ -39,9 +39,8 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
     // SAFETY: `layer` and `view` are live ObjC objects owned by this test; `view` outlives `layer`.
     let _: () = unsafe { msg_send![&*layer, setDelegate: &*view] };
     let instance = Gpu::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` is a live `CAMetalLayer` that outlives `surface` in this test.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
     let gpu = match Gpu::try_new(instance, Some(&surface)) {
         Ok(gpu) => gpu,
         Err(error) => return eprintln!("skipped: {error}"),
@@ -72,10 +71,10 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
     let frame = acquire(&surface, &gpu, &config, true, 1, &mut meter).expect("a visible surface gets a drawable");
     let target = frame.texture.create_view(&Default::default());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view: &target, depth_slice: None, resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
         })],
         ..Default::default()
     });
@@ -110,9 +109,8 @@ fn a_presumed_shown_surface_gets_its_first_drawable_while_reported_covered() {
     // SAFETY: `layer` and `view` are live ObjC objects owned by this test; `view` outlives `layer`.
     let _: () = unsafe { msg_send![&*layer, setDelegate: &*view] };
     let instance = Gpu::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` is a live `CAMetalLayer` that outlives `surface` in this test.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
     let gpu = match Gpu::try_new(instance, Some(&surface)) {
         Ok(gpu) => gpu,
         Err(error) => return eprintln!("skipped: {error}"),

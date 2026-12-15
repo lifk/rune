@@ -22,6 +22,40 @@ fn next_frame_gen() -> u32 {
 
 pub(crate) type LocalDirectFn =
     Box<dyn Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static>;
+pub(crate) type StaticDirectFn = fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>;
+pub(crate) type IndexedDirectFn = fn(&mut HostCtx<'_>, DirectArgs<'_>, usize) -> Result<Val, Val>;
+
+#[inline]
+fn invoke_direct<'a>(
+    inner: &mut psychoscript::HostCtx<'a>,
+    args: psychoscript::Args<'a>,
+    vm_id: u64,
+    garbage: &Weak<RefCell<Vec<psychoscript::Root>>>,
+    call: impl FnOnce(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
+) -> Result<psychoscript::Val<'a>, psychoscript::Val<'a>> {
+    let mut raw = RawCtx::new(inner, vm_id, garbage.clone());
+    let this_val = raw.intern(args.this());
+    let len = args.len();
+    let mut stack_args = [Val::Undefined; 8];
+    let result = if len <= stack_args.len() {
+        for (i, slot) in stack_args[..len].iter_mut().enumerate() {
+            *slot = raw.intern(args.get(i));
+        }
+        let mut ctx = HostCtx::new(&mut raw);
+        call(&mut ctx, DirectArgs::new(this_val, &stack_args[..len]))
+    } else {
+        let mut arg_vals = Vec::with_capacity(len);
+        for i in 0..len {
+            arg_vals.push(raw.intern(args.get(i)));
+        }
+        let mut ctx = HostCtx::new(&mut raw);
+        call(&mut ctx, DirectArgs::new(this_val, &arg_vals))
+    };
+    match result {
+        Ok(v) => Ok(raw.to_inner(v)),
+        Err(e) => Err(raw.to_inner(e)),
+    }
+}
 
 /// Own property snapshot packed into a single contiguous name buffer, pooled per thread so
 /// hot `obj_for_each` walks perform zero heap allocations after warm-up.
@@ -33,6 +67,36 @@ pub(crate) struct ObjEntries {
 impl ObjEntries {
     pub(crate) fn new() -> Self {
         ObjEntries {
+            names: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
+}
+
+/// Key of one own property captured by [`UiPropEntries`]: either a pre-decoded built-in
+/// [`Atom`](crate::ui::atoms::Atom) (zero name copy) or a byte slice in `UiPropEntries::names`.
+#[derive(Clone, Copy)]
+pub(crate) enum UiPropKey {
+    Atom(crate::ui::atoms::Atom),
+    Name(usize, usize),
+}
+
+/// Own property snapshot specialized for `@rune/ui` prop decoding: standard prop names resolve to
+/// [`Atom`](crate::ui::atoms::Atom) during the VM walk without copying into `names`, while unknown
+/// or custom host prop names buffer in `names` for exact string parity.
+pub(crate) struct UiPropEntries {
+    pub(crate) names: String,
+    pub(crate) entries: Vec<(UiPropKey, Val)>,
+}
+
+impl UiPropEntries {
+    pub(crate) fn new() -> Self {
+        UiPropEntries {
             names: String::new(),
             entries: Vec::new(),
         }
@@ -84,6 +148,19 @@ impl<'a> ValBuf<'a> {
             self.overflow.get(idx - INLINE_VALS).copied()
         }
     }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn truncate(&mut self, mark: usize) {
+        if mark < self.len {
+            self.overflow.truncate(mark.saturating_sub(INLINE_VALS));
+            self.len = mark;
+        }
+    }
 }
 
 pub(crate) struct RawCtx<'a, 'b> {
@@ -123,6 +200,9 @@ impl<'a, 'b> RawCtx<'a, 'b> {
         if let Some(n) = v.as_f64() {
             return Val::Num(n);
         }
+        if let Some(tok) = v.as_token() {
+            return Val::from_raw_token(tok);
+        }
         let kind = match self.inner.type_of(v) {
             "string" => SlotKind::Str,
             "function" => SlotKind::Function,
@@ -154,6 +234,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             Val::Null => psychoscript::Val::null(),
             Val::Bool(b) => psychoscript::Val::bool(b),
             Val::Num(n) => psychoscript::Val::num(n),
+            Val::Token(bits) => psychoscript::Val::token(bits.raw()),
             Val::Slot(fgen, idx, _) => {
                 debug_assert_eq!(
                     fgen, self.frame_gen,
@@ -181,7 +262,8 @@ pub(crate) trait RawHost {
     fn format_val(&mut self, v: Val) -> String;
     fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
     fn new_str(&mut self, s: &str) -> Val;
-    fn new_object(&mut self) -> Val;
+    fn new_object(&mut self, capacity: usize) -> Val;
+    fn new_array_with_capacity(&mut self, capacity: usize) -> Val;
     fn new_array_from(&mut self, items: &[Val]) -> Val;
     fn new_bytes(&mut self, bytes: &[u8]) -> Val;
     fn error(&mut self, msg: &str) -> Val;
@@ -189,15 +271,21 @@ pub(crate) trait RawHost {
     fn obj_get(&mut self, o: Val, name: &str) -> Option<Val>;
     fn obj_set(&mut self, o: Val, name: &str, v: Val);
     fn fill_obj_entries(&mut self, o: Val, out: &mut ObjEntries);
+    fn fill_ui_prop_entries(&mut self, o: Val, out: &mut UiPropEntries);
     fn obj_is_frozen(&self, o: Val) -> bool;
     fn obj_freeze(&mut self, o: Val) -> bool;
     fn obj_id(&self, o: Val) -> Option<u64>;
     fn array_len(&mut self, a: Val) -> Option<usize>;
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val>;
+    fn try_array_get(&mut self, a: Val, index: usize) -> Result<Val, Val>;
+    fn slot_mark(&self) -> usize;
+    fn truncate_slots(&mut self, mark: usize);
     fn array_push(&mut self, a: Val, item: Val);
     fn set_global(&mut self, name: &str, v: Val);
     fn get_global(&mut self, name: &str) -> Option<Val>;
     fn new_local_fn(&mut self, name: &str, f: LocalDirectFn) -> Val;
+    fn new_static_fn(&mut self, name: &str, f: StaticDirectFn) -> Val;
+    fn new_indexed_fn(&mut self, name: &str, index: usize, f: IndexedDirectFn) -> Val;
     fn call_fn_val(&mut self, f: Val, this: Val, args: &[Val]) -> Result<Val, Val>;
     fn root(&mut self, v: Val) -> Option<psychoscript::Root>;
     fn get_root(&mut self, root: psychoscript::Root) -> Val;
@@ -274,12 +362,20 @@ impl RawHost for RawCtx<'_, '_> {
         self.intern_with_kind(v, SlotKind::Str)
     }
 
-    fn new_object(&mut self) -> Val {
-        let v = self.inner.object();
+    fn new_object(&mut self, capacity: usize) -> Val {
+        let v = self.inner.object_with_capacity(capacity);
         self.intern_with_kind(v, SlotKind::Object)
     }
 
+    fn new_array_with_capacity(&mut self, capacity: usize) -> Val {
+        let v = self.inner.array_with_capacity(capacity);
+        self.intern_with_kind(v, SlotKind::Array)
+    }
+
     fn new_array_from(&mut self, items: &[Val]) -> Val {
+        if items.is_empty() {
+            return self.new_array_with_capacity(0);
+        }
         let mut stack = [psychoscript::Val::undefined(); INLINE_VALS];
         let v = if items.len() <= stack.len() {
             for (dst, &src) in stack[..items.len()].iter_mut().zip(items) {
@@ -287,9 +383,15 @@ impl RawHost for RawCtx<'_, '_> {
             }
             self.inner.array(&stack[..items.len()])
         } else {
-            let vals: Vec<psychoscript::Val<'_>> =
-                items.iter().map(|&v| self.to_inner(v)).collect();
-            self.inner.array(&vals)
+            let arr = self.inner.array_with_capacity(items.len());
+            for &item in items {
+                let iv = self.to_inner(item);
+                match self.inner.array_push(arr, iv) {
+                    Ok(ok) => debug_assert!(ok),
+                    Err(_) => break,
+                }
+            }
+            arr
         };
         self.intern_with_kind(v, SlotKind::Array)
     }
@@ -353,6 +455,41 @@ impl RawHost for RawCtx<'_, '_> {
         }
     }
 
+    fn fill_ui_prop_entries(&mut self, o: Val, out: &mut UiPropEntries) {
+        out.clear();
+        let io = self.to_inner(o);
+        let mut raw_inline = [(UiPropKey::Name(0, 0), psychoscript::Val::undefined()); INLINE_VALS];
+        let mut raw_len = 0usize;
+        let mut raw_overflow: Vec<(UiPropKey, psychoscript::Val<'_>)> = Vec::new();
+        self.inner
+            .for_each_own(io, |name, val| {
+                let key = match crate::ui::atoms::atom(name) {
+                    Some(atom) => UiPropKey::Atom(atom),
+                    None => {
+                        let start = out.names.len();
+                        out.names.push_str(name);
+                        let end = out.names.len();
+                        UiPropKey::Name(start, end)
+                    }
+                };
+                if raw_len < INLINE_VALS {
+                    raw_inline[raw_len] = (key, val);
+                } else {
+                    raw_overflow.push((key, val));
+                }
+                raw_len += 1;
+                Ok(())
+            })
+            .ok();
+        out.entries.reserve(raw_len);
+        for &(key, iv) in &raw_inline[..raw_len.min(INLINE_VALS)] {
+            out.entries.push((key, self.intern(iv)));
+        }
+        for (key, iv) in raw_overflow {
+            out.entries.push((key, self.intern(iv)));
+        }
+    }
+
     fn obj_is_frozen(&self, o: Val) -> bool {
         self.inner.is_frozen(self.to_inner(o))
     }
@@ -367,15 +504,38 @@ impl RawHost for RawCtx<'_, '_> {
 
     fn array_len(&mut self, a: Val) -> Option<usize> {
         let ia = self.to_inner(a);
+        if let Some(len) = self.inner.array_len(ia) {
+            return Some(len);
+        }
         let len = self.inner.get(ia, "length").ok()?.as_f64()?;
         (len.is_finite() && len >= 0.0 && len <= u32::MAX as f64).then_some(len as usize)
     }
 
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val> {
-        let idx = u32::try_from(index).ok()?;
+        u32::try_from(index)
+            .ok()
+            .and_then(|_| self.try_array_get(a, index).ok())
+    }
+
+    fn try_array_get(&mut self, a: Val, index: usize) -> Result<Val, Val> {
+        let Ok(idx) = u32::try_from(index) else {
+            return Ok(Val::Undefined);
+        };
         let ia = self.to_inner(a);
-        let got = self.inner.get_index(ia, idx).ok()?;
-        Some(self.intern(got))
+        match self.inner.get_index(ia, idx) {
+            Ok(got) => Ok(self.intern(got)),
+            Err(err) => Err(self.intern(err)),
+        }
+    }
+
+    #[inline]
+    fn slot_mark(&self) -> usize {
+        self.vals.len()
+    }
+
+    #[inline]
+    fn truncate_slots(&mut self, mark: usize) {
+        self.vals.truncate(mark);
     }
 
     fn array_push(&mut self, a: Val, item: Val) {
@@ -401,28 +561,31 @@ impl RawHost for RawCtx<'_, '_> {
         let vm_id = self.vm_id;
         let garbage = self.garbage.clone();
         let made = self.inner.local_fn(name, move |inner, args| {
-            let mut raw = RawCtx::new(inner, vm_id, garbage.clone());
-            let this_val = raw.intern(args.this());
-            let len = args.len();
-            let mut stack_args = [Val::Undefined; 8];
-            let result = if len <= stack_args.len() {
-                for (i, slot) in stack_args[..len].iter_mut().enumerate() {
-                    *slot = raw.intern(args.get(i));
-                }
-                let mut ctx = HostCtx::new(&mut raw);
-                f(&mut ctx, DirectArgs::new(this_val, &stack_args[..len]))
-            } else {
-                let mut arg_vals = Vec::with_capacity(len);
-                for i in 0..len {
-                    arg_vals.push(raw.intern(args.get(i)));
-                }
-                let mut ctx = HostCtx::new(&mut raw);
-                f(&mut ctx, DirectArgs::new(this_val, &arg_vals))
-            };
-            match result {
-                Ok(v) => Ok(raw.to_inner(v)),
-                Err(e) => Err(raw.to_inner(e)),
-            }
+            invoke_direct(inner, args, vm_id, &garbage, |ctx, a| f(ctx, a))
+        });
+        match made {
+            Ok(v) => self.intern_with_kind(v, SlotKind::Function),
+            Err(_) => Val::Undefined,
+        }
+    }
+
+    fn new_static_fn(&mut self, name: &str, f: StaticDirectFn) -> Val {
+        let vm_id = self.vm_id;
+        let garbage = self.garbage.clone();
+        let made = self.inner.local_fn(name, move |inner, args| {
+            invoke_direct(inner, args, vm_id, &garbage, f)
+        });
+        match made {
+            Ok(v) => self.intern_with_kind(v, SlotKind::Function),
+            Err(_) => Val::Undefined,
+        }
+    }
+
+    fn new_indexed_fn(&mut self, name: &str, index: usize, f: IndexedDirectFn) -> Val {
+        let vm_id = self.vm_id;
+        let garbage = self.garbage.clone();
+        let made = self.inner.local_fn(name, move |inner, args| {
+            invoke_direct(inner, args, vm_id, &garbage, |ctx, a| f(ctx, a, index))
         });
         match made {
             Ok(v) => self.intern_with_kind(v, SlotKind::Function),

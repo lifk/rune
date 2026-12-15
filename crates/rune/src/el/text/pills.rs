@@ -101,6 +101,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.on_input_press = Some(Rc::new(move |s, press, tx| f(downcast::<S>(s), press, tx)));
         }
@@ -136,6 +137,7 @@ impl El {
     /// The closure may capture state; it runs each time the field is built, so a pill follows
     /// whatever it captured. For colours too, see [`El::pill_style`].
     pub fn pill_icon(mut self, icon: impl Fn(&str) -> Option<&'static crate::Icon> + 'static) -> Self {
+        crate::runtime::hooks::register_icon();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.pill_icon = Some(Rc::new(icon));
             self.sync_input_pills();
@@ -163,7 +165,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_image(mut self, image: impl Fn(&str) -> Option<crate::Pixels> + 'static) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        rune_render::upload::register_block_image(); if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.pill_image = Some(Rc::new(image));
             self.sync_input_pills();
             self.sync_input_rich();
@@ -263,6 +265,7 @@ impl El {
         build: impl Fn(&mut S, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu + 'static,
         on_pick: impl Fn(&mut S, &str, &crate::FieldMenuContext, &mut Tx) + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             let build: FieldMenuBuildFn = Rc::new(move |s, ctx, menu| build(downcast::<S>(s), ctx, menu));
             let on_pick: FieldMenuPickFn = Rc::new(move |s, id, ctx, tx| on_pick(downcast::<S>(s), id, ctx, tx));
@@ -292,6 +295,8 @@ impl El {
     }
     pub(in crate::el) fn sync_input_pills(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
+        crate::clipboard::register_clipboard();
+        crate::drag_out::register_drag_out();
         if inp.edit.is_plain() {
             t.cold.pills.clear();
             return;
@@ -325,6 +330,9 @@ impl El {
                 } else {
                     st.icon.or_else(|| inp.pill_icon.as_ref().and_then(|f| f(id)))
                 };
+                if icon.is_some() {
+                    crate::runtime::hooks::register_icon();
+                }
                 crate::text::PillChip { start, end, icon, icon_anim_rate: st.icon_anim_rate, icon_playback: st.icon_playback, image, bg: st.bg, fg: st.fg, ring: st.ring, radius: st.radius, pad_x: st.pad_x, margin_x: st.margin_x, bare: None }
             })
             .collect();
@@ -333,61 +341,168 @@ impl El {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
         t.cold.rich_style = Some(inp.rich_style);
         t.cold.code_block_style = inp.code_block_style;
-        if inp.edit.is_plain()
-            && inp.decorations.is_empty()
+        let only_decorations = inp.edit.is_plain()
             && inp.decoration_strikes.is_empty()
             && inp.decoration_double_strikes.is_empty()
             && inp.decoration_double_underlines.is_empty()
             && inp.decoration_overlines.is_empty()
+            && inp.decoration_lines.is_empty()
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
-        {
-            // A plain field lays out and draws exactly as before rich editing existed.
-            t.spans.clear();
+            && inp.no_wrap_ranges.is_empty()
+            && inp.span_styles.is_empty();
+        if only_decorations && (inp.decorations.is_empty() || inp.edit.is_direct_display()) {
+            // A plain direct-display field shares compatible spans in O(1) without flattening or
+            // expanding compact `ColorSpan`s; plain masked/transformed fields with no decorations
+            // also clear directly without building a display map.
+            if inp.decorations.is_empty() {
+                t.spans.clear();
+            } else if spans_compatible(&inp.decorations) {
+                t.spans = inp.decorations.clone();
+            } else {
+                let mut flat = crate::text::flatten_spans(&inp.decorations);
+                for s in &mut flat {
+                    if s.underline == Some(Color::TRANSPARENT) {
+                        s.underline = Some(s.color.unwrap_or(t.color));
+                    }
+                }
+                t.spans = SharedSpans::from_vec(flat);
+            }
             t.cold.strikes.clear();
             t.cold.double_strikes.clear();
             t.cold.double_underlines.clear();
             t.cold.overlines.clear();
+            t.cold.text_decorations.clear();
             t.cold.line_fills.clear();
             t.cold.line_widgets.clear();
             t.cold.line_layouts.clear();
+            if !t.cold.no_wrap_ranges.is_empty() {
+                t.cold.no_wrap_ranges.clear();
+                t.clear_shape();
+            }
+            if t.cold.get().is_some_and(|c| !c.span_styles.is_empty()) {
+                t.cold.span_styles.clear();
+                t.clear_shape();
+            }
             t.cold.blocks.clear();
             t.cold.soft_breaks.clear();
             t.cold.pills.clear();
+            self.sync_input_highlights();
             return;
         }
         let (mut base_spans, mut strikes, rich_links, blocks) =
             inp.edit.rich_display_specs(t.style, inp.rich_style);
-        for d in &inp.decorations {
-            for (ds, de) in inp.edit.map_range_to_display(d.start as usize, d.end as usize) {
-                let mut sp = d.clone();
-                sp.start = ds;
-                sp.end = de;
-                base_spans.push(sp);
+        let has_mapped_ranges = !inp.edit.is_masked()
+            && (!inp.decorations.is_empty()
+                || !inp.decoration_strikes.is_empty()
+                || !inp.decoration_double_strikes.is_empty()
+                || !inp.decoration_double_underlines.is_empty()
+                || !inp.decoration_overlines.is_empty()
+                || !inp.decoration_lines.is_empty()
+                || !inp.line_fills.is_empty()
+                || !inp.no_wrap_ranges.is_empty()
+                || !inp.span_styles.is_empty());
+        let needs_widget_map = !inp.line_widgets.is_empty()
+            && !inp.edit.is_secure()
+            && !inp.single_line
+            && (inp.edit.has_concealed() || inp.edit.preedit().is_some());
+        let dmap = (has_mapped_ranges || needs_widget_map).then(|| inp.edit.display_map_cow());
+        let mut double_strikes = Vec::new();
+        let mut double_underlines = Vec::new();
+        let mut overlines = Vec::new();
+        let mut text_decorations = Vec::new();
+        let mut line_fills = Vec::new();
+        let mut no_wrap_ranges = Vec::new();
+        let mut span_styles = Vec::new();
+        if has_mapped_ranges && let Some(map) = dmap.as_deref() {
+            for d in inp.decorations.iter_spans() {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    d.start as usize,
+                    d.end as usize,
+                    |ds, de| {
+                        let mut sp = d.as_ref().clone();
+                        sp.start = ds;
+                        sp.end = de;
+                        base_spans.push(sp);
+                    },
+                );
             }
-        }
-        for &(start, end, color) in &inp.decoration_strikes {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                strikes.push((ds, de, color));
+            for &(start, end, color) in &inp.decoration_strikes {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    strikes.push((ds, de, color));
+                });
             }
-        }
-        let mut double_strikes = Vec::with_capacity(inp.decoration_double_strikes.len());
-        for &(start, end, color) in &inp.decoration_double_strikes {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                double_strikes.push((ds, de, color));
+            double_strikes.reserve(inp.decoration_double_strikes.len());
+            for &(start, end, color) in &inp.decoration_double_strikes {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    double_strikes.push((ds, de, color));
+                });
             }
-        }
-        let mut double_underlines = Vec::with_capacity(inp.decoration_double_underlines.len());
-        for &(start, end, color) in &inp.decoration_double_underlines {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                double_underlines.push((ds, de, color));
+            double_underlines.reserve(inp.decoration_double_underlines.len());
+            for &(start, end, color) in &inp.decoration_double_underlines {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    double_underlines.push((ds, de, color));
+                });
             }
-        }
-        let mut overlines = Vec::with_capacity(inp.decoration_overlines.len());
-        for &(start, end, color) in &inp.decoration_overlines {
-            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
-                overlines.push((ds, de, color));
+            overlines.reserve(inp.decoration_overlines.len());
+            for &(start, end, color) in &inp.decoration_overlines {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    overlines.push((ds, de, color));
+                });
+            }
+            text_decorations.reserve(inp.decoration_lines.len());
+            for &d in &inp.decoration_lines {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    d.start as usize,
+                    d.end as usize,
+                    |ds, de| {
+                        text_decorations.push(d.with_range(ds as usize..de as usize));
+                    },
+                );
+            }
+            line_fills.reserve(inp.line_fills.len());
+            for &fill in &inp.line_fills {
+                if !fill.is_visible() {
+                    continue;
+                }
+                let mut first_ds: Option<u32> = None;
+                let mut last_de = 0u32;
+                inp.edit.for_each_display_range_in(
+                    map,
+                    fill.start as usize,
+                    fill.end as usize,
+                    |ds, de| {
+                        if first_ds.is_none() {
+                            first_ds = Some(ds);
+                        }
+                        last_de = de;
+                    },
+                );
+                if let Some(ds) = first_ds
+                    && ds < last_de
+                {
+                    line_fills.push(LineFill { start: ds, end: last_de, ..fill });
+                }
+            }
+            no_wrap_ranges.reserve(inp.no_wrap_ranges.len());
+            for &(start, end) in &inp.no_wrap_ranges {
+                inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
+                    no_wrap_ranges.push((ds, de));
+                });
+            }
+            span_styles.reserve(inp.span_styles.len());
+            for s in &inp.span_styles {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    s.start() as usize,
+                    s.end() as usize,
+                    |ds, de| {
+                        span_styles.push(s.with_range(ds, de));
+                    },
+                );
             }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
@@ -400,34 +515,24 @@ impl El {
                 s.underline = Some(s.color.unwrap_or(t.color));
             }
         }
-        let mut line_fills = Vec::with_capacity(inp.line_fills.len());
-        for &fill in &inp.line_fills {
-            if !fill.is_visible() {
-                continue;
-            }
-            let mapped = inp.edit.map_range_to_display(fill.start as usize, fill.end as usize);
-            if let (Some(&(ds, _)), Some(&(_, de))) = (mapped.first(), mapped.last())
-                && ds < de
-            {
-                line_fills.push(LineFill { start: ds, end: de, ..fill });
-            }
-        }
-        t.spans = flat;
+        t.spans = SharedSpans::from_vec(flat);
         t.cold.strikes = strikes;
         t.cold.double_strikes = double_strikes;
         t.cold.double_underlines = double_underlines;
         t.cold.overlines = overlines;
+        t.cold.text_decorations = text_decorations;
         let mut line_widgets = Vec::with_capacity(inp.line_widgets.len());
         if !inp.line_widgets.is_empty() && !inp.edit.is_secure() && !inp.single_line {
-            let content_len = t.content.len();
-            let dmap = (inp.edit.has_concealed() || inp.edit.preedit().is_some()).then(|| inp.edit.display_map());
+            let content = t.display_str(Some(inp));
+            let content_len = content.len();
+            let widget_map = if needs_widget_map { dmap.as_deref() } else { None };
             for &w in &inp.line_widgets {
                 let model_at = (w.at as usize).min(inp.edit.text.len());
-                let disp = match &dmap {
+                let disp = match widget_map {
                     Some(m) => m.model_to_display(model_at),
                     None => model_at,
                 };
-                let at = t.content.floor_char_boundary(disp.min(content_len));
+                let at = content.floor_char_boundary(disp.min(content_len));
                 line_widgets.push(crate::text::LineWidgetRun { at: at as u32, ..w });
             }
         }
@@ -438,12 +543,78 @@ impl El {
         };
         let ll_len = crate::text::trim_line_layouts(&line_layouts).len();
         line_layouts.truncate(ll_len);
+        super::wrap::merge_no_wrap_ranges(&mut no_wrap_ranges);
         t.cold.line_fills = line_fills;
         t.cold.line_widgets = line_widgets;
         t.cold.line_layouts = line_layouts;
+        if t.cold.no_wrap_ranges != no_wrap_ranges {
+            t.cold.no_wrap_ranges = no_wrap_ranges;
+            t.clear_shape();
+        }
+        if t.cold.span_styles != span_styles {
+            t.cold.span_styles = span_styles;
+            t.clear_shape();
+        }
         t.cold.blocks = blocks;
         t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
         t.cold.links = rich_links;
+        self.sync_input_highlights();
+    }
+
+    pub(crate) fn sync_input_highlights(&mut self) {
+        let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
+        if inp.highlights.is_empty() || inp.edit.is_masked() {
+            if t.cold.get().is_some_and(|c| !c.highlights.is_empty()) {
+                t.cold.highlights.clear();
+            }
+            return;
+        }
+        if !inp.edit.has_display_transforms() && inp.edit.preedit().is_none() {
+            t.cold.highlights.clone_from(&inp.highlights);
+            return;
+        }
+        let dmap = inp.edit.display_map_cow();
+        let map = dmap.as_ref();
+        let mut highlights = Vec::with_capacity(inp.highlights.len());
+        for h in &inp.highlights {
+            if h.is_caret() {
+                let model_at = inp.edit.text.floor_char_boundary((h.start as usize).min(inp.edit.text.len()));
+                let disp = map.model_to_display(model_at) as u32;
+                // Keep `authored_start..authored_end` via `..h.clone()` so carets inside concealed
+                // or replaced spans preserve their exact authored byte offset on readback.
+                highlights.push(crate::text::TextHighlight { start: disp, end: disp, ..h.clone() });
+            } else {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    h.start as usize,
+                    h.end as usize,
+                    |ds, de| {
+                        highlights.push(crate::text::TextHighlight { start: ds, end: de, ..h.clone() });
+                    },
+                );
+            }
+        }
+        t.cold.highlights = highlights;
+    }
+}
+
+/// Whether `spans` can be assigned directly to a plain direct-display field's `TextSpec::spans`
+/// without flattening or resolving `Color::TRANSPARENT` placeholder underlines.
+#[inline]
+fn spans_compatible(spans: &SharedSpans) -> bool {
+    match spans {
+        SharedSpans::Empty | SharedSpans::ColorShared(_, _) => true,
+        SharedSpans::SharedCertified(_, p)
+        | SharedSpans::OwnedCertified(_, p)
+        | SharedSpans::SharedCertifiedVec(_, p) => p.is_direct_compatible(),
+        SharedSpans::Shared(rc) => {
+            crate::el::text_spec::spans_already_flat(rc)
+                && !rc.iter().any(|s| s.underline == Some(Color::TRANSPARENT))
+        }
+        SharedSpans::Owned(b) => {
+            crate::el::text_spec::spans_already_flat(b)
+                && !b.iter().any(|s| s.underline == Some(Color::TRANSPARENT))
+        }
     }
 }

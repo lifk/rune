@@ -25,10 +25,9 @@ fn a_metal_layer_pins_its_contents_to_the_window_top_left() {
             let _: () = msg_send![&*parent, setGeometryFlipped: Bool::new(flipped)];
             let _: () = msg_send![&*parent, addSublayer: &*layer];
         }
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: the layer outlives the surface.
-        let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
-        pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
+        pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
         // SAFETY: `layer` is a live `CAMetalLayer`; `contentsGravity` returns a non-null `NSString`.
         let gravity: Retained<objc2_foundation::NSString> = unsafe { msg_send![&*layer, contentsGravity] };
         assert_eq!(gravity.to_string(), if flipped { "bottomLeft" } else { "topLeft" }, "flipped: {flipped}");
@@ -48,14 +47,13 @@ fn a_metal_layer_clears_colorspace_for_unmanaged() {
     };
     // SAFETY: `parent` and `layer` are live layers owned by this test.
     unsafe { let _: () = msg_send![&*parent, addSublayer: &*layer]; }
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: the layer outlives the surface.
-    let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, None);
     assert_eq!(layer_colorspace_name(&layer), None, "Unmanaged clears CAMetalLayer.colorspace to nil");
     drop(surface);
 }
@@ -112,44 +110,43 @@ fn native_metal_surface_reconfigure_preserves_srgb_and_unmanaged_tags() {
     // SAFETY: new off-screen layer, used on this thread only.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
     let instance = crate::gpu::metal::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("native Metal surface");
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("native Metal surface");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
         ..Default::default()
     }))
     .expect("native Metal adapter");
-    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("native Metal device");
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("native Metal device");
+    let mut config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: 64,
         height: 32,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space: rune_gpu::SurfaceColorSpace::Auto,
     };
     surface.configure(&device, &config);
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
     config.width = 128;
     config.height = 64;
-    config.format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    config.format = rune_gpu::TextureFormat::Bgra8UnormSrgb;
     surface.configure(&device, &config);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"), "Srgb survives resize and format switch");
 
-    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, false);
+    pin_contents_top_left(&surface, crate::MacColorSpace::Unmanaged, None);
     assert_eq!(layer_colorspace_name(&layer), None);
     config.width = 96;
     config.height = 48;
-    config.format = wgpu::TextureFormat::Bgra8Unorm;
+    config.format = rune_gpu::TextureFormat::Bgra8Unorm;
     surface.configure(&device, &config);
     assert_eq!(layer_colorspace_name(&layer), None, "Unmanaged survives resize and format switch");
-    config.format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    config.format = rune_gpu::TextureFormat::Bgra8UnormSrgb;
     surface.configure(&device, &config);
     assert_eq!(layer_colorspace_name(&layer), None, "Unmanaged survives sRGB pixel-format switch");
     drop(surface);
@@ -172,10 +169,9 @@ fn a_metal_layer_disables_implicit_scale_and_geometry_animations() {
         let _: () = msg_send![&*parent, addSublayer: &*layer];
         let _: () = msg_send![&*layer, setContentsScale: 1.0_f64];
     }
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
-    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, false);
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
+    pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
 
     // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread; `+[NSNull null]` returns the singleton.
     unsafe {
@@ -210,7 +206,7 @@ fn a_metal_layer_disables_implicit_scale_and_geometry_animations() {
     assert_eq!(unsafe { let s: f64 = msg_send![&*layer, contentsScale]; s }, 1.0, "non-positive and non-finite scales are ignored");
     drop(surface);
 }
-/// Overlay panel options carry `ConfiguredOverlay::macos_color_space` through
+/// Overlay panel options carry `OverlaySpec::macos_color_space` through
 /// `overlay_panel_native_options` into `apply_window_color_space_to` and `pin_contents_top_left`,
 /// keeping default overlays sRGB and letting `MacColorSpace::Unmanaged` clear both the panel
 /// and its off-screen `CAMetalLayer` to `nil`.
@@ -232,9 +228,8 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
 
     // SAFETY: new off-screen layer, used on this thread only.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("overlay Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("overlay Metal layer surface");
     let panel = FakePanel::default();
 
     let srgb_opts = super::super::overlay_panel_native_options(crate::OverlayLevel::Status, crate::MacColorSpace::Srgb);
@@ -243,7 +238,7 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
     assert_eq!(srgb_opts.color_space, crate::MacColorSpace::Srgb);
     apply_window_color_space_to(&panel, srgb_opts.color_space, false);
     assert_eq!(panel.space.borrow().as_deref(), Some(&*NSColorSpace::sRGBColorSpace()));
-    pin_contents_top_left(&surface, srgb_opts.color_space, false);
+    pin_contents_top_left(&surface, srgb_opts.color_space, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
 
     let unmanaged_opts = super::super::overlay_panel_native_options(crate::OverlayLevel::AboveOverlays, crate::MacColorSpace::Unmanaged);
@@ -252,79 +247,109 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
     assert_eq!(unmanaged_opts.color_space, crate::MacColorSpace::Unmanaged);
     apply_window_color_space_to(&panel, unmanaged_opts.color_space, false);
     assert!(panel.space.borrow().is_none(), "Unmanaged overlay panel clears NSWindow.colorSpace to nil");
-    pin_contents_top_left(&surface, unmanaged_opts.color_space, false);
+    pin_contents_top_left(&surface, unmanaged_opts.color_space, None);
     assert_eq!(layer_colorspace_name(&layer), None, "Unmanaged overlay clears CAMetalLayer.colorspace to nil");
 
     apply_window_color_space_to(&panel, srgb_opts.color_space, true);
     assert_eq!(panel.space.borrow().as_deref(), Some(&*NSColorSpace::extendedSRGBColorSpace()));
-    pin_contents_top_left(&surface, srgb_opts.color_space, true);
+    pin_contents_top_left(&surface, srgb_opts.color_space, Some(rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear));
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedLinearSRGB"));
     // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread.
     let edr: objc2::runtime::Bool = unsafe { msg_send![&*layer, wantsExtendedDynamicRangeContent] };
-    assert!(edr.as_bool(), "wide_color enables CAMetalLayer.wantsExtendedDynamicRangeContent");
+    assert!(edr.as_bool(), "wide_color linear enables CAMetalLayer.wantsExtendedDynamicRangeContent");
+
+    pin_contents_top_left(&surface, srgb_opts.color_space, Some(rune_gpu::SurfaceColorSpace::ExtendedSrgb));
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedSRGB"));
+    // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread.
+    let edr_srgb: objc2::runtime::Bool = unsafe { msg_send![&*layer, wantsExtendedDynamicRangeContent] };
+    assert!(edr_srgb.as_bool(), "wide_color ExtendedSrgb keeps CAMetalLayer.wantsExtendedDynamicRangeContent");
+
+    apply_wide_color_layer(&surface, rune_gpu::SurfaceColorSpace::ExtendedSrgbLinear);
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedLinearSRGB"));
+    apply_wide_color_layer(&surface, rune_gpu::SurfaceColorSpace::ExtendedSrgb);
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceExtendedSRGB"));
     drop(surface);
 }
 /// Verifies on a standalone off-screen `CAMetalLayer` (never attached to any `NSWindow` or
-/// `NSView`) that `frame_latency` and `LaunchDrawables` drive `maximumDrawableCount` as
-/// specified on both Rune's native Metal backend and wgpu's Metal backend: default (`None`)
-/// starts capped at 2 drawables and raises to 3 once settled, whereas `Some(1)` stays steady
-/// at 2 drawables before and after settle.
+/// `NSView`) that `frame_latency` and `DrawableCountPolicy` (`LaunchDrawables`) drive
+/// `maximumDrawableCount` as specified on both Rune's native Metal backend and wgpu's Metal
+/// backend: default (`None`) starts at 2 drawables across Frame 1 idle, promotes to 3 on
+/// continuous motion / gesture (via the native fast path without `Surface::configure` on native
+/// Metal), demotes back to 2 on idle rest on native Metal, and `Some(1)` stays at 2 permanently.
 #[test]
 fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables() {
-    use std::time::Duration;
     use objc2::runtime::{AnyClass, AnyObject};
     use crate::window::{LaunchDrawables, frame_latency};
 
-    let check_instance = |instance: wgpu::Instance, label: &str| {
+    let check_instance = |instance: rune_gpu::Instance, is_native: bool, label: &str| {
         // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
         // SAFETY: `layer` is a live `CAMetalLayer`; `superlayer` returns a borrowed `CALayer*` or null.
         let superlayer: *const AnyObject = unsafe { msg_send![&*layer, superlayer] };
         assert!(superlayer.is_null(), "{label}: off-screen layer must stay detached");
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
+        let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
-        let mut config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let mut config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 64,
             height: 32,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: frame_latency(None),
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space: rune_gpu::SurfaceColorSpace::Auto,
         };
         let max_drawables = || -> usize {
             // SAFETY: `layer` is a live `CAMetalLayer`; `maximumDrawableCount` returns `NSUInteger`.
             unsafe { msg_send![&*layer, maximumDrawableCount] }
         };
 
-        // Default (`None` -> latency 2): capped at 2 drawables at launch, 3 after settle.
-        let t0 = crate::time::now();
-        let mut launch = LaunchDrawables::cap(&mut config);
+        // Default (`None` -> ceiling 2): starts at 2 drawables through Frame 1 idle.
+        let mut policy = LaunchDrawables::cap(&mut config);
         surface.configure(&device, &config);
-        assert_eq!(max_drawables(), 2, "{label}: launch cap holds 2 drawables");
-        let steady = launch.settle(true, t0).expect("default launch raises to steady latency 2");
-        assert_eq!(steady, 2);
-        config.desired_maximum_frame_latency = steady;
-        surface.configure(&device, &config);
-        assert_eq!(max_drawables(), 3, "{label}: settled default holds 3 drawables");
+        assert_eq!(max_drawables(), 2, "{label}: launch starts at 2 drawables");
+        assert_eq!(policy.settle_frame(false, false), None, "{label}: Frame 1 idle stays at 2");
+        assert_eq!(max_drawables(), 2, "{label}: idle reading keeps 2 drawables");
 
-        // Opt-in `frame_latency(1)`: `LaunchDrawables::cap` returns Steady and stays at 2.
+        // Continuous motion promotes Two -> TwoWarm -> Three (3 drawables).
+        assert_eq!(policy.settle_frame(true, false), None, "{label}: 1 active frame warms without allocating");
+        let promoted = policy.settle_frame(true, false).expect("2 consecutive active frames promote to 3 drawables");
+        assert_eq!(promoted, 2);
+        config.desired_maximum_frame_latency = promoted;
+        if is_native {
+            assert!(crate::gpu::set_metal_surface_frame_latency(&surface, promoted));
+        } else {
+            assert!(!crate::gpu::set_metal_surface_frame_latency(&surface, promoted));
+            surface.configure(&device, &config);
+        }
+        assert_eq!(max_drawables(), 3, "{label}: continuous motion holds 3 drawables");
+
+        // Idle rest demotes Three -> Two on native Metal via fast path; wgpu stays at 3.
+        if is_native {
+            let demoted = policy.idle_rest(true, true).expect("native Metal demotes on drained idle rest");
+            assert_eq!(demoted, 1);
+            assert!(crate::gpu::set_metal_surface_frame_latency(&surface, demoted));
+            assert_eq!(max_drawables(), 2, "{label}: idle rest returns to 2 drawables");
+        } else {
+            assert_eq!(policy.idle_rest(true, false), None, "{label}: wgpu skips idle demote");
+            assert_eq!(max_drawables(), 3, "{label}: wgpu keeps 3 drawables without reconfigure");
+        }
+
+        // Opt-in `frame_latency(1)`: stays FixedTwo and keeps 2 drawables even during gestures.
         config.desired_maximum_frame_latency = frame_latency(Some(1));
-        let mut launch = LaunchDrawables::cap(&mut config);
+        let mut fixed = LaunchDrawables::cap(&mut config);
         surface.configure(&device, &config);
         assert_eq!(max_drawables(), 2, "{label}: frame_latency(1) keeps 2 drawables");
-        assert_eq!(launch.settle(true, t0), None);
-        assert_eq!(launch.settle(false, t0 + Duration::from_secs(2)), None);
-        assert_eq!(max_drawables(), 2, "{label}: frame_latency(1) stays at 2 after settle");
+        assert_eq!(fixed.settle_frame(true, true), None);
+        assert_eq!(fixed.idle_rest(true, is_native), None);
+        assert_eq!(max_drawables(), 2, "{label}: frame_latency(1) stays at 2 during motion");
 
         // Clamping: 0 -> 1 (2 drawables), 3 -> 2 (3 drawables).
         config.desired_maximum_frame_latency = frame_latency(Some(0));
@@ -337,11 +362,11 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
     };
 
     #[cfg(feature = "metal-backend")]
-    check_instance(crate::gpu::metal::instance(), "native-metal");
+    check_instance(crate::gpu::metal::instance(), true, "native-metal");
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
-    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::METAL;
+    check_instance(rune_gpu::Instance::new(desc), false, "wgpu-metal");
 }
 /// Driving a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or `NSView`)
 /// and `Renderer` through 24 live-resize (`presentsWithTransaction`) size changes followed by
@@ -363,28 +388,27 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         // SAFETY: `layer` is a live `CAMetalLayer`; `superlayer` returns a borrowed pointer or null.
         let superlayer: *const AnyObject = unsafe { msg_send![&*layer, superlayer] };
         assert!(superlayer.is_null(), "off-screen layer must never attach to a window");
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
+        let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
-        let mut config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let mut config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 800,
             height: 600,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space: rune_gpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        let mut renderer = crate::render::Renderer::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+        let mut renderer = crate::render::Renderer::new(&device, rune_gpu::TextureFormat::Bgra8Unorm);
         renderer.set_srgb_blend(true);
         let view_fn = |_s: &(), _cx: &mut crate::Cx<()>| {
             crate::col().w_full().h_full().fill(crate::Color::BLACK)
@@ -395,12 +419,12 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         let mut rt = crate::Runtime::new((), view_fn, (400.0, 300.0), crate::Env::new(true, 2.0));
         rt.set_srgb_blend(true);
 
-        let draw_one = |rt: &mut crate::Runtime<()>, renderer: &mut crate::render::Renderer, config: &wgpu::SurfaceConfiguration, surface: &wgpu::Surface<'_>| {
+        let draw_one = |rt: &mut crate::Runtime<()>, renderer: &mut crate::render::Renderer, config: &rune_gpu::SurfaceConfiguration, surface: &rune_gpu::Surface<'_>| {
             autoreleasepool(|_| {
                 rt.set_viewport((config.width as f32 / 2.0, config.height as f32 / 2.0), 2.0);
                 rt.frame(1.0 / 60.0);
                 let frame = match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                    rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     other => panic!("drawable: {other:?}"),
                 };
                 let view = frame.texture.create_view(&Default::default());
@@ -415,7 +439,10 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         };
 
         draw_one(&mut rt, &mut renderer, &config, &surface);
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("baseline poll");
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("baseline poll");
+        rt.text.rest();
+        rt.images.rest();
+        renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
         #[cfg(feature = "test-gpu-counters")]
         let base = {
             let c = device.get_internal_counters().hal;
@@ -444,13 +471,13 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         assert!(crate::window::rest::should_poll_on_idle_rest(true, false));
         let deadline = crate::time::now() + Duration::from_secs(5);
         let status = loop {
-            let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
-            if status == wgpu::PollStatus::QueueEmpty || crate::time::now() >= deadline {
+            let status = device.poll(rune_gpu::PollType::Poll).expect("non-blocking Metal poll");
+            if status == rune_gpu::PollStatus::QueueEmpty || crate::time::now() >= deadline {
                 break status;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(status, wgpu::PollStatus::QueueEmpty, "idle poll retires all completed Metal command buffers and drawables");
+        assert_eq!(status, rune_gpu::PollStatus::QueueEmpty, "idle poll retires all completed Metal command buffers and drawables");
         rt.text.rest();
         rt.images.rest();
         renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
@@ -475,7 +502,7 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         }
         drop(renderer);
         drop(surface);
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("teardown poll");
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("teardown poll");
         #[cfg(feature = "test-gpu-counters")]
         {
             let c = device.get_internal_counters().hal;
@@ -497,39 +524,38 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_core_foundation::CGSize;
 
-    let check_instance = |instance: wgpu::Instance, label: &str| {
+    let check_instance = |instance: rune_gpu::Instance, label: &str| {
         autoreleasepool(|_| {
             // SAFETY: new detached off-screen layer, never added to any view or window.
             let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-            let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
             // SAFETY: `layer` outlives `surface`.
-            let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
+            let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
                 compatible_surface: Some(&surface),
                 ..Default::default()
             }))
             .expect("Metal adapter");
-            let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
-            let config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: wgpu::TextureFormat::Bgra8Unorm,
+            let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+            let config = rune_gpu::SurfaceConfiguration {
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+                format: rune_gpu::TextureFormat::Bgra8Unorm,
                 width: 320,
                 height: 200,
-                present_mode: wgpu::PresentMode::Fifo,
+                present_mode: rune_gpu::PresentMode::Fifo,
                 desired_maximum_frame_latency: 2,
-                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![],
-                color_space: wgpu::SurfaceColorSpace::Auto,
+                color_space: rune_gpu::SurfaceColorSpace::Auto,
             };
             surface.configure(&device, &config);
             let drawable_size = || -> CGSize {
                 // SAFETY: `layer` is a live `CAMetalLayer`; `drawableSize` returns `CGSize`.
                 unsafe { msg_send![&*layer, drawableSize] }
             };
-            let present_one = || -> wgpu::Extent3d {
+            let present_one = || -> rune_gpu::Extent3d {
                 autoreleasepool(|_| {
                     let frame = match surface.get_current_texture() {
-                        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                        rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                         other => panic!("{label}: drawable: {other:?}"),
                     };
                     let size = frame.texture.size();
@@ -541,9 +567,9 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
             };
 
             assert_eq!(drawable_size(), CGSize::new(320.0, 200.0), "{label}: initial configured size");
-            assert_eq!(present_one(), wgpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 });
-            assert_eq!(present_one(), wgpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 });
-            device.poll(wgpu::PollType::wait_indefinitely()).expect("retire before hide");
+            assert_eq!(present_one(), rune_gpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 });
+            assert_eq!(present_one(), rune_gpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 });
+            device.poll(rune_gpu::PollType::wait_indefinitely()).expect("retire before hide");
 
             // Hide: shrink to 1×1 (clamping 0 to 1 as well).
             set_drawable_size(&surface, 0, 0);
@@ -554,8 +580,8 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
             // Show: restore full size before next acquire and verify full-size drawable.
             set_drawable_size(&surface, config.width, config.height);
             assert_eq!(drawable_size(), CGSize::new(320.0, 200.0), "{label}: restored before show");
-            assert_eq!(present_one(), wgpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 });
-            device.poll(wgpu::PollType::wait_indefinitely()).expect("retire after wake");
+            assert_eq!(present_one(), rune_gpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 });
+            device.poll(rune_gpu::PollType::wait_indefinitely()).expect("retire after wake");
             drop(surface);
         });
     };
@@ -563,9 +589,9 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
     #[cfg(feature = "metal-backend")]
     check_instance(crate::gpu::metal::instance(), "native-metal");
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
-    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::METAL;
+    check_instance(rune_gpu::Instance::new(desc), "wgpu-metal");
 }
 
 /// Verifies on a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or
@@ -576,18 +602,17 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
 fn metal_layer_display_sync_follows_vsync_setting() {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
 
-    let check_instance = |instance: wgpu::Instance, label: &str| {
+    let check_instance = |instance: rune_gpu::Instance, label: &str| {
         // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
+        let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("Metal adapter");
-        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
         let display_sync = || -> bool {
             // SAFETY: `layer` is a live `CAMetalLayer`; `displaySyncEnabled` returns `BOOL`.
             let on: Bool = unsafe { msg_send![&*layer, displaySyncEnabled] };
@@ -596,13 +621,13 @@ fn metal_layer_display_sync_follows_vsync_setting() {
 
         let (synced, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, true)
             .expect("synced surface config");
-        assert_eq!(synced.present_mode, wgpu::PresentMode::AutoVsync, "{label}: default vsync uses AutoVsync");
+        assert_eq!(synced.present_mode, rune_gpu::PresentMode::AutoVsync, "{label}: default vsync uses AutoVsync");
         surface.configure(&device, &synced);
         assert!(display_sync(), "{label}: default vsync enables CAMetalLayer.displaySyncEnabled");
 
         let (unsynced, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, false)
             .expect("unsynced surface config");
-        assert_eq!(unsynced.present_mode, wgpu::PresentMode::AutoNoVsync, "{label}: vsync(false) uses AutoNoVsync");
+        assert_eq!(unsynced.present_mode, rune_gpu::PresentMode::AutoNoVsync, "{label}: vsync(false) uses AutoNoVsync");
         surface.configure(&device, &unsynced);
         assert!(!display_sync(), "{label}: vsync(false) disables CAMetalLayer.displaySyncEnabled");
         drop(surface);
@@ -611,9 +636,9 @@ fn metal_layer_display_sync_follows_vsync_setting() {
     #[cfg(feature = "metal-backend")]
     check_instance(crate::gpu::metal::instance(), "native-metal");
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
-    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::METAL;
+    check_instance(rune_gpu::Instance::new(desc), "wgpu-metal");
 }
 
 objc2::define_class!(
@@ -672,4 +697,68 @@ fn layer_occluded_skips_delegates_without_a_window() {
         let _: () = msg_send![&*layer, setDelegate: null];
         let _: () = msg_send![&*parent, setDelegate: null];
     }
+}
+
+/// Verifies on a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or
+/// `NSView`) that `surface_config_with` omits both `COPY_DST` and `COPY_SRC` on Metal so
+/// `CAMetalLayer.framebufferOnly` starts `true` (preserving Apple Silicon AFBC), flips to
+/// `false` when lazily upgraded to `COPY_SRC`, exposes `COPY_SRC` (without `COPY_DST`) on the
+/// acquired drawable, and restores `framebufferOnly == true` when reverted to
+/// `RENDER_ATTACHMENT` — on both Rune's native Metal backend and wgpu's Metal backend (#4388).
+#[test]
+fn metal_layer_starts_framebuffer_only_and_upgrades_copy_src_lazily() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let check_instance = |instance: rune_gpu::Instance, label: &str| {
+        // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        // SAFETY: `layer` outlives `surface`.
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
+        let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("Metal adapter");
+        let (device, _queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let framebuffer_only = || -> bool {
+            // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+            let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+            on.as_bool()
+        };
+
+        let (mut config, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, true)
+            .expect("Metal surface config");
+        assert_eq!(
+            config.usage,
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            "{label}: steady-state Metal config omits COPY_DST and defers COPY_SRC",
+        );
+        surface.configure(&device, &config);
+        assert!(framebuffer_only(), "{label}: steady-state Metal layer keeps framebufferOnly = YES (AFBC)");
+
+        // Lazy upgrade to COPY_SRC disables framebufferOnly without adding dead COPY_DST.
+        config.usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+        surface.configure(&device, &config);
+        assert!(!framebuffer_only(), "{label}: upgraded COPY_SRC layer sets framebufferOnly = NO");
+        if let rune_gpu::CurrentSurfaceTexture::Success(frame) | rune_gpu::CurrentSurfaceTexture::Suboptimal(frame) =
+            surface.get_current_texture()
+        {
+            assert!(frame.texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC), "{label}: drawable exposes COPY_SRC");
+            assert!(!frame.texture.usage().contains(rune_gpu::TextureUsages::COPY_DST), "{label}: drawable omits dead COPY_DST");
+            drop(frame);
+        }
+
+        // Revert to RENDER_ATTACHMENT after cooldown restores framebufferOnly = YES.
+        config.usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
+        surface.configure(&device, &config);
+        assert!(framebuffer_only(), "{label}: reverted Metal layer restores framebufferOnly = YES (AFBC)");
+        drop(surface);
+    };
+
+    #[cfg(feature = "metal-backend")]
+    check_instance(crate::gpu::metal::instance(), "native-metal");
+
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::METAL;
+    check_instance(rune_gpu::Instance::new(desc), "wgpu-metal");
 }

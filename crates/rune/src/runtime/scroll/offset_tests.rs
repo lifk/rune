@@ -505,7 +505,7 @@ fn scroll_to_glide_no_pre_jump_honors_reduced_motion_and_tx_instant() {
 
 #[test]
 fn scroll_to_glide_composes_hand_and_no_pre_jump_and_preserves_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     #[derive(Default)]
@@ -574,5 +574,286 @@ fn scroll_to_glide_composes_hand_and_no_pre_jump_and_preserves_sizes() {
     assert!(
         sources.iter().all(|&src| src == crate::ScrollSource::Direct),
         "hand(true) reports ScrollSource::Direct on timed glide frames: {sources:?}",
+    );
+}
+
+#[test]
+fn collapse_tail_end_ignores_growing_stack_climbing_from_below() {
+    let mut st = ScrollState::default();
+    // Climbing from below into `(laid, laid + 0.5]`: never clamp regardless of `stack_growing`.
+    st.offset = 817.78;
+    st.max = 818.28;
+    assert_eq!(st.collapse_tail_end(Some(818.0), false), None);
+    assert_eq!(st.collapse_tail_end(Some(818.0), true), None);
+
+    // Standing at `end` while the stack still has growing rows: never clamp.
+    st.offset = 818.0;
+    st.max = 818.28;
+    assert_eq!(st.collapse_tail_end(Some(818.0), true), None);
+
+    // Standing at `end` while a purely shrinking stack collapses its last 0.5 pt tail: hold `end`.
+    assert_eq!(st.collapse_tail_end(Some(818.0), false), Some(818.0));
+
+    // Already-pinned shrinking from above (`offset > end`): follow `max` smoothly without snapping.
+    st.offset = 818.4;
+    st.max = 818.28;
+    assert_eq!(st.collapse_tail_end(Some(818.0), false), None);
+
+    // End-to-end: a faster-opening fold row mounts while a slower tail shrinks, pushing presented
+    // `max` up from below across `laid = 818.0` into `(818.0, 818.5]`. A pinned `stick_bottom`
+    // viewport must keep `offset == max` on every frame with zero 1-frame clamp blip.
+    #[derive(Default)]
+    struct CrossState {
+        mounted: bool,
+    }
+    fn view(s: &CrossState, _: &mut Cx<CrossState>) -> El {
+        let mut rows = col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .child(el().key("base").w_full().h(945.0));
+        if s.mounted {
+            rows = rows.child(
+                el().key("tool")
+                    .w_full()
+                    .h(54.0)
+                    .fold_glide(Spring::new(0.20, 0.0)),
+            );
+        }
+        rows = rows.child(
+            el().key("tail")
+                .w_full()
+                .h(if s.mounted { 39.0 } else { 57.0 })
+                .fold_glide(Spring::new(0.34, 0.0)),
+        );
+        col().size(240.0, 220.0).child(
+            col()
+                .key("scroll")
+                .size(240.0, 220.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(rows),
+        )
+    }
+
+    let mut rt = Runtime::new(CrossState::default(), view, (240.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(scroll_state(&rt, "scroll").max, 782.0);
+    assert_eq!(scroll_state(&rt, "scroll").offset, 782.0);
+
+    rt.update(|s, tx| {
+        s.mounted = true;
+        tx.grow_visible_tail("rows");
+    });
+    let mut crossed_window = false;
+    for f in 0..240 {
+        rt.frame(1.0 / 160.0);
+        let st = scroll_state(&rt, "scroll");
+        if st.max > 818.0 && st.max <= 818.5 {
+            crossed_window = true;
+        }
+        assert!(
+            (st.offset - st.max).abs() <= 1e-6,
+            "frame {f}: pinned offset {} lagged max {} across laid=818.0",
+            st.offset,
+            st.max,
+        );
+    }
+    assert!(crossed_window, "faster opening row + slower shrinking tail must cross (818.0, 818.5]");
+}
+
+#[test]
+fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
+    struct HoldState {
+        side_w: f32,
+        row_h: f32,
+    }
+    fn view(s: &HoldState, _: &mut Cx<HoldState>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .child(el().key("base").w_full().h(500.0))
+            .child(el().key("rewrap").w_full().h(s.row_h));
+        row()
+            .size(480.0, 220.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .grow(1.0)
+                    .shrink()
+                    .h_full()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(rows),
+            )
+            .child(el().key("side").w(s.side_w).h_full())
+    }
+
+    let mut rt = Runtime::new(
+        HoldState { side_w: 160.0, row_h: 100.0 },
+        view,
+        (480.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(scroll_state(&rt, "scroll").max, 380.0);
+    assert_eq!(scroll_state(&rt, "scroll").offset, 380.0);
+
+    // Widen the stack inside the same window so the new shorter row height (99.75 pt) sits in
+    // `pending_heights` during the width hold: layout end is 379.75 while presented max is 380.0.
+    rt.update(|s, _| {
+        s.side_w = 0.0;
+        s.row_h = 99.75;
+    });
+    rt.frame(0.0);
+
+    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let scroll_idx = rt.tree.node_index[&scroll_id];
+    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
+    assert!(rt.motion.stacks[&rows_id].moving, "width hold must keep stack moving");
+    assert!(
+        !rt.core().viewport_growing(scroll_idx),
+        "strictly shrinking pending rewrap must not mark viewport_growing",
+    );
+
+    {
+        let st = rt.scroll.scrolls.get_mut(&scroll_id).unwrap();
+        st.offset = 379.75;
+        st.pin();
+    }
+    for f in 0..8 {
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
+        assert!(!rt.core().viewport_growing(scroll_idx));
+        let st = scroll_state(&rt, "scroll");
+        assert!((st.max - 380.0).abs() <= 1e-6);
+        assert!(
+            (st.offset - 379.75).abs() <= 1e-6,
+            "frame {f}: shrinking pending rewrap broke collapse hold (offset={}, max={})",
+            st.offset,
+            st.max,
+        );
+    }
+
+    // Conversely, a pending rewrap taller than current height must still report `viewport_growing`.
+    rt.update(|s, _| {
+        s.side_w = 160.0;
+        s.row_h = 120.0;
+    });
+    rt.frame(0.0);
+    assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
+    assert!(
+        rt.core().viewport_growing(scroll_idx),
+        "growing pending rewrap must report viewport_growing",
+    );
+}
+
+#[test]
+fn scroll_to_y_remount_settles_indexed_small_overscan_for_immediate_pose_certificate() {
+    use std::borrow::Cow;
+
+    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .virtual_rows(
+                80,
+                480.0,
+                |_: &(), i| Cow::Owned(format!("ms-{i}")),
+                |_: &(), _| el().w_full().h(480.0),
+            )
+            .virtual_row_heights(|_: &(), _| 480.0)
+            .virtual_overscan(2.0, 0.5);
+        col().key("scroll").size(320.0, 720.0).scroll(ScrollSpec::default()).child(list)
+    }
+
+    let mut rt = Runtime::new((), strip_view, (320.0, 720.0), Env::new(true, 1.0));
+    for _ in 0..8 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    let path = "scroll/rows";
+    assert!(!rt.core().commit.virtuals[path].has_deferred_overscan_fill());
+
+    // Instant programmatic scroll crossing the overscan edge remounts full 2.0 vp overscan in one
+    // pass (`<= MAX_INSTANT_POSE_ROWS`), leaving `OverscanFill::Settled` so `VirtualWindowCertificate`
+    // can arm on the same frame without follow-up deferred-fill commits.
+    rt.update_if(|_, tx| {
+        tx.live_only();
+        tx.scroll_to_y("scroll", 1_800.0);
+        false
+    });
+    let _ = rt.frame(DT);
+    let v = &rt.core().commit.virtuals[path];
+    assert!(
+        !v.has_deferred_overscan_fill(),
+        "indexed remount within MAX_INSTANT_POSE_ROWS must settle overscan immediately (range={:?})",
+        v.range,
+    );
+    assert!(
+        !v.needs_window(1_800.0, false),
+        "remounted window must fully cover 2.0 vp overscan around 1800 pt (range={:?})",
+        v.range,
+    );
+}
+
+#[test]
+fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
+    use std::borrow::Cow;
+
+    fn dual_view(_: &(), _: &mut Cx<()>) -> El {
+        let list_a = col()
+            .key("rows-a")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .virtual_rows(
+                80,
+                480.0,
+                |_: &(), i| Cow::Owned(format!("a-{i}")),
+                |_: &(), _| el().w_full().h(480.0),
+            )
+            .virtual_row_heights(|_: &(), _| 480.0)
+            .virtual_overscan(2.0, 0.5);
+        let list_b = col()
+            .key("rows-b")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .virtual_rows(
+                120,
+                32.0,
+                |_: &(), i| Cow::Owned(format!("b-{i}")),
+                |_: &(), _| el().w_full().h(32.0),
+            );
+        row()
+            .key("root")
+            .size(640.0, 720.0)
+            .child(col().key("scroll-a").size(320.0, 720.0).scroll(ScrollSpec::default()).child(list_a))
+            .child(col().key("scroll-b").size(320.0, 180.0).scroll(ScrollSpec::default()).child(list_b))
+    }
+
+    let mut rt = Runtime::new((), dual_view, (640.0, 720.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let path_a = "root/scroll-a/rows-a";
+    let path_b = "root/scroll-b/rows-b";
+    assert!(rt.core().commit.virtuals[path_b].has_deferred_overscan_fill());
+    let b_end_before = rt.core().commit.virtuals[path_b].range.end;
+
+    // Jumping `scroll-a` to an uncovered offset remounts `rows-a` in full without forcing
+    // unrelated sibling `rows-b` to dump its entire deferred overscan window.
+    rt.update_if(|_, tx| {
+        tx.live_only();
+        tx.scroll_to_y("scroll-a", 4_800.0);
+        false
+    });
+    let _ = rt.frame(DT);
+    let v_a = &rt.core().commit.virtuals[path_a];
+    let v_b = &rt.core().commit.virtuals[path_b];
+    assert!(!v_a.has_deferred_overscan_fill(), "jumped list settles immediately (range={:?})", v_a.range);
+    assert!(
+        v_b.range.end < 17 && v_b.has_deferred_overscan_fill(),
+        "unrelated sibling must stay budgeted instead of dumping full overscan (before={b_end_before}, after={:?})",
+        v_b.range,
     );
 }

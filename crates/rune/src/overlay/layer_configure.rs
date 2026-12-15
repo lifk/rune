@@ -234,7 +234,7 @@ impl OverlayCore {
         );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| monitors.contains(&id.0).then(|| id.0.native_id()),
+            |id| id.monitor().filter(|m| monitors.contains(*m)).map(|m| m.native_id()),
             |id| output_ids.contains(&id),
             under_pointer,
         ) {
@@ -279,6 +279,7 @@ impl OverlayCore {
                 self.at,
                 self.interactive,
                 &self.options,
+                self.pointer_edge,
                 self.wayland_layer,
                 output,
                 hold_keys,
@@ -306,7 +307,10 @@ impl OverlayCore {
             );
         }
         layer.set_secure_focus(secure_focus);
-        if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
+        // Clone the waker out first: an `if let` scrutinee's guard lives through its body, which
+        // would hold `shared.wake` across `watch_exclusive_keys`.
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+        if let Some(wake) = wake {
             layer.watch_exclusive_keys(wake, hold_keys);
         }
         self.wayland_globals = Some(layer.globals_handle());

@@ -26,25 +26,28 @@ pub(in crate::window::host) struct WindowPlan {
 
 /// Whether macOS defers ordering a newly created ordinary window front (and its initial
 /// maximized/full-screen transition) until after `MacWindowOptions::restorable_state` is restored
-/// and Rune's explicit bounds are re-applied. Non-activating panels already create winit's backing
-/// window hidden and order their `NSPanel` front separately.
+/// and explicit native tabbing properties (`tabbingIdentifier` / `tabbingMode`) are applied.
+/// Non-activating panels already create winit's backing window hidden and order their `NSPanel`
+/// front separately.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const fn macos_defers_initial_show(
     nonactivating_panel: bool,
     has_restorable_state: bool,
+    has_tabbing_config: bool,
 ) -> bool {
-    !nonactivating_panel && has_restorable_state
+    !nonactivating_panel && (has_restorable_state || has_tabbing_config)
 }
 
-/// Whether X11 defers mapping a newly created window until `WM_TRANSIENT_FOR` (and
-/// `_NET_WM_STATE_MODAL` when modal) has been committed and synced on the X server. Applies on
-/// every creation (including recreations after hide, close, or GPU release).
+/// Whether X11 defers mapping a newly created window until pre-map hints (`WM_TRANSIENT_FOR`,
+/// `_NET_WM_STATE_MODAL`, or `_NET_WM_STATE_SKIP_TASKBAR`) have been committed and synced on the
+/// X server. Applies on every creation (including recreations after hide, close, or GPU release).
 #[cfg_attr(not(any(x11, test)), allow(dead_code))]
 pub(crate) const fn x11_defers_initial_show(
     wayland: bool,
     has_transient_parent: bool,
+    skip_taskbar: bool,
 ) -> bool {
-    !wayland && has_transient_parent
+    !wayland && (has_transient_parent || skip_taskbar)
 }
 
 impl Host {
@@ -66,12 +69,16 @@ impl Host {
         let defer_show = macos_defers_initial_show(
             self.macos_window.nonactivating_panel,
             self.macos_window.has_restorable_state(),
+            self.macos_window.has_tabbing_config(),
         );
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;
         #[cfg(x11)]
-        let x11_defer_show = x11_defers_initial_show(self.wayland, self.transient.has_parent())
-            || (!self.wayland && self.recreating_for_transparency);
+        let x11_defer_show = x11_defers_initial_show(
+            self.wayland,
+            self.transient.has_parent(),
+            self.linux_window.skip_taskbar,
+        ) || (!self.wayland && self.recreating_for_transparency);
         #[cfg(not(x11))]
         let x11_defer_show = false;
         #[cfg(x11)]
@@ -146,7 +153,7 @@ impl Host {
                 );
                 attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
             }
-            if let Some(token) = token {
+            if !self.no_activate() && let Some(token) = token {
                 let token = winit::window::ActivationToken::from_raw(token);
                 attrs = winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(attrs, token);
             }

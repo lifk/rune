@@ -103,7 +103,13 @@ fn webgpu_handover_submits_zero_gpu_frames_while_waiting_for_uber_and_breaker_ch
     assert_eq!(state, HandoverState::ReadyToFlip);
     assert!(!state.waiting_for_gpu());
 
-    // 11. Next rAF draws the up-to-date GPU flip frame and completes atomically on submit.
+    // 11. Next rAF syncs RendererKind::Gpu BEFORE stepping/encoding the visible GPU flip frame,
+    //     prechecks any newly emitted GPU layer features, draws the flip frame, and completes atomically.
+    assert_eq!(
+        effects(state.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: false })),
+        vec![HandoverEffect::SyncGpuRenderer],
+    );
+    assert_eq!(state, HandoverState::ReadyToFlip);
     assert_eq!(
         effects(state.step(&mut seq, HandoverEvent::PrepareFrame { checking_gpu: false })),
         vec![HandoverEffect::PrecheckFeatures],
@@ -112,8 +118,22 @@ fn webgpu_handover_submits_zero_gpu_frames_while_waiting_for_uber_and_breaker_ch
         effects(state.step(&mut seq, HandoverEvent::Prechecked { checking_gpu: false })),
         vec![HandoverEffect::DrawFlipFrame],
     );
+    // Submitting the flip frame enters WaitingFlipDone and awaits onSubmittedWorkDone before Complete
+    // so async GPU validation errors on the flip frame can still abort cleanly to CpuCanvas.
+    let flip_submitted = effects(state.step(&mut seq, HandoverEvent::GpuSubmitted { checking_gpu: false, now: t0 + Duration::from_millis(32) }));
+    let flip_attempt = match flip_submitted.as_slice() {
+        [HandoverEffect::ArmFinishWait { attempt: fa, delay }] => {
+            assert_eq!(*delay, FINISH_LIMIT + TIMEOUT_PAD);
+            *fa
+        }
+        other => panic!("expected ArmFinishWait for flip frame, got {other:?}"),
+    };
+    assert_ne!(flip_attempt, attempt);
+    assert!(state.waiting_for_gpu());
+    assert_eq!(effects(state.step(&mut seq, HandoverEvent::PrepareFrame { checking_gpu: false })), vec![]);
+    assert_eq!(effects(state.step(&mut seq, HandoverEvent::GpuDone { attempt })), vec![]);
     assert_eq!(
-        effects(state.step(&mut seq, HandoverEvent::GpuSubmitted { checking_gpu: false, now: t0 + Duration::from_millis(32) })),
+        effects(state.step(&mut seq, HandoverEvent::GpuDone { attempt: flip_attempt })),
         vec![HandoverEffect::Complete],
     );
     assert_eq!(state, HandoverState::Done);
@@ -369,4 +389,112 @@ fn gl_sync_poll_stops_on_deadline_device_error_or_cancel() {
     assert!(poll.step(&mut seq, GlSyncPollEvent::Cancel).is_empty());
     assert_eq!(poll, GlSyncPoll::Done);
     assert!(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: t0 + Duration::from_millis(8) }).is_empty());
+}
+
+#[test]
+fn begin_step_syncs_gpu_renderer_only_on_ready_to_flip_and_defers_if_checking() {
+    let mut seq = Seq::default();
+    let t0 = crate::time::now();
+
+    // Non-ReadyToFlip states keep RendererKind::Cpu while the CPU canvas is visible.
+    for mut state in [
+        HandoverState::Building { built: false },
+        HandoverState::Building { built: true },
+        HandoverState::WaitingChecks,
+        HandoverState::WaitingDone { attempt: seq.next(), deadline: t0 + FINISH_LIMIT },
+        HandoverState::WaitingFlipDone { attempt: seq.next(), deadline: t0 + FINISH_LIMIT },
+        HandoverState::Done,
+        HandoverState::Failed,
+    ] {
+        let before = state;
+        assert_eq!(
+            effects(state.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: false })),
+            vec![],
+        );
+        assert_eq!(state, before);
+    }
+
+    // ReadyToFlip with pending checks defers to WaitingChecks without syncing GPU renderer.
+    let mut checking = HandoverState::ReadyToFlip;
+    assert_eq!(
+        effects(checking.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: true })),
+        vec![],
+    );
+    assert_eq!(checking, HandoverState::WaitingChecks);
+
+    // ReadyToFlip with clear checks emits SyncGpuRenderer before PrepareFrame/PrecheckFeatures;
+    // if GPU-only view introduces an unchecked layer feature, Prechecked defers cleanly.
+    let mut flip = HandoverState::ReadyToFlip;
+    assert_eq!(
+        effects(flip.step(&mut seq, HandoverEvent::BeginStep { checking_gpu: false })),
+        vec![HandoverEffect::SyncGpuRenderer],
+    );
+    assert_eq!(
+        effects(flip.step(&mut seq, HandoverEvent::PrepareFrame { checking_gpu: false })),
+        vec![HandoverEffect::PrecheckFeatures],
+    );
+    assert_eq!(
+        effects(flip.step(&mut seq, HandoverEvent::Prechecked { checking_gpu: true })),
+        vec![],
+    );
+    assert_eq!(flip, HandoverState::WaitingChecks);
+}
+
+#[test]
+fn gpu_error_fails_closed_from_every_active_handover_state_and_blocks_complete() {
+    let mut seq = Seq::default();
+    let t0 = crate::time::now();
+    let attempt = seq.next();
+    let active_states = [
+        HandoverState::Building { built: false },
+        HandoverState::Building { built: true },
+        HandoverState::WaitingChecks,
+        HandoverState::WaitingDone { attempt, deadline: t0 + FINISH_LIMIT },
+        HandoverState::ReadyToFlip,
+        HandoverState::WaitingFlipDone { attempt, deadline: t0 + FINISH_LIMIT },
+    ];
+    for mut state in active_states {
+        assert_eq!(
+            effects(state.step(&mut seq, HandoverEvent::GpuError)),
+            vec![HandoverEffect::FailGpuError],
+        );
+        assert_eq!(state, HandoverState::Failed);
+        // Subsequent handover events (especially GpuDone / GpuSubmitted) must never fire Complete.
+        for follow_up in [
+            HandoverEvent::Built { checking_gpu: false },
+            HandoverEvent::ChecksSettled { still_checking: false },
+            HandoverEvent::BeginStep { checking_gpu: false },
+            HandoverEvent::PrepareFrame { checking_gpu: false },
+            HandoverEvent::Prechecked { checking_gpu: false },
+            HandoverEvent::GpuDone { attempt },
+            HandoverEvent::GpuSubmitted { checking_gpu: false, now: t0 + Duration::from_millis(16) },
+            HandoverEvent::Tick { now: t0 + FINISH_LIMIT + Duration::from_secs(1) },
+            HandoverEvent::GpuError,
+        ] {
+            assert_eq!(effects(state.step(&mut seq, follow_up)), vec![]);
+            assert_eq!(state, HandoverState::Failed);
+        }
+    }
+    // Async GpuError after flip submission (WaitingFlipDone) aborts cleanly and blocks Complete.
+    let mut flip = HandoverState::ReadyToFlip;
+    let flip_attempt = match effects(flip.step(&mut seq, HandoverEvent::GpuSubmitted { checking_gpu: false, now: t0 })).as_slice() {
+        [HandoverEffect::ArmFinishWait { attempt: fa, .. }] => *fa,
+        other => panic!("expected ArmFinishWait, got {other:?}"),
+    };
+    assert_eq!(effects(flip.step(&mut seq, HandoverEvent::GpuError)), vec![HandoverEffect::FailGpuError]);
+    assert_eq!(flip, HandoverState::Failed);
+    assert_eq!(effects(flip.step(&mut seq, HandoverEvent::GpuDone { attempt: flip_attempt })), vec![]);
+
+    // WaitingFlipDone also times out at FINISH_LIMIT.
+    let mut flip_to = HandoverState::WaitingFlipDone { attempt, deadline: t0 + FINISH_LIMIT };
+    assert_eq!(
+        effects(flip_to.step(&mut seq, HandoverEvent::Tick { now: t0 + FINISH_LIMIT })),
+        vec![HandoverEffect::FailTimeout],
+    );
+    assert_eq!(flip_to, HandoverState::Failed);
+
+    // Done ignores late GpuError.
+    let mut done = HandoverState::Done;
+    assert_eq!(effects(done.step(&mut seq, HandoverEvent::GpuError)), vec![]);
+    assert_eq!(done, HandoverState::Done);
 }

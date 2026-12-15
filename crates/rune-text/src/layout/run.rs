@@ -55,17 +55,20 @@ pub struct RunLayout {
 
 impl RunLayout {
     pub(crate) fn new(layout: Rc<Layout<Ink>>, text: &str) -> RunLayout {
-        use unicode_segmentation::UnicodeSegmentation;
-        let starts: Vec<u32> = text.grapheme_indices(true).map(|(i, _)| i as u32).collect();
+        let starts: Vec<u32> =
+            crate::segmenter::grapheme_indices(text).map(|(i, _)| i as u32).collect();
         let grapheme_of = |byte: u32| starts.partition_point(|&s| s <= byte).saturating_sub(1);
         let mut xs = vec![f32::INFINITY; starts.len()];
         let mut faces = Vec::new();
-        let mut glyphs: Vec<(usize, RunGlyph)> = Vec::new();
+        // (grapheme, shaping sequence, glyph): the sequence keeps a grapheme's glyphs in shaping
+        // order under an unstable sort, at the same 24 bytes as `(usize, RunGlyph)`.
+        let mut glyphs: Vec<(u32, u32, RunGlyph)> = Vec::with_capacity(starts.len());
         for line in layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
                 let mut coords = Vec::new();
                 let face = Face::of(&glyph_run, &mut coords);
+                let shift_x = super::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 faces.push(RunFace { face, coords });
                 let face = faces.len() as u16 - 1;
                 // Glyphs belong to the cluster they were shaped in (by count, not by x), so a
@@ -84,22 +87,22 @@ impl RunLayout {
                 let mut rel = glyph_run.offset();
                 for g in glyph_run.glyphs() {
                     let byte = owners.next().unwrap_or(0);
-                    glyphs.push((grapheme_of(byte), RunGlyph { face, id: g.id, x: rel + g.x, y: g.y }));
+                    glyphs.push((grapheme_of(byte) as u32, glyphs.len() as u32, RunGlyph { face, id: g.id, x: rel + (g.x + shift_x), y: g.y }));
                     rel += g.advance;
                 }
             }
         }
-        glyphs.sort_by_key(|g| g.0);
+        glyphs.sort_unstable_by_key(|g| (g.0, g.1));
         let mut graphemes = Vec::with_capacity(starts.len() + 1);
         let mut prev = 0.0;
         for (i, &start) in starts.iter().enumerate() {
             let x = if xs[i].is_finite() { xs[i] } else { prev };
             prev = x;
-            graphemes.push((start, (x * 64.0).round() / 64.0, glyphs.partition_point(|g| g.0 < i) as u32));
+            graphemes.push((start, (x * 64.0).round() / 64.0, glyphs.partition_point(|g| (g.0 as usize) < i) as u32));
         }
         // The run ends at its width in 64ths of a pixel, as a text box does (`runtime::text_width`).
         graphemes.push((text.len() as u32, crate::text_width(layout.full_width()), glyphs.len() as u32));
-        RunLayout { layout, graphemes, faces, glyphs: glyphs.into_iter().map(|g| g.1).collect() }
+        RunLayout { layout, graphemes, faces, glyphs: glyphs.into_iter().map(|g| g.2).collect() }
     }
 
     /// The index of the grapheme starting at byte `at` (never the end sentinel).
@@ -125,7 +128,8 @@ impl RunLayout {
 impl TextSystem {
     /// `run` shaped as one line in `style`, cached as [`Self::end_commit`] keeps layouts.
     pub fn run_layout(&mut self, run: &Run, style: TextStyle, scale: f32) -> Rc<RunLayout> {
-        let key = run.key(style, scale);
+        self.follow_family_features();
+        let key = hash::mix_family_features_hash(run.key(style, scale), self.family_features_hash);
         let g = self.generation;
         if let Some(Entry { value: r, used, .. }) = self.runs.get_mut(&key) {
             *used = g;

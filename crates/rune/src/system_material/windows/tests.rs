@@ -6,15 +6,16 @@ fn base_inputs() -> MaterialInputs {
     MaterialInputs {
         transparent: true,
         build: Some(22000),
-        swapchain: wgpu::Dx12SwapchainKind::DxgiFromVisual,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         cpu_painter: false,
         renderer_kind: crate::RendererKind::Gpu,
-        device_type: Some(wgpu::DeviceType::DiscreteGpu),
+        device_type: Some(rune_gpu::DeviceType::DiscreteGpu),
         window_backdrop: WindowBackdrop::None,
         mode: Mode::Synced,
         has_handover: true,
         composition_topmost: false,
+        has_native_views: false,
         effects: EffectsPolicy::ENABLED,
     }
 }
@@ -160,7 +161,7 @@ fn eligibility_matrix_requires_all_preconditions() {
     let ok = base_inputs();
     assert!(eligible(ok));
     assert!(eligible(MaterialInputs { build: Some(26300), ..ok }));
-    assert!(eligible(MaterialInputs { device_type: Some(wgpu::DeviceType::IntegratedGpu), ..ok }));
+    assert!(eligible(MaterialInputs { device_type: Some(rune_gpu::DeviceType::IntegratedGpu), ..ok }));
     assert!(eligible(MaterialInputs { mode: Mode::Legacy, ..ok }));
     assert!(eligible(MaterialInputs { mode: Mode::Unsynced, ..ok }));
 
@@ -168,20 +169,21 @@ fn eligibility_matrix_requires_all_preconditions() {
     assert!(!eligible(MaterialInputs { transparent: false, ..ok }), "opaque windows rejected");
     assert!(!eligible(MaterialInputs { build: None, ..ok }), "unknown build rejected");
     assert!(!eligible(MaterialInputs { build: Some(21999), ..ok }), "Windows 10 / pre-22000 rejected");
-    assert!(!eligible(MaterialInputs { swapchain: wgpu::Dx12SwapchainKind::DxgiFromHwnd, ..ok }), "DxgiFromHwnd rejected");
+    assert!(!eligible(MaterialInputs { swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromHwnd, ..ok }), "DxgiFromHwnd rejected");
     assert!(!eligible(MaterialInputs { alpha_mode: None, ..ok }), "unconfigured surface rejected");
-    assert!(!eligible(MaterialInputs { alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque), ..ok }), "opaque alpha rejected");
-    assert!(!eligible(MaterialInputs { alpha_mode: Some(wgpu::CompositeAlphaMode::PostMultiplied), ..ok }), "post-multiplied rejected");
+    assert!(!eligible(MaterialInputs { alpha_mode: Some(rune_gpu::CompositeAlphaMode::Opaque), ..ok }), "opaque alpha rejected");
+    assert!(!eligible(MaterialInputs { alpha_mode: Some(rune_gpu::CompositeAlphaMode::PostMultiplied), ..ok }), "post-multiplied rejected");
     assert!(!eligible(MaterialInputs { cpu_painter: true, ..ok }), "CPU painter rejected");
     assert!(!eligible(MaterialInputs { renderer_kind: crate::RendererKind::Cpu, ..ok }), "CPU renderer overlay rejected");
     assert!(!eligible(MaterialInputs { device_type: None, ..ok }), "missing GPU rejected");
-    assert!(!eligible(MaterialInputs { device_type: Some(wgpu::DeviceType::Cpu), ..ok }), "WARP software adapter rejected");
+    assert!(!eligible(MaterialInputs { device_type: Some(rune_gpu::DeviceType::Cpu), ..ok }), "WARP software adapter rejected");
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::Mica, ..ok }), "active Mica rejected");
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::MicaAlt, ..ok }), "active MicaAlt rejected");
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::Acrylic, ..ok }), "active Acrylic rejected");
     assert!(!eligible(MaterialInputs { mode: Mode::Off, ..ok }), "RUNE_SYSTEM_MATERIAL=off rejected");
     assert!(!eligible(MaterialInputs { has_handover: false, ..ok }), "missing Handover rejected");
     assert!(!eligible(MaterialInputs { composition_topmost: true, ..ok }), "composition_topmost disables built-in system materials");
+    assert!(!eligible(MaterialInputs { has_native_views: true, ..ok }), "mounted El::native_view disables built-in system materials");
     assert!(!eligible(MaterialInputs { effects: EffectsPolicy { advanced_effects: false, ..EffectsPolicy::ENABLED }, ..ok }), "Transparency effects off rejected");
     assert!(!eligible(MaterialInputs { effects: EffectsPolicy { energy_saver: true, ..EffectsPolicy::ENABLED }, ..ok }), "Battery/Energy Saver on rejected");
     assert!(!eligible(MaterialInputs { effects: EffectsPolicy { composition_effects: false, ..EffectsPolicy::ENABLED }, ..ok }), "unsupported/slow CompositionCapabilities rejected");
@@ -420,7 +422,7 @@ fn teardown_on_window_close_and_device_loss_recovery() {
     seam.clear();
 
     // If replacement GPU is WARP software, stays inactive with zero calls.
-    let warp = MaterialInputs { device_type: Some(wgpu::DeviceType::Cpu), ..base_inputs() };
+    let warp = MaterialInputs { device_type: Some(rune_gpu::DeviceType::Cpu), ..base_inputs() };
     assert!(!ctrl.update(Some(hwnd), warp, true, &mut seam));
     assert!(!ctrl.native());
     assert!(seam.calls().is_empty());
@@ -919,6 +921,67 @@ fn composition_topmost_disables_system_materials_with_zero_winrt_or_handover_cal
         "teardown and device loss must leave caller-owned topmost=true Handover untouched: {:?}",
         seam.calls(),
     );
+}
+
+#[test]
+fn native_view_keeps_handover_non_topmost_and_reactivates_on_unmount() {
+    use crate::{Env, NativeView, Runtime, el};
+
+    struct AppState { slot: NativeView, show_nv: bool }
+    fn view(s: &AppState, _: &mut crate::Cx<AppState>) -> crate::El {
+        let mut root = el().size(400.0, 200.0)
+            .child(el().key("pill").size(220.0, 48.0).radius(24.0).system_material(SystemMaterial::Popover));
+        if s.show_nv { root = root.child(el().key("nv").size(160.0, 100.0).native_view(&s.slot)); }
+        root
+    }
+
+    let hwnd = 0x2001;
+    let mut rt = Runtime::new(AppState { slot: NativeView::new(), show_nv: true }, view, (400.0, 200.0), Env::new(true, 1.0));
+    let mut ctrl = Controller::new(Mode::Synced, ClipKind::Rectangle, TintMode::Acrylic);
+    let mut seam = FakeSeam::default();
+    let sync = |rt: &mut Runtime<AppState>, ctrl: &mut Controller, seam: &mut FakeSeam| {
+        rt.frame(0.0);
+        let found = !rt.paint.windows_material_draws().is_empty();
+        let inputs = MaterialInputs { has_native_views: !rt.native_views().is_empty(), ..base_inputs() };
+        ctrl.update(Some(hwnd), inputs, found, seam)
+    };
+
+    // 1. Mounted together: stays Idle, Handover stays topmost = false, fallback fill draws.
+    assert!(!sync(&mut rt, &mut ctrl, &mut seam));
+    assert!(!rt.native_views().is_empty() && !ctrl.native() && !seam.handover_topmost);
+    assert!(seam.calls().is_empty(), "mounted native view must not promote Handover: {:?}", seam.calls());
+    assert!(rt.instances.iter().any(|inst| inst.fill[3] > 0.5), "fallback fill must draw");
+
+    // 2. Unmounting El::native_view activates Windows 11 system material cleanly.
+    rt.update(|s, tx| { s.show_nv = false; tx.instant(); });
+    assert!(sync(&mut rt, &mut ctrl, &mut seam));
+    assert!(rt.native_views().is_empty() && ctrl.native() && seam.handover_topmost);
+    assert_eq!(ctrl.state(), State::Active { hwnd });
+    rt.paint.set_windows_acrylic_materials(true);
+    rt.frame(0.0);
+    assert!(present_frame(&mut ctrl, rt.system_materials(), true, &mut seam));
+    assert!(rt.instances.iter().all(|inst| inst.fill[3] == 0.0), "active material omits fallback fill");
+    seam.clear();
+
+    // 3. Dynamically mounting El::native_view tears down and demotes Handover to topmost = false.
+    rt.update(|s, tx| { s.show_nv = true; tx.instant(); });
+    assert!(sync(&mut rt, &mut ctrl, &mut seam));
+    assert!(!ctrl.native() && !seam.handover_topmost && !seam.target_open);
+    assert_eq!(ctrl.state(), State::Idle);
+    assert_eq!(seam.calls(), vec![
+        Call::DestroyTarget,
+        Call::SetHostBackdropBrush(hwnd, false),
+        Call::SetHandoverTopmost(hwnd, false),
+    ]);
+    rt.paint.set_windows_acrylic_materials(false);
+    rt.frame(0.0);
+    assert!(rt.instances.iter().any(|inst| inst.fill[3] > 0.5), "same-frame rebuild restores fallback fill");
+    seam.clear();
+
+    // 4. Unmounting El::native_view again reactivates Windows 11 system material cleanly.
+    rt.update(|s, tx| { s.show_nv = false; tx.instant(); });
+    assert!(sync(&mut rt, &mut ctrl, &mut seam));
+    assert!(ctrl.native() && seam.handover_topmost && ctrl.state() == State::Active { hwnd });
 }
 
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

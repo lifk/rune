@@ -34,7 +34,7 @@ fn mono() -> TextStyle {
 
 #[test]
 fn el_line_layouts_normalizes_trims_and_preserves_struct_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let plain = text("hello");
@@ -136,7 +136,7 @@ fn text_input_paint_caret_hit_test_and_a11y_match_per_line_offsets() {
     let runs: Vec<_> = tree
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun)
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun)
         .map(|(_, n)| (n.value().unwrap_or_default().to_owned(), n.bounds().unwrap()))
         .collect();
     let heading_run = runs.iter().find(|(v, _)| v.starts_with("##")).expect("heading run");
@@ -320,17 +320,17 @@ fn dynamic_update_memo_invalidation_secure_clear_and_dir_by_paragraph() {
 
     // Secure field wipes line_layouts.
     let sec = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
-    assert!(sec.text.as_ref().unwrap().cold.line_layouts.is_empty(), "secure field must clear line_layouts");
+    assert!(sec.text().unwrap().cold.line_layouts.is_empty(), "secure field must clear line_layouts");
 
     // dir_by_paragraph splits line_layouts per paragraph.
     let p0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0")).unwrap();
     let p1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p1")).unwrap();
-    assert_eq!(p0.text.as_ref().unwrap().cold.line_layouts, vec![LineLayout { first_line_x: 10.0, wrap_x: 0.0, nowrap: false }]);
-    assert_eq!(p1.text.as_ref().unwrap().cold.line_layouts, vec![LineLayout { first_line_x: 0.0, wrap_x: 25.0, nowrap: true }]);
+    assert_eq!(p0.text().unwrap().cold.line_layouts, vec![LineLayout { first_line_x: 10.0, wrap_x: 0.0, nowrap: false }]);
+    assert_eq!(p1.text().unwrap().cold.line_layouts, vec![LineLayout { first_line_x: 0.0, wrap_x: 25.0, nowrap: true }]);
 
     let cont_x = |rt: &Runtime<S>| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-t")).unwrap();
-        let l = n.text_layout.as_ref().unwrap().single().unwrap();
+        let l = n.text_layout().unwrap().single().unwrap();
         let line1 = l.get(1).unwrap();
         let m = line1.metrics();
         m.inline_min_coord + m.offset

@@ -48,7 +48,7 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(any(test, target_os = "linux"))]
-mod linux;
+pub(crate) mod linux;
 #[cfg(any(test, target_os = "macos"))]
 mod macos;
 #[cfg(test)]
@@ -138,6 +138,10 @@ impl LoginItemOptions {
 
     /// Override the identifier used for the Windows Run value name and Linux `<app-id>.desktop`
     /// file name (a reverse-DNS id such as `com.example.notes` is conventional).
+    ///
+    /// Pass the bare application id without a `.desktop` filename extension: reverse-DNS ids that
+    /// themselves end in `.desktop` (such as `ai.opencode.desktop`) map to `<app-id>.desktop`
+    /// (`ai.opencode.desktop.desktop`) in XDG autostart.
     ///
     /// Ignored on macOS; use [`Self::macos_agent_plist`] to select a bundled LaunchAgent there.
     pub fn app_id(mut self, id: impl Into<String>) -> Self {
@@ -446,7 +450,7 @@ fn memory_key(options: &LoginItemOptions) -> String {
         "default"
     };
     match options.macos_agent_plist.as_deref() {
-        Some(plist) => format!("{base}\0macos-agent:{plist}"),
+        Some(plist) => [base, "\0macos-agent:", plist].concat(),
         None => base.to_owned(),
     }
 }

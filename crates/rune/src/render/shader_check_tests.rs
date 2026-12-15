@@ -3,12 +3,12 @@ use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
 #[test]
 fn classify_scope_error_separates_oom_from_shader_rejection() {
-    let oom = wgpu::Error::OutOfMemory { source: Box::new(std::io::Error::other("oom")) };
-    let internal = wgpu::Error::Internal {
+    let oom = rune_gpu::Error::OutOfMemory { source: Box::new(std::io::Error::other("oom")) };
+    let internal = rune_gpu::Error::Internal {
         source: Box::new(std::io::Error::other("compiler")),
         description: "compiler failed".into(),
     };
-    let validation = wgpu::Error::Validation {
+    let validation = rune_gpu::Error::Validation {
         source: Box::new(std::io::Error::other("bad wgsl")),
         description: "bad wgsl".into(),
     };
@@ -19,7 +19,7 @@ fn classify_scope_error_separates_oom_from_shader_rejection() {
     assert_eq!(err.kind, ShaderErrorKind::OutOfMemory);
     assert_eq!(rune_gpu::fallback::Failure::from(err.kind), rune_gpu::fallback::Failure::OutOfMemory);
 
-    let internal2 = wgpu::Error::Internal {
+    let internal2 = rune_gpu::Error::Internal {
         source: Box::new(std::io::Error::other("compiler")),
         description: "compiler failed".into(),
     };
@@ -27,7 +27,7 @@ fn classify_scope_error_separates_oom_from_shader_rejection() {
     assert_eq!(err.kind, ShaderErrorKind::Rejected);
     assert_eq!(rune_gpu::fallback::Failure::from(err.kind), rune_gpu::fallback::Failure::ShaderRejected);
 
-    let validation2 = wgpu::Error::Validation {
+    let validation2 = rune_gpu::Error::Validation {
         source: Box::new(std::io::Error::other("bad wgsl")),
         description: "bad wgsl".into(),
     };
@@ -82,9 +82,9 @@ fn uber_check_state_machine_handles_async_ok_failure_and_stale_answers() {
 #[test]
 fn rejected_classic_shader_returns_error_without_uncaptured_gpu_error() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let res = with_classic_shader_refused(true, || Renderer::try_new_classic(&gpu.device, OFFSCREEN_FORMAT));
-    let leaked = pollster::block_on(scope.pop());
+    let leaked = rune_core::task::block_on(scope.pop());
     assert!(leaked.is_none(), "classic shader rejection must not leak outside its error scope: {leaked:?}");
     let err = res.err().expect("refused classic shader must return Err");
     assert!(err.contains("rejected Rune's shader"), "unexpected error message: {err}");
@@ -93,9 +93,9 @@ fn rejected_classic_shader_returns_error_without_uncaptured_gpu_error() {
 #[test]
 fn rejected_uber_shaders_return_classified_error_from_try_new() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let res = with_uber_shaders_refused(true, || Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT));
-    let leaked = pollster::block_on(scope.pop());
+    let leaked = rune_core::task::block_on(scope.pop());
     assert!(leaked.is_none(), "shader rejection must not leak outside its error scope: {leaked:?}");
     let err = res.err().expect("refused uber shaders must return Err");
     assert_eq!(err.kind, ShaderErrorKind::Rejected);
@@ -105,12 +105,12 @@ fn rejected_uber_shaders_return_classified_error_from_try_new() {
 fn try_set_format_rejects_unrenderable_format_without_poisoning_renderer() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     let mut renderer = Renderer::try_new(&gpu.device, OFFSCREEN_FORMAT).expect("valid renderer");
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     // Rgba8Snorm never allows RENDER_ATTACHMENT, so pipeline creation fails validation.
     let err = renderer
-        .try_set_format(&gpu.device, wgpu::TextureFormat::Rgba8Snorm)
+        .try_set_format(&gpu.device, rune_gpu::TextureFormat::Rgba8Snorm)
         .expect_err("unrenderable format must fail");
-    let leaked = pollster::block_on(scope.pop());
+    let leaked = rune_core::task::block_on(scope.pop());
     assert!(leaked.is_none(), "format rejection must not leak: {leaked:?}");
     assert_eq!(err.kind, ShaderErrorKind::Rejected);
     assert_eq!(renderer.format(), OFFSCREEN_FORMAT, "failed format switch must leave the renderer unchanged");

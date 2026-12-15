@@ -234,7 +234,7 @@ fn interactive_list(s: &HandState, _: &mut Cx<HandState>) -> El {
 }
 
 #[test]
-fn wheel_notch_from_rest_releases_hover_hold_immediately() {
+fn wheel_notch_from_rest_holds_entries_until_ease_settles() {
     let mut rt = Runtime::new(HandState::default(), interactive_list, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.pointer_move(100.0, 110.0);
@@ -242,26 +242,39 @@ fn wheel_notch_from_rest_releases_hover_hold_immediately() {
     rt.frame(DT_120);
     assert_eq!(rt.state.hover_changes, [(5, true)], "hovering r5 at rest");
 
-    // A single mouse-wheel notch from rest must release hover hold after entering ScrollMode::Wheel,
-    // so hover updates while the ease is still in flight (not held on r5 until landing).
+    // A mouse-wheel notch leaves r5 as it scrolls off the pointer and holds new entries until
+    // the ease has landed and the hand-scroll settle window ends.
     rt.wheel_event(WheelEvent::new(0.0, -200.0).at(100.0, 110.0).notch(true));
-    assert!(rt.pointer.hover_hold().released(), "wheel_notch must transition HoverHold to Released from rest");
+    assert!(!rt.pointer.hover_hold().released(), "wheel_notch must not release HoverHold");
 
-    let mut changed_mid_ease = false;
+    let mut ease_frames = 0usize;
     for _ in 0..120 {
-        let animating = rt.frame(DT_120);
-        if animating && rt.state.hover_changes.len() > 1 {
-            changed_mid_ease = true;
+        rt.frame(DT_120);
+        let easing = rt.scroll.has_active_wheel_ease();
+        if easing {
+            ease_frames += 1;
+            assert!(
+                !rt.state.hover_changes.iter().any(|&(k, inside)| inside && k != 5),
+                "no passing row may enter mid-ease: {:?}",
+                rt.state.hover_changes
+            );
+        } else {
+            break;
         }
-        if !animating { break; }
     }
-    assert!(changed_mid_ease, "hover must follow rows under the pointer during wheel notch ease: {:?}", rt.state.hover_changes);
-    assert_eq!(rt.state.hover_changes.last(), Some(&(15, true)));
+    assert!(ease_frames > 3, "notch eased across multiple frames");
+    assert_eq!(rt.state.hover_changes, [(5, true), (5, false)], "r5 left as carried off; r15 still waits");
+
+    let due = rt.wake_deadline().expect("hand-scroll settle wake armed after ease lands");
+    rt.frame((due - rt.clock).max(0.0));
+    rt.frame(DT_120);
+    assert_eq!(rt.state.hover_changes, [(5, true), (5, false), (15, true)]);
     assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None, "no lingering wake after hover resolves");
 }
 
 #[test]
-fn horizontal_wheel_notch_from_rest_releases_hover_hold_immediately() {
+fn horizontal_wheel_notch_from_rest_holds_entries_until_ease_settles() {
     fn tiles(_: &Vec<(usize, bool)>, _: &mut Cx<Vec<(usize, bool)>>) -> El {
         let strip = row().h_full().children((0..30).map(|k| {
             el().key(format!("t{k}")).size(40.0, 100.0)
@@ -277,18 +290,32 @@ fn horizontal_wheel_notch_from_rest_releases_hover_hold_immediately() {
     assert_eq!(rt.state, [(2, true)]);
 
     rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(100.0, 50.0).notch(true));
-    assert!(rt.pointer.hover_hold().released(), "horizontal wheel notch must release HoverHold from rest");
+    assert!(!rt.pointer.hover_hold().released(), "horizontal wheel notch must not release HoverHold");
 
-    let mut changed_mid_ease = false;
+    let mut ease_frames = 0usize;
     for _ in 0..120 {
-        let animating = rt.frame(DT_120);
-        if animating && rt.state.len() > 1 {
-            changed_mid_ease = true;
+        rt.frame(DT_120);
+        let easing = rt.scroll.has_active_wheel_ease();
+        if easing {
+            ease_frames += 1;
+            assert!(
+                !rt.state.iter().any(|&(k, inside)| inside && k != 2),
+                "no passing tile may enter mid-ease: {:?}",
+                rt.state
+            );
+        } else {
+            break;
         }
-        if !animating { break; }
     }
-    assert!(changed_mid_ease, "hover must track tiles moving under pointer during horizontal wheel ease: {:?}", rt.state);
-    assert_eq!(rt.state.last(), Some(&(7, true)));
+    assert!(ease_frames > 3, "horizontal notch eased across multiple frames");
+    assert_eq!(rt.state, [(2, true), (2, false)], "t2 left as carried off; t7 still waits");
+
+    let due = rt.wake_deadline().expect("hand-scroll settle wake armed after ease lands");
+    rt.frame((due - rt.clock).max(0.0));
+    rt.frame(DT_120);
+    assert_eq!(rt.state, [(2, true), (2, false), (7, true)]);
+    assert!(!rt.pointer.hover_hold().held());
+    assert_eq!(rt.wake_deadline(), None, "no lingering wake after horizontal hover resolves");
 }
 
 #[test]
@@ -380,4 +407,193 @@ fn scroll_to_with_hand_releases_hover_cancels_press_and_reports_direct() {
     rt_rm.pointer_up(100.0, 110.0);
     rt_rm.frame(DT_120);
     assert!(rt_rm.state.clicks.is_empty(), "reduced-motion hand scroll must cancel held press");
+}
+
+#[test]
+fn clamp_bounds_lands_or_rebases_overtaken_wheel_eases_without_stretching_duration() {
+    for curve in [WheelCurve::Chromium, WheelCurve::FastStart] {
+        // 1. Upper clamp when collapse overtakes the target (`hi <= to < value()`): lands at `hi`.
+        let mut overtaken = WheelEase::new(500.0, 480.0, 1.0, curve);
+        overtaken.clamp_bounds(0.0, 470.0, 1.0);
+        assert!(overtaken.done(), "{curve:?}: overtaken ease must land immediately");
+        assert!(!overtaken.is_fresh(), "{curve:?}: landed ease must not stay fresh");
+        assert_eq!(overtaken.value(), 470.0);
+        assert_eq!(overtaken.target(), 470.0);
+        // Subsequent bound growth must never spring back above `hi`.
+        overtaken.clamp_bounds(0.0, 566.0, 1.0);
+        overtaken.advance(DT_60, false);
+        assert_eq!(overtaken.value(), 470.0, "{curve:?}: landed ease must stay at 470 after growth");
+
+        // 2. Upper clamp when partially overtaken (`to < hi < value()`): rebases from `hi` toward `to`
+        //    so next-frame bound growth steps strictly downward toward `to` without jumping back.
+        let mut partial = WheelEase::new(500.0, 380.0, 1.0, curve);
+        partial.clamp_bounds(0.0, 470.0, 1.0);
+        assert!(!partial.done(), "{curve:?}: partially overtaken ease must keep gliding toward target");
+        assert_eq!(partial.value(), 470.0, "{curve:?}: rebased start must equal hi");
+        assert_eq!(partial.target(), 380.0);
+        // Frame T1 advance, then Frame T2 bound growth (+96 pt).
+        partial.advance(DT_60, false);
+        let t1 = partial.value();
+        assert!(t1 <= 470.0 + 1e-6, "{curve:?}: T1 value {t1} must not exceed hi=470");
+        partial.clamp_bounds(0.0, 566.0, 1.0);
+        partial.advance(DT_60, false);
+        let t2 = partial.value();
+        assert!(
+            t2 < 470.0 && t2 < t1 + 1e-6,
+            "{curve:?}: T2 value {t2} must step strictly below hi=470 (T1={t1}) even after +96 growth"
+        );
+        // Follow after clamp_bounds stays consistent with `applied == from`.
+        let before_follow = partial.value();
+        partial.applied(before_follow);
+        partial.follow(before_follow);
+        assert!((partial.value() - before_follow).abs() < 1e-9);
+
+        // 3. Lower clamp symmetry (`value() < lo`): lands when `to <= lo`, rebases when `to > lo`.
+        let mut low_land = WheelEase::new(10.0, 20.0, 1.0, curve);
+        low_land.clamp_bounds(25.0, 200.0, 1.0);
+        assert!(low_land.done() && low_land.value() == 25.0 && low_land.target() == 25.0);
+
+        let mut low_rebase = WheelEase::new(10.0, 140.0, 1.0, curve);
+        low_rebase.clamp_bounds(25.0, 200.0, 1.0);
+        assert!(!low_rebase.done() && low_rebase.value() == 25.0 && low_rebase.target() == 140.0);
+        low_rebase.advance(DT_60, false);
+        low_rebase.advance(DT_60, false);
+        assert!(low_rebase.value() > 25.0, "{curve:?}: lower rebase must step strictly above lo=25");
+    }
+
+    // 4. Repeated collapse frames never stretch a Bézier ease's remaining duration and preserve
+    //    upward velocity while zeroing opposing velocity.
+    let mut bez = WheelEase::new(500.0, 300.0, 1.0, WheelCurve::Chromium);
+    bez.advance(DT_60, false); // consume fresh
+    bez.advance(DT_60 * 3.0, false); // ~50 ms into 200 ms ease
+    let v_up = bez.velocity();
+    assert!(v_up < 0.0, "upward ease must have negative velocity, got {v_up}");
+    let prev_remaining = match bez.kind {
+        CurveKind::Bezier { duration, .. } => duration - bez.t,
+        CurveKind::Spring { .. } => unreachable!(),
+    };
+    let hi = bez.value() - 10.0;
+    bez.clamp_bounds(0.0, hi, 1.0);
+    let next_dur = match bez.kind {
+        CurveKind::Bezier { duration, .. } => duration,
+        CurveKind::Spring { .. } => unreachable!(),
+    };
+    assert!(
+        next_dur <= prev_remaining + 1e-9,
+        "repeated clamp_bounds must cap Bézier duration to remaining ({next_dur} > {prev_remaining})"
+    );
+    assert!(bez.velocity() < 0.0, "upward velocity must be preserved after upper rebase");
+    bez.advance(DT_60, false);
+    assert!(bez.value() < hi, "rebased upward Bézier must continue strictly below hi");
+
+    // 5. Target-only clamp (`lo <= value() <= hi`, `to > hi`) retargets cleanly into `[lo, hi]`.
+    let mut target_only = WheelEase::new(100.0, 500.0, 1.0, WheelCurve::FastStart);
+    target_only.advance(DT_60, false);
+    let mid = target_only.value();
+    assert!(mid > 100.0 && mid < 300.0);
+    target_only.clamp_bounds(0.0, 300.0, 1.0);
+    assert_eq!(target_only.target(), 300.0);
+    assert!((target_only.value() - mid).abs() < 1e-4);
+}
+
+#[test]
+fn release_pin_clears_aimed_at_end_on_in_flight_wheel_ease() {
+    #[derive(Clone, Copy)]
+    struct PinWheelState {
+        tail_h: f32,
+    }
+    fn pin_wheel_view(s: &PinWheelState, _: &mut Cx<PinWheelState>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("body").w_full().h(600.0))
+                    .child(el().key("tail").w_full().h(s.tail_h)),
+            )
+    }
+
+    let mut rt = Runtime::new(PinWheelState { tail_h: 40.0 }, pin_wheel_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(true);
+    rt.frame(0.0);
+    rt.frame(DT_60);
+    assert_eq!(rt.scroll_pinned("vp"), Some(true));
+
+    // Scroll up first so we are away from bottom (without latching a Precise wheel run), then
+    // start a downward end-aimed wheel notch.
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 200.0));
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_pinned("vp"), Some(false));
+    rt.wheel_event(WheelEvent::new(0.0, -300.0).at(100.0, 100.0).notch(true));
+
+    let vp_i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("missing vp");
+    let vp_id = rt.tree.nodes[vp_i].id;
+    let aimed_before = rt
+        .scroll
+        .scrolls
+        .get(&vp_id)
+        .and_then(|st| st.mode.wheel())
+        .map(|c| c.ends_at_end());
+    assert_eq!(aimed_before, Some(true), "downward notch to bottom must arm aimed_at_end");
+
+    // Explicit release_stick_bottom must clear aimed_at_end on the in-flight WheelEase so tail
+    // growth does not drag the wheel target to the new bottom or re-pin.
+    let old_max = rt.scroll_max_f64("vp").expect("vp max").1;
+    rt.update(|s, tx| {
+        tx.release_stick_bottom("vp");
+        s.tail_h += 96.0;
+    });
+    rt.frame(0.0);
+    let aimed_after = rt
+        .scroll
+        .scrolls
+        .get(&vp_id)
+        .and_then(|st| st.mode.wheel())
+        .map(|c| c.ends_at_end());
+    assert_eq!(aimed_after, Some(false), "release_pin must clear aimed_at_end on WheelEase");
+
+    for _ in 0..40 {
+        rt.frame(DT_60);
+    }
+    let final_y = scroll_offset(&rt, "vp").0;
+    assert!(
+        final_y <= old_max + 1.0,
+        "released wheel ease must not chase +96 tail growth (final={final_y}, old_max={old_max})"
+    );
+    assert_eq!(rt.scroll_pinned("vp"), Some(false), "released wheel ease must remain detached");
+}
+
+#[test]
+fn clamp_bounds_rebased_bezier_is_strictly_monotonic_without_overshoot() {
+    // Reproduces the 500 -> 380 Chromium ease with 100 ms elapsed, clamped to 420 then grown by
+    // +96 to 516 at 120 Hz: clamping the rebased control point y1 into [0, y2] guarantees zero
+    // late-curve overshoot/reversal near u = 1.
+    let mut ease = WheelEase::new(500.0, 380.0, 1.0, WheelCurve::Chromium);
+    ease.advance(DT_120, false); // consume fresh frame
+    for _ in 0..12 {
+        ease.advance(DT_120, false); // 100 ms elapsed
+    }
+    assert!(ease.value() > 420.0, "expected active value above 420 before clamp");
+    ease.clamp_bounds(0.0, 420.0, 1.0);
+    assert_eq!(ease.value(), 420.0);
+    ease.clamp_bounds(0.0, 516.0, 1.0);
+
+    let mut prev = ease.value();
+    for step in 0..120 {
+        ease.advance(DT_120, false);
+        let cur = ease.value();
+        assert!(
+            cur <= prev,
+            "rebased Chromium ease reversed at 120 Hz step {step}: {prev:.9} -> {cur:.9}"
+        );
+        prev = cur;
+        if ease.done() {
+            break;
+        }
+    }
+    assert!(ease.done(), "rebased ease must settle");
+    assert_eq!(ease.value(), 380.0);
 }

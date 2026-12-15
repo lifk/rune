@@ -2,6 +2,11 @@
 //! fits its content asks for (`App::fit_content_height`), and the title (`Tx::set_title`).
 use super::*;
 
+mod fit;
+mod presentation;
+use presentation::FitHold;
+pub(crate) use presentation::{FitWindow, Latched, Title};
+
 /// Window/host boundary state owned by [`RuntimeCore`]: system settings, zoom, titlebar, window
 /// frame/title/fit/minimize requests, popups, file dialogs, open-URL requests, accessibility and
 /// web page bands.
@@ -12,6 +17,7 @@ pub(crate) struct HostState {
     pub(in crate::runtime) titlebar_inset: f32,
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
+    pub(in crate::runtime) has_native_menubar: bool,
     /// Confirmed OS-active whole-window backdrop reported by [`Cx::window_backdrop`].
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     /// Bitmask of non-`None` `WindowBackdrop` variants currently supported by the active host
@@ -19,6 +25,9 @@ pub(crate) struct HostState {
     pub(in crate::runtime) window_backdrop_supported: u8,
     /// Active renderer backing this window or overlay, reported by [`Cx::renderer_kind`].
     pub(in crate::runtime) renderer_kind: crate::RendererKind,
+    /// Settled rendering tier backing this window, or `None` while probing / pending CPU-first
+    /// handover or unclassified, reported by [`Cx::render_tier`] and [`Runtime::render_tier`].
+    pub(in crate::runtime) render_tier: Option<crate::RenderTier>,
     /// When `true` on a transparent window, `clear_color()` clears to an opaque theme-matched
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     pub(in crate::runtime) backdrop_opaque_fallback: bool,
@@ -32,9 +41,20 @@ pub(crate) struct HostState {
     pub(in crate::runtime) system_increased_contrast: bool,
     /// What [`Cx::system_text_scale`] reports (`1.0` by default).
     pub(in crate::runtime) system_text_scale: f32,
+    /// What [`Cx::large_content_viewer_enabled`] reports (`false` off iOS).
+    pub(in crate::runtime) large_content_viewer_enabled: bool,
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
+    /// What [`Cx::bold_text`] reports.
+    pub(in crate::runtime) system_bold_text: bool,
+    /// What [`Cx::button_shapes`] reports.
+    pub(in crate::runtime) system_button_shapes: bool,
+    /// What [`Cx::differentiate_without_color`] reports.
+    pub(in crate::runtime) system_differentiate_without_color: bool,
+    /// What [`Cx::invert_colors`] reports.
+    pub(in crate::runtime) system_invert_colors: bool,
     pub(in crate::runtime) scroll_bars: system_settings::ScrollBarHost,
+    pub(in crate::runtime) companion: rest::CompanionStore,
     /// Preferred languages set via `Runtime::set_languages`, browser `languagechange`, or Windows `WM_SETTINGCHANGE` (`None`: lazy OS query).
     pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
     /// True when `Runtime::set_languages` explicitly overrode OS language detection.
@@ -44,6 +64,12 @@ pub(crate) struct HostState {
     pub(in crate::runtime) languages_gen: u64,
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
+    /// System 12/24-hour preference (`None`: lazy OS query).
+    pub(in crate::runtime) system_hour_cycle: Option<crate::HourCycle>,
+    /// True when `Runtime::set_system_hour_cycle` explicitly overrode OS hour-cycle detection.
+    pub(in crate::runtime) system_hour_cycle_override: bool,
+    #[cfg(target_os = "windows")]
+    pub(in crate::runtime) hour_cycle_setting_gen: u64,
     pub(crate) native_overlay: bool,
     /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
     /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
@@ -62,14 +88,27 @@ pub(crate) struct HostState {
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
     pub(in crate::runtime) window_pixels: Option<(i32, i32)>,
     pub(in crate::runtime) window_focused: Option<bool>,
+    /// Whether the last committed base view (or a reused `memo` / `region`) read `Cx::window_focused`.
+    pub(in crate::runtime) window_focused_read: bool,
     /// Per-window focus/press state for classifying [`Tx::press_activation`].
     pub(in crate::runtime) press_activation: crate::input::press_activation::WindowFocusActivation,
     /// The host's window frame isn't moving or about to: set by the host before each frame.
     pub(crate) window_resting: bool,
     /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
     pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
+    /// A whole-window opacity change (`Tx::set_window_opacity` / `WindowHandle::set_opacity`).
+    pub(crate) window_opacity: Option<crate::window::opacity::OpacityRequest>,
     /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
     pub(in crate::runtime) window_key: Option<Rc<str>>,
+    /// Current browser page URL (`Cx::current_url`, `Runtime::current_url`), seeded on web
+    /// startup and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and
+    /// `Tx::replace_url`.
+    pub(in crate::runtime) current_url: Option<Rc<str>>,
+    /// Whether this live web runtime mirrors the shared thread-local live page URL cell so
+    /// reentrant `web::push_url` / `web::replace_url` calls update `Cx::current_url` immediately.
+    pub(in crate::runtime) syncs_live_page_url: bool,
+    /// Last `web_history::live_page_url_gen()` synced into `current_url`.
+    pub(in crate::runtime) live_url_gen: u64,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
@@ -100,13 +139,21 @@ pub(crate) struct HostState {
     pub(crate) keep_awake: bool,
     /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
     pub(crate) window_keep_awake: Option<bool>,
+    /// Whether an `on_frame_landed` hook is installed (gates zero-cost queueing).
+    pub(crate) has_on_frame_landed: bool,
 
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
     pub(crate) document_edited: Latched<bool>,
+    /// Web `beforeunload` dirty-state guard (`App::confirm_leave`, `Tx::set_confirm_leave`).
+    pub(crate) confirm_leave: Latched<bool>,
+    /// Per-screen mobile system chrome (`App::system_chrome`, `Tx::set_system_chrome`, `WindowHandle::set_system_chrome`).
+    pub(crate) system_chrome: Latched<crate::SystemChrome>,
+    /// Live cell mirroring `system_chrome` for per-read `memo` / `region` invalidation (`Cx::system_chrome`).
+    pub(in crate::runtime) system_chrome_cell: Rc<std::cell::Cell<crate::SystemChrome>>,
     /// How the root fits its content (`App::fit_content_height` sets `ContentSizing::FitHeight`;
-    /// `ConfiguredOverlay::sizing` / `fit_content_height` sets any `ContentSizing` mode).
+    /// `OverlaySpec::sizing` / `fit_content_height` sets any `ContentSizing` mode).
     pub(crate) content_sizing: crate::ContentSizing,
     /// Optional root `(min_size, max_size)` bounds in window points for content-sized overlays.
     pub(crate) content_limits: crate::overlay::sizing::SizeLimits,
@@ -129,10 +176,18 @@ pub(crate) struct HostState {
     pub(crate) minimize: crate::window::Minimize,
     /// Links handlers asked to open that this runtime left unopened (`Runtime::take_url_requests`).
     url_requests: Vec<String>,
+    /// History updates (`Tx::push_url` / `Tx::replace_url`) recorded in headless runs (`Runtime::take_history_requests`).
+    history_requests: Vec<crate::open_url::HistoryRequest>,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
-    /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
+    /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
+    look_up_requests: Vec<crate::LookUpRequest>,
+    /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
     url_scheme_requests: Vec<String>,
+    /// Schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to restore in headless runs (`Runtime::take_url_scheme_restore_requests`).
+    url_scheme_restore_requests: Vec<String>,
+    /// In-memory URL scheme handler map used by headless runs and tests without touching the host OS.
+    headless_url_schemes: std::collections::BTreeMap<String, crate::UrlSchemeHandler>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
     /// True on a live Wayland window host that defers external link opens so it can attach an
@@ -154,6 +209,38 @@ pub(crate) struct HostState {
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_seq: u64,
+    /// Live flag mirroring `popup_fallback.is_open()` for `Cx::popup_menu_fallback_open`.
+    pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    /// Hosting display EDR headroom (`Cx::edr_headroom`, `Frame::edr_headroom`, `Runtime::edr_headroom`).
+    pub(crate) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::edr_headroom`.
+    pub(crate) edr_headroom_read: bool,
+    /// Per-window settled custom element shader statuses (`Cx::shader_status`, `Cx::is_shader_ready`).
+    pub(crate) shader_statuses: cx::shader_status::ShaderStatusCell,
+    /// Shader content hashes queried by the last committed view (or any reused `memo` / `region`).
+    pub(crate) shader_status_reads: Vec<u64>,
+    /// Host network reachability snapshot (`Cx::network_status`, `Runtime::network_status`).
+    pub(crate) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
+    pub(crate) network_status_read: bool,
+    /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
+    pub(crate) has_on_network_change: bool,
+    /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
+    pub(crate) clock_generation: Rc<std::cell::Cell<u64>>,
+    /// Whether the non-retained base view (or its reused `memo` / `region`) read `Cx::clock_generation`.
+    pub(crate) clock_generation_read: bool,
+    /// Whether any committed view, memo, or region read `Cx::clock_generation` since the last
+    /// dormant-memo invalidation (so stopping desktop monitoring invalidates dormant cached memos).
+    pub(crate) clock_generation_cached: bool,
+    /// Non-retained base view's earliest `Cx::wake_at_wall_time` / `Cx::wake_at_unix` deadline.
+    pub(crate) base_view_wall_wake: Option<i128>,
+    /// Whether an `App::on_clock_change` hook is installed (gates lazy desktop watcher).
+    pub(crate) has_on_clock_change: bool,
+    /// Current wall-clock timestamp (nanoseconds since `UNIX_EPOCH`) refreshed before every view measure
+    /// so `Cx::wall_time` and `Read::WallWake` stay consistent across views and memos.
+    pub(crate) wall_now_ns: Rc<std::cell::Cell<i128>>,
+    /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
+    pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
     #[cfg(test)]
     pub(crate) force_popup_menu_fallback: bool,
@@ -187,6 +274,9 @@ pub(crate) struct HostState {
     /// True when the embedding host presents user-presence prompts itself rather than refusing them.
     #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub(crate) user_presence_host: bool,
+    /// Updated by the window host before each `a11y_turn` so `SemanticView::motion_active`
+    /// paces accessibility updates during animated window frame/opacity transitions.
+    pub(crate) window_motion_moving: bool,
     /// The user-presence request (`Tx::request_user_presence`) and id-fenced callbacks.
     pub(in crate::runtime) user_presence: crate::user_presence::Presence,
     /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
@@ -200,6 +290,16 @@ pub(crate) struct HostState {
     pub(crate) haptics: crate::haptics::Haptics,
     /// The accessibility tree, while an assistive client listens (`a11y/tree.rs`).
     pub(in crate::runtime) a11y: Option<Box<crate::a11y::tree::A11yTree>>,
+    /// Monotonic counter feeding `SemanticRevision` across deactivate/reactivate cycles.
+    pub(in crate::runtime) a11y_revision: u64,
+    /// Whether the OS currently reports an active screen reader (defaults to `false` in
+    /// `Runtime::new` so headless tests stay deterministic).
+    pub(crate) system_screen_reader: bool,
+    /// Covered-window screen-reader refresh pacer (`a11y/covered.rs`).
+    pub(in crate::runtime) covered_a11y: crate::a11y::covered::State,
+    /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
+    /// (such as uncovering and drawing a visible frame) invalidates the stale deadline.
+    pub(in crate::runtime) covered_a11y_commit: u64,
     /// The band of a taller document the window draws (`App::web_document`).
     pub(in crate::runtime) page: Option<web_page::Page>,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
@@ -221,7 +321,10 @@ pub(crate) struct HostState {
     /// Bottom overlap of an on-screen software keyboard in logical points
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
-    pub(in crate::runtime) keyboard_inset: f32,
+    pub(in crate::runtime) keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker,
+    /// Latched `true` once the view reads `Cx::keyboard_inset` or `Cx::visible_viewport`, so the
+    /// web shell suppresses whole-canvas `keyboardShift` when the app handles keyboard layout itself.
+    pub(in crate::runtime) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
     /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -229,12 +332,17 @@ pub(crate) struct HostState {
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Host overrides for `Cx::visible_viewport`, `Cx::unoccluded_viewport_size`, and
+    /// `Cx::keyboard_resizes_viewport`, in logical window points.
+    pub(in crate::runtime) viewport_state: cx::viewport::HostViewportState,
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
+    pub(crate) foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
 }
 
 impl HostState {
@@ -242,15 +350,19 @@ impl HostState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new(viewport: (f32, f32), env: &Env) -> Self {
+        let scroll_bars = system_settings::ScrollBarHost::default();
+        let companion = rest::CompanionStore::new(scroll_bars.runtime_id);
         Self {
             zoom: zoom::Zoom { k: 1.0, window: viewport, window_scale: env.scale },
             titlebar: Default::default(),
             titlebar_inset: 0.0,
             maximized: false,
             full_screen: false,
+            has_native_menubar: false,
             window_backdrop: crate::WindowBackdrop::None,
             window_backdrop_supported: 0,
             renderer_kind: crate::RendererKind::Gpu,
+            render_tier: None,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
             system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
@@ -258,13 +370,23 @@ impl HostState {
             system_contrast: None,
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
+            large_content_viewer_enabled: false,
             system_reduced_transparency: false,
-            scroll_bars: Default::default(),
+            system_bold_text: false,
+            system_button_shapes: false,
+            system_differentiate_without_color: false,
+            system_invert_colors: false,
+            scroll_bars,
+            companion,
             system_languages: None,
             system_languages_override: false,
             languages_gen: 0,
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
+            system_hour_cycle: None,
+            system_hour_cycle_override: false,
+            #[cfg(target_os = "windows")]
+            hour_cycle_setting_gen: 0,
             native_overlay: false,
             nonactivating_overlay: false,
             surface_stats: None,
@@ -274,10 +396,15 @@ impl HostState {
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
+            window_focused_read: false,
             press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
+            window_opacity: None,
             window_key: None,
+            current_url: None,
+            syncs_live_page_url: false,
+            live_url_gen: 0,
             window_title: Default::default(),
             window_color_scheme: None,
             color_scheme: crate::ColorScheme::System,
@@ -291,9 +418,13 @@ impl HostState {
             window_aspect_ratio: None,
             keep_awake: false,
             window_keep_awake: None,
+            has_on_frame_landed: false,
 
             represented_file: Default::default(),
             document_edited: Default::default(),
+            confirm_leave: Default::default(),
+            system_chrome: Default::default(),
+            system_chrome_cell: Rc::new(std::cell::Cell::new(crate::SystemChrome::default())),
             content_sizing: crate::ContentSizing::Fixed,
             content_limits: (None, None),
             fit: Default::default(),
@@ -303,8 +434,12 @@ impl HostState {
             hold_frame: None,
             minimize: Default::default(),
             url_requests: Vec::new(),
+            history_requests: Vec::new(),
             path_requests: Vec::new(),
+            look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
+            url_scheme_restore_requests: Vec::new(),
+            headless_url_schemes: std::collections::BTreeMap::new(),
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
@@ -315,6 +450,21 @@ impl HostState {
             in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
+            popup_fallback_open: Rc::new(std::cell::Cell::new(false)),
+            edr_headroom: Rc::new(std::cell::Cell::new(crate::EdrHeadroom::SDR)),
+            edr_headroom_read: false,
+            shader_statuses: Default::default(),
+            shader_status_reads: Vec::new(),
+            network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
+            network_status_read: false,
+            has_on_network_change: false,
+            clock_generation: Rc::new(std::cell::Cell::new(0)),
+            clock_generation_read: false,
+            clock_generation_cached: false,
+            base_view_wall_wake: None,
+            has_on_clock_change: false,
+            wall_now_ns: Rc::new(std::cell::Cell::new(0)),
+            popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,
             field_menu_fallback: None,
@@ -330,6 +480,7 @@ impl HostState {
             share_sheets: false,
             sharing: Default::default(),
             user_presence_host: false,
+            window_motion_moving: false,
             user_presence: Default::default(),
             frame_captures: Default::default(),
             after_presented: Default::default(),
@@ -337,6 +488,10 @@ impl HostState {
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,
+            a11y_revision: 0,
+            system_screen_reader: false,
+            covered_a11y: crate::a11y::covered::State::Idle,
+            covered_a11y_commit: 0,
             page: None,
             wm_state: crate::WindowManagerState::default(),
             wm_state_read: false,
@@ -347,11 +502,14 @@ impl HostState {
             #[cfg(target_os = "windows")]
             tablet_setting_gen: 0,
             safe_area: None,
-            keyboard_inset: 0.0,
+            keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker::default(),
+            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
             display_features: None,
             visual_viewport_y: None,
+            viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
         }
     }
 
@@ -364,7 +522,7 @@ impl HostState {
     }
 
     #[inline]
-    pub(super) fn window_origin(&self) -> (f32, f32) {
+    pub(crate) fn window_origin(&self) -> (f32, f32) {
         self.window_origin
     }
 
@@ -386,6 +544,18 @@ impl HostState {
     #[inline]
     pub(crate) fn push_url_request(&mut self, url: String) {
         self.url_requests.push(url);
+    }
+
+    /// Takes browser history mutations (`Tx::push_url` / `Tx::replace_url`) recorded in headless
+    /// runs and tests.
+    #[inline]
+    pub(crate) fn take_history_requests(&mut self) -> Vec<crate::open_url::HistoryRequest> {
+        std::mem::take(&mut self.history_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_history_request(&mut self, req: crate::open_url::HistoryRequest) {
+        self.history_requests.push(req);
     }
 
     #[inline]
@@ -427,6 +597,38 @@ impl HostState {
         self.url_scheme_requests.push(scheme);
     }
 
+    /// Takes the schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to
+    /// restore in headless runs and tests.
+    #[inline]
+    pub(crate) fn take_url_scheme_restore_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.url_scheme_restore_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_url_scheme_restore_request(&mut self, scheme: String) {
+        self.url_scheme_restore_requests.push(scheme);
+    }
+
+    #[inline]
+    pub(crate) fn headless_url_scheme_handler(
+        &self,
+        scheme: &str,
+    ) -> Option<&crate::UrlSchemeHandler> {
+        self.headless_url_schemes.get(scheme)
+    }
+
+    #[inline]
+    pub(crate) fn set_headless_url_scheme_handler(
+        &mut self,
+        scheme: String,
+        handler: Option<crate::UrlSchemeHandler>,
+    ) {
+        match handler {
+            Some(h) => { self.headless_url_schemes.insert(scheme, h); }
+            None => { self.headless_url_schemes.remove(&scheme); }
+        }
+    }
+
     /// Takes the local path requests handlers asked to open or reveal that this runtime didn't
     /// execute natively: all of them in a headless run or test, none in a window.
     #[inline]
@@ -437,6 +639,23 @@ impl HostState {
     #[inline]
     pub(crate) fn push_path_request(&mut self, request: crate::open_path::PathRequest) {
         self.path_requests.push(request);
+    }
+
+    /// Takes queued system Look Up requests (`Tx::look_up`).
+    #[inline]
+    pub(crate) fn take_look_up_requests(&mut self) -> Vec<crate::LookUpRequest> {
+        std::mem::take(&mut self.look_up_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_look_up_request(&mut self, request: crate::LookUpRequest) {
+        self.look_up_requests.push(request);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn window_motion_moving(&self) -> bool {
+        self.window_motion_moving
     }
 
     #[inline]
@@ -457,6 +676,19 @@ impl HostState {
     #[inline]
     pub(crate) fn a11y_deactivate(&mut self) {
         self.a11y = None;
+        self.covered_a11y.reset();
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision {
+        crate::a11y::SemanticRevision::new(self.a11y_revision)
+    }
+
+    #[inline]
+    pub(crate) fn next_a11y_revision(&mut self) -> crate::a11y::SemanticRevision {
+        self.a11y_revision = self.a11y_revision.saturating_add(1);
+        crate::a11y::SemanticRevision::new(self.a11y_revision)
     }
 
     #[cfg(test)]
@@ -473,401 +705,6 @@ impl HostState {
     #[inline]
     pub(crate) fn set_app_stats(&mut self, stats: Option<fn() -> String>) {
         self.app_stats = stats;
-    }
-
-    /// Asks the window for the content's new height, on this commit's spring. The first
-    /// commit, a viewport change and `Tx::instant` jump.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fit_window(
-        &mut self,
-        size: (f32, f32),
-        viewport: (f32, f32),
-        scale: f32,
-        reduced_motion: bool,
-        headless: bool,
-        tx: &Tx,
-        first: bool,
-    ) {
-        // An overlay resizes through its host in window points at `window_scale`, matching
-        // `measure_content` and `OverlayCore::canvas_size` under `Cx::zoom`.
-        if self.native_overlay {
-            let w = if self.content_sizing.fits_width() { self.content_height_from(size.0) } else { self.zoom.window.0 };
-            let h = if self.content_sizing.fits_height() { self.content_height_from(size.1) } else { self.zoom.window.1 };
-            let next = (w, h);
-            if next == self.zoom.window { return; }
-            self.overlay_fit = Some(next);
-            return;
-        }
-        if !self.content_sizing.fits_height() { return; }
-        let height = size.1.ceil_to(scale).max(1.0);
-        let center = self.fit.take_center_on_first_fit();
-        if !self.fit.ask(height, viewport.1) { return; }
-        let jump = first || tx.commit.snaps() || tx.relayout || reduced_motion;
-        // Only a macOS window and headless runs move the frame on a spring.
-        if !jump && self.window_resting && (cfg!(target_os = "macos") || headless) { self.fit.hold = FitHold::Asked; }
-        let request = crate::window::frame::FrameRequest {
-            size: Some((viewport.0, height)), animate: !jump,
-            spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)),
-            center,
-            resize_drag: None,
-        };
-        self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
-    }
-
-    #[inline]
-    pub(super) fn content_height_from(&self, view_height: f32) -> f32 {
-        (view_height * self.zoom.k).ceil_to(self.zoom.window_scale).max(1.0)
-    }
-
-    #[inline]
-    pub(crate) fn set_fit_height(&mut self, on: bool) {
-        self.content_sizing = if on { crate::ContentSizing::FitHeight } else { crate::ContentSizing::Fixed };
-    }
-
-    #[inline]
-    pub(crate) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
-        self.color_scheme = scheme;
-    }
-
-    #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
-    pub(crate) fn set_theme_override(&mut self, scheme: Option<crate::ColorScheme>) {
-        self.theme_override = scheme;
-    }
-
-    #[inline]
-    pub(crate) fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
-        self.resize_anchor = anchor;
-    }
-
-    #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) const fn fit_height(&self) -> bool {
-        matches!(self.content_sizing, crate::ContentSizing::FitHeight)
-    }
-
-    /// Someone resized a window that fits its content (not a page's band) to `height`: it
-    /// goes back to the content's height.
-    #[inline]
-    pub(super) fn fit_resized(&mut self, height: f32, current_height: f32) -> bool {
-        self.content_sizing.fits_height() && !self.native_overlay && self.page.is_none() && self.window_resting && self.fit.resized(height, current_height)
-    }
-
-    /// Whether this frame holds its motion for the window (see [`FitHold`]).
-    #[inline]
-    pub(super) fn fit_frame_holds(&mut self) -> bool {
-        self.fit.frame_holds()
-    }
-}
-
-/// The window's title: `AppSpec`'s until a handler sets another, and whether the window has
-/// yet to show the last one set.
-#[derive(Debug, Default)]
-pub(crate) enum Title {
-    /// No title yet: the window hasn't taken `AppSpec`'s.
-    #[default]
-    Unset,
-    /// The title the window shows.
-    Shown(String),
-    /// A title set since the window last showed one.
-    Pending(String),
-}
-
-/// What moves the title on.
-#[derive(Debug)]
-pub(super) enum TitleEvent {
-    /// The window opens with `AppSpec`'s title.
-    Start(String),
-    /// A handler set `title`.
-    Set(String),
-    /// The window showed the title it was given.
-    Shown,
-}
-
-impl Title {
-    /// The title the window opens with, before any handler sets one.
-    pub(crate) fn start(&mut self, title: &str) {
-        *self = std::mem::take(self).step(TitleEvent::Start(title.to_owned())).0;
-    }
-
-    pub(super) fn set(&mut self, title: String) {
-        *self = std::mem::take(self).step(TitleEvent::Set(title)).0;
-    }
-
-    pub(crate) fn current(&self) -> Option<&str> {
-        match self {
-            Title::Unset => None,
-            Title::Shown(title) | Title::Pending(title) => Some(title),
-        }
-    }
-
-    /// A title set since the window last took one, for the window to show.
-    pub(crate) fn take_change(&mut self) -> Option<&str> {
-        let (title, showed) = std::mem::take(self).step(TitleEvent::Shown);
-        *self = title;
-        showed.then(|| self.current()).flatten()
-    }
-
-    /// The title after `event`, and whether the window shows something new.
-    fn step(self, event: TitleEvent) -> (Title, bool) {
-        match (self, event) {
-            (Title::Unset, TitleEvent::Start(title)) => (Title::Shown(title), false),
-            (title, TitleEvent::Start(_)) => (title, false),
-            (title, TitleEvent::Set(next)) if title.current() == Some(next.as_str()) => (title, false),
-            (_, TitleEvent::Set(title)) => (Title::Pending(title), false),
-            (Title::Pending(title), TitleEvent::Shown) => (Title::Shown(title), true),
-            (title, TitleEvent::Shown) => (title, false),
-        }
-    }
-}
-
-/// A latched host-window property seeded from creation options and updated by `Tx`.
-/// Deduplicates repeated sets to the currently applied value, cancels a pending change if a
-/// later `Tx` reverts back to the applied value before the host takes it, and retains the
-/// latest value across native window recreation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Latched<T> {
-    #[default]
-    Unset,
-    /// Value already applied to the native window (or seeded at creation).
-    Applied(T),
-    /// Value updated via `Tx` that differs from `applied` and awaits `Host::shell`.
-    Pending { applied: Option<T>, next: T },
-}
-
-enum LatchedEvent<T> {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    Seed(T),
-    Set(T),
-    TakeChange,
-    MarkApplied,
-}
-
-impl<T: PartialEq> Latched<T> {
-    /// Seeds the initial creation-time value before any `Tx` update runs.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn seed(&mut self, value: T) {
-        *self = std::mem::take(self).step(LatchedEvent::Seed(value)).0;
-    }
-
-    /// Latches a new requested value from `Tx`.
-    pub(crate) fn set(&mut self, value: T) {
-        *self = std::mem::take(self).step(LatchedEvent::Set(value)).0;
-    }
-
-    /// Returns the latest value (applied or pending) for native creation/recreation.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn current(&self) -> Option<&T> {
-        match self {
-            Latched::Unset => None,
-            Latched::Applied(v) | Latched::Pending { next: v, .. } => Some(v),
-        }
-    }
-
-    /// Marks the current value as already applied to a freshly created native window.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn mark_applied(&mut self) {
-        *self = std::mem::take(self).step(LatchedEvent::MarkApplied).0;
-    }
-
-    /// Takes a pending change for the host to apply, transitioning it to `Applied`.
-    pub(crate) fn take_change(&mut self) -> Option<&T> {
-        let (next, changed) = std::mem::take(self).step(LatchedEvent::TakeChange);
-        *self = next;
-        if !changed { return None; }
-        match &*self {
-            Latched::Applied(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn step(self, event: LatchedEvent<T>) -> (Self, bool) {
-        match (self, event) {
-            (Latched::Unset, LatchedEvent::Seed(v)) => (Latched::Applied(v), false),
-            (state, LatchedEvent::Seed(_)) => (state, false),
-            (Latched::Unset, LatchedEvent::Set(v)) => (Latched::Pending { applied: None, next: v }, false),
-            (Latched::Applied(a), LatchedEvent::Set(v)) if a == v => (Latched::Applied(a), false),
-            (Latched::Applied(a), LatchedEvent::Set(v)) => (Latched::Pending { applied: Some(a), next: v }, false),
-            (Latched::Pending { applied: Some(a), .. }, LatchedEvent::Set(v)) if a == v => (Latched::Applied(a), false),
-            (Latched::Pending { applied, .. }, LatchedEvent::Set(v)) => (Latched::Pending { applied, next: v }, false),
-            (Latched::Pending { next, .. }, LatchedEvent::TakeChange) => (Latched::Applied(next), true),
-            (state, LatchedEvent::TakeChange) => (state, false),
-            (Latched::Pending { next, .. }, LatchedEvent::MarkApplied) => (Latched::Applied(next), false),
-            (state, LatchedEvent::MarkApplied) => (state, false),
-        }
-    }
-}
-
-/// A window that fits its content (`App::fit_content_height`): the height it last asked the
-/// window for, and the frame its move starts with.
-#[derive(Debug, Default)]
-pub(crate) struct FitWindow {
-    /// None until it asks, and again once someone else resizes the window.
-    asked: Option<f32>,
-    hold: FitHold,
-    /// When `App::fit_content_height` is paired with `App::centered`, the first content-fit commit
-    /// carries `center: true` so the fitted height lands centred instead of keeping the pre-fit top.
-    center_on_first_fit: bool,
-}
-
-/// A fitting window at rest asked to move. The window can't move until the next frame, so the
-/// frame that asked shows the commit's motion at its start, and the host starts the window's
-/// own move from that frame: both then start moving on the same frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum FitHold {
-    #[default]
-    None,
-    /// A commit asked; the frame's motion step holds.
-    Asked,
-    /// The last frame held, for the host to start the window's move from.
-    Held,
-}
-
-impl FitWindow {
-    /// Whether the window should be asked for `height`: it isn't already asked for it, nor
-    /// (asked for nothing since it was last resized) already `current` tall.
-    fn ask(&mut self, height: f32, current: f32) -> bool {
-        if self.asked.unwrap_or(current) == height { return false; }
-        self.asked = Some(height);
-        true
-    }
-
-    /// The window was resized to `height` from outside: forgets what it asked, so the next
-    /// commit asks for the content's height again. True when that differs from what it asked
-    /// (or, never asked, from `current`).
-    fn resized(&mut self, height: f32, current: f32) -> bool {
-        if (self.asked.unwrap_or(current) - height).abs() <= 0.5 { return false; }
-        self.asked = None;
-        true
-    }
-
-    /// The frame steps its motion: whether a commit asked it to hold.
-    fn frame_holds(&mut self) -> bool {
-        self.hold = if self.hold == FitHold::Asked { FitHold::Held } else { FitHold::None };
-        self.hold == FitHold::Held
-    }
-
-    /// Whether the last frame held its motion for the window, for the host starting the
-    /// window's move. The hold ends with it.
-    pub(crate) fn take_held(&mut self) -> bool {
-        std::mem::take(&mut self.hold) == FitHold::Held
-    }
-
-    /// Arms or clears one-shot centring on the first content-fit commit after native creation.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn set_center_on_first_fit(&mut self, on: bool) {
-        self.center_on_first_fit = on;
-    }
-
-    /// Consumes the pending first-fit centring flag so at most one initial fit commit centres the
-    /// window and later content-height changes honour `ResizeAnchor`.
-    fn take_center_on_first_fit(&mut self) -> bool {
-        std::mem::take(&mut self.center_on_first_fit)
-    }
-}
-
-impl RuntimeCore {
-    /// Asks the window for the content's new height, on this commit's spring. The first
-    /// commit, a viewport change and `Tx::instant` jump.
-    #[inline]
-    pub(super) fn fit_window(&mut self, size: (f32, f32), tx: &Tx, first: bool) {
-        self.host.fit_window(size, self.viewport, self.env.scale, self.reduced_motion, self.wall_start.is_none(), tx, first);
-    }
-
-    /// Grid-aligned vertical offset (in view points) placing a `fit_content_height` root against
-    /// the window's anchored vertical edge (`pins_bottom` or `centers_y`) while the viewport
-    /// height differs from the root's fitted target height. Zero at rest, under top anchors, in
-    /// web page mode, or for native overlays.
-    #[inline]
-    pub(in crate::runtime) fn fit_anchor_offset_for(&self, root_h: f32, anchor: crate::ResizeAnchor) -> f32 {
-        if !self.host.content_sizing.fits_height() || self.host.native_overlay || self.host.page.is_some() {
-            return 0.0;
-        }
-        let frac = anchor.vertical_fraction();
-        if frac == 0.0 {
-            return 0.0;
-        }
-        let scale = self.env.scale.max(1e-3);
-        let fitted = root_h.ceil_to(scale).max(1.0);
-        let raw = (self.viewport.1 - fitted) * frac;
-        if raw == 0.0 {
-            return 0.0;
-        }
-        let snapped = (raw * scale).round() / scale;
-        if snapped == 0.0 { 0.0 } else { snapped }
-    }
-
-    /// Current fitted-window vertical anchor offset for the committed root.
-    #[inline]
-    pub(in crate::runtime) fn fit_anchor_offset(&self) -> f32 {
-        let Some(root) = self.tree.nodes.first() else { return 0.0 };
-        self.fit_anchor_offset_for(root.local.h, self.host.resize_anchor)
-    }
-
-    /// The root's natural height at the current width, in window points (the view's times its
-    /// zoom), measured without committing, so a window that fits its content can open at that
-    /// height.
-    pub(crate) fn content_height(&mut self, app: &dyn ViewDriver) -> f32 {
-        let measured = self.measure_pass(app, &Tx::default(), false);
-        let height = measured.nodes.first().map_or(self.viewport.1, |root| root.local.h);
-        self.discard_measured(measured);
-        self.host.content_height_from(height)
-    }
-
-    /// The root's natural `(width, height)` in window points (view points times `Cx::zoom`),
-    /// measured without committing or firing `apply`, `on_layout`, `on_ready`, `poll`, or timers.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn measure_content(&mut self, app: &dyn ViewDriver) -> (f32, f32) {
-        let measured = self.measure_pass(app, &Tx::default(), false);
-        let zoom = measured.zoom;
-        let size = measured.nodes.first().map_or(self.viewport, |root| (root.local.w, root.local.h));
-        self.discard_measured(measured);
-        (size.0 * zoom, size.1 * zoom)
-    }
-
-    /// The last committed root element's target `(width, height)` in window points from Taffy
-    /// layout (not interpolated spring rects).
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn committed_content_size(&self) -> Option<(f32, f32)> {
-        let root = self.tree.nodes.first()?;
-        Some((root.local.w * self.host.zoom.k, root.local.h * self.host.zoom.k))
-    }
-
-    /// Someone resized a window that fits its content (not a page's band) to `height`: it
-    /// goes back to the content's height.
-    #[inline]
-    pub(super) fn fit_resized(&mut self, height: f32) -> bool {
-        self.host.fit_resized(height, self.viewport.1)
-    }
-
-    /// Whether this frame holds its motion for the window (see [`FitHold`]).
-    #[inline]
-    pub(super) fn fit_frame_holds(&mut self) -> bool {
-        self.host.fit_frame_holds()
-    }
-
-    /// Takes a pending user-initiated close request (`Tx::request_user_close`).
-    #[inline]
-    pub(crate) fn take_user_close_request(&mut self) -> bool {
-        std::mem::take(&mut self.host.user_close_request)
-    }
-
-    /// Takes a latched `Tx::request_urgent_frame` request for the host.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn take_urgent_frame(&mut self) -> bool {
-        std::mem::take(&mut self.host.urgent_frame)
-    }
-
-    /// Takes a latched `Tx::hold_frame` request for the host.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn take_hold_frame(&mut self) -> Option<std::time::Duration> {
-        self.host.hold_frame.take()
-    }
-
-    /// Whether a user-initiated close request is pending for the host.
-    #[inline]
-    pub(crate) fn has_user_close_request(&self) -> bool {
-        self.host.user_close_request
     }
 }
 

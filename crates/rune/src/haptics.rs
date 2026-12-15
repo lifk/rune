@@ -242,9 +242,9 @@ impl Haptics {
         self.head = 0;
         self.len = 0;
         let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(self.ring[(head + i) % MAX_PENDING]);
-        }
+        let first = len.min(MAX_PENDING - head);
+        out.extend_from_slice(&self.ring[head..head + first]);
+        out.extend_from_slice(&self.ring[..len - first]);
         out
     }
 }
@@ -299,7 +299,7 @@ impl crate::Tx {
     /// # struct App { detent: u8 }
     /// # fn next_detent(d: u8) -> u8 { (d + 1) % 6 }
     /// # fn _stop_button() -> El {
-    /// el().key("stop").on_press_tx(|s: &mut App, tx: &mut Tx| {
+    /// el().key("stop").on_press(|s: &mut App, tx: &mut Tx| {
     ///     s.detent = next_detent(s.detent);
     ///     tx.haptic(Haptic::Selection);
     /// })

@@ -1,4 +1,5 @@
-//! Per-role Android TalkBack `screenReaderFocusable` and `heading` policy.
+//! Per-role Android TalkBack `screenReaderFocusable` and `heading` policy, plus live tree
+//! indexing for custom actions, collections, and pane titles.
 //!
 //! Android TalkBack treats a `ScrollView`'s single content child as a list item and merges all
 //! non-focusable text descendants into one announcement unless text stops opt into
@@ -14,11 +15,19 @@
 //!   ancestor or leaf control are marked `screenReaderFocusable = true`, so TalkBack walks them
 //!   individually instead of collapsing a scroll viewport's content.
 //! - The root `Window` node is never screen-reader focusable (it is made passive on the host).
-#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(all(target_os = "android", feature = "accessibility"), test)),
+    allow(dead_code)
+)]
 
-use accesskit::{Action, Affine, Node, NodeId, Rect, Role, TreeUpdate};
+mod index;
 
-use crate::a11y::roles;
+use rune_a11y::{ActionRequest, Node, NodeId, Role, TreeUpdate};
+
+use super::semantics::{
+    ActivePane, AndroidNodeSemantics, CustomActionIdMap, FOCUS_ACCESSIBILITY, FOCUS_INPUT,
+    HOST_VIEW_ID, PaneEvent, diff_pane_events, resolve_custom_action_request,
+};
 use crate::runtime::HashMap;
 
 /// Bitflag returned to `RuneView` for `AccessibilityNodeInfo.setScreenReaderFocusable(true)`.
@@ -75,8 +84,9 @@ const fn resets_grouping_scope(role: Role) -> bool {
     matches!(role, Role::Window | Role::Dialog | Role::AlertDialog | Role::ScrollView)
 }
 
-/// Whether `accesskit_android` maps `class_name` from a role that can ever carry Android focus
+/// Whether `rune_a11y::android` maps `class_name` from a role that can ever carry Android focus
 /// or heading overrides (`Label`, `Image`, or a grouping role mapped to `android.view.View`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn needs_flag_lookup(class_name: &str) -> bool {
     matches!(
@@ -85,7 +95,7 @@ pub(crate) fn needs_flag_lookup(class_name: &str) -> bool {
     )
 }
 
-/// Android class name matching `accesskit_android::node::NodeWrapper::class_name`.
+/// Android class name matching `rune_a11y::android::node::NodeWrapper::class_name`.
 pub(crate) fn android_class_name(node: &Node) -> &'static str {
     match node.role() {
         Role::TextInput
@@ -132,7 +142,7 @@ pub(crate) fn android_class_name(node: &Node) -> &'static str {
     }
 }
 
-/// Lookup key extracted from an `AccessibilityNodeInfo` produced by `accesskit_android`.
+/// Lookup key extracted from an `AccessibilityNodeInfo` produced by `rune_a11y::android`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeQuery<'a> {
     pub(crate) class_name: &'a str,
@@ -146,7 +156,6 @@ pub(crate) struct NodeQuery<'a> {
 
 #[derive(Clone, Debug)]
 struct IndexedNode {
-    #[cfg_attr(not(test), allow(dead_code))]
     id: NodeId,
     class_name: &'static str,
     bounds_px: Option<[i32; 4]>,
@@ -155,19 +164,30 @@ struct IndexedNode {
     child_count: usize,
     focusable: bool,
     clickable: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     props: AndroidNodeProps,
 }
 
-/// Live mirror of the active AccessKit tree used to compute per-role `screenReaderFocusable` and
-/// `isHeading` flags without patching `accesskit_android`.
+/// Live mirror of the active AccessKit tree used to compute per-role `screenReaderFocusable` /
+/// `isHeading` flags, custom actions, collection metadata, and pane titles without patching
+/// `rune_a11y::android`.
 #[derive(Default)]
 pub(crate) struct AndroidTreeIndex {
     root: Option<NodeId>,
     focus: Option<NodeId>,
     nodes: HashMap<u64, Node>,
     dirty: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     props_by_id: HashMap<u64, AndroidNodeProps>,
+    semantics_by_id: HashMap<u64, AndroidNodeSemantics>,
     entries: Vec<IndexedNode>,
+    vvid_to_node: HashMap<i32, NodeId>,
+    node_to_vvid: HashMap<u64, i32>,
+    custom_action_ids: CustomActionIdMap,
+    accessibility_focus: Option<i32>,
+    active_panes: Vec<(NodeId, ActivePane)>,
+    pending_panes: Vec<(NodeId, ActivePane)>,
+    has_initial_panes: bool,
 }
 
 impl AndroidTreeIndex {
@@ -184,13 +204,88 @@ impl AndroidTreeIndex {
         self.dirty = true;
     }
 
-    /// True before the first tree update or while keyboard focus sits on the root `Window` node.
+    /// Applies `update`, refreshes the semantic index, and returns any pane transition events
+    /// (`CONTENT_CHANGE_TYPE_PANE_APPEARED` / `PANE_TITLE` / `PANE_DISAPPEARED`) since the
+    /// previous synced tree.
+    pub(crate) fn apply_update_and_pane_events(&mut self, update: &TreeUpdate) -> Vec<PaneEvent> {
+        self.apply_update(update);
+        self.ensure_indexed();
+        let next = std::mem::take(&mut self.pending_panes);
+        let events = if !self.has_initial_panes {
+            self.active_panes = next;
+            self.has_initial_panes = true;
+            Vec::new()
+        } else {
+            let events = diff_pane_events(&self.active_panes, &next, |id| {
+                self.node_to_vvid.get(&id.0).copied()
+            });
+            self.active_panes = next;
+            events
+        };
+        // Prune removed nodes AFTER deriving pane-disappearance events so disappearing panes
+        // keep their bound virtual view ID for `CONTENT_CHANGE_TYPE_PANE_DISAPPEARED`.
+        self.prune_removed_mappings();
+        events
+    }
+
+    fn prune_removed_mappings(&mut self) {
+        let live = &self.semantics_by_id;
+        let a11y_focus = self.accessibility_focus;
+        let mut pruned_focus = false;
+        self.vvid_to_node.retain(|&vvid, node_id| {
+            let keep = live.contains_key(&node_id.0);
+            if !keep && a11y_focus == Some(vvid) {
+                pruned_focus = true;
+            }
+            keep
+        });
+        self.node_to_vvid
+            .retain(|node_raw, _| live.contains_key(node_raw));
+        if pruned_focus {
+            self.accessibility_focus = None;
+        }
+    }
+
+    /// Resolves effective keyboard focus by following `active_descendant()` links (cycle-safe,
+    /// matching `rune_a11y::A11yTree::focus_in_tree`).
+    fn resolved_focus(&self) -> Option<NodeId> {
+        let mut cur_id = self.focus?;
+        let mut cur_node = self.nodes.get(&cur_id.0)?;
+        let mut hops = 0u8;
+        while let Some(desc_id) = cur_node.active_descendant() {
+            if desc_id == cur_id || hops >= 32 {
+                break;
+            }
+            let Some(next_node) = self.nodes.get(&desc_id.0) else {
+                break;
+            };
+            cur_id = desc_id;
+            cur_node = next_node;
+            hops += 1;
+        }
+        Some(cur_id)
+    }
+
+    /// True before the first tree update or while resolved keyboard focus sits on the root `Window`.
     #[inline]
     pub(crate) fn focus_is_root(&self) -> bool {
-        match (self.root, self.focus) {
+        match (self.root, self.resolved_focus().or(self.focus)) {
             (Some(root), Some(focus)) => root == focus,
             _ => true,
         }
+    }
+
+    /// Records the Android virtual view ID currently holding TalkBack accessibility focus.
+    #[inline]
+    pub(crate) fn set_accessibility_focus(&mut self, virtual_view_id: Option<i32>) {
+        self.accessibility_focus = virtual_view_id;
+    }
+
+    /// Returns the Android virtual view ID currently holding TalkBack accessibility focus.
+    #[cfg(all(feature = "accessibility", target_os = "android"))]
+    #[inline]
+    pub(crate) fn accessibility_focus(&self) -> Option<i32> {
+        self.accessibility_focus
     }
 
     /// Direct per-node classification lookup (primarily for host-side unit tests).
@@ -200,8 +295,33 @@ impl AndroidTreeIndex {
         self.props_by_id.get(&id.0).copied().unwrap_or_default()
     }
 
+    /// Direct per-node Android semantics lookup (flags, collection, item, pane title, actions).
+    pub(crate) fn semantics_for_node(&mut self, id: NodeId) -> AndroidNodeSemantics {
+        self.ensure_indexed();
+        self.semantics_by_id.get(&id.0).cloned().unwrap_or_default()
+    }
+
+    /// Records the authoritative mapping between an Android virtual view ID and its exact
+    /// AccessKit [`NodeId`], replacing any stale pairing on either side.
+    pub(crate) fn bind_virtual_view(&mut self, virtual_view_id: i32, node_id: NodeId) {
+        if virtual_view_id < 0 {
+            return;
+        }
+        if let Some(prev_node) = self.vvid_to_node.insert(virtual_view_id, node_id)
+            && prev_node != node_id
+        {
+            self.node_to_vvid.remove(&prev_node.0);
+        }
+        if let Some(prev_vvid) = self.node_to_vvid.insert(node_id.0, virtual_view_id)
+            && prev_vvid != virtual_view_id
+        {
+            self.vvid_to_node.remove(&prev_vvid);
+        }
+    }
+
     /// Resolves `FLAG_SCREEN_READER_FOCUSABLE | FLAG_HEADING` for an `AccessibilityNodeInfo`
     /// described by `query`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn flags_for_query(&mut self, query: &NodeQuery<'_>) -> i32 {
         if !needs_flag_lookup(query.class_name) {
             return 0;
@@ -210,6 +330,154 @@ impl AndroidTreeIndex {
         self.lookup_props(query).to_flags()
     }
 
+    /// Resolves the full [`AndroidNodeSemantics`] for an `AccessibilityNodeInfo` produced by
+    /// `rune_a11y::android` and caches `virtual_view_id -> NodeId` for custom-action dispatch.
+    pub(crate) fn semantics_for_query(
+        &mut self,
+        virtual_view_id: Option<i32>,
+        focus_type: i32,
+        query: &NodeQuery<'_>,
+    ) -> AndroidNodeSemantics {
+        let Some(node_id) = self.resolve_query_node(virtual_view_id, focus_type, query) else {
+            return AndroidNodeSemantics::default();
+        };
+        self.semantics_by_id
+            .get(&node_id.0)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Resolves a TalkBack `performAction` custom action ID directly against an exact AccessKit
+    /// [`NodeId`] without heuristic query lookup.
+    pub(crate) fn resolve_custom_action_for_node(
+        &mut self,
+        node_id: NodeId,
+        android_action_id: i32,
+    ) -> Option<ActionRequest> {
+        self.ensure_indexed();
+        if !self.semantics_by_id.contains_key(&node_id.0) {
+            return None;
+        }
+        let node = self.nodes.get(&node_id.0)?;
+        resolve_custom_action_request(node_id, node, android_action_id, &self.custom_action_ids)
+    }
+
+    /// Resolves a TalkBack `performAction(virtual_view_id, action)` custom action ID into an
+    /// AccessKit `Action::CustomAction` request for the exact mapped live node.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_custom_action(
+        &mut self,
+        virtual_view_id: i32,
+        android_action_id: i32,
+    ) -> Option<ActionRequest> {
+        self.ensure_indexed();
+        let node_id = if virtual_view_id == HOST_VIEW_ID {
+            self.root?
+        } else {
+            *self.vvid_to_node.get(&virtual_view_id)?
+        };
+        self.resolve_custom_action_for_node(node_id, android_action_id)
+    }
+
+    fn resolve_query_node(
+        &mut self,
+        virtual_view_id: Option<i32>,
+        focus_type: i32,
+        query: &NodeQuery<'_>,
+    ) -> Option<NodeId> {
+        self.ensure_indexed();
+        if focus_type == FOCUS_INPUT {
+            return self
+                .resolved_focus()
+                .filter(|&id| Some(id) != self.root && self.semantics_by_id.contains_key(&id.0));
+        }
+        let effective_vvid = if focus_type == FOCUS_ACCESSIBILITY {
+            self.accessibility_focus
+        } else {
+            virtual_view_id
+        };
+        if let Some(vvid) = effective_vvid {
+            if vvid == HOST_VIEW_ID {
+                return self.root;
+            }
+            if let Some(&cached) = self.vvid_to_node.get(&vvid)
+                && self.semantics_by_id.contains_key(&cached.0)
+            {
+                return Some(cached);
+            }
+        }
+        let matched = self.lookup_node_id(query, effective_vvid)?;
+        if let Some(vvid) = effective_vvid
+            && vvid >= 0
+        {
+            self.bind_virtual_view(vvid, matched);
+        }
+        Some(matched)
+    }
+
+    #[inline]
+    fn is_claimed_by_other(&self, id: NodeId, vvid: Option<i32>) -> bool {
+        let Some(target) = vvid else {
+            return false;
+        };
+        self.node_to_vvid
+            .get(&id.0)
+            .is_some_and(|&mapped| mapped != target)
+    }
+
+    fn lookup_node_id(&self, query: &NodeQuery<'_>, vvid: Option<i32>) -> Option<NodeId> {
+        // Pass 1: exact match including child count and actionable flags.
+        // Refuse ambiguous matches so identical sibling nodes can never bind a virtual view ID
+        // to the wrong row; callers with an exact AccessKit NodeId bind via `bind_virtual_view`.
+        let mut exact: Option<NodeId> = None;
+        for entry in &self.entries {
+            if entry.class_name != query.class_name
+                || entry.focusable != query.focusable
+                || entry.clickable != query.clickable
+                || entry.child_count != query.child_count
+                || entry.content_description.as_deref() != query.content_description
+                || entry.text.as_deref() != query.text
+                || !bounds_match(entry.bounds_px, query.bounds_px)
+            {
+                continue;
+            }
+            if self.is_claimed_by_other(entry.id, vvid) {
+                continue;
+            }
+            if exact.is_some() {
+                return None;
+            }
+            exact = Some(entry.id);
+        }
+        if exact.is_some() {
+            return exact;
+        }
+
+        // Pass 2: fallback when common_filter clipped offscreen children inside a scroll
+        // container, reducing child_count below the unfiltered count.
+        let mut relaxed: Option<NodeId> = None;
+        for entry in &self.entries {
+            if entry.class_name != query.class_name
+                || entry.focusable != query.focusable
+                || entry.clickable != query.clickable
+                || entry.content_description.as_deref() != query.content_description
+                || entry.text.as_deref() != query.text
+                || !bounds_match(entry.bounds_px, query.bounds_px)
+            {
+                continue;
+            }
+            if self.is_claimed_by_other(entry.id, vvid) {
+                continue;
+            }
+            if relaxed.is_some() {
+                return None;
+            }
+            relaxed = Some(entry.id);
+        }
+        relaxed
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn lookup_props(&self, query: &NodeQuery<'_>) -> AndroidNodeProps {
         // First pass: exact match including child count and actionable flags.
         let mut exact: Option<AndroidNodeProps> = None;
@@ -261,322 +529,6 @@ impl AndroidTreeIndex {
         relaxed.unwrap_or_default()
     }
 
-    fn ensure_indexed(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        self.dirty = false;
-        self.props_by_id.clear();
-        self.entries.clear();
-        let Some(root) = self.root else {
-            return;
-        };
-        let mut visited = rustc_hash::FxHashSet::default();
-        self.walk(root, Affine::IDENTITY, false, true, &mut visited);
-    }
-
-    fn walk(
-        &mut self,
-        id: NodeId,
-        parent_transform: Affine,
-        in_group: bool,
-        is_root: bool,
-        visited: &mut rustc_hash::FxHashSet<u64>,
-    ) {
-        if !visited.insert(id.0) {
-            return;
-        }
-        let Some(node) = self.nodes.get(&id.0).cloned() else {
-            return;
-        };
-        let is_focused = self.focus == Some(id);
-        if !is_root && !is_focused && node.is_hidden() {
-            return;
-        }
-
-        let transform = match node.transform() {
-            Some(local) => mul_affine(parent_transform, *local),
-            None => parent_transform,
-        };
-
-        let role = node.role();
-        if !is_root && matches!(role, Role::GenericContainer | Role::TextRun) {
-            for &child in node.children() {
-                self.walk(child, transform, in_group, false, visited);
-            }
-            return;
-        }
-
-        let filtered_children = self.filtered_children(&node);
-        let focusable =
-            (node.supports_action(Action::Focus) || (is_focused && !is_root)) && role != Role::ScrollView;
-        let clickable = node.supports_action(Action::Click);
-        let range_control =
-            node.supports_action(Action::Increment) || node.supports_action(Action::Decrement);
-        let actionable = focusable || clickable || range_control || is_text_input(role);
-
-        let content_description = self.android_content_description(&node);
-        let text = self.android_text(&node);
-        let has_own_spoken = content_description.as_deref().is_some_and(non_blank)
-            || text.as_deref().is_some_and(non_blank);
-
-        let props = if is_root || role == Role::Window {
-            AndroidNodeProps::default()
-        } else if is_grouping_role(role) {
-            let srf = if actionable {
-                false
-            } else if filtered_children.is_empty() {
-                has_own_spoken
-            } else if self.has_ungrouped_speaking_descendant(&filtered_children) {
-                true
-            } else if has_own_spoken && !self.has_grouping_descendant(&filtered_children) {
-                let own = content_description
-                    .as_deref()
-                    .filter(|s| non_blank(s))
-                    .or_else(|| text.as_deref().filter(|s| non_blank(s)))
-                    .map(str::trim)
-                    .unwrap_or("");
-                let child_words = self.actionable_descendant_words(&filtered_children);
-                !own.is_empty() && own != child_words
-            } else {
-                false
-            };
-            AndroidNodeProps {
-                screen_reader_focusable: srf,
-                heading: role == Role::Heading,
-            }
-        } else if role == Role::Label {
-            AndroidNodeProps {
-                screen_reader_focusable: !in_group && !actionable && has_own_spoken,
-                heading: false,
-            }
-        } else if role == Role::Image {
-            AndroidNodeProps {
-                screen_reader_focusable: !in_group
-                    && !actionable
-                    && filtered_children.is_empty()
-                    && has_own_spoken,
-                heading: false,
-            }
-        } else {
-            AndroidNodeProps::default()
-        };
-
-        self.props_by_id.insert(id.0, props);
-
-        let class_name = android_class_name(&node);
-        if !is_root && needs_flag_lookup(class_name) {
-            let bounds_px = node.bounds().map(|r| transform_rect_px(transform, r));
-            let android_clickable = clickable || (focusable && !is_focused && !range_control);
-            self.entries.push(IndexedNode {
-                id,
-                class_name,
-                bounds_px,
-                content_description,
-                text,
-                child_count: filtered_children.len(),
-                focusable,
-                clickable: android_clickable,
-                props,
-            });
-        }
-
-        let child_in_group = if is_root || resets_grouping_scope(role) {
-            false
-        } else if is_grouping_role(role) || roles::leaf_control(role) {
-            true
-        } else {
-            in_group
-        };
-
-        for &child in node.children() {
-            self.walk(child, transform, child_in_group, false, visited);
-        }
-    }
-
-    fn filtered_children(&self, node: &Node) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for &child in node.children() {
-            self.collect_filtered(child, &mut out);
-        }
-        out
-    }
-
-    fn collect_filtered(&self, id: NodeId, out: &mut Vec<NodeId>) {
-        let Some(node) = self.nodes.get(&id.0) else {
-            return;
-        };
-        let is_focused = self.focus == Some(id);
-        if !is_focused && node.is_hidden() {
-            return;
-        }
-        if matches!(node.role(), Role::GenericContainer | Role::TextRun) {
-            for &child in node.children() {
-                self.collect_filtered(child, out);
-            }
-            return;
-        }
-        out.push(id);
-    }
-
-    fn is_node_actionable(&self, id: NodeId, node: &Node) -> bool {
-        let role = node.role();
-        let is_focused = self.focus == Some(id);
-        let is_root = self.root == Some(id);
-        let focusable =
-            (node.supports_action(Action::Focus) || (is_focused && !is_root)) && role != Role::ScrollView;
-        let clickable = node.supports_action(Action::Click);
-        let range =
-            node.supports_action(Action::Increment) || node.supports_action(Action::Decrement);
-        focusable || clickable || range || is_text_input(role)
-    }
-
-    fn has_ungrouped_speaking_descendant(&self, children: &[NodeId]) -> bool {
-        for &cid in children {
-            let Some(child) = self.nodes.get(&cid.0) else {
-                continue;
-            };
-            let role = child.role();
-            if is_grouping_role(role)
-                || resets_grouping_scope(role)
-                || roles::leaf_control(role)
-                || self.is_node_actionable(cid, child)
-            {
-                continue;
-            }
-            if role == Role::Label {
-                if self.android_content_description(child).as_deref().is_some_and(non_blank)
-                    || self.android_text(child).as_deref().is_some_and(non_blank)
-                {
-                    return true;
-                }
-                continue;
-            }
-            if role == Role::Image {
-                let grand = self.filtered_children(child);
-                if grand.is_empty()
-                    && self.android_content_description(child).as_deref().is_some_and(non_blank)
-                {
-                    return true;
-                }
-                continue;
-            }
-            let grand = self.filtered_children(child);
-            if self.has_ungrouped_speaking_descendant(&grand) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn has_grouping_descendant(&self, children: &[NodeId]) -> bool {
-        for &cid in children {
-            let Some(child) = self.nodes.get(&cid.0) else {
-                continue;
-            };
-            let role = child.role();
-            if is_grouping_role(role) {
-                return true;
-            }
-            if resets_grouping_scope(role) || roles::leaf_control(role) {
-                continue;
-            }
-            let grand = self.filtered_children(child);
-            if self.has_grouping_descendant(&grand) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn actionable_descendant_words(&self, children: &[NodeId]) -> String {
-        let mut words = Vec::new();
-        self.collect_actionable_words(children, &mut words);
-        words.join(" ")
-    }
-
-    fn collect_actionable_words(&self, children: &[NodeId], out: &mut Vec<String>) {
-        for &cid in children {
-            let Some(child) = self.nodes.get(&cid.0) else {
-                continue;
-            };
-            let role = child.role();
-            if is_grouping_role(role) || resets_grouping_scope(role) {
-                continue;
-            }
-            if self.is_node_actionable(cid, child) {
-                if let Some(w) = self
-                    .android_content_description(child)
-                    .or_else(|| self.android_text(child))
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                {
-                    out.push(w);
-                }
-                continue;
-            }
-            let grand = self.filtered_children(child);
-            self.collect_actionable_words(&grand, out);
-        }
-    }
-
-    fn node_label(&self, node: &Node) -> Option<String> {
-        if let Some(label) = node.label() {
-            return Some(label.to_owned());
-        }
-        let mut out = String::new();
-        for &ref_id in node.labelled_by() {
-            let Some(other) = self.nodes.get(&ref_id.0) else {
-                continue;
-            };
-            let piece = if other.role() == Role::Label {
-                other.value()
-            } else {
-                other.label()
-            };
-            if let Some(p) = piece {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(p);
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }
-
-    fn text_runs_text(&self, node: &Node) -> Option<String> {
-        let mut out = String::new();
-        let mut any = false;
-        for &cid in node.children() {
-            if let Some(child) = self.nodes.get(&cid.0)
-                && child.role() == Role::TextRun
-            {
-                any = true;
-                if let Some(v) = child.value() {
-                    out.push_str(v);
-                }
-            }
-        }
-        any.then_some(out)
-    }
-
-    fn android_content_description(&self, node: &Node) -> Option<String> {
-        if node.role() == Role::Label {
-            node.value().map(str::to_owned).or_else(|| self.text_runs_text(node))
-        } else {
-            self.node_label(node)
-        }
-    }
-
-    fn android_text(&self, node: &Node) -> Option<String> {
-        if node.role() != Role::Label
-            && let Some(value) = node.value()
-        {
-            return Some(value.to_owned());
-        }
-        self.text_runs_text(node)
-    }
-
     #[cfg(test)]
     pub(crate) fn indexed_bounds(&mut self, id: NodeId) -> Option<[i32; 4]> {
         self.ensure_indexed();
@@ -594,11 +546,6 @@ pub(crate) fn classify_tree(update: &TreeUpdate) -> HashMap<u64, AndroidNodeProp
 }
 
 #[inline]
-fn non_blank(s: &str) -> bool {
-    !s.trim().is_empty()
-}
-
-#[inline]
 fn bounds_match(entry: Option<[i32; 4]>, query: Option<[i32; 4]>) -> bool {
     match (entry, query) {
         (Some(a), Some(b)) => a == b,
@@ -607,33 +554,4 @@ fn bounds_match(entry: Option<[i32; 4]>, query: Option<[i32; 4]>) -> bool {
         (Some([0, 0, 0, 0]), None) => true,
         _ => false,
     }
-}
-
-#[inline]
-fn mul_affine(a: Affine, b: Affine) -> Affine {
-    let a = a.as_coeffs();
-    let b = b.as_coeffs();
-    Affine::new([
-        a[0] * b[0] + a[2] * b[1],
-        a[1] * b[0] + a[3] * b[1],
-        a[0] * b[2] + a[2] * b[3],
-        a[1] * b[2] + a[3] * b[3],
-        a[0] * b[4] + a[2] * b[5] + a[4],
-        a[1] * b[4] + a[3] * b[5] + a[5],
-    ])
-}
-
-#[inline]
-fn transform_rect_px(t: Affine, r: Rect) -> [i32; 4] {
-    let c = t.as_coeffs();
-    let xform = |x: f64, y: f64| (c[0] * x + c[2] * y + c[4], c[1] * x + c[3] * y + c[5]);
-    let p0 = xform(r.x0, r.y0);
-    let p1 = xform(r.x1, r.y0);
-    let p2 = xform(r.x0, r.y1);
-    let p3 = xform(r.x1, r.y1);
-    let x0 = p0.0.min(p1.0).min(p2.0).min(p3.0);
-    let y0 = p0.1.min(p1.1).min(p2.1).min(p3.1);
-    let x1 = p0.0.max(p1.0).max(p2.0).max(p3.0);
-    let y1 = p0.1.max(p1.1).max(p2.1).max(p3.1);
-    [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }

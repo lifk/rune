@@ -79,17 +79,25 @@ jobs:
         # the 16 GB ubuntu-latest runner OOM killer (exit 143).
         run: |
           status=0
-          cargo test -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune --lib --no-fail-fast || status=1
+          cargo test -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-speech -p rune-spell -p rune-text -p rune-transfer --lib --no-fail-fast || status=1
+          cargo test -j 2 -p rune --features speech --test integration speech --no-fail-fast || status=1
+          cargo test -j 2 -p rune --features keys-overlay --lib --no-fail-fast || status=1
+          cargo test -j 2 -p rune --test pixel_stability --test nested_fold_stability --test stationary_fold_paint_stability --test motion_gate_ci --test public_api --no-fail-fast || status=1
           cargo test -p rune-headless -p rune-mermaid --lib --no-fail-fast || status=1
-          cargo test -j 2 -p rune-kit --lib --no-fail-fast || status=1
+          cargo test -j 2 -p rune-kit-core -p rune-kit --lib --no-fail-fast || status=1
+          cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast || status=1
           exit "$status"
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast
       - name: Run rune-psychoscript tests
-        run: cargo test -p rune-psychoscript --all-features --no-fail-fast
+        run: |
+          cargo test -p rune-psychoscript --all-features --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - name: Run psychoscript-panel tests
         run: cargo test -p psychoscript-panel --no-fail-fast
+      - name: Run rune-update tests
+        run: cargo test --locked -p rune-update --all-features --no-fail-fast
 
   windows-tests:
     needs: changes
@@ -106,11 +114,22 @@ jobs:
           cache-on-failure: true
       - name: Run unit test suites (WARP)
         run: >-
-          cargo test -p rune -p rune-core -p rune-edit -p rune-image -p rune-spell -p rune-text -p rune-headless -p rune-mermaid -p rune-kit
+          cargo test -p rune -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-image -p rune-speech -p rune-spell -p rune-text -p rune-transfer -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit
           --lib --no-fail-fast
+      - name: Run rune public-API integration tests (WARP)
+        run: |
+          cargo test -p rune --test pixel_stability --test nested_fold_stability --test stationary_fold_paint_stability --test motion_gate_ci --test public_api --no-fail-fast
+          cargo test -p rune --features speech --test integration speech --no-fail-fast
+      - name: Run rune-perf-monitor ui tests
+        run: cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast
       - name: Run rune-psychoscript tests
-        run: cargo test -p rune-psychoscript --all-features --no-fail-fast
+        run: |
+          cargo test -p rune-psychoscript --all-features --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - name: Run psychoscript-panel tests
         run: cargo test -p psychoscript-panel --no-fail-fast
+      - name: Run rune-update tests
+        run: cargo test --locked -p rune-update --all-features --no-fail-fast

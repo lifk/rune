@@ -5,7 +5,13 @@
 
 use serde_json::Value;
 
-use crate::{DisplayTarget, NativeDisplayId, windows::PlaceRequest};
+use crate::{DisplayTarget, windows::PlaceRequest};
+
+#[cold]
+#[inline(never)]
+fn script_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VirtualDisplay { pub id: u32, pub frame: [f64; 4], pub scale: f64, pub primary: bool }
@@ -37,11 +43,11 @@ impl VirtualDesktop {
                 let frame = d["frame"].as_array().filter(|f| f.len() == 4)
                     .and_then(|f| Some([f[0].as_f64()?, f[1].as_f64()?, f[2].as_f64()?, f[3].as_f64()?]))
                     .filter(|f| f[2] > 0.0 && f[3] > 0.0)
-                    .ok_or_else(|| format!("script: display {i} needs \"frame\": [x, y, width, height]"))?;
+                    .ok_or_else(|| script_err(format_args!("script: display {i} needs \"frame\": [x, y, width, height]")))?;
                 let scale = match &d["scale"] {
                     Value::Null => scale,
                     s => s.as_f64().filter(|s| s.is_finite() && *s > 0.0)
-                        .ok_or_else(|| format!("script: display {i} \"scale\" must be a number above 0"))?,
+                        .ok_or_else(|| script_err(format_args!("script: display {i} \"scale\" must be a number above 0")))?,
                 };
                 Ok(VirtualDisplay {
                     id: d["id"].as_u64().map_or(i as u32 + 1, |id| id as u32), frame, scale,
@@ -97,7 +103,7 @@ impl VirtualDesktop {
     /// What a window factory sees: desktop pixels, like native displays.
     pub fn displays(&self) -> Vec<crate::Display> {
         self.displays.iter().map(|d| crate::Display {
-            id: None, name: Some("headless".into()),
+            id: Some(crate::DisplayId::from_raw(u64::from(d.id))), name: Some("headless".into()),
             position: ((d.frame[0] * d.scale).round() as i32, (d.frame[1] * d.scale).round() as i32),
             size: ((d.frame[2] * d.scale).round() as u32, (d.frame[3] * d.scale).round() as u32),
             scale: d.scale, primary: d.primary,
@@ -108,13 +114,10 @@ impl VirtualDesktop {
     /// displays fall back to primary, as natively.
     pub fn place(&self, request: &PlaceRequest, size: (f32, f32)) -> (u32, [f32; 4]) {
         let id = match &request.requested {
-            DisplayTarget::Id(id) => id.native_id(),
-            DisplayTarget::Native(id) => Some(*id),
+            DisplayTarget::Id(id) => id.virtual_id(),
+            DisplayTarget::Native(id) => Some(id.virtual_id()),
             DisplayTarget::Primary | DisplayTarget::UnderPointer => None,
-        }.map(|id| match id {
-            NativeDisplayId::MacOS(n) | NativeDisplayId::X11Crtc(n) | NativeDisplayId::X11Output(n) | NativeDisplayId::Wayland(n) => i64::from(n),
-            NativeDisplayId::Windows(n) => n as i64,
-        });
+        };
         let bounds: Vec<_> = self.displays.iter().map(|d| [d.frame[0], d.frame[1], d.frame[0] + d.frame[2], d.frame[1] + d.frame[3]]).collect();
         let primary = self.displays.iter().position(|d| d.primary);
         let requested = id.and_then(|id| self.displays.iter().position(|d| i64::from(d.id) == id));
@@ -139,7 +142,7 @@ impl VirtualDesktop {
 mod tests {
     use super::*;
     use serde_json::json;
-    use crate::{Align, OverlayPlacement, ScreenEdge};
+    use crate::{Align, DisplayId, NativeDisplayId, OverlayPlacement, ScreenEdge};
 
     #[test]
     fn headless_place_resolves_against_the_scripted_desktop() {
@@ -155,13 +158,18 @@ mod tests {
         assert_eq!(desktop.place(&request(DisplayTarget::UnderPointer), (600.0, 80.0)), (7, [2172.0, 60.0, 600.0, 80.0]));
         assert_eq!(desktop.place(&request(DisplayTarget::Native(NativeDisplayId::MacOS(7))), (600.0, 80.0)).0, 7);
         assert_eq!(desktop.place(&request(DisplayTarget::Native(NativeDisplayId::MacOS(9))), (600.0, 80.0)).0, 1, "unknown ids fall back to primary");
+        assert_eq!(desktop.place(&request(DisplayTarget::Id(DisplayId::from_raw(7))), (600.0, 80.0)).0, 7);
+        assert_eq!(desktop.place(&request(DisplayTarget::Id(DisplayId::from_raw(9))), (600.0, 80.0)).0, 1, "unknown synthetic ids fall back to primary");
+        assert_eq!(desktop.place(&request(DisplayTarget::Id(DisplayId::from_raw(u64::MAX))), (600.0, 80.0)).0, 1, "out-of-range synthetic ids fall back to primary");
         let full = PlaceRequest::new(DisplayTarget::Native(NativeDisplayId::MacOS(7)), OverlayPlacement::FullScreen);
         assert_eq!(desktop.place(&full, (600.0, 80.0)), (7, [1512.0, -100.0, 1920.0, 1080.0]));
+        assert_eq!(desktop.displays()[0].id, Some(DisplayId::from_raw(1)));
+        assert_eq!(desktop.displays()[1].id, Some(DisplayId::from_raw(7)));
         assert_eq!(desktop.displays()[1].position, (1512, -100));
         assert_eq!(desktop.displays()[0].size, (3024, 1964));
 
         let default = VirtualDesktop::from_script(None, 2.0).unwrap();
-        assert_eq!(default.displays(), vec![crate::Display { id: None, name: Some("headless".into()),
+        assert_eq!(default.displays(), vec![crate::Display { id: Some(DisplayId::from_raw(1)), name: Some("headless".into()),
             position: (0, 0), size: (1920, 1080), scale: 2.0, primary: true }], "unchanged factory display");
         assert!(VirtualDesktop::from_script(Some(&json!({"displays": [{"frame": [0, 0]}]})), 2.0).is_err());
         assert!(VirtualDesktop::from_script(Some(&json!({"displays": [{"frame": [0, 0, 10, 10], "scale": 0}]})), 2.0).is_err());

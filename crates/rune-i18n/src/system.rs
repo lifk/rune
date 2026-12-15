@@ -4,7 +4,7 @@
 // runtime, so a window's locale and a catalog's language list can never be read differently.
 pub use rune_core::languages::posix_languages;
 #[cfg_attr(
-    not(any(test, target_os = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32")),
+    not(any(test, target_os = "windows", target_os = "macos", target_os = "ios", all(target_arch = "wasm32", target_os = "unknown"))),
     allow(unused_imports)
 )]
 use rune_core::languages::normalize;
@@ -13,8 +13,10 @@ pub(crate) use rune_core::languages::parse_wide_multi_sz;
 
 /// The OS's preferred languages: Windows' Preferred languages list
 /// (`HKCU\Control Panel\International\User Profile\Languages`, falling back to
-/// `GetUserPreferredUILanguages`), macOS' and iOS' `NSLocale.preferredLanguages`, the browser's
-/// `navigator.languages`, and the POSIX locale variables elsewhere ([`posix_languages`]).
+/// `GetUserPreferredUILanguages`), macOS' and iOS' `NSLocale.preferredLanguages`, Android's
+/// per-app `LocaleManager.getApplicationLocales()` (API 33+) merged ahead of
+/// `Configuration.locales` (`LocaleList`), the browser's `navigator.languages`, and the POSIX
+/// locale variables elsewhere ([`posix_languages`]).
 pub fn system_languages() -> Vec<String> {
     platform()
 }
@@ -67,7 +69,7 @@ fn platform() -> Vec<String> {
     normalize(objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn platform() -> Vec<String> {
     let Some(window) = web_sys::window() else { return Vec::new() };
     let nav = window.navigator();
@@ -78,7 +80,28 @@ fn platform() -> Vec<String> {
     normalize(nav.language())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+/// Resolves Android's preferred languages from the shared `rune-core` store synced by
+/// `RuneView` (API 33+ `LocaleManager.getApplicationLocales()` merged ahead of
+/// `Configuration.locales`), falling back to `fallback` only before the first host sync.
+#[cfg(any(test, target_os = "android"))]
+fn android_platform_languages(fallback: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    rune_core::languages::android_languages().unwrap_or_else(fallback)
+}
+
+#[cfg(target_os = "android")]
+fn platform() -> Vec<String> {
+    android_platform_languages(|| {
+        posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
+    })
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown"),
+)))]
 fn platform() -> Vec<String> {
     posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
 }

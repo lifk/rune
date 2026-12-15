@@ -2,14 +2,20 @@
 //! a refresh token.
 //!
 //! [`Credentials::system`] is the store the platform keeps for the person: the Keychain on macOS
-//! and iOS (generic passwords), Credential Manager on Windows (generic credentials) and the
+//! and iOS (generic passwords), Credential Manager on Windows (generic credentials), Android
+//! Keystore (AES-256-GCM key with app-private `SharedPreferences` blobs) on Android, and the
 //! Secret Service over D-Bus on Linux (GNOME Keyring, KWallet; needs Rune's `dbus` feature).
-//! The web and Android have no store and return [`CredentialError::Unsupported`], so an app can
-//! fall back to asking each launch.
+//! The web has no store and returns [`CredentialError::Unsupported`], so an app can fall back to
+//! asking each launch.
 //!
 //! A credential is keyed by a service name (a URL or a reverse-DNS name such as
-//! `com.example.notes.api`) and holds one account name and a secret as bytes. Writing a
-//! service's credential replaces the one it had, whatever its account.
+//! `com.example.notes.api`) and holds an account name and a secret as bytes. The service-only
+//! methods ([`Credentials::read`], [`Credentials::write`], [`Credentials::delete`]) keep one
+//! entry per service, so writing replaces what the service held whatever its account. For
+//! services that hold multiple accounts (such as multiple profiles or environments under one
+//! service name), use [`Credentials::read_account`], [`Credentials::write_account`] and
+//! [`Credentials::delete_account`] consistently for that service rather than mixing them with the
+//! service-only methods (Windows Credential Manager stores them under separate `TargetName`s).
 //!
 //! Every call blocks: the store can take a while and can show a system prompt (an unlock dialog,
 //! a Keychain access request). Never call it on the UI thread; run it with
@@ -42,25 +48,34 @@
 //! own API or the D-Bus connection make are outside Rune's reach.
 //!
 //! Verification status: the Windows backend has been exercised against the real Credential
-//! Manager through an opt-in ignored test. The macOS/iOS Keychain and Linux Secret Service
-//! backends have been compiled and unit-tested behind internal seams, without live calls to a
-//! real Keychain or Secret Service daemon.
+//! Manager through an opt-in ignored test. The macOS/iOS Keychain, Android Keystore, and Linux
+//! Secret Service backends have been compiled and unit-tested behind internal seams, without live
+//! calls to a real Keychain, Android Keystore, or Secret Service daemon.
 
 use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(not(test))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod account_tests;
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod android;
+#[cfg(test)]
+mod android_tests;
 #[cfg(any(test, target_vendor = "apple"))]
 mod apple;
+#[cfg(test)]
+mod delete_tests;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 mod secret_service;
 #[cfg(test)]
 mod tests;
-#[cfg(target_os = "windows")]
+#[cfg(any(test, target_os = "windows"))]
 mod windows;
 
 /// The environment variable that, set to `memory`, gives [`Credentials::system`] the process's
@@ -70,14 +85,13 @@ pub const MEMORY_ENV: &str = "RUNE_CREDENTIALS";
 /// Why a credential couldn't be read, written or deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredentialError {
-    /// The service name was empty.
+    /// The service name was empty, or the account name was empty in an exact-account call.
     Empty,
     /// The service or account name can't be stored (it holds a NUL character or exceeds the
     /// store's length limit), or the secret is larger than the store keeps (Credential Manager
     /// keeps 2,560 bytes).
     Invalid,
-    /// This platform has no credential store (the web, Android, Linux without the `dbus`
-    /// feature).
+    /// This platform has no credential store (the web, Linux without the `dbus` feature).
     Unsupported,
     /// The person declined a prompt, or the store stayed locked.
     Denied,
@@ -88,7 +102,7 @@ pub enum CredentialError {
 impl fmt::Display for CredentialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("empty service name"),
+            Self::Empty => f.write_str("empty service or account name"),
             Self::Invalid => f.write_str("the credential can't be stored"),
             Self::Unsupported => f.write_str("this platform has no credential store"),
             Self::Denied => f.write_str("access to the credential store was denied"),
@@ -127,7 +141,7 @@ impl fmt::Debug for Credential {
     }
 }
 
-type Memory = Arc<Mutex<BTreeMap<String, Credential>>>;
+type Memory = Arc<Mutex<BTreeMap<String, BTreeMap<String, Credential>>>>;
 
 #[derive(Clone)]
 enum Store {
@@ -181,7 +195,9 @@ impl Credentials {
         if account.contains('\0') { return Err(CredentialError::Invalid) }
         match &self.store {
             Store::Memory(map) => {
-                lock(map).insert(service.to_owned(), Credential::new(account.to_owned(), secret.to_vec()));
+                let mut accounts = BTreeMap::new();
+                accounts.insert(account.to_owned(), Credential::new(account.to_owned(), secret.to_vec()));
+                lock(map).insert(service.to_owned(), accounts);
                 Ok(())
             }
             Store::System => system::write(service, account, secret),
@@ -193,21 +209,92 @@ impl Credentials {
     pub fn read(&self, service: &str) -> Result<Option<Credential>, CredentialError> {
         check(service)?;
         match &self.store {
-            Store::Memory(map) => Ok(lock(map).get(service).cloned()),
+            Store::Memory(map) => Ok(lock(map).get(service).and_then(|accounts| accounts.values().next()).cloned()),
             Store::System => system::read(service),
         }
     }
 
-    /// Removes the credential stored for `service`; nothing stored is not an error. Blocks; call
-    /// it off the UI thread.
-    pub fn delete(&self, service: &str) -> Result<(), CredentialError> {
+    /// Removes the credential stored for `service`, returning `Ok(true)` if an entry existed and
+    /// was deleted or `Ok(false)` if nothing was stored for `service` (idempotent). Never reads
+    /// the secret's value. Blocks; call it off the UI thread.
+    pub fn delete(&self, service: &str) -> Result<bool, CredentialError> {
         check(service)?;
         match &self.store {
+            Store::Memory(map) => Ok(lock(map).remove(service).is_some()),
+            Store::System => system::delete(service),
+        }
+    }
+
+    /// Stores `secret` for the exact `(service, account)` pair, replacing only that account's
+    /// entry while leaving sibling accounts under `service` untouched; a failed write leaves the
+    /// existing credential as it was. Blocks; call it off the UI thread.
+    ///
+    /// Rejects empty `service` or `account` with [`CredentialError::Empty`] and embedded NUL
+    /// characters (or platform length limits) with [`CredentialError::Invalid`].
+    ///
+    /// Use [`read_account`](Self::read_account), [`write_account`](Self::write_account) and
+    /// [`delete_account`](Self::delete_account) consistently for a multi-account service rather
+    /// than mixing them with service-only [`read`](Self::read) / [`write`](Self::write) /
+    /// [`delete`](Self::delete): Windows Credential Manager stores exact-account entries under
+    /// a separate composite `TargetName`, whereas Apple Keychain, Android Keystore, Linux Secret
+    /// Service and in-memory stores share the underlying `(service, account)` items.
+    pub fn write_account(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), CredentialError> {
+        check(service)?;
+        check(account)?;
+        match &self.store {
             Store::Memory(map) => {
-                lock(map).remove(service);
+                lock(map)
+                    .entry(service.to_owned())
+                    .or_default()
+                    .insert(account.to_owned(), Credential::new(account.to_owned(), secret.to_vec()));
                 Ok(())
             }
-            Store::System => system::delete(service),
+            Store::System => system::write_account(service, account, secret),
+        }
+    }
+
+    /// The credential stored for the exact `(service, account)` pair, or `None` when absent.
+    /// Rejects empty `service` or `account` with [`CredentialError::Empty`]. Blocks; call it
+    /// off the UI thread.
+    pub fn read_account(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Credential>, CredentialError> {
+        check(service)?;
+        check(account)?;
+        match &self.store {
+            Store::Memory(map) => Ok(lock(map).get(service).and_then(|accounts| accounts.get(account)).cloned()),
+            Store::System => system::read_account(service, account),
+        }
+    }
+
+    /// Removes only the credential stored for the exact `(service, account)` pair, leaving
+    /// sibling accounts under `service` untouched. Returns `Ok(true)` if that entry existed and
+    /// was deleted or `Ok(false)` when absent (idempotent). Never reads the secret's value.
+    /// Rejects empty `service` or `account` with [`CredentialError::Empty`]. Blocks; call it
+    /// off the UI thread.
+    pub fn delete_account(&self, service: &str, account: &str) -> Result<bool, CredentialError> {
+        check(service)?;
+        check(account)?;
+        match &self.store {
+            Store::Memory(map) => {
+                let mut guard = lock(map);
+                let (removed, empty) = match guard.get_mut(service) {
+                    Some(accounts) => (accounts.remove(account).is_some(), accounts.is_empty()),
+                    None => (false, false),
+                };
+                if empty {
+                    guard.remove(service);
+                }
+                Ok(removed)
+            }
+            Store::System => system::delete_account(service, account),
         }
     }
 }
@@ -220,29 +307,48 @@ thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell
 // Thread-local scope for fallible `try_run*` headless runs across all builds (including
 // integration tests and downstream `cargo test`, where `cfg!(test)` inside `rune` is false).
 thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+// Count of active `HeadlessRuntimeGuard` instances across all threads so worker threads calling
+// standalone `open_path` / `reveal_path` during a scoped `try_run*` stay suppressed without
+// weakening thread-local `headless_runtime_noted()` isolation.
+static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
 
 /// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
 /// (including during unwind) without latching the process-wide atomics.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessRuntimeGuard {
     prev_runtime: Option<bool>,
+    prev_core: Option<bool>,
+    #[cfg(feature = "media")]
     prev_audio: Option<bool>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 impl HeadlessRuntimeGuard {
     pub(crate) fn enter() -> Self {
         let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
+        let prev_core = rune_core::headless::swap_headless_for_thread(Some(true));
+        rune_core::headless::enter_scoped_headless();
+        #[cfg(feature = "media")]
         let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
-        Self { prev_runtime, prev_audio }
+        ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
+        Self {
+            prev_runtime,
+            prev_core,
+            #[cfg(feature = "media")]
+            prev_audio,
+        }
     }
 }
 
 impl Drop for HeadlessRuntimeGuard {
     fn drop(&mut self) {
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(self.prev_audio);
+        rune_core::headless::set_headless_for_thread(self.prev_core);
+        rune_core::headless::exit_scoped_headless();
         SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
+        ACTIVE_SCOPED_HEADLESS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -257,11 +363,15 @@ pub(crate) fn note_headless_runtime() {
     #[cfg(not(test))]
     {
         HEADLESS_RUNTIME.store(true, Ordering::Relaxed);
+        rune_core::headless::set_headless(true);
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio(true);
     }
     #[cfg(test)]
     {
         HEADLESS_RUNTIME.with(|h| h.set(true));
+        rune_core::headless::set_headless_for_thread(Some(true));
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(Some(true));
     }
 }
@@ -277,6 +387,11 @@ pub(crate) fn headless_runtime_noted() -> bool {
     { HEADLESS_RUNTIME.with(std::cell::Cell::get) }
 }
 
+/// Whether any thread currently holds a [`HeadlessRuntimeGuard`] (scoped headless `try_run*`).
+pub(crate) fn any_scoped_headless_active() -> bool {
+    ACTIVE_SCOPED_HEADLESS.load(Ordering::Relaxed) > 0
+}
+
 fn headless() -> bool {
     cfg!(test)
         || headless_runtime_noted()
@@ -285,16 +400,18 @@ fn headless() -> bool {
         || crate::is_headless()
 }
 
-fn check(service: &str) -> Result<(), CredentialError> {
-    if service.is_empty() { return Err(CredentialError::Empty) }
-    if service.contains('\0') { return Err(CredentialError::Invalid) }
+fn check(name: &str) -> Result<(), CredentialError> {
+    if name.is_empty() { return Err(CredentialError::Empty) }
+    if name.contains('\0') { return Err(CredentialError::Invalid) }
     Ok(())
 }
 
-fn lock(map: &Memory) -> std::sync::MutexGuard<'_, BTreeMap<String, Credential>> {
+fn lock(map: &Memory) -> std::sync::MutexGuard<'_, BTreeMap<String, BTreeMap<String, Credential>>> {
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(target_os = "android")]
+use android as system;
 #[cfg(target_vendor = "apple")]
 use apple as system;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -302,11 +419,19 @@ use secret_service as system;
 #[cfg(target_os = "windows")]
 use windows as system;
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
+#[cfg(not(any(
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "windows",
+    all(target_os = "linux", feature = "dbus"),
+)))]
 mod system {
     use super::{Credential, CredentialError};
 
     pub(super) fn write(_: &str, _: &str, _: &[u8]) -> Result<(), CredentialError> { Err(CredentialError::Unsupported) }
     pub(super) fn read(_: &str) -> Result<Option<Credential>, CredentialError> { Err(CredentialError::Unsupported) }
-    pub(super) fn delete(_: &str) -> Result<(), CredentialError> { Err(CredentialError::Unsupported) }
+    pub(super) fn delete(_: &str) -> Result<bool, CredentialError> { Err(CredentialError::Unsupported) }
+    pub(super) fn write_account(_: &str, _: &str, _: &[u8]) -> Result<(), CredentialError> { Err(CredentialError::Unsupported) }
+    pub(super) fn read_account(_: &str, _: &str) -> Result<Option<Credential>, CredentialError> { Err(CredentialError::Unsupported) }
+    pub(super) fn delete_account(_: &str, _: &str) -> Result<bool, CredentialError> { Err(CredentialError::Unsupported) }
 }

@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[path = "args/options.rs"]
+mod options;
+#[path = "args/values.rs"]
+mod values;
+
+pub use options::is_headless;
+pub(crate) use values::{Length, PreferPrefs, TreeTime};
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(crate) use values::LivePrefs;
+#[cfg(any(
+    not(all(target_arch = "wasm32", not(feature = "tooling"))),
+    feature = "devtools",
+    all(debug_assertions, feature = "json"),
+    test,
+))]
+pub(crate) use values::{parse_prefer, parse_size, parse_stage};
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(crate) use values::{
+    mark_time, parse_font_smoothing, parse_scale, parse_scroll_bars, parse_text_scale,
+    parse_tree_at, try_num,
+};
+
+#[cfg_attr(
+    not(any(feature = "tooling", feature = "devtools", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Default, Debug)]
 pub struct Args {
     #[cfg(feature = "hot")]
@@ -9,17 +35,28 @@ pub struct Args {
     #[cfg(feature = "hot")]
     pub(crate) hot_control: Option<PathBuf>,
     pub snap: Option<PathBuf>,
+    /// `--plan FILE.json|-`: capture a JSON array of playground snapshot specs in one process
+    /// (`-` reads from stdin), reusing one app, font set, GPU device, renderer, and compositor.
+    pub(crate) plan: Option<PathBuf>,
     pub scene: Option<String>,
     pub at: Option<f64>,
     pub size: Option<(f32, f32)>,
+    /// `--stage WxH`: playground stage size in points; sizes the window around its columns.
+    pub(crate) stage: Option<(f32, f32)>,
     pub scale: Option<f32>,
     pub theme: Option<String>,
+    /// `--prefer LIST`: comma-separated accessibility preferences (`reduce-motion`,
+    /// `reduce-transparency`, `increase-contrast`).
+    pub(crate) prefer: PreferPrefs,
+    /// `--text-scale N`: system text-size scale factor override (sanitised to `0.25..=5.0`).
+    pub(crate) text_scale: Option<f32>,
     pub scroll_bars: Option<crate::ScrollBars>,
     pub font_smoothing: Option<crate::FontSmoothing>,
     pub script: Option<PathBuf>,
     pub frames: Option<usize>,
     pub start: f64,
     pub fps: f64,
+    pub(crate) shutter: Option<Shutter>,
     pub(crate) video_fps: Option<f64>,
     pub(crate) seekable: bool,
     pub(crate) until_idle: Option<f64>,
@@ -51,6 +88,11 @@ pub struct Args {
     pub chrome_overlay: bool,
     /// Stream the dumped frames into ffmpeg, which writes this video.
     pub(crate) video: Option<PathBuf>,
+    /// `--codec`, `--prores`, `--crf`, `--bitrate`: `--video` encoder and quality overrides.
+    pub(crate) video_codec: Option<record::VideoCodec>,
+    pub(crate) prores: Option<record::ProResProfile>,
+    pub(crate) crf: Option<u8>,
+    pub(crate) bitrate: Option<String>,
     /// How long to dump frames for, when `frames` isn't given.
     pub(crate) duration: Option<Length>,
     /// `--at mark:NAME±S` and `--start mark:NAME±S`: a script mark's time plus an offset.
@@ -96,30 +138,16 @@ pub struct Args {
     /// `--script`: only a command-line argument turns it on.
     pub(crate) window_script: Option<PathBuf>,
     /// `--inspect-socket PATH`: experimental newline-delimited JSON-RPC 2.0 live inspector/input
-    /// socket for a real window (`tooling::inspect_socket`, Unix v1).
+    /// socket (`tooling::inspect_socket`), targeting a live window or an offscreen GPU headless
+    /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
     pub(crate) inspect_socket: Option<PathBuf>,
+    /// `--inspect-background`: keep driven real windows non-activating in the background.
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
+    pub(crate) inspect_background: bool,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
     pub(crate) cpu_boot_threads: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Length {
-    Seconds(f64),
-    /// To the script's `end` mark, or one second after its last event.
-    Auto,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TreeTime {
-    Seconds(f64),
-    Mark(String),
-}
-
-/// Retain the whole expression until the script is loaded: a mark's name can end in `-1`.
-pub(crate) fn mark_time(v: &str) -> Option<String> {
-    v.strip_prefix("mark:").map(str::to_owned)
 }
 
 /// Whether this build reads Rune's developer flags from the process command line and starts
@@ -127,12 +155,7 @@ pub(crate) fn mark_time(v: &str) -> Option<String> {
 /// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn set_extra_args(argv: Vec<String>) {
-    EXTRA.set(argv).ok();
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -165,21 +188,48 @@ impl Args {
     }
 
     pub fn parse() -> Args {
-        let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
-        EXTRA.set(extra).ok();
-        args
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            set_extra_args(Vec::new());
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
+            EXTRA.set(extra).ok();
+            args
+        }
     }
 
     /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
+    ///
+    /// On `wasm32` builds without the `tooling` feature, no CLI flags are parsed: every argument
+    /// is latched into `extra_args` unchanged and default `Args` are returned without linking the
+    /// CLI flag table or help text.
     pub fn parse_from(argv: Vec<String>) -> Args {
-        let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
-        EXTRA.set(extra).ok();
-        args
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            set_extra_args(argv);
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
+            EXTRA.set(extra).ok();
+            args
+        }
     }
 
     /// Fallibly parses `argv` (without the program name), leaving `EXTRA` untouched.
     pub(crate) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
-        Args::try_parse_split(argv)
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            Ok((Args::defaults(), argv))
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            Args::try_parse_split(argv)
+        }
     }
 
     /// Fallibly parses the process command line, leaving `EXTRA` untouched.
@@ -187,23 +237,42 @@ impl Args {
         #[cfg(target_arch = "wasm32")]
         { Ok((Args::defaults(), Vec::new())) }
         #[cfg(not(target_arch = "wasm32"))]
-        { Args::try_parse_process_argv(process_argv(), dev_tooling_enabled()) }
+        {
+            let dev = dev_tooling_enabled();
+            let (mut args, extra) = Args::try_parse_process_argv(process_argv(), dev)?;
+            apply_inspect_env(
+                &mut args,
+                dev,
+                std::env::var_os("RUNE_INSPECT_SOCKET").as_deref(),
+                std::env::var_os("RUNE_INSPECT_BACKGROUND").as_deref(),
+            )?;
+            Ok((args, extra))
+        }
     }
 
     /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
     /// set it.
     fn parse_process() -> Args {
-        unwrap_parsed(Args::try_parse_process_split()).0
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            unwrap_parsed(Args::try_parse_process_split()).0
+        }
     }
 
     /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
     /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
     /// flags and leaves every argument untouched for the app (`extra_args`).
-    #[cfg(test)]
+    #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
-        unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
+        Args::try_parse_process_argv(argv, dev_tooling)
+            .unwrap_or_else(|e| panic!("unexpected tooling args error: {}", e.message()))
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError> {
         if dev_tooling {
@@ -213,6 +282,7 @@ impl Args {
         }
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     fn try_parse_split(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
         #[cfg(feature = "hot")]
         crate::hot::enable_from_env();
@@ -238,6 +308,7 @@ impl Args {
                 #[cfg(feature = "hot")]
                 Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i)?.into()),
                 Some(FlagId::Snap) => a.snap = Some(val(&mut i)?.into()),
+                Some(FlagId::Plan) => a.plan = Some(val(&mut i)?.into()),
                 Some(FlagId::Scene) => a.scene = Some(val(&mut i)?),
                 Some(FlagId::Playground) => a.playground = Some(crate::playground::arg(&argv, &mut i)),
                 Some(FlagId::Variant) => a.variant = Some(val(&mut i)?),
@@ -249,8 +320,11 @@ impl Args {
                     a.at = if a.at_mark.is_none() { Some(num_val(&v)?) } else { None };
                 }
                 Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Stage) => a.stage = Some(parse_stage(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
+                Some(FlagId::Prefer) => a.prefer = parse_prefer(&val(&mut i)?).map_err(StartError::Headless)?,
+                Some(FlagId::TextScale) => a.text_scale = Some(parse_text_scale(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
@@ -261,6 +335,7 @@ impl Args {
                     if a.start_mark.is_none() { a.start = num_val(&v)?; }
                 }
                 Some(FlagId::Fps) => a.fps = num_val(&val(&mut i)?)?,
+                Some(FlagId::Shutter) => a.shutter = Some(Shutter::parse(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::VideoFps) => a.video_fps = Some(num_val(&val(&mut i)?)?),
                 Some(FlagId::Seekable) => a.seekable = true,
                 Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(&val(&mut i)?)?),
@@ -271,6 +346,10 @@ impl Args {
                 Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
                 Some(FlagId::Out) => a.out = Some(val(&mut i)?.into()),
                 Some(FlagId::Video) => a.video = Some(val(&mut i)?.into()),
+                Some(FlagId::Codec) => a.video_codec = Some(record::parse_video_codec(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Prores) => a.prores = Some(record::parse_prores_profile(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Crf) => a.crf = Some(record::parse_crf(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Bitrate) => a.bitrate = Some(record::parse_bitrate(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Duration) => {
                     let v = val(&mut i)?;
                     a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(&v)?) });
@@ -294,7 +373,7 @@ impl Args {
                 Some(FlagId::HtmlWidths) => {
                     let v = val(&mut i)?;
                     a.html_widths = v.split(',')
-                        .map(|w| positive(w).ok_or_else(|| StartError::Headless(format!("--html-widths is a list of widths above 0: {v}"))))
+                        .map(|w| values::positive(w).ok_or_else(|| StartError::Headless(format!("--html-widths is a list of widths above 0: {v}"))))
                         .collect::<Result<_, _>>()?;
                 }
                 Some(FlagId::Trace) => a.trace = Some(val(&mut i)?.into()),
@@ -302,6 +381,7 @@ impl Args {
                 Some(FlagId::Realtime) => a.realtime = true,
                 Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
                 Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
+                Some(FlagId::InspectBackground) => a.inspect_background = true,
                 Some(FlagId::TraceAll) => a.trace_all = true,
                 Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
@@ -334,110 +414,58 @@ impl Args {
         }
         a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
         if a.window_script.is_some() {
             super::try_read_window_script(&a).map_err(StartError::Headless)?;
         }
         Ok((a, extra))
     }
-
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
-        let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
-        let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
-        let crop_target = pixels || frame_range;
-        if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
-        if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
-        if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
-        if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
-        if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
-        if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
-        if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
-        if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
-        if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
-        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
-        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
-        let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
-        if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
-        if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
-        if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
-        if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
-        if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
-        if self.inspect_socket.is_some() && self.headless() { return Err("--inspect-socket inspects a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
-        Ok(())
-    }
-
-    pub(crate) fn video_rate(&self) -> f64 { self.video_fps.unwrap_or(self.fps) }
-
-    pub(crate) fn capture_crop_requested(&self) -> bool { self.crop_key.is_some() || self.stage_only }
-
-    pub fn headless(&self) -> bool {
-        #[cfg(feature = "hot")]
-        if self.snap_on_patch.is_some() { return true; }
-        self.snap.is_some()
-            || self.tree.is_some()
-            || self.html.is_some()
-            || (!self.native
-                && (self.script.is_some() || self.trace.is_some() || self.frames.is_some() || self.duration.is_some() || self.out.is_some()))
-            || self.video.is_some()
-            || self.strip.is_some()
-            || self.list_scenes
-            || self.list_stories.is_some()
-            || self.until_idle.is_some()
-            || self.max_duration.is_some()
-            || self.clip_out.is_some()
-            || self.first_pixels
-            || self.list_windows
-            || self.desktop.is_some()
-    }
 }
 
-/// The flags an app started again never carries over, each with its value (the next argument, or
-/// after `=`): they drive input or act for the person, so a relaunch (`Tx::relaunch`, an updater's
-/// restart) takes the real pointer and keys instead of repeating them. Flags that isolate a run
-/// (`--harness-writes`, `--dirs-root`) or trace it stay. A program that restarts the app itself
-/// strips them with [`without_relaunch_drops`] rather than keeping its own list.
-pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
+pub use rune_core::handoff::{RELAUNCH_DROPS, without_relaunch_drops};
 
-/// `args` without each [`RELAUNCH_DROPS`] flag and its value, given as `--flag VALUE` or
-/// `--flag=VALUE`, wherever it stands (a bare `--` ends nothing, as Rune's parser reads it). Every
-/// other argument stays, byte for byte and in order.
-pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        if RELAUNCH_DROPS.iter().any(|f| a == *f) { it.next(); continue; }
-        if a.to_str().is_some_and(|a| RELAUNCH_DROPS.iter().any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))) { continue; }
-        out.push(a);
+/// Applies opt-in `RUNE_INSPECT_SOCKET` and `RUNE_INSPECT_BACKGROUND` environment variables when
+/// `dev_tooling` is enabled. Strictly a no-op in non-tooling release builds.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn apply_inspect_env(
+    args: &mut Args,
+    dev_tooling: bool,
+    env_socket: Option<&std::ffi::OsStr>,
+    env_background: Option<&std::ffi::OsStr>,
+) -> Result<(), StartError> {
+    if !dev_tooling {
+        return Ok(());
     }
-    out
-}
-
-/// Whether this process runs headless: its arguments ask for an offscreen render, a scripted
-/// run, a trace or a listing rather than a window, as `Args::headless` decides. Parsed from the
-/// process's arguments once, so it answers before `run` (to skip a tray, global shortcuts or
-/// network work in a scripted run, say), with `--help` and a malformed flag handled as `run`
-/// handles them. In a release build without Rune's `tooling` feature, process arguments are not
-/// parsed and this returns `false`. An app that passes `App::args` asks
-/// `Args::parse_from(..).headless()` instead.
-pub fn is_headless() -> bool {
-    static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
-    if headless {
-        crate::audio::set_headless_audio(true);
+    if args.inspect_socket.is_none()
+        && let Some(raw) = env_socket.filter(|s| !s.is_empty())
+    {
+        args.inspect_socket = Some(PathBuf::from(raw));
     }
-    headless
+    if !args.inspect_background
+        && args.inspect_socket.is_some()
+        && env_background.and_then(|v| v.to_str()).is_some_and(|v| {
+            let s = v.trim();
+            ["1", "true", "yes", "on"].iter().any(|tok| s.eq_ignore_ascii_case(tok))
+        })
+    {
+        args.inspect_background = true;
+    }
+    args.validate().map_err(|e| StartError::Headless(e.into()))
 }
 
 /// The tooling help, generated from the same flag table the parser reads
 /// ([`super::flags::help_text`]), so help and flags can't drift.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(super) static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(super::flags::help_text);
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
     match result {
         Ok(value) => value,
         Err(StartError::Help) => {
             eprintln!("{}", *HELP);
-            std::process::exit(0);
+            exit_process(0, "--help")
         }
         Err(error) => die(&error.message()),
     }
@@ -445,76 +473,41 @@ pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
 
 pub(crate) fn die(msg: &str) -> ! {
     eprintln!("{msg}");
-    std::process::exit(2)
+    exit_process(2, msg)
 }
 
-pub(crate) fn try_num(s: &str) -> Result<f64, String> {
-    s.trim().parse().map_err(|_| format!("not a number: {s}"))
+#[cfg(test)]
+thread_local! {
+    static ALLOW_PROCESS_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn positive(s: &str) -> Option<f32> {
-    s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
-}
-
-/// `--tree-at T1,T2,...`, non-negative seconds or `mark:NAME[+-S]`.
-pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
-    let mut out = Vec::new();
-    for raw in v.split(',') {
-        let part = raw.trim();
-        if part.is_empty() {
-            return Err(format!("--tree-at needs comma-separated times or mark:NAME[+-S]: {v}"));
-        }
-        if let Some(mark) = mark_time(part) {
-            if mark.is_empty() {
-                return Err(format!("--tree-at mark needs a name: {v}"));
-            }
-            out.push(TreeTime::Mark(mark));
-        } else {
-            let t = part
-                .parse::<f64>()
-                .ok()
-                .filter(|t| t.is_finite() && *t >= 0.0)
-                .ok_or_else(|| format!("--tree-at times must be non-negative seconds or mark:NAME[+-S]: {v}"))?;
-            out.push(TreeTime::Seconds(t));
+/// Temporarily lets [`exit_process`] call `std::process::exit` on the current test thread.
+///
+/// Only explicit child-process exit-code test entry points enter this guard so an inherited
+/// environment variable can never cause unrelated in-process unit tests to terminate the runner.
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn with_process_exit_allowed<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ALLOW_PROCESS_EXIT.with(|flag| flag.set(self.0));
         }
     }
-    Ok(out)
+    let prev = ALLOW_PROCESS_EXIT.with(|flag| flag.replace(true));
+    let _guard = Guard(prev);
+    f()
 }
 
-/// `--size WxH`, in points.
-pub(crate) fn parse_size(v: &str) -> Result<(f32, f32), String> {
-    v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
-        .ok_or_else(|| format!("--size is WxH, both above 0: {v}"))
-}
-
-pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {
-    positive(v).ok_or_else(|| format!("--scale is a number above 0: {v}"))
-}
-
-pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
-    match v.trim() {
-        "always" => Ok(crate::ScrollBars::Always),
-        "when-scrolling" => Ok(crate::ScrollBars::WhenScrolling),
-        "automatic" | "auto" => Ok(crate::ScrollBars::Automatic),
-        _ => Err(format!("--scroll-bars is when-scrolling, always or automatic: {v}")),
+#[cfg(test)]
+fn exit_process(code: i32, msg: &str) -> ! {
+    if ALLOW_PROCESS_EXIT.with(std::cell::Cell::get) {
+        std::process::exit(code);
     }
+    panic!("tooling args exit({code}): {msg}")
 }
 
-pub(crate) fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, String> {
-    use crate::FontSmoothing;
-    match v.trim().to_ascii_lowercase().as_str() {
-        "on" => Ok(FontSmoothing::On),
-        "off" => Ok(FontSmoothing::Off),
-        "windfoil" => Ok(FontSmoothing::Windfoil),
-        "windfoil-chromium" | "windfoilchromium" => Ok(FontSmoothing::WindfoilChromium),
-        "windfoil-rgb" | "windfoilrgb" => Ok(FontSmoothing::WindfoilRgb),
-        "slug" => Ok(FontSmoothing::Slug),
-        "hinted-gpu" | "hintedgpu" => Ok(FontSmoothing::HintedGpu),
-        "hinted" => Ok(FontSmoothing::Hinted),
-        "direct-write" | "directwrite" => Ok(FontSmoothing::DirectWrite),
-        "clear-type" | "cleartype" => Ok(FontSmoothing::ClearType),
-        _ => Err(format!(
-            "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
-        )),
-    }
+#[cfg(not(test))]
+fn exit_process(code: i32, _msg: &str) -> ! {
+    std::process::exit(code)
 }

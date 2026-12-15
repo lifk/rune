@@ -45,15 +45,21 @@ impl ColorScheme {
         }
     }
 
-    /// Resolves whether a window with this per-window scheme and `app`-wide scheme should draw
-    /// dark chrome/backdrop given the OS's `system_dark` preference.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) const fn effective_dark(self, app: ColorScheme, system_dark: bool) -> bool {
-        match self.effective_for_window(app) {
+    /// Resolves this scheme against the OS `system_dark` preference (`Light` → `false`,
+    /// `Dark` → `true`, `System` → `system_dark`).
+    pub(crate) const fn is_dark(self, system_dark: bool) -> bool {
+        match self {
             ColorScheme::Dark => true,
             ColorScheme::Light => false,
             ColorScheme::System => system_dark,
         }
+    }
+
+    /// Resolves whether a window with this per-window scheme and `app`-wide scheme should draw
+    /// dark chrome/backdrop given the OS's `system_dark` preference.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) const fn effective_dark(self, app: ColorScheme, system_dark: bool) -> bool {
+        self.effective_for_window(app).is_dark(system_dark)
     }
 
     /// Resolves whether native pop-up menus, system tooltips, and related surfaces should draw
@@ -65,11 +71,7 @@ impl ColorScheme {
     pub(crate) const fn surface_dark(self, backdrop_dark: Option<bool>, system_dark: bool) -> bool {
         match backdrop_dark {
             Some(dark) => dark,
-            None => match self {
-                ColorScheme::Dark => true,
-                ColorScheme::Light => false,
-                ColorScheme::System => system_dark,
-            },
+            None => self.is_dark(system_dark),
         }
     }
 
@@ -90,7 +92,7 @@ impl ColorScheme {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl ColorScheme {
     /// Maps this scheme to winit's `Option<Theme>` (`None` follows the system).
     pub(crate) const fn winit_theme(self) -> Option<winit::window::Theme> {
@@ -129,7 +131,7 @@ pub(crate) fn set_app_color_scheme_state(scheme: ColorScheme) {
 }
 
 /// Platform rules for turning a window/app [`ColorScheme`] pair into winit's `Option<Theme>`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThemePlatform {
@@ -148,7 +150,7 @@ pub(crate) enum ThemePlatform {
 }
 
 /// Resolves the winit `Option<Theme>` to apply to a native window on `platform`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const fn window_theme_for_platform(
     window: ColorScheme,
     app: ColorScheme,
@@ -169,7 +171,7 @@ pub(crate) const fn window_theme_for_platform(
 
 /// Deduplicating tracker for applying a window's effective winit theme only when it changes.
 /// Used by native hosts and unit-tested behind a fake sink.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn sync_window_theme(
     applied: &mut Option<winit::window::Theme>,
     target: Option<winit::window::Theme>,
@@ -191,9 +193,40 @@ pub(crate) fn parse_macos_interface_style(style: Option<&str>) -> bool {
     style.is_some_and(|s| s.trim().eq_ignore_ascii_case("dark"))
 }
 
-/// Lock-free cache for macOS's OS dark-mode preference (`AppleInterfaceStyle`), updated by
-/// `AppleInterfaceThemeChangedNotification`, focus, overlay reveal, and `ThemeChanged` so
-/// 120 Hz redraws do a single atomic load without querying `NSUserDefaults`.
+/// Resolves macOS's OS dark-mode preference from:
+/// - `live_app_dark`: `Some(dark)` from `NSApplication.effectiveAppearance` when no app-wide
+///   `NSApplication.appearance` override is active (`NSApp.appearance == nil`), or `None` when an
+///   app-wide override masks `NSApp.effectiveAppearance` (or off the main thread).
+/// - `defaults_style`: `NSUserDefaults` `AppleInterfaceStyle` (`Some("Dark")`, etc.).
+/// - `switches_automatically`: `NSUserDefaults` `AppleInterfaceStyleSwitchesAutomatically`.
+/// - `cached_dark`: previously sampled OS dark state, if any.
+///
+/// Under System Settings -> Appearance -> Auto (`switches_automatically == true`),
+/// `AppleInterfaceStyle` can stay stale while `NSApp.effectiveAppearance` tracks the live OS
+/// appearance (unaffected by per-window `NSWindow.appearance` overrides). When `live_app_dark`
+/// is unavailable under Auto, preserving an already-cached live reading avoids regressing to the
+/// stale defaults key.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_macos_system_dark(
+    live_app_dark: Option<bool>,
+    defaults_style: Option<&str>,
+    switches_automatically: bool,
+    cached_dark: Option<bool>,
+) -> bool {
+    if let Some(dark) = live_app_dark {
+        return dark;
+    }
+    if switches_automatically
+        && let Some(cached) = cached_dark
+    {
+        return cached;
+    }
+    parse_macos_interface_style(defaults_style)
+}
+
+/// Lock-free cache for macOS's OS dark-mode preference, updated by `NSApp.effectiveAppearance`
+/// KVO, `AppleInterfaceThemeChangedNotification`, focus, overlay reveal, and `ThemeChanged` so
+/// 120 Hz redraws do a single atomic load without querying AppKit or `NSUserDefaults`.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct MacSystemDarkCache(AtomicU8);
 
@@ -219,6 +252,11 @@ impl MacSystemDarkCache {
         }
     }
 
+    /// Returns the cached OS dark state if initialized, without sampling.
+    pub(crate) fn get(&self) -> Option<bool> {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
     /// Returns the cached OS dark state, initializing it from `read` on first query.
     pub(crate) fn get_or_init(&self, read: impl FnOnce() -> bool) -> bool {
         if let Some(dark) = Self::decode(self.0.load(Ordering::Acquire)) {
@@ -239,9 +277,9 @@ impl MacSystemDarkCache {
 }
 
 /// Resolves a window's initial `system_dark` value from `--theme`, an authoritative OS
-/// appearance reading (used on Linux and macOS so `ColorScheme` overrides never mask the OS
-/// preference), and winit's `Window::theme` fallback (Windows), defaulting to dark (`true`).
-#[cfg(not(target_arch = "wasm32"))]
+/// appearance reading (used on Linux, macOS, and Windows so `ColorScheme` overrides never mask
+/// the OS preference), and winit's `Window::theme` fallback when unavailable, defaulting to dark (`true`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn resolve_window_dark(
     theme_arg: Option<&str>,
     os_dark: Option<bool>,
@@ -250,15 +288,16 @@ pub(crate) fn resolve_window_dark(
     match theme_arg {
         Some("light") => false,
         Some("dark") => true,
-        _ => os_dark.unwrap_or_else(|| window_theme.map_or(true, |t| t == winit::window::Theme::Dark)),
+        _ => os_dark.unwrap_or_else(|| window_theme.is_none_or(|t| t == winit::window::Theme::Dark)),
     }
 }
 
 /// Resolves `system_dark` when winit emits `WindowEvent::ThemeChanged(event_theme)`.
-/// When the platform provides an authoritative `os_dark` reading (macOS `AppleInterfaceStyle`),
-/// it takes precedence over `event_theme` so app/window `ColorScheme` overrides that fire
-/// AppKit KVO never overwrite `Cx::system_dark()`.
-#[cfg(not(target_arch = "wasm32"))]
+/// When the platform provides an authoritative `os_dark` reading (macOS live
+/// `NSApp.effectiveAppearance` / `AppleInterfaceStyle` or Windows `AppsUseLightTheme`), it
+/// takes precedence over `event_theme` so app/window `ColorScheme` overrides never overwrite
+/// `Cx::system_dark()`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const fn resolve_theme_changed_dark(
     os_dark: Option<bool>,
     event_theme: winit::window::Theme,
@@ -272,3 +311,6 @@ pub(crate) const fn resolve_theme_changed_dark(
 #[cfg(test)]
 #[path = "color_scheme_tests.rs"]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "color_scheme_macos_auto_tests.rs"]
+mod macos_auto_tests;

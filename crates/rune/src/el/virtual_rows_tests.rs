@@ -335,7 +335,7 @@ fn a_retry_pass_keeps_what_the_last_commit_showed() {
 #[test]
 fn an_idle_window_mounts_all_its_overscan() {
     let mut rt = fixed(1000);
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..15, "the first commit mounts the viewport and half a viewport");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..11, "the first commit mounts the viewport and its tight guard");
     until_idle(&mut rt);
     assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..30, "then the full overscan");
     rt.wheel(150.0, 250.0, -10_000.0);
@@ -391,16 +391,17 @@ fn a_first_showing_builds_its_viewport_not_the_window_times_overscan() {
     rt.frame(1.0 / 120.0);
     assert_covered(&rt, "first showing");
     let first = built();
-    // The viewport's rows and half a viewport of overscan, from its 350 points, not the
+    // The viewport's rows and tight guard, from its 350 points, not the
     // window's 500 times the full overscan.
-    assert_eq!(first, (0..8).collect::<Vec<_>>());
+    assert_eq!(first, (0..6).collect::<Vec<_>>());
     // The rows' entrance outlasts the fill; the overscan fills within a few frames of it.
     for frame in 1..=6 {
         rt.frame(1.0 / 120.0);
         assert_covered(&rt, &format!("frame {frame}"));
     }
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..14, "then rows until its edge is 1.75 viewports away");
-    assert_eq!(built(), (8..14).collect::<Vec<_>>(), "building only rows new to it");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..15, "then full 2.0 vp overscan completes within 6 frames");
+    assert!(!rt.commit.virtuals()["#0/scroll/rows"].has_deferred_overscan_fill());
+    assert_eq!(built(), (6..15).collect::<Vec<_>>(), "building only rows new to it");
 }
 
 /// A header that takes less than its height (a negative margin) makes the first showing's
@@ -443,7 +444,7 @@ fn a_first_showing_in_a_window_that_fits_its_content_estimates_from_max_h() {
     PASSES.set(0);
     rt.frame(1.0 / 120.0);
     assert_eq!(PASSES.get(), 1, "measured once");
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..8, "350 points' rows and the overscan budget");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..6, "350 points' rows and the tight first-frame guard");
 }
 
 /// An out-of-flow popover isn't bounded by the 32-point header it hangs from, only by its
@@ -461,7 +462,7 @@ fn a_first_showing_in_an_absolute_popover_estimates_from_its_own_max_h() {
     PASSES.set(0);
     rt.frame(1.0 / 120.0);
     assert_eq!(PASSES.get(), 1, "measured once");
-    assert_eq!(rt.commit.virtuals()["#0/header/scroll/rows"].range, 0..8, "300 points' rows and the overscan budget");
+    assert_eq!(rt.commit.virtuals()["#0/header/scroll/rows"].range, 0..6, "300 points' rows and the tight first-frame guard");
 }
 
 /// Rows estimated short of their height: revealing the last on the first showing measures
@@ -657,9 +658,7 @@ fn visible_rows_reports_range_without_committing_when_unchanged() {
                 }))
     }
     let mut rt = Runtime::new((0..0, false), view, (300.0, 200.0), Env::default());
-    for _ in 0..6 {
-        rt.frame(1.0 / 60.0);
-    }
+    until_idle(&mut rt);
     assert_eq!(rt.state.0, 0..10);
     let commits = rt.stats.commits;
     // Scrolling within the mounted overscan updates the visible range without re-running the view.
@@ -834,7 +833,7 @@ fn visible_rows_runaway_handler_stops_under_cap_and_quiet_feedback() {
                 }))
     }
     let mut rt = Runtime::new(S { version: 0, calls: 0 }, view, (200.0, 200.0), Env::new(false, 1.0));
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     assert!(rt.frame(0.0), "still open after 2 follow-up passes, so frame 2 delivers the queued report");
     assert_eq!(rt.stats.commits, 3, "per-frame cap bounds follow-up commits to PASSES (2)");
     assert_eq!(rt.state.calls, 2);

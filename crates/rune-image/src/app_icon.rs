@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::{Image, ImageCache, ImageError, Input};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::{DecodeFailure, Decoded};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use crate::mips::mip_chain;
@@ -29,13 +29,13 @@ impl ImageCache {
     pub fn app_icon_scaled(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
         let path = path.as_ref().to_path_buf();
         let (nominal_px, scale_int, raster_px) = super::freedesktop::themed_icon_dims(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-app-icon\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&size_pt.to_bits().to_le_bytes());
         hash.update(&scale.to_bits().to_le_bytes());
-        self.request(*hash.finalize().as_bytes(), Input::Icon(path, nominal_px, scale_int, raster_px))
+        self.request(*hash.finalize().as_bytes(), Input::Icon(Box::new((path, nominal_px, scale_int, raster_px))))
     }
 }
 
@@ -67,7 +67,7 @@ pub fn app_icon_rgba(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u
     { let _ = path; Err(ImageError("app_icon is unsupported on this platform".into())) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn app_icon_decoded(
     path: &std::path::Path,
     nominal_px: u32,

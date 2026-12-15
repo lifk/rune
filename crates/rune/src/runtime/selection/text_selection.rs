@@ -12,10 +12,10 @@ use std::rc::Rc;
 /// [`El::selection_copy`](crate::El::selection_copy) element sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextSelection {
-    pub(super) texts: Vec<SelectedText>,
-    pub(super) text: String,
-    pub(super) backward: bool,
-    pub(super) truncated: bool,
+    pub(in crate::runtime::selection) texts: Vec<SelectedText>,
+    pub(in crate::runtime::selection) text: String,
+    pub(in crate::runtime::selection) backward: bool,
+    pub(in crate::runtime::selection) truncated: bool,
 }
 
 impl TextSelection {
@@ -54,7 +54,7 @@ impl TextSelection {
 /// One [`El::selectable`](crate::El::selectable) text of a [`TextSelection`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedText {
-    pub(super) path: String,
+    pub(in crate::runtime::selection) path: String,
     pub(super) key: Option<String>,
     pub(super) range: Range<usize>,
     pub(super) len: usize,
@@ -96,12 +96,30 @@ impl SelectedText {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VirtualDocumentEndpoint {
     pub(crate) row_index: usize,
-    pub(crate) row_key: String,
-    pub(crate) child_path: String,
+    pub(crate) row_key: Box<str>,
+    pub(crate) child_path: Box<str>,
     pub(crate) byte_offset: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VirtualDocumentEndpoint>() <= 48);
+
 impl VirtualDocumentEndpoint {
+    /// Constructs a logical virtual-list endpoint. Use `child_path: ""` when the row root itself
+    /// is the selectable text element.
+    pub fn new(
+        row_index: usize,
+        row_key: impl Into<String>,
+        child_path: impl Into<String>,
+        byte_offset: usize,
+    ) -> Self {
+        Self {
+            row_index,
+            row_key: row_key.into().into_boxed_str(),
+            child_path: child_path.into().into_boxed_str(),
+            byte_offset,
+        }
+    }
     /// The 0-based index of the virtual row containing this endpoint in the current commit.
     pub fn row_index(&self) -> usize { self.row_index }
     /// The stable key of the virtual row containing this endpoint.
@@ -124,8 +142,11 @@ pub struct VirtualDocumentCopyRange {
     pub(crate) start: VirtualDocumentEndpoint,
     pub(crate) end: VirtualDocumentEndpoint,
     pub(crate) backward: bool,
-    pub(crate) list_path: String,
+    pub(crate) list_path: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VirtualDocumentCopyRange>() <= 128);
 
 impl VirtualDocumentCopyRange {
     /// The backing-document revision passed to
@@ -163,17 +184,20 @@ impl VirtualDocumentCopyRange {
 pub(crate) struct LazyVirtualSelection {
     pub(crate) range: VirtualDocumentCopyRange,
     provider: Option<crate::el::VirtualDocumentCopy>,
-    endpoints: Vec<SelectedText>,
+    endpoints: Box<[SelectedText]>,
     has_middle: bool,
     materialized: OnceCell<Option<Rc<TextSelection>>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LazyVirtualSelection>() <= 192);
 
 impl LazyVirtualSelection {
     pub(crate) fn range_only(range: VirtualDocumentCopyRange) -> Self {
         Self {
             range,
             provider: None,
-            endpoints: Vec::new(),
+            endpoints: Box::default(),
             has_middle: false,
             materialized: OnceCell::new(),
         }
@@ -188,7 +212,7 @@ impl LazyVirtualSelection {
         Self {
             range,
             provider: Some(provider),
-            endpoints,
+            endpoints: endpoints.into_boxed_slice(),
             has_middle,
             materialized: OnceCell::new(),
         }
@@ -206,7 +230,7 @@ impl LazyVirtualSelection {
         let provider = self.provider.as_ref()?;
         let text = (provider.call)(&self.range)?;
         Some(TextSelection {
-            texts: self.endpoints.clone(),
+            texts: self.endpoints.to_vec(),
             text,
             backward: self.range.backward,
             truncated: false,
@@ -231,7 +255,7 @@ impl LazyVirtualSelection {
                     }
                 };
                 Some(Rc::new(TextSelection {
-                    texts: self.endpoints.clone(),
+                    texts: self.endpoints.to_vec(),
                     text,
                     backward: self.range.backward,
                     truncated,
@@ -241,7 +265,7 @@ impl LazyVirtualSelection {
     }
 
     fn fallback_text(&self) -> String {
-        match self.endpoints.as_slice() {
+        match &*self.endpoints {
             [] => String::new(),
             [only] => only.text.clone(),
             [first, last, ..] => match (first.text.is_empty(), last.text.is_empty()) {
@@ -362,6 +386,16 @@ impl crate::runtime::selection::caret::TextInputState {
             && from.5 == phase.dragging()
     }
 
+    /// Whether `selection_changes` has a changed basis to scan for `commits`.
+    #[inline]
+    pub(in crate::runtime) fn selection_basis_changed(&self, commits: u64) -> bool {
+        !self
+            .sel_heard
+            .from
+            .as_ref()
+            .is_some_and(|f| self.same_selection_basis(commits, f))
+    }
+
     fn selection_basis(&self, commits: u64) -> Basis {
         let phase = &self.selectable.phase;
         let sel = phase.selection();
@@ -435,7 +469,7 @@ impl crate::runtime::RuntimeCore {
 
     /// The `El::on_selection_change` calls owed since the last check: each element whose part
     /// of the selection changed, started or cleared.
-    pub(in crate::runtime) fn selection_changes(
+    pub(in crate::runtime) fn selection_changes_impl(
         &mut self,
         app: &dyn crate::runtime::ViewDriver,
     ) -> Vec<crate::runtime::Action> {
@@ -460,7 +494,14 @@ impl crate::runtime::RuntimeCore {
         if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() {
             return Vec::new();
         }
-        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
+        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter_map(|r| (r.1 < r.2).then_some(r.0)).collect();
+        if self.has_nonempty_selection()
+            && let Some(lp) = self.host_selection_list_path()
+            && let Some(ln) = self.selection_live(lp)
+            && !selected.contains(&ln)
+        {
+            selected.push(ln);
+        }
         if self.has_nonempty_selection()
             && let Some(h) = self.selection_holder_end()
         {
@@ -473,7 +514,7 @@ impl crate::runtime::RuntimeCore {
                 }
             }
         }
-        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent).any(|p| p == w);
+        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent()).any(|p| p == w);
         if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
             return Vec::new();
         }
@@ -481,7 +522,7 @@ impl crate::runtime::RuntimeCore {
         let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
         let (mut out, mut heard) = (Vec::new(), crate::runtime::HashMap::default());
         for w in watchers {
-            let path = self.tree.nodes[w].path.clone();
+            let path = self.tree.nodes[w].path.to_string();
             let now = if !selected.iter().any(|&j| inside(w, j)) {
                 None
             } else if skip_eager_text && let Some(v) = vsel.clone() {
@@ -491,7 +532,7 @@ impl crate::runtime::RuntimeCore {
             } else {
                 vsel.clone().map(HeardSelection::Lazy)
             };
-            let before = self.edit.sel_heard.by_path.remove(&path).or_else(|| {
+            let before = self.edit.sel_heard.by_path.remove(path.as_str()).or_else(|| {
                 let k = self.edit.sel_heard.by_path.keys().find(|k| super::same_keyed_path(k, &path))?.clone();
                 self.edit.sel_heard.by_path.remove(&k)
             });
@@ -524,7 +565,7 @@ impl crate::runtime::RuntimeCore {
                     None => (None, None),
                 };
                 let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
-                out.push(crate::runtime::Action::SelectionChange(path.clone(), change));
+                out.push(crate::runtime::Action::SelectionChange(path.to_string(), change));
             }
             if let Some(now) = now {
                 heard.insert(path, now);

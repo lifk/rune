@@ -2,7 +2,7 @@ use super::*;
 use crate::render::{Gpu, KIND_GLYPH, KIND_RECT, Offscreen, Renderer};
 use crate::{Color, Cx, El, Env, Runtime, col, el, row, text};
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 
 fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2]) -> [f32; 4] {
     super::pixel_snap::snap(r, motion, rigid, None, |_, c| c).0
@@ -217,17 +217,16 @@ fn scrolled_rows_stay_crisp_and_keep_their_spacing() {
     let mut rt = Runtime::new((), view, (40.0, 60.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let pitch = |rt: &Runtime<()>| fills(rt).windows(2).map(|w| w[1][1] - w[0][1]).collect::<Vec<_>>();
-    let want = pitch(&rt);
-    let mut fractional = false;
+    let (want, mut fractional) = (pitch(&rt), false);
     for _ in 0..12 {
-        rt.wheel(20.0, 30.0, -0.37);
-        rt.frame(1.0 / 120.0);
-        let r0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect;
-        fractional |= !whole(r0[1] * 2.0);
-        assert!(fills(&rt).iter().all(|r| r.iter().all(|&v| whole(v))), "{:?}", fills(&rt));
-        assert_eq!(pitch(&rt), want);
+        rt.wheel(20.0, 30.0, -0.37); rt.frame(1.0 / 120.0);
+        fractional |= !whole(rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect[1] * 2.0);
+        assert!(fills(&rt).iter().all(|r| whole(r[0]) && whole(r[2]) && whole(r[3])), "{:?}", fills(&rt));
+        assert!(pitch(&rt).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4));
     }
     assert!(fractional, "scrolled by fractional pixels");
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    assert!(fills(&rt).iter().all(|r| r.iter().all(|&v| whole(v))) && pitch(&rt) == want, "{:?}", fills(&rt));
 }
 
 #[test]
@@ -818,5 +817,162 @@ fn pixel_snap_true_preserves_default_snapping_for_box_pixels_and_shape() {
             assert_eq!(v, (v * 64.0).round() / 64.0, "scale {scale}: triangle vertex not 1/64-quantized: {v}");
         }
     }
+}
+
+#[test]
+fn zero_size_scaled_snapped_wrapper_draws_and_hits_scaled_children() {
+    use crate::Live;
+
+    struct St {
+        zoom: Live<f32>,
+        pan: Option<Live<[f32; 2]>>,
+        static_scale: Option<f32>,
+        hits: usize,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let mut wrap = el().key("wrap").absolute(20.0, 16.0).pixel_snap(true);
+        wrap = match st.static_scale {
+            Some(k) => wrap.scale(k),
+            None => wrap.live_scale(&st.zoom),
+        };
+        if let Some(pan) = &st.pan {
+            wrap = wrap.live_offset(pan);
+        }
+        let child = el()
+            .key("child")
+            .absolute(40.2, 20.2)
+            .size(100.0, 60.0)
+            .fill(Color::WHITE)
+            .on_press(|s: &mut St| s.hits += 1);
+        el().size(320.0, 240.0).child(wrap.child(child))
+    }
+
+    for dpi in [1.0f32, 1.25, 1.5, 2.0] {
+        for (label, pan_xy, static_scale) in [
+            ("live_scale", None, None),
+            ("live_scale+live_offset", Some([14.1f32, 9.2]), None),
+            ("static_scale", None, Some(0.5f32)),
+        ] {
+            let st = St {
+                zoom: Live::new(1.0),
+                pan: pan_xy.map(Live::new),
+                static_scale,
+                hits: 0,
+            };
+            let mut rt = Runtime::new(st, view, (320.0, 240.0), Env::new(true, dpi));
+            rt.frame(0.0);
+            if static_scale.is_none() {
+                rt.state.zoom.set(0.5);
+                for _ in 0..24 {
+                    rt.frame(1.0 / 60.0);
+                }
+            }
+            let elems = rt.elements();
+            let wrap = elems.iter().find(|e| e.key.as_deref() == Some("wrap")).unwrap();
+            assert_eq!((wrap.rect[2], wrap.rect[3]), (0.0, 0.0), "{label} @{dpi}x: wrapper stays 0x0");
+            let [px, py] = pan_xy.unwrap_or([0.0, 0.0]);
+            let want_pt = [20.0 + px + 40.2 * 0.5, 16.0 + py + 20.2 * 0.5, 50.0, 30.0];
+            let child = elems.iter().find(|e| e.key.as_deref() == Some("child")).unwrap();
+            for k in 0..4 {
+                assert!((child.rect[k] - want_pt[k]).abs() <= 1.0 / 32.0, "{label} @{dpi}x elem[{k}]: {:?} vs {want_pt:?}", child.rect);
+            }
+            let painted = fills(&rt)[0];
+            assert!(painted.iter().all(|&v| whole(v)), "{label} @{dpi}x: whole px: {painted:?}");
+            let want_edges = [want_pt[0], want_pt[1], want_pt[0] + want_pt[2], want_pt[1] + want_pt[3]]
+                .map(|v| (((v * dpi * 64.0).round() / 64.0) + 0.5).floor());
+            let got_edges = [painted[0], painted[1], painted[0] + painted[2], painted[1] + painted[3]];
+            assert_eq!(got_edges, want_edges, "{label} @{dpi}x: painted {got_edges:?} vs scaled {want_edges:?}");
+
+            // Hits land inside the scaled child rect and miss the unscaled-only region.
+            let (hx, hy) = (want_pt[0] + 25.0, want_pt[1] + 15.0);
+            rt.pointer_move(hx, hy);
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.hits, 1, "{label} @{dpi}x: hit scaled center ({hx}, {hy})");
+            let (mx, my) = (20.0 + px + 115.0, 16.0 + py + 65.0);
+            rt.pointer_move(mx, my);
+            rt.pointer_down(mx, my);
+            rt.pointer_up(mx, my);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.hits, 1, "{label} @{dpi}x: miss unscaled-only ({mx}, {my})");
+        }
+    }
+}
+
+#[test]
+fn single_axis_zero_and_normal_scaled_wrappers_preserve_scale_and_origin() {
+    #[derive(Clone, Copy)]
+    struct Case {
+        size: (f32, f32),
+        origin: (f32, f32),
+    }
+
+    fn view(c: &Case, _: &mut Cx<Case>) -> El {
+        let child = el().absolute(30.2, 24.3).size(80.0, 40.0).fill(Color::WHITE);
+        let wrap = el()
+            .absolute(20.0, 20.0)
+            .size(c.size.0, c.size.1)
+            .origin(c.origin.0, c.origin.1)
+            .scale(0.5)
+            .pixel_snap(true)
+            .child(child);
+        el().size(240.0, 200.0).child(wrap)
+    }
+
+    let cases = [
+        Case { size: (0.0, 80.0), origin: (0.5, 0.5) },
+        Case { size: (0.0, 80.0), origin: (0.0, 1.0) },
+        Case { size: (0.0, 1.0), origin: (0.5, 0.5) },
+        Case { size: (80.0, 0.0), origin: (0.5, 0.5) },
+        Case { size: (80.0, 0.0), origin: (1.0, 0.0) },
+        Case { size: (1.0, 0.0), origin: (0.5, 0.5) },
+        Case { size: (120.0, 80.0), origin: (0.5, 0.5) },
+    ];
+    for dpi in [1.0f32, 1.5, 2.0] {
+        for c in cases {
+            let mut rt = Runtime::new(c, view, (240.0, 200.0), Env::new(true, dpi));
+            rt.frame(0.0);
+            let painted = fills(&rt)[0];
+            assert!(painted.iter().all(|&v| whole(v)), "size {:?} origin {:?} @{dpi}x: {painted:?}", c.size, c.origin);
+            let piv = [20.0 + c.size.0 * c.origin.0, 20.0 + c.size.1 * c.origin.1];
+            let raw = [50.2, 44.3, 130.2, 84.3];
+            let want: [f32; 4] = core::array::from_fn(|k| {
+                let pt = piv[k % 2] + (raw[k] - piv[k % 2]) * 0.5;
+                (((pt * dpi * 64.0).round() / 64.0) + 0.5).floor()
+            });
+            let got = [painted[0], painted[1], painted[0] + painted[2], painted[1] + painted[3]];
+            assert_eq!(got, want, "size {:?} origin {:?} @{dpi}x: {got:?} vs {want:?}", c.size, c.origin);
+        }
+    }
+}
+
+#[test]
+fn zero_size_live_scale_zoom_glides_exact_and_lands_snapped() {
+    use crate::Live;
+
+    fn view(zoom: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let child = el().absolute(40.2, 20.2).size(100.0, 60.0).fill(Color::WHITE);
+        el().size(320.0, 240.0)
+            .child(el().absolute(20.0, 16.0).pixel_snap(true).live_scale(zoom).child(child))
+    }
+
+    let mut rt = Runtime::new(Live::new(1.0), view, (320.0, 240.0), Env::new(true, 1.5));
+    rt.frame(0.0);
+    let mut fractional = 0usize;
+    for k in 1..=60 {
+        if k <= 30 {
+            rt.state.set(1.0 - 0.5 * (k as f32 / 30.0));
+        }
+        rt.frame(1.0 / 120.0);
+        if (6..=30).contains(&k) && edges(&fills(&rt)).iter().any(|&v| !whole(v)) {
+            fractional += 1;
+        }
+    }
+    assert!(fractional > 10, "expected sub-pixel zoom glide on 0x0 wrapper, got {fractional} fractional frames");
+    let end = fills(&rt)[0];
+    assert!(end.iter().all(|&v| whole(v)), "lands on whole pixels: {end:?}");
+    assert_eq!((end[2], end[3]), (75.0, 45.0), "lands at scaled 0.5x @1.5x size: {end:?}");
 }
 

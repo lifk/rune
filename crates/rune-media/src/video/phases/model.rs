@@ -19,7 +19,7 @@ pub(in crate::video) enum Run {
     Playing { anchor: Option<(f64, f64)> },
     /// Reached the end without looping.
     Ended,
-    /// `drawn` once a video's placeholder is on its surface.
+    /// `drawn` once a failed video has been drawn and cleared from its surface.
     Failed { error: String, drawn: bool },
 }
 
@@ -37,11 +37,28 @@ pub(in crate::video) enum Stage {
     Bare,
     /// A player that can't play yet.
     Loading { created: Instant, muted: bool, volume: f32, output: u64 },
-    /// A player that can. `rate` was last applied to it (0 = paused); `shown` is the item time
-    /// of the frame on the surface; `cursor` tracks whether the native item's current time stands
-    /// on that frame's exact start.
-    Ready { created: Instant, muted: bool, volume: f32, output: u64, rate: f32, settle: Settle, shown: Option<f64>, cursor: FrameCursor },
+    /// A player that can. `rate` was last applied to it (0 = paused); `has_shown` + `shown_at`
+    /// pack the presented frame's item time without `Option<f64>`'s extra 8-byte alignment tag;
+    /// `cursor` tracks whether the native item's current time stands on that frame's exact start.
+    Ready {
+        created: Instant,
+        output: u64,
+        shown_at: f64,
+        settle: Settle,
+        volume: f32,
+        rate: f32,
+        muted: bool,
+        has_shown: bool,
+        cursor: FrameCursor,
+    },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Settle>() <= std::mem::size_of::<Instant>() + 24);
+    assert!(std::mem::size_of::<Stage>() <= 2 * std::mem::size_of::<Instant>() + 56);
+    assert!(std::mem::size_of::<Stage>() <= 88);
+};
 
 /// Whether the native player's current time stands on the presented frame's exact start
 /// (`Aligned`, as after native `stepByCount`) or may lie inside a frame (`OffBoundary`, as after
@@ -70,6 +87,15 @@ impl Stage {
     /// Snapping an off-boundary player back to the presented frame's exact start before stepping.
     pub(in crate::video) fn snapping(self) -> bool {
         matches!(self, Stage::Ready { settle: Settle::Snapping { .. }, .. })
+    }
+
+    /// Item time of the frame currently on the surface, if any.
+    #[inline]
+    pub(in crate::video) const fn shown(self) -> Option<f64> {
+        match self {
+            Self::Ready { has_shown: true, shown_at, .. } => Some(shown_at),
+            _ => None,
+        }
     }
 }
 
@@ -189,7 +215,7 @@ pub(in crate::video) enum Event {
     /// is the frame's item time, for video.
     Follow { current: f64, stopped: bool, frame_time: Option<f64>, now: Instant },
     /// A browser media element reports its position after any in-flight DOM seek.
-    #[cfg(any(test, all(target_arch = "wasm32", feature = "web-video")))]
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
     WebFollow { current: f64, ended: bool, now: Instant },
     /// The turn is over.
     Finish { now: Instant },
@@ -201,8 +227,6 @@ pub(in crate::video) enum Event {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::video) enum Effect {
-    /// Draw the neutral placeholder.
-    Placeholder,
     /// Have the worker open the clip and decode this time, answering under this attempt.
     AskPoster(f64, Attempt),
     /// A finished poster may land on the surface.

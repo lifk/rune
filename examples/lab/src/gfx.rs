@@ -6,12 +6,17 @@
 //! then draw the main list into the HDR scene with each effect layer inserted under or over the
 //! node it belongs to (copying the backdrop before distortion), and resolve with dither.
 
+mod canvas;
 mod gpu;
+mod lit;
+#[cfg(test)]
+use lit::interleaved_lit_bounds;
 mod scenes;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use rune::compose::{Compositor, Frame, is_glyph};
 use rune::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT};
@@ -19,89 +24,20 @@ use rune_fx::{BlurMode, Fx, FxFrame, FxLayer, MotionBlurParams, MotionSamples, P
 use rune_light::{Light, LightRenderer, Prim, Scene as LightScene, Settings};
 use rune_motion::Vec2;
 
-use crate::knobs::{ALL, FX_COLORS, Scene};
+use crate::knobs::{ALL, Scene};
 use crate::stage::{self, mark_material, mark_node, mark_scene, node};
 use crate::{Grab, Lab};
 
+use canvas::{Anchor, Cv, Lay};
 use gpu::{HDR, Res, Timer, pass, pass_ts};
+use lit::{LitPlan, LitRun, LitRunKind, apply_opacity, push_lit_run, record_lit_inputs};
 use scenes::{Live, PrimCx, prim};
 
  const SRC_MASK: u32 = 0;
 const SRC_NODE: u32 = 1;
 
-#[derive(Clone, Copy)]
-enum Anchor {
-    Under(u8),
-    Over(u8),
-    /// Over everything in the canvas.
-    Top,
-}
-
-struct Lay {
-    layer: FxLayer,
-    scene: Scene,
-    anchor: Anchor,
-}
-
-/// One canvas on screen this frame.
-struct Cv<'a> {
-    s: &'a Lab,
-    sc: Scene,
-    t: f32,
-    now: f64,
-    scale: f32,
-    origin: [f32; 2],
-    /// Canvas opacity (presence): lights and effects scale with it.
-    a: f32,
-    pointer: Option<[f32; 2]>,
-    reduced: bool,
-    viewport: Rect,
-}
-
-impl Cv<'_> {
-    fn k(&self, id: &str) -> f32 {
-        self.s.k(self.sc, id)
-    }
-    fn on(&self, id: &str) -> bool {
-        self.s.on(self.sc, id)
-    }
-    /// Canvas points → window points.
-    fn w(&self, p: [f32; 2]) -> [f32; 2] {
-        [self.origin[0] + p[0], self.origin[1] + p[1]]
-    }
-    /// Canvas points → device pixels.
-    fn px(&self, p: [f32; 2]) -> [f32; 2] {
-        let q = self.w(p);
-        [q[0] * self.scale, q[1] * self.scale]
-    }
-    fn rounded(&self, r: Rect, radius: f32) -> Shape {
-        Shape::rounded(self.origin[0] + r.x, self.origin[1] + r.y, r.w, r.h, radius)
-    }
-    /// The whole viewport; the stage scissor clips it, so full-stage effects don't stop at the canvas edge.
-    fn everywhere(&self) -> Shape {
-        let v = self.viewport;
-        Shape::rounded(v.x, v.y, v.w, v.h, 0.0)
-    }
-    fn capsule(&self, r: Rect) -> Shape {
-        Shape::capsule(self.origin[0] + r.x, self.origin[1] + r.y, r.w, r.h)
-    }
-    fn circle(&self, c: [f32; 3]) -> Shape {
-        let q = self.w([c[0], c[1]]);
-        Shape::circle(q[0], q[1], c[2])
-    }
-    fn swatch(&self) -> u32 {
-        FX_COLORS[(self.k("color") as usize).min(FX_COLORS.len() - 1)]
-    }
-}
-
-/// Applies flattened `KIND_LAYER` opacity to `ins` without corrupting non-colour `border` payloads
-/// (Windfoil outline glyphs store their GPU outline record metadata in `border`, wrapped images
-/// store their placed rect in `border`, and layer headers store rotation/pivot in `border`).
- fn apply_opacity(ins: &Instance, opacity: f32) -> Instance {
-    let mut out = *ins;
-    out.scale_opacity(opacity);
-    out
-}
+/// Fast unkeyed hashing for the per-frame anchor maps: internal scene and node ids, never input.
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
 #[derive(Default)]
 pub struct LabGfx {
@@ -118,8 +54,8 @@ pub struct LabGfx {
 }
 
 impl Compositor<Lab> for LabGfx {
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::TIMESTAMP_QUERY
+    fn features(&self) -> rune_gpu::Features {
+        rune_gpu::Features::TIMESTAMP_QUERY
     }
 
     fn animating(&self) -> bool {
@@ -130,7 +66,7 @@ impl Compositor<Lab> for LabGfx {
         self.res = None;
     }
 
-    fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, _device: &rune_gpu::Device) -> Option<String> {
         let (sum, n) = self.total_gpu;
         Some(if n > 0 {
             format!("lab: gpu frame mean {:.3} ms over {n} timed frames (timestamp markers around the whole compositor)", sum / n as f64)
@@ -144,15 +80,15 @@ impl Compositor<Lab> for LabGfx {
         let device_key = f.device_key();
         let rebuilt = self.res.as_ref().is_none_or(|r| r.device_key != device_key || r.size != f.size || r.format != f.format);
         if rebuilt {
-            self.res = None;
-            self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui));
+            let prev_fx = self.res.take().filter(|r| r.device_key == device_key).map(|r| r.fx);
+            self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui, prev_fx));
         }
         self.view_pending = false;
-        f.device.poll(wgpu::PollType::Poll).ok();
+        f.device.poll(rune_gpu::PollType::Poll).ok();
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
-        let scale = rt.env.scale;
+        let scale = rt.env().scale;
         let now = rt.t;
         let t = now as f32;
         let (w, h) = f.size;
@@ -239,15 +175,19 @@ impl Compositor<Lab> for LabGfx {
         }
 
         // ---- partition Rune's instances
-        let inst = &rt.instances;
-        let marks = &rt.marks;
+        let clear = rt.clear_color();
+        let (s, paint) = rt.split_state_and_paint_mut();
+        let inst = paint.instances;
+        let marks = paint.marks;
         let mut main: Vec<Instance> = Vec::with_capacity(inst.len());
-        let (mut base, mut text, mut nodel, mut mask) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut lit, mut nodel, mut mask) = (Vec::new(), Vec::new(), Vec::new());
+        let mut lit_runs: Vec<LitRun> = Vec::new();
         let mut prims: Vec<Prim> = Vec::new();
         let mut first_lit: Option<usize> = None;
-        let mut first: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut last: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut top: HashMap<usize, usize> = HashMap::new();
+        // Hashed once or twice per instance per frame on small internal keys no input picks.
+        let mut first: FxMap<(usize, u8), usize> = FxMap::default();
+        let mut last: FxMap<(usize, u8), usize> = FxMap::default();
+        let mut top: FxMap<usize, usize> = FxMap::default();
         let mut stage_fill = [0.0, 0.0, 0.0, 1.0];
         let needs_mask = lays.iter().any(|l| l.layer.source.is_some_and(|s| s.slot == SRC_MASK));
         // This demo owns a different effect graph: it splits glyphs from their backgrounds
@@ -280,16 +220,19 @@ impl Compositor<Lab> for LabGfx {
             match sc {
                 Some(sc) if sc.lit() => {
                     first_lit.get_or_insert(main.len());
-                    if is_glyph(ins) {
-                        text.push(*ins);
+                    let idx = lit.len() as u32;
+                    let kind = if is_glyph(ins) {
+                        LitRunKind::Text
                     } else {
-                        base.push(*ins);
                         if ins.params[1] == KIND_RECT
                             && let Some(p) = prim(ins, mark_material(m), nd, &pc, scale)
                         {
                             prims.push(p);
                         }
-                    }
+                        LitRunKind::Base
+                    };
+                    lit.push(*ins);
+                    push_lit_run(&mut lit_runs, kind, idx);
                 }
                 Some(Scene::Motion) if nd == node::CARD => {
                     if card_blur.is_some() {
@@ -311,7 +254,7 @@ impl Compositor<Lab> for LabGfx {
                 top.insert(sc.idx(), main.len());
             }
         }
-        let light_on = !base.is_empty() && settings.is_some();
+        let light_on = !lit.is_empty() && settings.is_some();
         if light_on && lights.is_empty() {
             // GI off with no lights: an ambient-only pass keeps the canvas lit by its settings.
             lights.push(Light::point(0.0, 0.0, 1.0).intensity(0.0));
@@ -341,12 +284,17 @@ impl Compositor<Lab> for LabGfx {
             ops.push((pos, Op::Fx(layers.len())));
             layers.push(l.layer.reduced(s.reduced));
         }
-        ops.sort_by_key(|o| o.0);
+        // `Blit` is pushed before every `Fx(i)`, and those in rising `i`: ranking them in that
+        // push order makes the unstable sort match the stable one exactly.
+        let rank = |op: &Op| match *op {
+            Op::Fx(i) => i + 1,
+            Op::Blit | Op::Ui => 0,
+        };
+        ops.sort_unstable_by_key(|o| (o.0, rank(&o.1)));
         ops.push((main.len(), Op::Ui));
 
         // ---- upload and draw
-        let clear = rt.clear_color();
-        let ranges = f.ui.prepare_lists(f.device, f.queue, &mut rt.text.atlas, &[&main, &base, &text, &nodel, &mask], f.size);
+        let ranges = f.ui.prepare_lists(f.device, f.queue, paint.atlas, &[&main, &lit, &nodel, &mask], f.size);
         let sources = [&res.pyramid.view, &res.node.view];
         let enc = &mut *f.encoder;
         let stats = res.fx.prepare_with_encoder(
@@ -361,7 +309,7 @@ impl Compositor<Lab> for LabGfx {
         let mut began = false;
         let mut stamp = |end: bool| {
             let first = !std::mem::replace(&mut began, true);
-            tq.as_ref().filter(|_| first || end).map(|q| wgpu::RenderPassTimestampWrites {
+            tq.as_ref().filter(|_| first || end).map(|q| rune_gpu::RenderPassTimestampWrites {
                 query_set: q,
                 beginning_of_pass_write_index: first.then_some(0),
                 end_of_pass_write_index: end.then_some(1),
@@ -370,27 +318,25 @@ impl Compositor<Lab> for LabGfx {
         if needs_mask && !mask.is_empty() {
             {
                 let mut p = pass_ts(enc, &res.pyramid.levels[0], Some([0.0; 4]), stamp(false));
-                f.ui.draw_range(&mut p, HDR, ranges[4].clone());
+                f.ui.draw_range(&mut p, HDR, ranges[3].clone());
             }
             res.fx.build_mips(f.device, enc, &res.pyramid);
         }
         if !nodel.is_empty() {
             let mut p = pass_ts(enc, &res.node.view, Some([0.0; 4]), stamp(false));
-            f.ui.draw_range(&mut p, HDR, ranges[3].clone());
+            f.ui.draw_range(&mut p, HDR, ranges[2].clone());
         }
         let mut lit_drawn = false;
         if light_on {
             let (_, mut st) = settings.unwrap();
             st.time = t;
             let a = stage_fill[3].max(1e-4);
-            {
-                let mut p = pass_ts(enc, &res.base.view, Some([stage_fill[0] / a, stage_fill[1] / a, stage_fill[2] / a, 1.0]), stamp(false));
-                f.ui.draw_range(&mut p, HDR, ranges[1].clone());
-            }
-            {
-                let mut p = pass(enc, &res.text.view, Some([0.0; 4]));
-                f.ui.draw_range(&mut p, HDR, ranges[2].clone());
-            }
+            let plan = LitPlan {
+                start: ranges[1].start,
+                runs: &lit_runs,
+                clear: [stage_fill[0] / a, stage_fill[1] / a, stage_fill[2] / a, 1.0],
+            };
+            record_lit_inputs(enc, f.ui, res, plan, stamp(false));
             let light = res.light.get_or_insert_with(|| LightRenderer::new(f.device, f.queue, w, h, HDR));
             lit_drawn = light.render(
                 f.device,
@@ -407,7 +353,7 @@ impl Compositor<Lab> for LabGfx {
         let (sx, sy) = (px(stage_r[0]).min(w), px(stage_r[1]).min(h));
         let (sw, sh) = (px(stage_r[0] + stage_r[2]).min(w) - sx, px(stage_r[1] + stage_r[3]).min(h) - sy);
         if res.fx.simulate_pending() {
-            let ts = stamp(false).map(|w| wgpu::ComputePassTimestampWrites {
+            let ts = stamp(false).map(|w| rune_gpu::ComputePassTimestampWrites {
                 query_set: w.query_set,
                 beginning_of_pass_write_index: w.beginning_of_pass_write_index,
                 end_of_pass_write_index: w.end_of_pass_write_index,
@@ -437,11 +383,11 @@ impl Compositor<Lab> for LabGfx {
                     }
                     if needs_bd[i] {
                         drop(rp);
-                        let o = wgpu::Origin3d { x: sx, y: sy, z: 0 };
+                        let o = rune_gpu::Origin3d { x: sx, y: sy, z: 0 };
                         enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo { texture: &res.scene.tex, mip_level: 0, origin: o, aspect: wgpu::TextureAspect::All },
-                            wgpu::TexelCopyTextureInfo { texture: &res.backdrop.tex, mip_level: 0, origin: o, aspect: wgpu::TextureAspect::All },
-                            wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
+                            rune_gpu::TexelCopyTextureInfo { texture: &res.scene.tex, mip_level: 0, origin: o, aspect: rune_gpu::TextureAspect::All },
+                            rune_gpu::TexelCopyTextureInfo { texture: &res.backdrop.tex, mip_level: 0, origin: o, aspect: rune_gpu::TextureAspect::All },
+                            rune_gpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
                         );
                         res.fx.blur_backdrop(f.device, f.queue, enc, &res.backdrop.view, i);
                         rp = pass(enc, &res.scene.view, None).forget_lifetime();

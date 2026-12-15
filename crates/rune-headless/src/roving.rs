@@ -3,7 +3,7 @@
 
 use rune::{Direction, Key, KeyEvent};
 
-use crate::list_nav::{NavStep, TypeAhead, allows_list_mods};
+use crate::list_nav::{NavStep, TypeAhead, allows_list_mods, lowercase_starts_with};
 
 /// Which arrow keys step through a roving focus group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -148,7 +148,7 @@ impl RovingFocus {
 
     /// Last enabled index in `0..len`.
     pub fn last_enabled(len: usize, is_disabled: impl Fn(usize) -> bool) -> Option<usize> {
-        (0..len).rev().find(|&i| !is_disabled(i))
+        (0..len).rfind(|&i| !is_disabled(i))
     }
 
     /// Resolves `step` from the current active index across `len` items, skipping disabled items,
@@ -162,6 +162,7 @@ impl RovingFocus {
 
     /// Jumps to the next enabled item matching typed `text` at clock time `now` (seconds),
     /// accumulating multi-character prefixes and cycling repeated characters.
+    #[inline]
     pub fn type_ahead<'a>(
         &mut self,
         text: &str,
@@ -169,6 +170,17 @@ impl RovingFocus {
         len: usize,
         label_at: impl Fn(usize) -> &'a str,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        self.type_ahead_inner(text, now, len, &label_at, &is_disabled)
+    }
+
+    fn type_ahead_inner<'a>(
+        &mut self,
+        text: &str,
+        now: f64,
+        len: usize,
+        label_at: &dyn Fn(usize) -> &'a str,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
         if len == 0 || text.trim().is_empty() {
             return None;
@@ -190,7 +202,7 @@ impl RovingFocus {
             if l.is_ascii() && needle.is_ascii() {
                 l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
             } else {
-                l.to_lowercase().starts_with(needle)
+                lowercase_starts_with(l, needle)
             }
         });
         if let Some(idx) = found {
@@ -201,6 +213,7 @@ impl RovingFocus {
 
     /// Processes a [`KeyEvent`] using the configured axis, text direction, wrapping, and
     /// type-ahead settings, skipping disabled items.
+    #[inline]
     pub fn handle_key<'a>(
         &mut self,
         ev: &KeyEvent,
@@ -209,6 +222,18 @@ impl RovingFocus {
         len: usize,
         label_at: impl Fn(usize) -> &'a str,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> RovingOutcome {
+        self.handle_key_inner(ev, dir, now, len, &label_at, &is_disabled)
+    }
+
+    fn handle_key_inner<'a>(
+        &mut self,
+        ev: &KeyEvent,
+        dir: Direction,
+        now: f64,
+        len: usize,
+        label_at: &dyn Fn(usize) -> &'a str,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> RovingOutcome {
         if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
             self.type_ahead.reset();
@@ -223,7 +248,7 @@ impl RovingFocus {
             if self.type_ahead_enabled
                 && let Key::Text(t) = &ev.key
                 && !t.trim().is_empty()
-                && let Some(idx) = self.type_ahead(t, now, len, label_at, is_disabled)
+                && let Some(idx) = self.type_ahead_inner(t, now, len, label_at, is_disabled)
             {
                 return RovingOutcome::Moved(idx);
             }
@@ -259,7 +284,7 @@ impl RovingFocus {
             let target = self
                 .active
                 .filter(|&i| i < len && !is_disabled(i))
-                .or_else(|| Self::first_enabled(len, &is_disabled));
+                .or_else(|| Self::first_enabled(len, is_disabled));
             return match target {
                 Some(idx) => {
                     self.active = Some(idx);
@@ -272,7 +297,7 @@ impl RovingFocus {
         if self.type_ahead_enabled
             && let Key::Text(t) = &ev.key
             && !t.trim().is_empty()
-            && let Some(idx) = self.type_ahead(t, now, len, label_at, is_disabled)
+            && let Some(idx) = self.type_ahead_inner(t, now, len, label_at, is_disabled)
         {
             return RovingOutcome::Moved(idx);
         }
@@ -294,7 +319,7 @@ fn resolve_step(
     let valid_at = at.filter(|&i| i < len);
     match step {
         NavStep::Home => (0..len).find(|&i| !is_disabled(i)),
-        NavStep::End => (0..len).rev().find(|&i| !is_disabled(i)),
+        NavStep::End => (0..len).rfind(|&i| !is_disabled(i)),
         NavStep::Down => match valid_at {
             None => (0..len).find(|&i| !is_disabled(i)),
             Some(cur) => {
@@ -303,17 +328,17 @@ fn resolve_step(
                 } else if wrap {
                     (0..=cur).find(|&i| !is_disabled(i))
                 } else {
-                    (!is_disabled(cur)).then_some(cur).or_else(|| (0..cur).rev().find(|&i| !is_disabled(i)))
+                    (!is_disabled(cur)).then_some(cur).or_else(|| (0..cur).rfind(|&i| !is_disabled(i)))
                 }
             }
         },
         NavStep::Up => match valid_at {
-            None => (0..len).rev().find(|&i| !is_disabled(i)),
+            None => (0..len).rfind(|&i| !is_disabled(i)),
             Some(cur) => {
-                if let Some(prev) = (0..cur).rev().find(|&i| !is_disabled(i)) {
+                if let Some(prev) = (0..cur).rfind(|&i| !is_disabled(i)) {
                     Some(prev)
                 } else if wrap {
-                    (cur..len).rev().find(|&i| !is_disabled(i))
+                    (cur..len).rfind(|&i| !is_disabled(i))
                 } else {
                     (!is_disabled(cur)).then_some(cur).or_else(|| ((cur + 1)..len).find(|&i| !is_disabled(i)))
                 }
@@ -324,14 +349,13 @@ fn resolve_step(
             let target = valid_at.map_or(0, |cur| cur.saturating_add(page).min(len - 1));
             (target..len)
                 .find(|&i| !is_disabled(i))
-                .or_else(|| (0..target).rev().find(|&i| !is_disabled(i)))
+                .or_else(|| (0..target).rfind(|&i| !is_disabled(i)))
         }
         NavStep::PageUp(page) => {
             let page = page.max(1);
             let target = valid_at.map_or(0, |cur| cur.saturating_sub(page));
             (0..=target)
-                .rev()
-                .find(|&i| !is_disabled(i))
+                .rfind(|&i| !is_disabled(i))
                 .or_else(|| ((target + 1)..len).find(|&i| !is_disabled(i)))
         }
     }

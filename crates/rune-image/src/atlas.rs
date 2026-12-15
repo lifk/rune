@@ -4,19 +4,34 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
-use crate::slots::{Slot, Slots};
+use crate::slots::{Slot, SlotExposure, Slots};
 
+mod allocate;
+mod blocks;
+mod budget;
+mod dirty;
+mod hold;
+mod index;
+mod lifecycle;
+mod standalone;
+mod tail;
+mod upload;
+
+pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
+pub use dirty::{DirtyAtlasRect, DirtyImages};
+pub use standalone::StandaloneUpload;
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
-/// Maximum retained atlas pages when evicting unshown slots across frames.
-pub const IMAGE_ATLAS_MAX_PAGES: usize = 10;
-/// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
-pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
-/// Maximum retained slot entries in the atlas.
-pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;
+/// Maximum retained atlas pages when evicting unshown slots across frames (12 full 1024×1024 pages = 48 MiB).
+pub const IMAGE_ATLAS_MAX_PAGES: usize = 12;
+/// Maximum retained decoded pixel bytes across atlas pages (48 MiB: exact 12 × 4 MiB match).
+pub const IMAGE_ATLAS_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum retained slot entries in the atlas (256 64×64 slots per page × 12 pages).
+pub const IMAGE_ATLAS_MAX_SLOTS: usize = 3072;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
 static LIMIT: AtomicU32 = AtomicU32::new(crate::MAX_SIDE);
@@ -34,6 +49,16 @@ pub fn max_side() -> u32 {
 /// Rows a shelf page starts with (`ImagePage::new`).
 #[doc(hidden)]
 pub const IMAGE_PAGE_START_ROWS: u32 = 64;
+/// Default per-frame byte budget for non-visible / deferred incremental shelf writes (2 MiB).
+/// Visible current-frame writes always upload immediately regardless of this budget.
+#[doc(hidden)]
+pub const SHELF_UPLOAD_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+/// Unshown frames a live (`strong_count > 0`) slot on pages `0..IMAGE_ATLAS_MAX_PAGES` stays
+/// resident before [`ImageAtlas::end_frame`] evicts it (~0.75 s at 120 Hz, ~1.5 s at 60 Hz),
+/// keeping brief tab switches and flickers warm across pages without letting offscreen assets
+/// fragment shelf pages indefinitely (still bounded by page/byte/slot caps and released
+/// immediately on [`ImageAtlas::rest`]).
+pub(crate) const UNSHOWN_GRACE_FRAMES: u64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
@@ -41,6 +66,19 @@ pub struct Placed {
     pub page: usize,
     pub premultiplied: bool,
     pub gamut: crate::ColorGamut,
+    pub linear: bool,
+    pub opaque: bool,
+}
+
+/// Old and new atlas page and texel bounds of a live slot moved when [`ImageAtlas::rest`]
+/// compacts shelf pages within or across pages.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelocatedSlot {
+    pub old_page: usize,
+    pub new_page: usize,
+    pub old: [u32; 4],
+    pub new: [u32; 4],
 }
 
 /// Confirmed placement of a still image in [`ImageAtlas`], passed back to [`ImageAtlas::can_hold`]
@@ -50,6 +88,7 @@ pub struct Held {
     id: u64,
     level: usize,
     generation: u64,
+    gpu_alloc_id: u64,
     limit: u32,
     placed: Placed,
 }
@@ -65,59 +104,143 @@ pub enum Backing {
     Gpu,
 }
 
-/// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
-struct AnimTrack {
-    start: f64,
-    #[cfg(not(target_arch = "wasm32"))]
-    stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
-}
-
-impl AnimTrack {
-    fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
-        Self {
-            start,
-            #[cfg(not(target_arch = "wasm32"))]
-            stream: _motion.stream_id().zip(_motion.stream_weak()),
-        }
-    }
-
-    fn trim(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((_, stream)) = &self.stream
-            && let Some(stream) = stream.upgrade()
-        {
-            stream.trim();
-        }
-    }
-}
+use upload::AnimTrack;
 
 /// Streaming buffers keep one slot. Static images keep a slot per sampled mip level.
-#[derive(Default)]
 pub struct ImageAtlas {
     pub pages: Vec<ImagePage>,
     pub(crate) slots: Slots,
-    /// When each animated image drawn here started playing, on the animation clock: its first
-    /// draw, kept while the atlas holds it.
+    /// When each animated image drawn here started playing, on the effective animation clock: its
+    /// first draw, kept while the atlas holds it.
     starts: HashMap<u64, AnimTrack>,
+    /// Window-level pause clock gate for animated images drawn through this atlas.
+    anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
-    frame: u64,
+    pub(super) frame: u64,
+    /// Strictly monotonic counter bumped on every slot pixel write (lossless upload identity).
+    pub(super) next_upload_rev: u64,
     /// Rects of touched slots replaced by a mid-frame resize, held until the frame finishes drawing.
-    deferred_this_frame: Vec<(usize, u32, u32, u32)>,
+    pub(super) deferred_this_frame: Vec<(usize, u32, u32, u32)>,
     /// Deferred rects from the previous frame, released on the next `end_frame` or `rest`.
-    deferred_prev_frame: Vec<(usize, u32, u32, u32)>,
+    pub(super) deferred_prev_frame: Vec<(usize, u32, u32, u32)>,
     /// Page-backing mode: `Backing::Cpu` keeps `ImagePage::data`; `Backing::Gpu` drops it and
     /// uploads dirty rectangles directly from `Pixels`.
-    backing: Backing,
-    /// Frames copied in so far, so the idle meter sees new pixels in a slot it already drew.
-    #[cfg(debug_assertions)]
+    pub(super) backing: Backing,
+    /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
+    /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
+    pub(super) gpu_device_key: Option<u64>,
+    /// Process-unique atlas identity for global GPU residency budgeting.
+    pub(super) atlas_id: u64,
+    /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
+    layout_gen: u64,
+    /// Page indices whose content, binding, or active state changed since the last GPU upload.
+    pub(super) dirty_pages: Vec<usize>,
+    /// Set whenever a page is evicted, dropped, reset, or the whole atlas is invalidated/cleared,
+    /// cleared on `take_dirty_pages`, forcing [`Self::dirty_images`] to return `DirtyImages::Whole`.
+    pub(super) dirty_whole: bool,
+    /// Monotonic epoch bumped whenever any page is marked dirty.
+    pub(super) dirty_epoch: u64,
+    /// Monotonic epoch bumped on `invalidate()`, `clear()`, or full-sync transitions.
+    pub(super) full_sync_epoch: u64,
+    /// Freelist of inactive page indices for O(1) page slot reuse.
+    pub(super) free_pages: Vec<usize>,
+    /// True whenever any page may retain non-empty CPU `data` or `deferred_gpu_only_releases`.
+    pub(super) has_cpu_page_data: bool,
+    /// Slots marked `touched = true` in the current frame (O(visible) end_frame).
+    pub(super) touched_slots: Vec<crate::slots::SlotKey>,
+    /// Slots marked `shown = true` in the last completed frame (O(visible) end_frame / checks).
+    pub(super) shown_slots: Vec<crate::slots::SlotKey>,
+    /// Pages marked `touched = true` in the current frame.
+    pub(super) touched_pages: Vec<usize>,
+    /// Pages marked `shown = true` in the last completed frame.
+    pub(super) shown_pages: Vec<usize>,
+    /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
+    pub(super) head_slots_by_source: HashMap<u64, Vec<usize>>,
+    /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.
+    pub(super) tail_slots_by_source: HashMap<u64, Vec<usize>>,
+    /// O(1) map from `(device_key, tail_page_id)` -> atlas page index for device-shared tail pages.
+    pub(super) shared_tail_pages: HashMap<(u64, u64), usize>,
+    /// Per-atlas cursor into `residency`'s monotonic eviction/drop event ring.
+    pub(super) residency_event_cursor: u64,
+    /// Disjoint index of live unmanaged (`Pixels` / non-head / non-tail) slots so budgeted
+    /// `end_frame` never scans budgeted slots even when unmanaged shelf images coexist (#6505).
+    pub(super) unmanaged_slots: HashSet<crate::slots::SlotKey>,
+    /// Disjoint index of active unmanaged page indices.
+    pub(super) unmanaged_pages: HashSet<usize>,
+    /// Whether fallback per-atlas tail pages or unmanaged pages changed since last `sync_budget_pages`.
+    pub(super) budget_pages_dirty: bool,
+    /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.
+    pub(super) budget_indices_dirty: bool,
+    /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
+    gauge: procwatch::Lease,
+    /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new
+    /// atlas writes.
     #[doc(hidden)]
     pub copies: u64,
     /// How long the last `place_at` call held `pixels.frame`.
     #[cfg(test)]
     pub(crate) last_lock_hold: std::time::Duration,
+    /// Number of times `place_at_inner` acquired `pixels.inner.frame`.
+    #[cfg(test)]
+    pub(crate) frame_locks: u64,
+    #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) test_gpu_epoch: u64,
 }
 
 impl ImageAtlas {
+    #[inline]
+    pub(crate) fn gpu_budget_active(&self) -> bool {
+        #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            let ae = crate::gpu_upload::test_scope::active_epoch();
+            crate::residency::gpu_budget_active() && (ae == 0 || self.test_gpu_epoch == ae)
+        }
+        #[cfg(not(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        {
+            crate::residency::gpu_budget_active()
+        }
+    }
+    /// Pauses (`true`) or resumes (`false`) every animated image evaluated through this atlas.
+    ///
+    /// Returns `true` when the paused state changed, or `false` when it was already `paused`.
+    /// Unpaused (`false`) by default. While paused, timed placement calls hold each animated
+    /// image's current frame (and newly inserted animated images hold their initial frame),
+    /// return `None` for the next frame deadline, and skip background stream prefetches. Resuming
+    /// re-anchors on the next timed animated draw so playback continues smoothly without
+    /// fast-forwarding across the paused interval. Per-view [`AnimationControl`](crate::AnimationControl)
+    /// pause flags are never mutated, so resuming the atlas never unpauses an individually paused
+    /// view. Preserved across [`Self::clear`].
+    pub fn set_animated_images_paused(&mut self, paused: bool) -> bool {
+        self.anim_clock.set_paused(paused)
+    }
+
+    /// Whether animated images evaluated through this atlas are currently paused (`false` by
+    /// default).
+    #[inline]
+    pub fn animated_images_paused(&self) -> bool {
+        self.anim_clock.is_paused()
+    }
+
+    /// Associates this atlas with a live off-UI-thread GPU upload worker (`Some(device_key)`) or
+    /// clears the association (`None` on CPU fallback or device loss).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
+        let old_scope = self.budget_scope();
+        self.gpu_device_key = key;
+        let new_scope = self.budget_scope();
+        if old_scope != new_scope && self.gpu_budget_active() {
+            crate::residency::migrate_scope(old_scope, new_scope);
+        }
+    }
+
+    /// Active off-UI-thread GPU upload worker device key associated with this atlas, if any.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gpu_device_key(&self) -> Option<u64> {
+        self.gpu_device_key
+    }
+
     /// The atlas origin and size of `pixels`, copying a new frame in when it changed. None while
     /// it's empty or doesn't fit.
     pub fn place(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<Placed> {
@@ -179,11 +302,37 @@ impl ImageAtlas {
         filter: ImageFilter,
         mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
-        let existing_slot = self.slots.get(&(pixels.id, 0))
-            .filter(|s| !s.relocate && s.generation != 0)
-            .map(|s| (s.w, s.h, s.generation));
+        let limit = max_side();
+        let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
+            if slot.static_rgba
+                && !slot.relocate
+                && slot.w <= limit
+                && slot.h <= limit
+                && slot.generation != 0
+                && pixels.inner.generation.load(Ordering::Acquire) == slot.generation
+            {
+                slot.gpu_only_reloadable = pixels.inner.is_gpu_only_reloadable();
+                let was_touched = slot.exposure.touch(true);
+                slot.last_frame = self.frame;
+                let page_idx = slot.page;
+                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false, opaque: false };
+                let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, gpu_alloc_id: 0, limit, placed });
+                if !was_touched {
+                    self.touched_slots.push((pixels.id, 0));
+                }
+                self.touch_page(page_idx);
+                #[cfg(test)]
+                { self.last_lock_hold = std::time::Duration::ZERO; }
+                return Some((placed, None, held));
+            }
+            (!slot.relocate && slot.generation != 0).then_some((slot.w, slot.h, slot.generation))
+        } else {
+            None
+        };
         #[cfg(test)]
         let lock_start = rune_core::time::now();
+        #[cfg(test)]
+        { self.frame_locks += 1; }
         let (frame_w, frame_h, generation, data, dirty_rects) = {
             let frame = pixels.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             if frame.width == 0 || frame.height == 0 || frame.width > crate::MAX_SIDE || frame.height > crate::MAX_SIDE {
@@ -203,767 +352,435 @@ impl ImageAtlas {
         };
         #[cfg(test)]
         { self.last_lock_hold = lock_start.elapsed(); }
-        let limit = max_side();
         let (mut w, mut h) = (frame_w, frame_h);
         let mut level = 0;
         let mut shown = 0;
         let mut next = None;
         let mut animated = false;
-        let mut stream_frame: Option<Arc<Vec<crate::Mip>>> = None;
-        let premultiplied = matches!(data, FrameData::Mips(_));
+        let mut stream_frame: Option<Arc<[crate::Mip]>> = None;
+        let premultiplied = matches!(data, FrameData::Mips(_) | FrameData::GpuOnly { .. });
+        let static_rgba = matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::RgbaGpuOnly { .. });
         let gamut = data.gamut();
-        let bytes: &[u8] = match &data {
+        let opaque = data.opaque();
+        enum MipSource<'a> {
+            Chain(&'a crate::MipChain),
+            Slice(&'a [crate::Mip]),
+            Raw(&'a [u8]),
+        }
+        enum BlockDispatch {
+            Retained(Arc<crate::Decoded>),
+            GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>, crate::blocks::BlockGpuOnlyMeta),
+        }
+        let block_dispatch = match &data {
+            FrameData::Mips(decoded) if decoded.blocks.is_some() => Some(BlockDispatch::Retained(Arc::clone(decoded))),
+            FrameData::GpuOnly { handle, decoded } if handle.meta.block.is_some() => Some(BlockDispatch::GpuOnly(
+                Arc::clone(handle),
+                decoded.clone(),
+                handle.meta.block.unwrap(),
+            )),
+            _ => None,
+        };
+        let mut pre_uploaded = false;
+        if let Some(g) = pixels.gpu_slot() {
+            match self.gpu_device_key {
+                Some(key) => {
+                    pre_uploaded = g.get_handle(key, generation).is_some();
+                }
+                None => {
+                    if let Some((dev_key, _)) = g.get_any_live_handle(generation) {
+                        pre_uploaded = true;
+                        if self.gpu_budget_active() {
+                            self.set_gpu_device_key(Some(dev_key));
+                        }
+                    } else if self.gpu_budget_active()
+                        && let Some(tail) = g.get_any_live_tail(generation)
+                    {
+                        self.set_gpu_device_key(Some(tail.device_key));
+                    }
+                }
+            }
+        }
+        if self.gpu_budget_active()
+            && pixels.gpu_slot().is_some()
+            && let Some(placed) =
+                self.try_place_budgeted(pixels, drawn, filter, limit, generation, &data, pre_uploaded)
+        {
+            return placed;
+        }
+        if let Some(dispatch) = block_dispatch {
+            let mut block_pre_uploaded = pre_uploaded;
+            if !block_pre_uploaded
+                && self.backing == Backing::Gpu
+                && let Some(device_key) = self.gpu_device_key
+                && crate::gpu_upload::has_live_uploader(device_key)
+                && !self.has_uploaded_block_sibling(pixels.id, generation)
+                && crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+            {
+                if pixels
+                    .gpu_slot()
+                    .is_some_and(|g| g.get_handle(device_key, generation).is_some())
+                {
+                    block_pre_uploaded = true;
+                } else {
+                    return None;
+                }
+            }
+            return match dispatch {
+                BlockDispatch::Retained(decoded) => {
+                    let blocks = decoded.blocks.as_deref().unwrap();
+                    self.place_block_image(pixels, drawn, filter, limit, generation, data, blocks, decoded.gamut)
+                }
+                BlockDispatch::GpuOnly(handle, decoded, bmeta) => self.place_block_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    data,
+                    &handle,
+                    decoded.as_ref(),
+                    bmeta,
+                    block_pre_uploaded,
+                ),
+            };
+        }
+        // Standalone per-image multi-mip RGBA8 placement for decoded still images above the
+        // small-image threshold (> 512 px) or explicitly warmed with `Image::warm()`.
+        enum StandaloneDispatch {
+            Retained(Arc<crate::Decoded>),
+            GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>),
+        }
+        let standalone_dispatch = match &data {
+            FrameData::Mips(decoded)
+                if decoded.motion.is_none()
+                    && decoded.size().is_some_and(|[bw, bh]| {
+                        pre_uploaded || crate::gpu_upload::is_standalone_size(bw, bh)
+                    }) =>
+            {
+                Some(StandaloneDispatch::Retained(Arc::clone(decoded)))
+            }
+            FrameData::GpuOnly { handle, decoded }
+                if pre_uploaded
+                    || crate::gpu_upload::is_standalone_size(
+                        handle.meta.size[0],
+                        handle.meta.size[1],
+                    ) =>
+            {
+                Some(StandaloneDispatch::GpuOnly(Arc::clone(handle), decoded.clone()))
+            }
+            _ => None,
+        };
+        if let Some(dispatch) = standalone_dispatch {
+            return match dispatch {
+                StandaloneDispatch::Retained(decoded) => {
+                    let base_size = decoded.size()?;
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                        return None;
+                    }
+                    self.place_standalone_image(
+                        pixels,
+                        base_size,
+                        decoded.mips.len(),
+                        lv,
+                        mw,
+                        mh,
+                        limit,
+                        generation,
+                        0,
+                        decoded.gamut,
+                        decoded.opaque,
+                        Some(data),
+                        pre,
+                    )
+                }
+                StandaloneDispatch::GpuOnly(handle, Some(decoded)) => {
+                    let base_size = handle.meta.size;
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                        return None;
+                    }
+                    self.place_standalone_image(
+                        pixels,
+                        base_size,
+                        decoded.mips.len(),
+                        lv,
+                        mw,
+                        mh,
+                        limit,
+                        generation,
+                        0,
+                        decoded.gamut,
+                        decoded.opaque,
+                        Some(data),
+                        pre,
+                    )
+                }
+                StandaloneDispatch::GpuOnly(handle, None) => self.place_standalone_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    &handle,
+                    pre_uploaded,
+                ),
+            };
+        }
+        let source: MipSource<'_> = match &data {
             FrameData::Mips(decoded) => {
                 animated = decoded.motion.is_some();
-                let mips: &[crate::Mip] = match (&decoded.motion, &pixels.control, now) {
+                let selected = match (&decoded.motion, &pixels.control, now) {
                     (Some(motion), Some(control), now) => {
+                        let sample = now.map(|t| self.anim_clock.sample(t));
+                        let eff_now = sample.map(|s| s.eff);
+                        let paused = sample.map_or_else(|| self.anim_clock.is_frozen(), |s| s.paused);
+                        let stamp = self.anim_clock.stamp();
                         if motion.is_stream_backed() {
-                            self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now.unwrap_or(0.0), motion));
+                            self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(eff_now.unwrap_or(0.0), motion));
                         }
-                        let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
-                        let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
+                        let (target_level, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                         let existing = self.slots.get(&(pixels.id, target_level))
                             .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
                             .map(|s| s.frame);
-                        let (i, change, streamed) = control.select_for_atlas(motion, now, existing, &pixels.source);
-                        (shown, next) = (i, change);
-                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
-                        else if existing == Some(i) { &decoded.mips[..] }
-                        else { motion.eager_frame(&decoded.mips, i) }
+                        let (i, change, streamed) = control.select_for_atlas(motion, eff_now, existing, &pixels.source, paused, Some(stamp));
+                        (shown, next) = (i, change.zip(sample).map(|(at, s)| s.to_raw(at)));
+                        if let Some(arc) = streamed { MipSource::Slice(&stream_frame.insert(arc)[..]) }
+                        else if existing == Some(i) { MipSource::Chain(&decoded.mips) }
+                        else { MipSource::Chain(motion.eager_frame(&decoded.mips, i)) }
                     }
                     (Some(motion), None, Some(now)) => {
-                        let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now, motion)).start;
-                        let (i, change, streamed) = motion.select(now - start);
-                        (shown, next) = (i, change.map(|t| start + t));
-                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
-                        else { motion.eager_frame(&decoded.mips, i) }
+                        let sample = self.anim_clock.sample(now);
+                        let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(sample.eff, motion)).start;
+                        if sample.paused {
+                            let (target_level, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                            let existing = self.slots.get(&(pixels.id, target_level))
+                                .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
+                                .map(|s| s.frame);
+                            let (i, streamed) = motion.select_paused(sample.eff - start, existing, &pixels.source);
+                            (shown, next) = (i, None);
+                            if let Some(arc) = streamed { MipSource::Slice(&stream_frame.insert(arc)[..]) }
+                            else if existing == Some(i) { MipSource::Chain(&decoded.mips) }
+                            else { MipSource::Chain(motion.eager_frame(&decoded.mips, i)) }
+                        } else {
+                            let (i, change, streamed) = motion.select(sample.eff - start);
+                            (shown, next) = (i, change.map(|t| sample.to_raw(start + t)));
+                            if let Some(arc) = streamed { MipSource::Slice(&stream_frame.insert(arc)[..]) }
+                            else { MipSource::Chain(motion.eager_frame(&decoded.mips, i)) }
+                        }
                     }
-                    _ => &decoded.mips[..],
+                    _ => MipSource::Chain(&decoded.mips),
                 };
-                level = crate::mips::pick_mip_level(mips, drawn, filter, limit);
-                let mip = &mips[level];
-                (w, h) = (mip.width, mip.height);
-                &mip.pixels
+                match selected {
+                    MipSource::Chain(chain) => {
+                        let (lv, mw, mh) = chain.pick_level(drawn, filter, limit);
+                        if lv >= chain.len() { return None; }
+                        level = lv;
+                        (w, h) = (mw, mh);
+                    }
+                    MipSource::Slice(mips) => {
+                        let base = mips.first()?;
+                        let (lv, _, _) = crate::mips::pick_mip_level_for_size(base.width, base.height, drawn, filter, limit);
+                        level = lv.min(mips.len().saturating_sub(1));
+                        (w, h) = (mips[level].width, mips[level].height);
+                    }
+                    MipSource::Raw(_) => unreachable!(),
+                }
+                selected
             }
-            FrameData::Rgba(rgba, _) => rgba,
-            FrameData::SharedRgba(rgba, _) => rgba,
+            FrameData::GpuOnly { handle, decoded } => match decoded {
+                Some(decoded) => {
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    if lv >= decoded.mips.len() { return None; }
+                    level = lv;
+                    (w, h) = (mw, mh);
+                    MipSource::Chain(&decoded.mips)
+                }
+                None => {
+                    let (lv, mw, mh) = handle.meta.pick_level(drawn, filter, limit);
+                    if lv >= handle.meta.mip_count() || mw > limit || mh > limit { return None; }
+                    level = lv;
+                    (w, h) = (mw, mh);
+                    let key = (pixels.id, level);
+                    if let Some(slot) = self.slots.get_mut(&key)
+                        .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
+                    {
+                        if slot.relocate && !slot.exposure.is_touched() {
+                            handle.request_reload();
+                        }
+                        let was_touched = slot.exposure.touch(true);
+                        slot.last_frame = self.frame;
+                        let page_idx = slot.page;
+                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
+                        let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
+                        if !was_touched {
+                            self.touched_slots.push(key);
+                        }
+                        self.touch_page(page_idx);
+                        self.sync_gauge();
+                        return Some((placed, None, held));
+                    }
+                    handle.request_reload();
+                    return None;
+                }
+            },
+            FrameData::Rgba(rgba, _) => MipSource::Raw(rgba),
+            FrameData::SharedRgba(rgba, _) => MipSource::Raw(rgba),
+            FrameData::RgbaGpuOnly { bytes, .. } => match bytes {
+                Some(rgba) => MipSource::Raw(rgba.as_slice()),
+                None => {
+                    if w > limit || h > limit { return None; }
+                    let key = (pixels.id, 0);
+                    if let Some(slot) = self.slots.get_mut(&key)
+                        .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
+                    {
+                        slot.gpu_only_reloadable = pixels.inner.is_gpu_only_reloadable();
+                        let need_relocate = slot.relocate && !slot.exposure.is_touched();
+                        let was_touched = slot.exposure.touch(true);
+                        slot.last_frame = self.frame;
+                        let page_idx = slot.page;
+                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: false, gamut, linear: false, opaque };
+                        let held = (!slot.relocate).then_some(Held { id: pixels.id, level: 0, generation, gpu_alloc_id: 0, limit, placed });
+                        if !was_touched { self.touched_slots.push(key); }
+                        self.touch_page(page_idx);
+                        self.sync_gauge();
+                        if need_relocate { pixels.inner.request_gpu_only_reload(); }
+                        return Some((placed, None, held));
+                    }
+                    pixels.inner.request_gpu_only_reload();
+                    return None;
+                }
+            },
             FrameData::Empty => return None,
         };
         if w > limit || h > limit { return None; }
         let key = (pixels.id, level);
+        let mut alloc_disjoint = false;
         if self.slots.get(&key).is_some_and(|s| s.w != w || s.h != h)
-            && let Some(old) = self.slots.remove(&mut self.pages, &key)
+            && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
             }
-        } else if self.slots.get(&key).is_some_and(|s| s.relocate && !s.touched) {
-            if let Some((page, x, y)) = self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true) {
-                if let Some(old) = self.slots.remove(&mut self.pages, &key) {
-                    self.pages[old.page].free_rect(old.x, old.y, old.w);
+        } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.exposure.is_touched()).then_some((s.page, s.y))) {
+            let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
+                self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
+            } else {
+                self.pages[cur_page]
+                    .allocate_below(w, h, cur_y)
+                    .map(|(x, y, d)| (cur_page, x, y, d))
+            };
+            if let Some((page, x, y, disjoint)) = moved {
+                alloc_disjoint = disjoint;
+                if let Some(old) = self.remove_indexed_slot(&key) {
+                    if old.exposure.is_shown() {
+                        self.deferred_prev_frame.push((old.page, old.x, old.y, old.w));
+                    } else {
+                        self.pages[old.page].free_rect(old.x, old.y, old.w);
+                    }
                 }
-                self.slots.insert(&mut self.pages, key, Slot {
-                    page, x, y, w, h, generation: 0, frame: 0,
+                self.insert_indexed_slot(key, Slot {
+                    page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false, touched: false, last_frame: self.frame, relocate: false,
+                    exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
+                    gamut: crate::ColorGamut::Srgb, static_rgba: false, gpu_only_reloadable: false,
                 });
             } else if let Some(slot) = self.slots.get_mut(&key) {
                 slot.relocate = false;
             }
         }
         if !self.slots.contains_key(&key) {
-            let (page, x, y) = self.allocate(w, h);
-            self.slots.insert(&mut self.pages, key, Slot {
-                page, x, y, w, h, generation: 0, frame: 0,
+            let (page, x, y, disjoint) = self.allocate(w, h);
+            alloc_disjoint = disjoint;
+            self.insert_indexed_slot(key, Slot {
+                page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false, touched: false, last_frame: self.frame, relocate: false,
+                exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
+                gamut: crate::ColorGamut::Srgb, static_rgba: false, gpu_only_reloadable: false,
             });
         }
+        let touched_page = self.touch_slot_key(key).unwrap();
         let slot = self.slots.get_mut(&key).unwrap();
-        slot.touched = true;
-        slot.last_frame = self.frame;
-        self.pages[slot.page].touched = true;
+        slot.gpu_only_reloadable = static_rgba && pixels.inner.is_gpu_only_reloadable();
         if slot.generation != generation || slot.frame != shown {
             let prev_gen = slot.generation;
+            self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
+            slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
             slot.frame = shown;
-            #[cfg(debug_assertions)]
-            { self.copies += 1; }
+            slot.gamut = gamut;
+            slot.static_rgba = static_rgba;
+            self.copies += 1;
             let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
-            if !page.data.is_empty() {
+            let slot_rect = [slot.x, slot.y, slot.w, slot.h];
+            if !page.data().is_empty() {
+                let bytes: &[u8] = match source {
+                    MipSource::Chain(chain) => &chain.get(level)?.pixels,
+                    MipSource::Slice(mips) => &mips[level].pixels,
+                    MipSource::Raw(rgba) => rgba,
+                };
                 if let Some(rects) = partial {
-                    for r in rects {
-                        page.copy_subrect_cpu(slot.x, slot.y, w, r, bytes, &mut on_copy_row);
-                    }
+                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
                 } else {
-                    page.copy_subrect_cpu(slot.x, slot.y, w, [0, 0, w, h], bytes, &mut on_copy_row);
+                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
+                }
+                if let FrameData::GpuOnly { handle, decoded: Some(decoded) } = &data {
+                    page.record_cpu_gpu_only_write(slot_rect, handle, decoded);
+                } else if let FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } = &data {
+                    page.record_cpu_gpu_only_pixels_write(slot_rect, rgba);
                 }
             } else if let Some(rects) = partial {
+                let bytes: &[u8] = match source {
+                    MipSource::Chain(chain) => &chain.get(level)?.pixels,
+                    MipSource::Slice(mips) => &mips[level].pixels,
+                    MipSource::Raw(rgba) => rgba,
+                };
                 for r in rects {
                     let [rx, ry, rw, rh] = r;
                     let patch = crate::pixels::extract_subrect(bytes, w, r);
                     page.queue_pending(crate::shelf::PendingWrite {
-                        x: slot.x + rx,
-                        y: slot.y + ry,
-                        w: rw,
-                        h: rh,
-                        slot_x: slot.x,
-                        slot_y: slot.y,
-                        slot_w: slot.w,
-                        level: 0,
-                        frame: 0,
-                        data: crate::shelf::PendingData::Patch(patch),
+                        x: slot.x + rx, y: slot.y + ry, w: rw, h: rh,
+                        slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
+                        level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
             } else {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 let pending_data = match stream_frame {
                     Some(mips) => crate::shelf::PendingData::StreamFrame(mips),
                     None => crate::shelf::PendingData::Frame(data),
                 };
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 let pending_data = {
                     let _ = stream_frame;
                     crate::shelf::PendingData::Frame(data)
                 };
+                let disjoint = prev_gen == 0 && alloc_disjoint;
                 page.queue_pending(crate::shelf::PendingWrite {
-                    x: slot.x,
-                    y: slot.y,
-                    w,
-                    h,
-                    slot_x: slot.x,
-                    slot_y: slot.y,
-                    slot_w: slot.w,
-                    level,
-                    frame: shown,
-                    data: pending_data,
+                    x: slot.x, y: slot.y, w, h,
+                    slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
+                    level, frame: shown, disjoint, data: pending_data,
                 });
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }
+            if !page.data().is_empty() || !page.deferred_gpu_only_releases.is_empty() {
+                self.has_cpu_page_data = true;
+            }
+            self.mark_page_dirty(touched_page);
         }
-        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
-        let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
+        let slot = self.slots.get(&key).unwrap();
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false, opaque };
+        let held = (!animated).then_some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
+        self.sync_gauge();
         Some((placed, next, held))
     }
 
-    /// Whether placing the still image `held` describes would yield the same placement without
-    /// copying or relocating, without touching the slot.
-    #[doc(hidden)]
-    pub fn can_hold(&self, held: &Held) -> bool {
-        if max_side() != held.limit { return false; }
-        let Some(slot) = self.slots.get(&(held.id, held.level)) else { return false; };
-        slot.page == held.placed.page
-            && [slot.x, slot.y, slot.w, slot.h] == held.placed.rect
-            && slot.generation == held.generation
-            && slot.frame == 0
-            && !slot.relocate
-            && slot.live.upgrade().is_some_and(|i| i.generation.load(Ordering::Acquire) == held.generation)
-    }
-
-    /// Confirms `held` still sits unchanged in the atlas and marks its slot and page used this frame.
-    #[doc(hidden)]
-    pub fn hold(&mut self, held: &Held) -> bool {
-        if !self.can_hold(held) { return false; }
-        let Some(slot) = self.slots.get_mut(&(held.id, held.level)) else { return false; };
-        slot.touched = true;
-        slot.last_frame = self.frame;
-        self.pages[slot.page].touched = true;
-        true
-    }
-
-    /// Confirms every still image in `held` and marks all used this frame, or touches none if any fails.
-    #[doc(hidden)]
-    pub fn hold_all(&mut self, held: &[Held]) -> bool {
-        if !held.iter().all(|h| self.can_hold(h)) { return false; }
-        for h in held {
-            if let Some(slot) = self.slots.get_mut(&(h.id, h.level)) {
-                slot.touched = true;
-                slot.last_frame = self.frame;
-                self.pages[slot.page].touched = true;
-            }
-        }
-        true
-    }
-
-    /// Whether the atlas currently holds a slot for `pixels` at mip `level`.
-    #[doc(hidden)]
-    pub fn has_slot(&self, pixels: &Pixels, level: usize) -> bool {
-        self.slots.contains_key(&(pixels.id, level))
-    }
-
-    /// Whether every image slot drawn in the last frame still matches its live backing storage's
-    /// generation, remains on frame 0 (static), and needs no overflow relocation.
-    #[doc(hidden)]
-    pub fn all_shown_current(&self) -> bool {
-        self.slots.iter().all(|(&(id, _), s)| {
-            !s.shown
-                || (s.frame == 0
-                    && !s.relocate
-                    && !self.starts.contains_key(&id)
-                    && s.live
-                        .upgrade()
-                        .is_some_and(|i| i.generation.load(Ordering::Acquire) == s.generation))
-        })
-    }
-
-    /// Forgets dropped images everywhere, images on untouched pages above page 0, and oldest
-    /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
-    /// freeing their shelf spans and emptying pages left with zero slots.
-    pub fn end_frame(&mut self) {
-        self.frame = self.frame.saturating_add(1);
-        if !self.deferred_prev_frame.is_empty() {
-            for (page, x, y, w) in self.deferred_prev_frame.drain(..) {
-                if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
-            }
-        }
-        let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
-        let Self { pages, slots, .. } = self;
-        slots.retain(pages, |_, s, pages| {
-            let keep = s.touched || (s.live.strong_count() > 0 && (pages[s.page].touched || (s.page == 0 && first_kept)));
-            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
-            keep
-        });
-        self.enforce_bounds();
-        self.retain_starts();
-        for slot in self.slots.values_mut() {
-            slot.shown = std::mem::take(&mut slot.touched);
-        }
-        let deferred = self.deferred_pages();
-        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
-        for (i, page) in self.pages.iter_mut().enumerate() {
-            page.shown = std::mem::take(&mut page.touched);
-            if page.live_slots == 0 && !held(i) {
-                page.empty();
-            }
-        }
-        let keep = self.pages.iter().enumerate()
-            .rposition(|(i, page)| page.live_slots > 0 || held(i))
-            .map_or(0, |i| i + 1);
-        self.pages.truncate(keep);
-        if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
-            && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
-        {
-            for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES { slot.relocate = true; }
-            }
-        }
-        std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
-        #[cfg(test)]
-        self.slots.check_live_slots(&self.pages);
-    }
-
-    /// A window at rest (`window::rest`): forgets the images no element showed in the last
-    /// frame (or whose handles were dropped), the first page's included, shrinks shelf pages to
-    /// their remaining rows, and frees the CPU copy of every page left empty.
-    pub fn rest(&mut self) {
-        for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
-            if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
-        }
-        let Self { pages, slots, .. } = self;
-        slots.retain(pages, |_, s, pages| {
-            let keep = s.shown && s.live.strong_count() > 0;
-            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
-            keep
-        });
-        self.retain_starts();
-        for page in &mut self.pages {
-            if page.live_slots == 0 {
-                page.empty();
-            } else {
-                page.shrink_to_fit_rows();
-            }
-        }
-        let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
-        self.pages.truncate(keep);
-        self.shrink_sparse_tables();
-        #[cfg(test)]
-        self.slots.check_live_slots(&self.pages);
-    }
-
-    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): evicts
-    /// unshown slots, empties pages left with zero live slots and no deferred rects, forgets
-    /// orphaned animation starts without calling `StreamMotion::trim` on decoders another window's
-    /// atlas may share, and shrinks sparse table capacities.
-    ///
-    /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
-    /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
-    /// `deferred_this_frame` rects, and skips `shrink_to_fit_rows` so live GPU textures are not
-    /// dropped and re-uploaded mid-animation.
-    pub fn trim_unused(&mut self) {
-        let Self { pages, slots, .. } = self;
-        slots.retain(pages, |_, s, pages| {
-            let keep = s.shown || s.touched;
-            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
-            keep
-        });
-        if !self.starts.is_empty() {
-            let starts = &self.starts;
-            let held: HashSet<u64> = self.slots.iter()
-                .map(|(&(id, _), _)| id)
-                .filter(|id| starts.contains_key(id))
-                .collect();
-            self.starts.retain(|id, _| held.contains(id));
-        }
-        let deferred = self.all_deferred_pages();
-        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
-        for (i, page) in self.pages.iter_mut().enumerate() {
-            if page.live_slots == 0 && !held(i) {
-                page.empty();
-            }
-        }
-        let keep = self.pages.iter().enumerate()
-            .rposition(|(i, page)| page.live_slots > 0 || held(i))
-            .map_or(0, |i| i + 1);
-        self.pages.truncate(keep);
-        self.shrink_sparse_tables();
-        #[cfg(test)]
-        self.slots.check_live_slots(&self.pages);
-    }
-
-    fn shrink_sparse_tables(&mut self) {
-        let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
-        if self.pages.capacity() > pages_cap {
-            self.pages.shrink_to(pages_cap);
-        }
-        self.slots.shrink_sparse();
-        let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
-        if self.starts.capacity() > starts_cap {
-            self.starts.shrink_to(starts_cap);
-        }
-        let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_prev_frame.capacity() > prev_cap {
-            self.deferred_prev_frame.shrink_to(prev_cap);
-        }
-        let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_this_frame.capacity() > this_cap {
-            self.deferred_this_frame.shrink_to(this_cap);
-        }
-    }
-
-    /// Per page, whether either deferred-free list still references a rect on it.
-    fn all_deferred_pages(&self) -> Vec<bool> {
-        if self.deferred_this_frame.is_empty() && self.deferred_prev_frame.is_empty() {
-            return Vec::new();
-        }
-        let mut deferred = vec![false; self.pages.len()];
-        for &(p, ..) in self.deferred_this_frame.iter().chain(&self.deferred_prev_frame) {
-            if let Some(d) = deferred.get_mut(p) { *d = true; }
-        }
-        deferred
-    }
-
-    /// Forgets the animation start (trimming its stream) of every image left without a slot.
-    fn retain_starts(&mut self) {
-        if self.starts.is_empty() { return; }
-        let starts = &self.starts;
-        let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
-        #[cfg(not(target_arch = "wasm32"))]
-        let live_streams: HashSet<u64> = self.starts.iter()
-            .filter(|(id, _)| held.contains(id))
-            .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
-            .collect();
-        self.starts.retain(|id, track| {
-            let keep = held.contains(id);
-            #[cfg(not(target_arch = "wasm32"))]
-            let shared = track.stream.as_ref().is_some_and(|(sid, _)| live_streams.contains(sid));
-            #[cfg(target_arch = "wasm32")]
-            let shared = false;
-            if !keep && !shared { track.trim(); }
-            keep
-        });
-    }
-
-    /// Per page, whether a rect replaced mid-frame still holds it until the frame finishes drawing.
-    /// Empty, without allocating, when no rect was replaced (every frame that resizes nothing).
-    fn deferred_pages(&self) -> Vec<bool> {
-        if self.deferred_this_frame.is_empty() { return Vec::new(); }
-        let mut deferred = vec![false; self.pages.len()];
-        for &(p, ..) in &self.deferred_this_frame {
-            if let Some(d) = deferred.get_mut(p) { *d = true; }
-        }
-        deferred
-    }
-
-    /// Drops every page, slot and animation start, freeing all CPU image buffers. Returns whether
-    /// the atlas held any pages or slots.
-    pub fn clear(&mut self) -> bool {
-        let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
-        for (_, track) in self.starts.drain() {
-            track.trim();
-        }
-        self.pages.clear();
-        self.slots.clear();
-        self.deferred_this_frame.clear();
-        self.deferred_prev_frame.clear();
-        had
-    }
-
-    /// Current page-backing mode (`Backing::Cpu` or `Backing::Gpu`).
-    pub fn backing(&self) -> Backing {
-        self.backing
-    }
-
-    /// Switches how the atlas stages pixel data. `Backing::Gpu` drops all retained
-    /// `ImagePage::data` buffers immediately and uploads future dirty rectangles directly from
-    /// `Pixels`. `Backing::Cpu` materializes `ImagePage::data` for active pages so the CPU
-    /// painter can borrow them directly.
-    pub fn set_backing(&mut self, backing: Backing) {
-        self.backing = backing;
-        match backing {
-            Backing::Gpu => {
-                for page in &mut self.pages {
-                    if !page.data.is_empty() {
-                        if page.dirty.is_some() { page.full_upload = true; }
-                        page.drop_cpu_data();
-                    }
-                }
-            }
-            Backing::Cpu => {
-                for index in 0..self.pages.len() {
-                    if self.pages[index].is_active() && self.pages[index].data.is_empty() {
-                        let buf = self.read_page_rgba(index);
-                        self.pages[index].data = buf;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Releases all retained `ImagePage::data` CPU buffers and switches to `Backing::Gpu`.
-    pub fn release_cpu_pages(&mut self) {
-        self.set_backing(Backing::Gpu);
-    }
-
-    /// Total CPU heap bytes currently retained in `ImagePage::data` buffers across all pages.
-    pub fn cpu_bytes(&self) -> usize {
-        self.pages.iter().map(ImagePage::cpu_bytes).sum()
-    }
-
-    /// Clears pending upload state on an inactive or oversized page.
-    pub fn clear_page_uploads(&mut self, index: usize) {
-        if let Some(page) = self.pages.get_mut(index) {
-            page.dirty = None;
-            page.full_upload = false;
-            page.pending.clear();
-        }
-    }
-
-    /// Calls `upload(x, y, width, height, rgba_bytes)` for every rectangle on active page `index`
-    /// that needs to reach the GPU texture, then clears that page's pending/dirty upload state.
-    /// When `force_full` is true (new/resized texture, wake from hide, or device loss) or the page
-    /// was invalidated, uploads every live slot directly from `Pixels` (plus any in-frame pending
-    /// snapshots) without needing a retained `ImagePage::data` buffer.
-    pub fn drain_page_uploads(
-        &mut self,
-        index: usize,
-        force_full: bool,
-        mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
-    ) {
-        let Some(page) = self.pages.get_mut(index) else { return };
-        if !page.is_active() {
-            page.dirty = None;
-            page.full_upload = false;
-            page.pending.clear();
-            return;
-        }
-        let (page_w, page_h) = (page.width, page.height);
-        if !page.data.is_empty() {
-            let rows = if force_full || page.full_upload {
-                page.dirty = None;
-                Some((0, page_h))
-            } else {
-                page.dirty.take()
-            };
-            page.full_upload = false;
-            page.pending.clear();
-            if let Some((y0, y1)) = rows {
-                let row_bytes = page_w as usize * 4;
-                let max_y = (page.data.len() / row_bytes.max(1)) as u32;
-                let y1 = y1.min(page_h).min(max_y);
-                if y1 > y0 {
-                    upload(0, y0, page_w, y1 - y0, &page.data[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
-                }
-            }
-            return;
-        }
-        let need_full = force_full || page.full_upload || (page.dirty.is_some() && page.pending.is_empty());
-        let pending = std::mem::take(&mut page.pending);
-        page.full_upload = false;
-        page.dirty = None;
-        if need_full {
-            for (&(_, level), slot) in self.slots.iter_mut() {
-                if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
-                    continue;
-                }
-                if pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
-                    continue;
-                }
-                let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
-                Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes));
-            }
-        }
-        for p in &pending {
-            if need_full
-                && p.data.is_patch()
-                && !pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
-            {
-                continue;
-            }
-            if p.x + p.w <= page_w && p.y + p.h <= page_h
-                && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
-            {
-                upload(p.x, p.y, p.w, p.h, bytes);
-            }
-        }
-    }
-
-    /// Reconstructs a full tightly packed RGBA8 buffer (`width * height * 4` bytes) for active
-    /// page `index` from its live slots and pending writes, for CPU painting after `data` was
-    /// released on GPU upload.
-    pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
-        let Some(page) = self.pages.get(index) else { return Vec::new() };
-        if !page.is_active() { return Vec::new(); }
-        if !page.data.is_empty() { return page.data.clone(); }
-        let mut out = vec![0u8; page.pixel_bytes()];
-        let stride = page.width as usize * 4;
-        let blit = |out: &mut [u8], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]| {
-            let row_bytes = w as usize * 4;
-            for line in 0..h as usize {
-                let dst = (y as usize + line) * stride + x as usize * 4;
-                let src = line * row_bytes;
-                out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
-            }
-        };
-        for (&(_, level), slot) in self.slots.iter() {
-            if slot.page != index || slot.x + slot.w > page.width || slot.y + slot.h > page.height {
-                continue;
-            }
-            if page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
-                continue;
-            }
-            self.with_live_slot_bytes(slot, level, |bytes| blit(&mut out, slot.x, slot.y, slot.w, slot.h, bytes));
-        }
-        for p in &page.pending {
-            if p.data.is_patch()
-                && !page.pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
-            {
-                continue;
-            }
-            if p.x + p.w <= page.width && p.y + p.h <= page.height
-                && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
-            {
-                blit(&mut out, p.x, p.y, p.w, p.h, bytes);
-            }
-        }
-        out
-    }
-
-    fn with_live_slot_bytes(&self, slot: &Slot, level: usize, f: impl FnOnce(&[u8])) {
-        let _ = Self::read_live_slot(slot, level, false, f);
-    }
-
-    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) {
-        if let Some(actual_frame) = Self::read_live_slot(slot, level, true, f) {
-            slot.frame = actual_frame;
-        }
-    }
-
-    /// Calls `f` with the bytes for `slot` at mip `level`. For streamed animations whose
-    /// previously uploaded frame was trimmed or superseded, falls back to the currently held
-    /// streamed frame (or frame 0), notifies the stream's live source when `notify_fallback` is
-    /// set, and returns `Some(actual_frame)` so the caller can keep `slot.frame` accurate.
-    fn read_live_slot(
-        slot: &Slot,
-        level: usize,
-        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-        notify_fallback: bool,
-        f: impl FnOnce(&[u8]),
-    ) -> Option<usize> {
-        let inner = slot.live.upgrade()?;
-        let (frame_w, frame_h, data) = {
-            let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            (frame.width, frame.height, frame.data.clone())
-        };
-        let need = (slot.w as usize).checked_mul(slot.h as usize)?.checked_mul(4)?;
-        fn check_mip(mips: &[crate::Mip], level: usize, w: u32, h: u32, need: usize) -> Option<&[u8]> {
-            let mip = mips.get(level)?;
-            (mip.width == w && mip.height == h && mip.pixels.len() == need)
-                .then_some(mip.pixels.as_slice())
-        }
-        match &data {
-            FrameData::Empty => None,
-            FrameData::Rgba(rgba, _) => {
-                if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
-                    f(rgba.as_slice());
-                }
-                None
-            }
-            FrameData::SharedRgba(rgba, _) => {
-                if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
-                    f(rgba.as_ref());
-                }
-                None
-            }
-            FrameData::Mips(decoded) => match &decoded.motion {
-                None => {
-                    if slot.frame == 0 && let Some(bytes) = check_mip(&decoded.mips, level, slot.w, slot.h, need) {
-                        f(bytes);
-                    }
-                    None
-                }
-                Some(motion) => match motion.reconstruct_frame(&decoded.mips, slot.frame)? {
-                    crate::animated::ReconstructedFrame::Borrowed(mips) => {
-                        if let Some(bytes) = check_mip(mips, level, slot.w, slot.h, need) { f(bytes); }
-                        None
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    crate::animated::ReconstructedFrame::StreamExact(mips) => {
-                        if let Some(bytes) = check_mip(&mips, level, slot.w, slot.h, need) { f(bytes); }
-                        None
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    crate::animated::ReconstructedFrame::StreamFallback { actual_frame, mips } => {
-                        let slice = mips.as_deref().map_or(decoded.mips.as_slice(), Vec::as_slice);
-                        if let Some(bytes) = check_mip(slice, level, slot.w, slot.h, need) {
-                            f(bytes);
-                        }
-                        if notify_fallback {
-                            motion.notify_stream();
-                        }
-                        Some(actual_frame)
-                    }
-                },
-            },
-        }
-    }
-
-    /// Marks every row for upload (a new texture or lost device).
-    pub fn invalidate(&mut self) {
-        for page in &mut self.pages {
-            if page.is_active() {
-                page.full_upload = true;
-                page.dirty = Some((0, page.height));
-            }
-        }
-    }
-
-    fn try_allocate_within(&mut self, w: u32, h: u32, max_pages: usize, reclaim_stale: bool) -> Option<(usize, u32, u32)> {
-        let retain_cpu = self.backing == Backing::Cpu;
-        let limit = max_pages.min(self.pages.len());
-        for (i, page) in self.pages[..limit].iter_mut().enumerate() {
-            if !page.is_active() { *page = ImagePage::new(w, h, retain_cpu); }
-            if let Some((x, y)) = page.allocate(w, h) { return Some((i, x, y)); }
-        }
-        let is_shelf_req = w <= IMAGE_ATLAS_SIZE && h <= IMAGE_ATLAS_SIZE;
-        // Full: start over an idle shelf page before growing.
-        if is_shelf_req && let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
-            !p.shown && !p.touched && p.is_shelf() && !p.shelves.is_empty() && !self.page_pinned(i)
-        }) {
-            self.slots.drop_page(&mut self.pages, i);
-            let page = &mut self.pages[i];
-            page.shelves.reset();
-            page.pending.clear();
-            let (x, y) = page.allocate(w, h).unwrap();
-            return Some((i, x, y));
-        }
-        if !reclaim_stale { return None; }
-        // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
-        if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| !p.shown && !p.touched && !self.page_pinned(i)) {
-            self.slots.drop_page(&mut self.pages, i);
-            self.pages[i] = ImagePage::new(w, h, retain_cpu);
-            let (x, y) = self.pages[i].allocate(w, h).unwrap();
-            return Some((i, x, y));
-        }
-        if !is_shelf_req { return None; }
-        let (pinned, stale) = self.slots.page_stats(&self.pages, limit);
-        if stale {
-            let need_area = u64::from(w) * u64::from(h);
-            let max_area = u64::from(IMAGE_ATLAS_SIZE) * u64::from(IMAGE_ATLAS_SIZE);
-            let mut evictable: Vec<((u64, usize), bool, u64)> = self.slots.iter()
-                .filter(|(_, s)| s.page < limit && !s.touched && !s.shown && self.pages[s.page].is_shelf())
-                .filter(|(_, s)| pinned[s.page].saturating_add(need_area) <= max_area)
-                .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
-                .collect();
-            evictable.sort_by_key(|&(_, alive, last)| (alive, last));
-            for (key, _, _) in evictable {
-                if let Some(s) = self.slots.remove(&mut self.pages, &key) {
-                    self.pages[s.page].free_rect(s.x, s.y, s.w);
-                    if let Some((x, y)) = self.pages[s.page].allocate(w, h) {
-                        return Some((s.page, x, y));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn allocate(&mut self, w: u32, h: u32) -> (usize, u32, u32) {
-        let need_bytes = ImagePage::initial_bytes(w, h);
-        let reclaim = self.pages.len() >= IMAGE_ATLAS_MAX_PAGES
-            || self.total_bytes().saturating_add(need_bytes) > IMAGE_ATLAS_MAX_BYTES;
-        if let Some(placed) = self.try_allocate_within(w, h, self.pages.len(), reclaim) {
-            return placed;
-        }
-        let mut page = ImagePage::new(w, h, self.backing == Backing::Cpu);
-        let (x, y) = page.allocate(w, h).unwrap();
-        self.pages.push(page);
-        (self.pages.len() - 1, x, y)
-    }
-
-    fn page_pinned(&self, page: usize) -> bool {
-        self.deferred_this_frame.iter().any(|&(p, ..)| p == page)
-    }
-
-    fn total_bytes(&self) -> usize {
-        self.pages.iter().map(ImagePage::pixel_bytes).sum()
-    }
-
-    fn active_pages(&self) -> usize {
-        self.pages.iter().filter(|p| p.is_active()).count()
-    }
-
-    fn enforce_bounds(&mut self) {
-        // Emptying a page is the only change here to the page bytes and active count, so both
-        // are tracked as slots go instead of summed over every page per eviction.
-        let (mut bytes, mut active) = (self.total_bytes(), self.active_pages());
-        let over = |slots: usize, bytes: usize, active: usize| {
-            slots > IMAGE_ATLAS_MAX_SLOTS || bytes > IMAGE_ATLAS_MAX_BYTES || active > IMAGE_ATLAS_MAX_PAGES
-        };
-        if !over(self.slots.len(), bytes, active) { return; }
-        let mut evictable: Vec<((u64, usize), u64)> = self.slots.iter()
-            .filter(|(_, s)| !s.touched)
-            .map(|(&k, s)| (k, s.last_frame))
-            .collect();
-        evictable.sort_by_key(|&(_, last)| last);
-        let deferred = self.deferred_pages();
-        for (key, _) in evictable {
-            if !over(self.slots.len(), bytes, active) { break; }
-            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
-                let page = &mut self.pages[s.page];
-                page.free_rect(s.x, s.y, s.w);
-                if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
-                    bytes -= page.pixel_bytes();
-                    active -= usize::from(page.is_active());
-                    page.empty();
-                }
-            }
-        }
-        if self.total_bytes() > IMAGE_ATLAS_MAX_BYTES {
-            for page in &mut self.pages { page.shrink_to_fit_rows(); }
-        }
-    }
-}
-
-impl Drop for ImageAtlas {
-    fn drop(&mut self) {
-        for (_, track) in self.starts.drain() {
-            track.trim();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -972,3 +789,6 @@ mod atlas_tests;
 #[cfg(test)]
 #[path = "slots_tests.rs"]
 mod slots_tests;
+#[cfg(test)]
+#[path = "atlas/trim_tests.rs"]
+mod trim_tests;

@@ -147,7 +147,7 @@ impl FxLayer {
             p3: [0.0; 4],
             t: [self.time, (self.seed % 65_536) as f32, 0.0, if self.reduced_motion { 1.0 } else { 0.0 }],
             aux: [0.0; 4],
-            aux2: self.source.map(|s| s.rect.xywh()).unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            aux2: self.source.map_or([0.0, 0.0, 1.0, 1.0], |s| s.rect.xywh()),
             xf: [0.0; 4],
             clip: NO_CLIP,
             fade: [0; 4],
@@ -194,8 +194,14 @@ impl FxLayer {
                         }
                         i.aux = [at[0], at[1], 0.0, 0.0];
                         if p.reach <= 0.0 {
-                            let far = corners(r).iter().map(|c| ((c[0] - at[0]).powi(2) + (c[1] - at[1]).powi(2)).sqrt()).fold(0.0, f32::max);
-                            i.p0[2] = far;
+                            let far2 = corners(r)
+                                .iter()
+                                .map(|c| {
+                                    let (dx, dy) = (c[0] - at[0], c[1] - at[1]);
+                                    dx * dx + dy * dy
+                                })
+                                .fold(0.0, f32::max);
+                            i.p0[2] = far2.sqrt();
                         }
                         (4.0, r.inflate(1.0))
                     }
@@ -222,7 +228,8 @@ impl FxLayer {
                     ElectricStyle::Arc { a, b } => {
                         i.t[2] = 0.0;
                         i.aux = [a[0], a[1], b[0], b[1]];
-                        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1.0);
+                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
                         (KIND_ELECTRIC, Rect::from_points(a, b).inflate(p.glow * 5.0 + p.core_width * 3.0 + cpu::arc_reach(p, len)))
                     }
                     ElectricStyle::Border => {
@@ -286,6 +293,7 @@ impl FxLayer {
                         i.t[2] = 2.0;
                         let veil = if l.veil.is_finite() { l.veil.clamp(0.0, 1.0) } else { 0.0 };
                         let frost = if l.frost_blur_pt() > 0.0 { l.frost } else { 0.0 };
+                        i.xf[2] = if l.preserve_backdrop_alpha { 1.0 } else { 0.0 };
                         i.c0 = [l.tint.0[0], l.tint.0[1], l.tint.0[2], veil];
                         i.p0 = [l.bevel, l.depth, l.dispersion, l.magnification];
                         i.p1 = [l.presence.clamp(0.0, 1.0), frost, l.shadow, l.rim];

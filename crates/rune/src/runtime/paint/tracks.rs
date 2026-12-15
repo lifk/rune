@@ -108,7 +108,7 @@ pub(in crate::runtime) fn prev_node<'a>(old_nodes: &'a [Node], nodes: &'a [Node]
 
 /// The colour a node's text or icon draws in.
 pub(in crate::runtime) fn text_color(n: &Node) -> Option<Color> {
-    n.text.as_ref().map(|t| t.color).or(n.vis.icon.map(|(_, c)| c))
+    n.text().map(|t| t.color).or_else(|| n.vis.icon.as_ref().map(|(_, c)| *c))
 }
 
 /// Text or icon colour `c` as it paints while its hover group is `group` hovered (0 to 1):
@@ -157,6 +157,25 @@ pub(in crate::runtime) fn replace_color(
     (c, w)
 }
 
+/// Resolves painted corner radii (in pixels or scaled points) through optional declarative
+/// group-hover and own-hover radius overrides. Direct `hover` wins over `group`; both switch
+/// discretely without animation, falling back to `rest` when neither hover predicate is active.
+#[inline]
+pub(in crate::runtime) fn resolve_radius(
+    rest: [f32; 4],
+    (group, grp_v): (Option<f32>, f32),
+    (hover, hov_v): (Option<f32>, f32),
+    scale: f32,
+) -> [f32; 4] {
+    if let Some(h) = hover && hov_v > 0.0 {
+        [h * scale; 4]
+    } else if let Some(g) = group && grp_v > 0.0 {
+        [g * scale; 4]
+    } else {
+        rest
+    }
+}
+
 /// Which of a node's colours a live value owns. A commit leaves those tracks to the latch.
 #[derive(Clone, Copy, Default)]
 pub(in crate::runtime) struct LiveColors {
@@ -193,8 +212,8 @@ impl LiveColors {
         if self.fill { new.vis.fill = old.vis.fill; }
         if self.border { new.vis.set_border_color(old.vis.border()); }
         if self.text && let Some(c) = text_color(old) {
-            if let Some(spec) = &mut new.text { if spec.color != c { spec.color = c; } }
-            else if new.vis.icon.is_some_and(|(_, ic)| ic != c) && let Some((_, ic)) = &mut new.vis.cold_mut().icon { *ic = c; }
+            if let Some(spec) = new.text_mut() { if spec.color != c { spec.color = c; } }
+            else if new.vis.icon.as_ref().is_some_and(|(_, ic)| *ic != c) && let Some((_, ic)) = &mut new.vis.cold_mut().icon { *ic = c; }
         }
         if self.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
             && new.vis.shadows.first().is_some_and(|s| s.color != c)
@@ -268,6 +287,7 @@ pub(in crate::runtime) fn commit_paint<T: rune_motion::Animatable + PartialEq>(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn commit_cold_paint(
     scene: &mut Scene,
+    retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
     old_nodes: &[Node],
     id: NodeId,
     vis: &Visual,
@@ -276,25 +296,119 @@ pub(in crate::runtime) fn commit_cold_paint(
     spring_c: Spring,
     spring_l: Spring,
     instant: bool,
-) {
+    reduced_motion: bool,
+) -> bool {
+    use crate::runtime::motion::tracks::RetreatingShadow;
     fn prev_vis<'a>(old_nodes: &'a [Node], vis: &'a Visual, old: Option<usize>) -> Option<&'a Visual> {
         let o = old?;
         Some(if old_nodes[o].is_moved_stub() { vis } else { &old_nodes[o].vis })
     }
+    let prev = prev_vis(old_nodes, vis, old);
+    let fade_instant = instant || reduced_motion || spring_c == Spring::NONE;
+    let prev_retreating = if retreating_shadows.is_empty() { None } else { retreating_shadows.remove(&id) };
+    let mut next_retreating: Vec<RetreatingShadow> = Vec::new();
+    let mut dropped_retreating = false;
     for (k, sh) in vis.shadows.iter().take(P_SHADOWS.len()).enumerate() {
-        let was = prev_vis(old_nodes, vis, old).and_then(|o| o.shadows.get(k).copied());
-        // An inset ring where a drop shadow was (or the other way) is another shadow, not this
-        // one changing: it lands rather than morphing between the two.
-        let instant = instant || was.is_some_and(|w| w.inset != sh.inset);
-        if !(k == 0 && live.shadow) {
-            commit_paint(scene, id, P_SHADOWS[k], was.map(|w| w.color), sh.color, spring_c, instant);
+        let alpha_cast = vis.shadow_is_alpha_cast(k);
+        let prev_authored = prev.and_then(|o| o.shadows.get(k).copied().map(|s| (s, o.shadow_is_alpha_cast(k))));
+        let prev_retreat = prev_retreating
+            .as_ref()
+            .and_then(|r| r.iter().find(|rs| rs.slot as usize == k).copied())
+            .filter(|_| scene.store().is_animating(id, P_SHADOWS[k]));
+        if let Some((w, w_alpha)) = prev_authored {
+            // An inset ring where a box shadow was, or a swap between box and alpha cast, is a
+            // different shadow kind: it lands rather than morphing between the two.
+            let slot_instant = instant || w.inset != sh.inset || w_alpha != alpha_cast;
+            if !(k == 0 && live.shadow) {
+                commit_paint(scene, id, P_SHADOWS[k], Some(w.color), sh.color, spring_c, slot_instant);
+            }
+            commit_paint(scene, id, P_SHADOW_GEO[k], Some(shadow_geo(&w)), shadow_geo(sh), spring_l, slot_instant);
+        } else if let Some(rs) = prev_retreat {
+            let w = rs.shadow;
+            let slot_instant = fade_instant || w.inset != sh.inset || rs.alpha_cast != alpha_cast;
+            if slot_instant {
+                if !(k == 0 && live.shadow) {
+                    scene.store_mut().remove(id, P_SHADOWS[k]);
+                }
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                dropped_retreating = true;
+            } else {
+                if !(k == 0 && live.shadow) {
+                    commit_paint(scene, id, P_SHADOWS[k], Some(w.color), sh.color, spring_c, false);
+                }
+                commit_paint(scene, id, P_SHADOW_GEO[k], Some(shadow_geo(&w)), shadow_geo(sh), spring_l, false);
+            }
+        } else if prev.is_some() {
+            // Shadow added on a staying element: fade in on the colour spring at its own geometry.
+            if fade_instant {
+                if !(k == 0 && live.shadow) {
+                    scene.store_mut().remove(id, P_SHADOWS[k]);
+                }
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+            } else {
+                if !(k == 0 && live.shadow) {
+                    if sh.color.a > 0.0 {
+                        scene.snap(id, P_SHADOWS[k], sh.color.alpha(0.0));
+                        scene.animate(id, P_SHADOWS[k], sh.color, spring_c);
+                    } else {
+                        scene.store_mut().remove(id, P_SHADOWS[k]);
+                    }
+                }
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+            }
+        } else {
+            if !(k == 0 && live.shadow) {
+                commit_paint(scene, id, P_SHADOWS[k], None, sh.color, spring_c, instant);
+            }
+            commit_paint(scene, id, P_SHADOW_GEO[k], None, shadow_geo(sh), spring_l, instant);
         }
-        commit_paint(scene, id, P_SHADOW_GEO[k], was.map(|w| shadow_geo(&w)), shadow_geo(sh), spring_l, instant);
     }
-    let prev_shadows = prev_vis(old_nodes, vis, old).map_or(0, |o| o.shadows.len()).min(P_SHADOWS.len());
-    for k in vis.shadows.len()..prev_shadows {
-        scene.store_mut().remove(id, P_SHADOWS[k]);
-        scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+    for k in vis.shadows.len()..P_SHADOWS.len() {
+        let prev_authored = prev.and_then(|o| o.shadows.get(k).copied().map(|s| (s, o.shadow_is_alpha_cast(k))));
+        let prev_retreat = prev_retreating
+            .as_ref()
+            .and_then(|r| r.iter().find(|rs| rs.slot as usize == k).copied());
+        if let Some((was, was_alpha)) = prev_authored {
+            let live_anim = scene.store().is_animating(id, P_SHADOWS[k]);
+            let live_color = if live_anim {
+                scene.get(id, P_SHADOWS[k]).unwrap_or(was.color)
+            } else {
+                was.color
+            };
+            if !fade_instant && (live_color.a > 0.0 || live_anim) {
+                let live_sh = if scene.store().is_animating(id, P_SHADOW_GEO[k])
+                    && let Some(g) = scene.get(id, P_SHADOW_GEO[k])
+                {
+                    crate::el::Shadow { x: g.x, y: g.y, blur: g.w.max(0.0), spread: g.h, ..was }
+                } else {
+                    was
+                };
+                let gone = crate::el::Shadow { color: live_color.alpha(0.0), ..live_sh };
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                if !live_anim {
+                    scene.set(id, P_SHADOWS[k], was.color);
+                }
+                scene.animate(id, P_SHADOWS[k], gone.color, spring_c);
+                next_retreating.push(RetreatingShadow { slot: k as u8, alpha_cast: was_alpha, shadow: gone });
+            } else {
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                if prev_retreat.is_some() || live_anim {
+                    dropped_retreating = true;
+                }
+            }
+        } else if let Some(retreat) = prev_retreat {
+            if !fade_instant && scene.store().is_animating(id, P_SHADOWS[k]) {
+                next_retreating.push(retreat);
+            } else {
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                dropped_retreating = true;
+            }
+        }
+    }
+    if !next_retreating.is_empty() {
+        retreating_shadows.insert(id, next_retreating);
     }
     if let Some(&g) = vis.gradient.as_deref() {
         let was = prev_vis(old_nodes, vis, old).and_then(|o| o.gradient.as_deref().copied());
@@ -331,6 +445,7 @@ pub(in crate::runtime) fn commit_cold_paint(
             }
         }
     }
+    dropped_retreating
 }
 
 /// True when `nodes[i]` has the same parent, frame, visual, text colour, transition and
@@ -353,37 +468,48 @@ pub(in crate::runtime) fn unchanged_node_resting(
         return false;
     }
     let n = &nodes[i];
+    if o.deferred_offscreen() != n.deferred_offscreen() {
+        return false;
+    }
     let plain_cold = |nd: &Node| {
         nd.cold.get().is_none_or(|c| {
-            c.matched.is_none()
-                && c.matched_motion.is_none()
-                && c.looping.is_none()
-                && c.loop_times.is_none()
-                && c.live.is_empty()
-                && c.transition.is_none()
-                && c.transition_motion.is_none()
-                && c.frame_motion.is_none()
-                && c.opacity_motion.is_none()
+            c.transition.is_none()
+                && c.rare.get().is_none_or(|r| {
+                    r.matched.is_none()
+                        && r.matched_motion.is_none()
+                        && r.looping.is_none()
+                        && r.loop_times.is_none()
+                        && r.live.is_empty()
+                        && r.retired_size_frac == 0
+                        && r.transition_motion.is_none()
+                        && r.transition_opacity_motion.is_none()
+                        && r.frame_motion.is_none()
+                        && r.opacity_motion.is_none()
+                })
         })
     };
     n.local == o.local
-        && !o.scale_track
+        && n.hidden() == o.hidden()
+        && !n.vis_flags.ride_trailing()
+        && !o.vis_flags.ride_trailing()
+        && !o.scale_track()
         && n.static_scale == 1.0
-        && !o.group_fade
-        && n.parent.map(|p| nodes[p].id) == o.parent.map(|p| tree.nodes[p].id)
+        && !o.group_fade()
+        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.nodes[p].id)
         && plain_cold(n)
         && plain_cold(o)
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))
+        && !motion.has_retreating_shadows(n.id)
         && (tree.aspect_snap.is_empty() || !tree.aspect_snap.contains(&n.id))
         && !parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::replaced_view)
         && memo_reuse::same_visual(&n.vis, &o.vis)
         && text_color(n) == text_color(o)
-        && n.text.as_ref().is_none_or(|t| {
-            t.reveal < 0.0 || motion.reveal_caught_up(n.id, t.content.len())
+        && n.text().is_none_or(|t| {
+            t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
         })
         && scene.is_resting_at(n.id, scene_rect)
         && (motion.stacks.is_empty()
-            || n.parent.is_none_or(|p| nodes[p].growth.is_none())
+            || n.parent().is_none_or(|p| nodes[p].growth.is_none())
             || reorder_jump() == 0.0)
 }
 

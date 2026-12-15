@@ -43,7 +43,7 @@ pub fn idle() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn has_idle() -> bool {
     TIDY.get().is_some()
 }
@@ -51,17 +51,20 @@ pub(crate) fn has_idle() -> bool {
 /// Per-thread idle-tidy schedule (`pool` and [`serve`]): explicit two-state machine so a thread
 /// never arms a timer before work or without a hook, never purges after every close burst, and
 /// still tidies on exit when work ran since its last tidy.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Copy)]
 pub(crate) enum Tidy {
     /// No work ran since the last tidy; `last` is when this thread last ran the hook.
     Idle { last: Option<crate::time::Instant> },
     /// Work ran since the last tidy; run the hook once nothing arrives before `due`
     /// (when a hook is installed), or unconditionally when a pool worker exits.
-    Pending { last: Option<crate::time::Instant>, due: crate::time::Instant },
+    Pending {
+        last: Option<crate::time::Instant>,
+        due: crate::time::Instant,
+    },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Tidy {
     pub(crate) const fn new() -> Self {
         Self::Idle { last: None }
@@ -84,14 +87,19 @@ impl Tidy {
         self.on_work_with(now, IDLE, IDLE_MIN_GAP)
     }
 
-    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+    pub(crate) fn due(self, has_hook: bool) -> Option<crate::time::Instant> {
         if !has_hook {
             return None;
         }
         match self {
             Self::Idle { .. } => None,
-            Self::Pending { due, .. } => Some(due.saturating_duration_since(now)),
+            Self::Pending { due, .. } => Some(due),
         }
+    }
+
+    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+        self.due(has_hook)
+            .map(|due| due.saturating_duration_since(now))
     }
 
     pub(crate) fn take_due(&mut self, now: crate::time::Instant, has_hook: bool) -> bool {
@@ -121,27 +129,32 @@ impl Tidy {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-mod web;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod pool;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web;
 
 mod queue;
 pub use queue::{Queue, queue};
+mod reply;
+pub use reply::{Reply, ReplyError, spawn_reply};
 
-/// Sets how many idle worker threads the shared native task pool keeps alive indefinitely
-/// (`App::task_pool_keep_threads`). Ignored on the web.
+/// Sets an explicit idle-worker floor for the shared native task pool
+/// (`App::task_pool_keep_threads`), overriding the default policy (up to 2 warm workers that
+/// hibernate after 60 s with zero tasks). Passing `0` retires every worker after 10 s; passing
+/// `keep > 0` (including `2`) disables hibernation and keeps up to `keep` workers alive
+/// indefinitely. Ignored on the web.
 #[doc(hidden)]
 pub fn set_keep_threads(keep: usize) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pool::set_keep(keep);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let _ = keep;
 }
 
 /// Current idle-thread floor of the shared native task pool.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn keep_threads() -> usize {
     pool::keep()
 }
@@ -150,11 +163,11 @@ pub fn keep_threads() -> usize {
 /// thread description while it runs, or a task after the current event on the web. Fails only when
 /// the system has no thread left to give.
 pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         pool::run(name.into(), Box::new(work))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         web::queue(Box::new(work));
@@ -162,16 +175,38 @@ pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> s
     }
 }
 
-/// [`spawn`] after `delay`: a task thread that sleeps first, or a timer on the web.
-pub fn spawn_after(name: impl Into<String>, delay: Duration, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+/// Runs background `work` off the UI thread: on the shared native task pool natively, or on the
+/// web's background lane so slow background jobs (bulk prefetch, asset decode, or indexing) can
+/// never saturate the reserved foreground JSPI fibers. Fails only when the system has no thread
+/// left to give.
+pub fn spawn_background(
+    name: impl Into<String>,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        spawn(name, move || {
-            std::thread::sleep(delay);
-            work();
-        })
+        pool::run(name.into(), Box::new(work))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = name;
+        web::queue_background(Box::new(work));
+        Ok(())
+    }
+}
+
+/// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
+/// timers do not park pool worker threads), or a timer on the web.
+pub fn spawn_after(
+    name: impl Into<String>,
+    delay: Duration,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        pool::run_after(name.into(), delay, Box::new(work))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         web::queue_after(delay, Box::new(work));
@@ -187,35 +222,38 @@ pub fn serve<T: Send + 'static>(
     rx: Receiver<T>,
     mut each: impl FnMut(T) -> ControlFlow<()> + Send + 'static,
 ) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        std::thread::Builder::new().name(name.into()).spawn(move || {
-            use std::sync::mpsc::RecvTimeoutError;
-            let mut tidy = Tidy::new();
-            loop {
-                // Without a hook, or before the first message and after a tidy, wait untimed.
-                let got = match tidy.wait(crate::time::now(), has_idle()) {
-                    Some(wait) => rx.recv_timeout(wait),
-                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                };
-                let message = match got {
-                    Ok(message) => message,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if tidy.take_due(crate::time::now(), has_idle()) {
-                            idle();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                let mut tidy = Tidy::new();
+                loop {
+                    // Without a hook, or before the first message and after a tidy, wait untimed.
+                    let got = match tidy.wait(crate::time::now(), has_idle()) {
+                        Some(wait) => rx.recv_timeout(wait),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    let message = match got {
+                        Ok(message) => message,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if tidy.take_due(crate::time::now(), has_idle()) {
+                                idle();
+                            }
+                            continue;
                         }
-                        continue;
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    if each(message).is_break() {
+                        return;
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-                if each(message).is_break() {
-                    return;
+                    tidy = tidy.on_work(crate::time::now());
                 }
-                tidy = tidy.on_work(crate::time::now());
-            }
-        }).map(drop)
+            })
+            .map(drop)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         web::serve(Box::new(move || {
@@ -239,9 +277,9 @@ pub fn serve<T: Send + 'static>(
 /// Sleeps `wait`: the thread natively; on the web, the task's fiber (the page carries on), or
 /// not at all outside task work, where a page can't wait.
 pub fn sleep(wait: Duration) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     std::thread::sleep(wait);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     web::sleep(wait);
 }
 
@@ -250,7 +288,7 @@ pub fn sleep(wait: Duration) {
 /// one — or when the `jspi` feature is disabled or `target_feature = "atomics"` is set — this is
 /// a no-op and task work stays on 8 ms timer slices with [`can_wait`] returning `false` and
 /// [`wait`] returning `None`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn start_runners() {
     web::start_runners();
 }
@@ -259,20 +297,133 @@ pub fn start_runners() {
 /// until it settles. `None` where nothing can wait (no runners, or not in task work): the caller
 /// does it the blocking way. Ask [`can_wait`] before starting what the promise stands for (a
 /// request), so code that can't wait doesn't start it and then do it again the blocking way.
-#[cfg(target_arch = "wasm32")]
-pub fn wait(promise: &js_sys::Promise) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn wait(
+    promise: &js_sys::Promise,
+) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     web::wait(promise)
 }
 
 /// Runs what's waiting: the platform layer calls this after each batch of events on the web.
 #[doc(hidden)]
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn pump() {
     web::pump();
 }
 
 /// Whether [`wait`] can suspend here: task work on a fiber.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn can_wait() -> bool {
     web::can_wait()
+}
+
+/// Runs a future to completion on the current thread by parking it until woken.
+pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Signal {
+        notified: Mutex<bool>,
+        condvar: Condvar,
+    }
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut notified = crate::sync::lock_unpoisoned(&self.notified);
+            *notified = true;
+            self.condvar.notify_one();
+        }
+    }
+
+    let signal = Arc::new(Signal {
+        notified: Mutex::new(false),
+        condvar: Condvar::new(),
+    });
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => {
+                let mut notified = crate::sync::lock_unpoisoned(&signal.notified);
+                while !*notified {
+                    notified = signal
+                        .condvar
+                        .wait(notified)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                *notified = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod block_on_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    use super::block_on;
+
+    #[test]
+    fn block_on_ready_future_resolves_immediately() {
+        assert_eq!(block_on(std::future::ready(42u32)), 42);
+    }
+
+    #[test]
+    fn block_on_wakes_from_background_thread() {
+        struct Threaded {
+            done: Arc<AtomicBool>,
+            spawned: bool,
+        }
+        impl Future for Threaded {
+            type Output = &'static str;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.done.load(Ordering::Acquire) {
+                    return Poll::Ready("done");
+                }
+                if !self.spawned {
+                    self.spawned = true;
+                    let done = Arc::clone(&self.done);
+                    let waker = cx.waker().clone();
+                    std::thread::spawn(move || {
+                        done.store(true, Ordering::Release);
+                        waker.wake();
+                    });
+                }
+                Poll::Pending
+            }
+        }
+        let fut = Threaded {
+            done: Arc::new(AtomicBool::new(false)),
+            spawned: false,
+        };
+        assert_eq!(block_on(fut), "done");
+    }
+
+    #[test]
+    fn block_on_handles_immediate_wake_before_pending_return() {
+        struct YieldOnce(bool);
+        impl Future for YieldOnce {
+            type Output = u8;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.0 {
+                    Poll::Ready(7)
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+        assert_eq!(block_on(YieldOnce(false)), 7);
+    }
 }

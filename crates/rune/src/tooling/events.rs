@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[path = "events/inspect_dispatch.rs"]
+mod inspect_dispatch;
+#[allow(unused_imports)]
+pub(crate) use inspect_dispatch::*;
+
 #[derive(Clone, Debug)]
 pub(crate) enum Pos {
     Xy(f32, f32),
@@ -29,6 +34,8 @@ pub(crate) enum Kind {
     Reopen,
     /// A system power or session-lock transition (`App::on_power`).
     Power(crate::PowerEvent),
+    /// An OS clipboard change notification (`App::on_clipboard_change`).
+    ClipboardChange,
     /// A user-initiated close request (`App::on_close_request`).
     CloseRequest,
     /// An OS-initiated application quit request (`App::on_quit_request` /
@@ -39,6 +46,14 @@ pub(crate) enum Kind {
     OpenUrl(String),
     /// Files the system opened with the app (`App::on_open_files`).
     OpenFiles(Vec<PathBuf>),
+    /// A macOS `NSServices` invocation (`App::on_service`).
+    Service { message: String, input: crate::ServiceInput },
+    /// Shared content delivered to `App::on_share`.
+    Share(crate::SharedContent),
+    /// `{"prefer": {...}}`: updates host accessibility preferences mid-run across every open window.
+    Prefer(PreferPrefs),
+    /// `{"text_scale": <f32>}`: updates the host system text-size scale factor mid-run.
+    TextScale(f32),
     Menu(String),
     /// Answers the open pop-up menu: an item's id, or `None` to dismiss it.
     PopupMenu(Option<String>),
@@ -46,12 +61,16 @@ pub(crate) enum Kind {
     FileDialog(Option<PathBuf>),
     /// Answers the open file dialog with multiple chosen paths (`{"type": "file-dialog", "paths": [...]}`).
     FileDialogFiles(Vec<PathBuf>),
+    /// Answers the open file dialog with chosen path(s) and checked checkbox IDs (`{"type": "file-dialog", ..., "checked": [...]}`).
+    FileDialogChoice(crate::FileDialogChoice),
     /// Answers the open user-presence request (`{"type": "user-presence", "status": …}`).
     UserPresence(crate::UserPresenceResult),
     Physical(crate::PhysicalInput),
     /// A registered global shortcut, delivered only to its handler.
     Shortcut(crate::Shortcut),
     Move,
+    /// The pointer left the window (`{"type": "pointer-leave"}`).
+    PointerLeave,
     /// Relative mouse motion while pointer lock is held (`{"type": "pointer-motion", "dx": …, "dy": …}`).
     PointerMotion(f32, f32),
     Down,
@@ -92,6 +111,32 @@ impl Kind {
     pub(crate) fn at_pointer(&self) -> bool {
         matches!(self, Kind::Wheel(..) | Kind::Fling(..) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_) | Kind::SmartMagnify)
     }
+
+    /// Whether replaying this step in a live `--window-script` opens an arrival-time scope
+    /// (`Tx::input_time()` and `RuntimeCore::input_clock()`), matching native host input events
+    /// classified by `input::time::Kind::of`.
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
+    pub(crate) fn stamps_input_time(&self) -> bool {
+        match self {
+            Kind::Move | Kind::PointerLeave | Kind::PointerMotion(..) | Kind::Down | Kind::Up
+            | Kind::SecondaryDown | Kind::SecondaryUp | Kind::Key(..) | Kind::PhysicalKey(..)
+            | Kind::KeyUp(_) | Kind::Paste(_) | Kind::Ime(_) | Kind::Wheel(..) | Kind::Fling(..)
+            | Kind::Files(_) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_)
+            | Kind::SmartMagnify | Kind::ButtonDown(_) | Kind::ButtonUp(_) => true,
+            Kind::Physical(ev) => !matches!(ev, crate::PhysicalInput::FocusLost),
+            Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Focus(_)
+            | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange
+            | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_)
+            | Kind::Service { .. } | Kind::Share(_) | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
+            | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_)
+            | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => false,
+        }
+    }
+}
+
+fn point_outside_viewport(rt: &crate::runtime::RuntimeCore, (x, y): (f32, f32)) -> bool {
+    let (vw, vh) = rt.viewport;
+    vw > 0.0 && vh > 0.0 && !(x >= 0.0 && y >= 0.0 && x < vw && y < vh)
 }
 
 /// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
@@ -103,12 +148,33 @@ pub(crate) fn script_input(
     core: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
     kind: &Kind,
-    (x, y): (f32, f32),
+    at: (f32, f32),
 ) -> bool {
+    script_input_at(core, app, kind, at, None)
+}
+
+/// Like [`script_input`], seeding `WheelEvent::time` from `t` (in script seconds) on headless
+/// runtimes (`core.wall_start.is_none()`) when the step carries no explicit `"time"` override.
+/// Live windows (`core.wall_start.is_some()`, including `--window-script`) stamp from
+/// `RuntimeCore::input_clock()` inside their `input::time::scope` so `WheelEvent::time` stays on
+/// `Tx::clock()`'s epoch without startup-offset skew.
+pub(crate) fn script_input_at(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    kind: &Kind,
+    (x, y): (f32, f32),
+    t: Option<f64>,
+) -> bool {
+    let seed_time = if core.wall_start.is_none() { t.filter(|s| s.is_finite()) } else { None };
     match kind {
         Kind::Focus(focused) => { core.window_focus(app, *focused); }
         Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
-        Kind::Move => core.pointer_move(app, x, y),
+        Kind::Move => if point_outside_viewport(core, (x, y)) && !core.pointer_captured() && !crate::app_drag::is_globally_active() {
+            core.pointer_leave();
+        } else {
+            core.pointer_move(app, x, y);
+        }
+        Kind::PointerLeave => core.pointer_leave(),
         Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
         Kind::Down => core.pointer_down(app, x, y),
         Kind::Up => core.pointer_up(app, x, y),
@@ -119,15 +185,12 @@ pub(crate) fn script_input(
         Kind::Physical(event) => core.physical_input(event.clone()),
         Kind::Paste(content) => core.paste_content(content.clone()),
         Kind::Ime(ime) => core.ime(ime.clone()),
-        Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z); }
+        Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z, seed_time); }
         Kind::Fling(vx, vy) => { let z = core.zoom(); fling(core, (x, y), *vx / z, *vy / z); }
         Kind::Files(step) => file_input(core, step, (x, y)),
         Kind::WheelEvent(ev) => {
-            let z = core.zoom();
-            let mut ev = ev.at(x, y);
-            ev.dx /= z;
-            ev.dy /= z;
-            ev.unrouted_dy = ev.unrouted_dy.map(|dy| dy / z);
+            let (z, mut ev) = (core.zoom(), ev.at(x, y));
+            ev.dx /= z; ev.dy /= z; ev.unrouted_dy = ev.unrouted_dy.map(|dy| dy / z); ev.time = ev.time.or(seed_time);
             core.wheel_event(ev);
         }
         Kind::Magnify(ev) => core.magnify_event(ev.at(x, y)),
@@ -137,8 +200,10 @@ pub(crate) fn script_input(
         Kind::ButtonUp(b) => core.button_up(app, x, y, *b),
         Kind::KeyUp(k) => { core.key_up(app, k.clone()); }
         Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
-        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
-        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
+        Kind::Prefer(prefs) => prefs.apply_to(core),
+        Kind::TextScale(scale) => { core.set_system_text_scale(*scale); }
+        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Share(_) | Kind::Menu(_) | Kind::PopupMenu(_)
+        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
 }
@@ -161,14 +226,7 @@ pub(crate) fn script_point(
         Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
         Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
         Pos::Toward(key, f) => {
-            let target = match *drag_target {
-                Some(target) => target,
-                None => {
-                    let measured = rt.find_shown(key)?;
-                    *drag_target = Some(measured);
-                    measured
-                }
-            };
+            let target = match *drag_target { Some(t) => t, None => *drag_target.insert(rt.find_shown(key)?) };
             (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
         }
     })
@@ -176,17 +234,29 @@ pub(crate) fn script_point(
 
 /// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
 /// unparsable file ends the process before any window opens.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
     try_read_window_script(args).unwrap_or_else(|e| die(&e))
 }
 
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+fn read_json_file(path: &std::path::Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| path_err(path, &e))?;
+    serde_json::from_str(&text).map_err(|e| path_err(path, &e))
+}
+
+/// `path: e`, built off the hot path only when the file can't be read or parsed.
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn path_err(path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+
 /// Fallible counterpart of [`read_window_script`].
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
-    args.window_script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let value: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        try_load_script(&value)
-    }).transpose()
+    args.window_script.as_deref().map(|p| try_load_script(&read_json_file(p)?)).transpose()
 }
 
 /// The canvas input of a script (`canvas_input.rs`) at window point (x, y); false for any
@@ -216,8 +286,16 @@ pub(crate) enum FileStep {
 
 /// A scripted wheel delta: vertical-only ones take the plain vertical path, unless an
 /// `on_wheel` handler may take them.
-pub(crate) fn wheel(rt: &mut RuntimeCore, (x, y): (f32, f32), dx: f32, dy: f32) {
-    if dx == 0.0 && !rt.hears_wheel() { rt.wheel(x, y, dy) } else { rt.wheel_xy(x, y, dx, dy) }
+pub(crate) fn wheel(rt: &mut RuntimeCore, (x, y): (f32, f32), dx: f32, dy: f32, time: Option<f64>) {
+    if dx == 0.0 && !rt.hears_wheel() {
+        rt.wheel(x, y, dy);
+    } else if let Some(t) = time {
+        if dx != 0.0 || dy != 0.0 {
+            rt.wheel_event(crate::WheelEvent::new(dx, dy).at(x, y).time(Some(t)));
+        }
+    } else {
+        rt.wheel_xy(x, y, dx, dy);
+    }
 }
 
 pub(super) fn script_phase(e: &Value) -> Result<crate::GesturePhase, String> {
@@ -259,19 +337,26 @@ impl Ev {
             Kind::FocusKey { key, ring } => ScriptEvent::FocusKey { key: key.clone(), ring: *ring },
             Kind::Reopen => ScriptEvent::Reopen,
             Kind::Power(event) => ScriptEvent::Power(*event),
+            Kind::ClipboardChange => ScriptEvent::ClipboardChange,
             Kind::CloseRequest => ScriptEvent::CloseRequest,
             Kind::QuitRequest(None) => ScriptEvent::QuitRequest,
             Kind::QuitRequest(Some(reason)) => ScriptEvent::QuitRequestWithReason(*reason),
             Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
             Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
+            Kind::Service { message, input } => ScriptEvent::Service { message: message.clone(), input: input.clone() },
+            Kind::Share(content) => ScriptEvent::Share(content.clone()),
+            Kind::Prefer(p) => ScriptEvent::Prefer { reduce_motion: p.reduce_motion, reduce_transparency: p.reduce_transparency, increase_contrast: p.increase_contrast },
+            Kind::TextScale(scale) => ScriptEvent::TextScale(*scale),
             Kind::Menu(item) => ScriptEvent::Menu(item.clone()),
             Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
             Kind::FileDialog(path) => ScriptEvent::FileDialog(path.clone()),
             Kind::FileDialogFiles(paths) => ScriptEvent::FileDialogFiles(paths.clone()),
+            Kind::FileDialogChoice(choice) => ScriptEvent::FileDialogChoice(choice.clone()),
             Kind::UserPresence(res) => ScriptEvent::UserPresence(res.clone()),
             Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
             Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),
             Kind::Move => pointer(PointerAction::Move),
+            Kind::PointerLeave => ScriptEvent::PointerLeave,
             Kind::PointerMotion(dx, dy) => ScriptEvent::PointerMotion { dx: *dx, dy: *dy },
             Kind::Down => pointer(PointerAction::Down),
             Kind::Up => pointer(PointerAction::Up),
@@ -304,17 +389,14 @@ impl Ev {
     }
 }
 
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
-    args.script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
-    }).transpose()
+    args.script.as_deref().map(read_json_file).transpose()
 }
 
 #[cfg(test)]
 pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
-    try_load_script(script).unwrap_or_else(|e| die(&e))
+    try_load_script(script).unwrap_or_else(|e| panic!("invalid test script: {e}"))
 }
 
 pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {
@@ -332,19 +414,12 @@ pub(crate) fn file_input(core: &mut crate::runtime::RuntimeCore, step: &FileStep
 }
 
 /// Forwards a scripted input event into `--keys` / `--pointer` [`crate::input::keycaps::Overlay`].
-pub(super) fn feed_keycap_overlay(
-    ov: &mut crate::input::keycaps::Overlay,
-    e: &Ev,
-    x: f32,
-    y: f32,
-) {
+pub(super) fn feed_keycap_overlay(ov: &mut crate::input::keycaps::Overlay, e: &Ev, x: f32, y: f32) {
     match &e.kind {
         Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
         Kind::Shortcut(chord) => ov.chord(e.t, chord),
         &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-            if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) {
-                ov.chord(e.t, &chord);
-            }
+            if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord); }
         }
         Kind::Down => ov.press(e.t, x, y),
         _ => {}

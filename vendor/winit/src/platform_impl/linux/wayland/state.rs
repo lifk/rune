@@ -23,11 +23,12 @@ use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 
+use crate::event::WindowEvent;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, PointerGesturesState, PointerWarpState, RelativePointerState,
-    TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
+    HighResAxisState, PointerConstraintsState, PointerGesturesState, PointerWarpState,
+    RelativePointerState, TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
 };
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
@@ -54,6 +55,9 @@ pub struct WinitState {
 
     /// The seat state responsible for all sorts of input.
     pub seat_state: SeatState,
+
+    /// Companion `wl_seat` v8+ pointer axis handler (`wl_pointer::Event::AxisValue120`).
+    pub high_res_axis: HighResAxisState,
 
     /// The shm for software buffers, such as cursors.
     pub shm: Shm,
@@ -138,19 +142,6 @@ impl WinitState {
         queue_handle: &QueueHandle<Self>,
         loop_handle: LoopHandle<'static, WinitState>,
     ) -> Result<Self, OsError> {
-        // A compositor without the decoration protocol answers a decorated window's first
-        // configure with a client-side frame, and that frame reads the system's colour scheme and
-        // button layout through two `dbus-send` processes, 100 ms of reply timeout each. Started
-        // here, on threads of their own, they are done (or well on their way) when the configure
-        // asks, instead of running one after the other on this thread before the first frame.
-        #[cfg(feature = "sctk-adwaita")]
-        if !globals
-            .contents()
-            .with_list(|list| list.iter().any(|global| global.interface == "zxdg_decoration_manager_v1"))
-        {
-            sctk_adwaita::read_system_config_early();
-        }
-
         let registry_state = RegistryState::new(globals);
         let compositor_state =
             CompositorState::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
@@ -161,7 +152,7 @@ impl WinitState {
         ) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!("Subcompositor protocol not available, ignoring CSD: {e:?}");
+                crate::tracing::warn!("Subcompositor protocol not available, ignoring CSD: {e:?}");
                 None
             },
         };
@@ -173,11 +164,14 @@ impl WinitState {
         }
 
         let seat_state = SeatState::new(globals, queue_handle);
+        let v7_seats: Vec<_> = seat_state.seats().collect();
 
         let mut seats = AHashMap::default();
-        for seat in seat_state.seats() {
+        for seat in &v7_seats {
             seats.insert(seat.id(), WinitSeatState::new());
         }
+
+        let high_res_axis = HighResAxisState::new(globals, queue_handle, &v7_seats);
 
         let (viewporter_state, fractional_scaling_manager) =
             if let Ok(fsm) = FractionalScalingManager::new(globals, queue_handle) {
@@ -195,6 +189,7 @@ impl WinitState {
             subcompositor_state: subcompositor_state.map(Arc::new),
             output_state,
             seat_state,
+            high_res_axis,
             shm,
             custom_cursor_pool,
 
@@ -319,7 +314,7 @@ impl WindowHandler for WinitState {
         };
 
         // Populate the configure to the window.
-        self.window_compositor_updates[pos].resized |= self
+        let outcome = self
             .windows
             .get_mut()
             .get_mut(&window_id)
@@ -327,6 +322,8 @@ impl WindowHandler for WinitState {
             .lock()
             .unwrap()
             .configure(configure, &self.shm, &self.subcompositor_state);
+        self.window_compositor_updates[pos].resized |= outcome.resized;
+        push_configure_occlusion(&mut self.events_sink, window_id, outcome.occluded);
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
@@ -442,7 +439,7 @@ impl CompositorHandler for WinitState {
 }
 
 impl ProvidesRegistryState for WinitState {
-    sctk::registry_handlers![OutputState, SeatState];
+    sctk::registry_handlers![OutputState, SeatState, HighResAxisState];
 
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
@@ -478,6 +475,18 @@ sctk::delegate_registry!(WinitState);
 sctk::delegate_shm!(WinitState);
 sctk::delegate_xdg_shell!(WinitState);
 sctk::delegate_xdg_window!(WinitState);
+
+/// Rune: appends an ordered `WindowEvent::Occluded` event to `events_sink` when a Wayland
+/// `xdg_toplevel::configure` toggles `XdgWindowState::SUSPENDED`.
+fn push_configure_occlusion(
+    events_sink: &mut EventSink,
+    window_id: WindowId,
+    occluded: Option<bool>,
+) {
+    if let Some(occluded) = occluded {
+        events_sink.push_window_event(WindowEvent::Occluded(occluded), window_id);
+    }
+}
 
 /// Rune: compares two Wayland monitor handles by proxy identity first and global `wl_output`
 /// identifier second, so duplicate entries for one output always match.
@@ -550,5 +559,33 @@ mod rune_monitor_tests {
 
         upsert_monitor(&mut monitors, 60, |a, b| a == b);
         assert_eq!(monitors, vec![58, 59, 60]);
+    }
+
+    #[test]
+    fn push_configure_occlusion_preserves_wire_order_and_skips_none() {
+        use super::{push_configure_occlusion, EventSink, WindowEvent, WindowId};
+        use crate::event::Event;
+
+        let mut sink = EventSink::new();
+        let wid = WindowId::from(7u64);
+        sink.push_window_event(WindowEvent::Focused(false), wid);
+        push_configure_occlusion(&mut sink, wid, None);
+        push_configure_occlusion(&mut sink, wid, Some(true));
+        push_configure_occlusion(&mut sink, wid, None);
+        push_configure_occlusion(&mut sink, wid, Some(false));
+        sink.push_window_event(WindowEvent::Focused(true), wid);
+        push_configure_occlusion(&mut sink, wid, Some(true));
+
+        let labels: Vec<&str> = sink
+            .drain()
+            .map(|ev| match ev {
+                Event::WindowEvent { event: WindowEvent::Focused(false), .. } => "blur",
+                Event::WindowEvent { event: WindowEvent::Focused(true), .. } => "focus",
+                Event::WindowEvent { event: WindowEvent::Occluded(true), .. } => "occluded",
+                Event::WindowEvent { event: WindowEvent::Occluded(false), .. } => "visible",
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(labels, vec!["blur", "occluded", "visible", "focus", "occluded"]);
     }
 }

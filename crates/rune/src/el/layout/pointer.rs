@@ -39,16 +39,26 @@ impl El {
     /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
     /// under `OverlayInput::Regions`), and on ordinary non-panel windows a double press zooms or
     /// minimises it as the system's titlebar setting says (overlays and macOS non-activating
-    /// panels ignore the double press). Hit targets inside it keep their presses.
+    /// panels ignore the double press). Use [`El::window_drag_only`] when a double press must not
+    /// zoom or minimise the window. Hit targets inside it keep their presses.
     pub fn window_drag(mut self) -> Self {
         self.flags.set_window_drag(WindowDrag::Drag);
         self
     }
-    /// A part of a `.window_drag()` band that keeps its presses: a press, double press or
-    /// secondary click on it, or on a bare child of it, neither moves, zooms nor opens the menu
-    /// of the window. Controls (`on_press`, `on_drag`, focusable elements, text fields) already
-    /// keep theirs; this is for the parts between them, such as the gaps of a toolbar group.
-    /// Like any hit target, it takes presses from what lies under it.
+    /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
+    /// under `OverlayInput::Regions`), without zooming or minimising it on a double press.
+    /// Secondary-click window menus and hit targets inside it behave just as with
+    /// [`El::window_drag`].
+    pub fn window_drag_only(mut self) -> Self {
+        self.flags.set_window_drag(WindowDrag::DragOnly);
+        self.cold_mut().window_drag_cold = WindowDrag::DragOnly;
+        self
+    }
+    /// A part of a `.window_drag()` or `.window_drag_only()` band that keeps its presses: a press,
+    /// double press or secondary click on it, or on a bare child of it, neither moves, zooms nor
+    /// opens the menu of the window. Controls (`on_press`, `on_drag`, focusable elements, text
+    /// fields) already keep theirs; this is for the parts between them, such as the gaps of a
+    /// toolbar group. Like any hit target, it takes presses from what lies under it.
     pub fn no_window_drag(mut self) -> Self {
         self.flags.set_window_drag(WindowDrag::NoDrag);
         self
@@ -75,7 +85,7 @@ impl El {
     /// ```
     pub fn window_resize(mut self, edge: crate::ResizeEdge) -> Self {
         self.flags.set_window_drag(WindowDrag::Resize(edge));
-        self.cold_mut().window_resize = Some(edge);
+        self.cold_mut().window_drag_cold = WindowDrag::Resize(edge);
         self
     }
     /// The caret of an editor the app draws itself rather than with `text_input`: while this
@@ -85,6 +95,7 @@ impl El {
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
     pub fn ime_cursor(mut self) -> Self {
+        crate::runtime::hooks::register_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
         self
     }
@@ -117,7 +128,7 @@ impl El {
     /// # let _ = caret;
     /// ```
     pub fn ime_option_as_alt_mode(mut self, mode: crate::OptionAsAlt) -> Self {
-        if mode != crate::OptionAsAlt::None || !self.cold.is_empty() {
+        if mode != crate::OptionAsAlt::None || self.cold.option_as_alt != crate::OptionAsAlt::None {
             self.cold_mut().option_as_alt = mode;
         }
         self
@@ -140,7 +151,7 @@ impl El {
     /// # let _ = caret;
     /// ```
     pub fn ime_purpose(mut self, purpose: crate::ImePurpose) -> Self {
-        if purpose != crate::ImePurpose::Normal || !self.cold.is_empty() {
+        if purpose != crate::ImePurpose::Normal || self.cold.ime_purpose != crate::ImePurpose::Normal {
             self.cold_mut().ime_purpose = purpose;
         }
         self
@@ -148,6 +159,27 @@ impl El {
     /// Mark the drawn, ancestor-clipped rectangle as native overlay input. Does not add a handler.
     pub fn hit(mut self) -> Self {
         self.vis_flags.set(VisualFlags::HIT, true);
+        self
+    }
+
+    /// Wheel, trackpad scroll, and canvas pinch/rotate hit-testing skips this element and falls
+    /// through to whatever lies beneath it (mirroring [`El::hover_passes_below`]), while hover,
+    /// secondary/extra mouse buttons, middle-click autoscroll, and edge drags remain blocked for
+    /// hit elements (e.g. via [`El::hit`]), and primary clicks remain blocked when this element
+    /// takes primary input (e.g. via [`El::on_press`] or [`El::on_hover`]).
+    ///
+    /// Useful for floating toolbars, HUDs, inspector overlays, and non-dismissing backdrops that
+    /// should stop clicks and hover without swallowing scrolling over whichever scroll viewport or
+    /// canvas sits underneath (including stacked `wheel_passes_below` overlays). Unlike
+    /// [`El::wheel_dismiss_below`], the element stays mounted; unlike [`El::wheel_scrolls`], no
+    /// target viewport key needs to be hardcoded.
+    ///
+    /// This setting applies to the element itself: decorative non-hit children already pass wheels
+    /// through, while interactive, raised, anchored, or sticky descendants that register their own
+    /// wheel hit target block scrolling unless they also call `wheel_passes_below()`. Does not
+    /// bypass active [`El::modal`] isolation.
+    pub fn wheel_passes_below(mut self) -> Self {
+        self.handlers.wheel_passes_below = true;
         self
     }
 
@@ -226,6 +258,23 @@ impl El {
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
     }
+    /// Passively observes Rune's press ownership on this element: called with `true` once when a
+    /// press begins on this element and `false` once when that press ends through release,
+    /// cancellation, loss of ownership (such as touch scroll takeover or ancestor drag claim),
+    /// disabling, or unmount.
+    ///
+    /// Strictly passive: does not register a hit target, consume input, promote a drag, or alter
+    /// tap/scroll arbitration or when [`El::on_press`] fires. Disabled controls never begin a
+    /// press.
+    pub fn on_pressing_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_pressing_change = Some(Rc::new(move |s, pressing, tx| f(downcast::<S>(s), pressing, tx)));
+        self
+    }
+    /// [`El::on_pressing_change`] for a component that doesn't read the app's state.
+    pub fn on_pressing_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_pressing_change = Some(Rc::new(move |_, pressing, tx| f(pressing, tx)));
+        self
+    }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
     /// `enter`, and `false` once it has stayed out for `leave`. A pass shorter than the delay
     /// reports nothing, and a held button never starts the wait (a press during it cancels it;
@@ -235,7 +284,7 @@ impl El {
     /// peeks open when the pointer rests at the window's edge uses `hover_delays(40 ms, 0)`.
     pub fn hover_delays(mut self, enter: std::time::Duration, leave: std::time::Duration) -> Self {
         let d = [enter.as_secs_f32(), leave.as_secs_f32()];
-        if d != [0.0; 2] || !self.handlers.is_empty() {
+        if d != [0.0; 2] || self.handlers.hover_delay != [0.0; 2] {
             self.handlers.hover_delay = d;
         }
         self
@@ -284,19 +333,34 @@ impl El {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             fallback_site.hash(&mut h);
+            const HEX: &[u8; 16] = b"0123456789abcdef";
             let v = h.finish();
-            let k = format!("scroll-{:08x}", (v ^ (v >> 32)) as u32);
+            let h32 = (v ^ (v >> 32)) as u32;
+            let mut k = String::with_capacity(15);
+            k.push_str("scroll-");
+            for shift in [28, 24, 20, 16, 12, 8, 4, 0] {
+                k.push(HEX[((h32 >> shift) & 0xf) as usize] as char);
+            }
             self.key.set_text(k.clone());
             k
         });
-        let area = format!("{key}-scroll-area");
+        let mut area = String::with_capacity(key.len() + "-scroll-area".len());
+        area.push_str(&key);
+        area.push_str("-scroll-area");
         let mut outer = col().key(area.clone());
         outer.style = self.style.take_box_placement();
         if let Some(c) = self.cold.get_mut_if_some() {
-            let (fit, above, above_boundary, transition) = (std::mem::replace(&mut c.aspect_fit, 0.0), c.above.take(), c.above_boundary.take(), c.transition.take());
-            if fit > 0.0 || above.is_some() || above_boundary.is_some() || transition.is_some() {
-                let o = outer.cold_mut();
-                (o.aspect_fit, o.above, o.above_boundary, o.transition) = (fit, above, above_boundary, transition);
+            let (transition, fit, above, above_boundary) = if let Some(r) = c.rare.get_mut_if_some() {
+                (r.transition.take(), std::mem::take(&mut r.aspect_fit), r.above.take(), r.above_boundary.take())
+            } else {
+                (None, 0.0, None, None)
+            };
+            if transition.is_some() || fit > 0.0 || above.is_some() || above_boundary.is_some() {
+                let r = &mut *outer.cold_mut().rare;
+                r.transition = transition;
+                r.aspect_fit = fit;
+                r.above = above;
+                r.above_boundary = above_boundary;
             }
         }
         outer.vis.cold_mut().clip_to_content = true;

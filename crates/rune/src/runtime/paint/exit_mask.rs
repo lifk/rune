@@ -93,7 +93,7 @@ impl RuntimeCore {
             if exiting[i] {
                 continue;
             }
-            if let Some(p) = self.tree.nodes[i].parent {
+            if let Some(p) = self.tree.nodes[i].parent() {
                 exiting[i] = if p < i {
                     exiting[p]
                 } else {
@@ -104,7 +104,7 @@ impl RuntimeCore {
                             any = true;
                             break;
                         }
-                        cur = self.tree.nodes[k].parent;
+                        cur = self.tree.nodes[k].parent();
                     }
                     any
                 };
@@ -125,17 +125,22 @@ impl RuntimeCore {
     }
 
     fn subtree_exiting_slow(&self, mut i: usize) -> bool {
-        if let Some(exiting) = self.tree.exit_mask.get(i, self.tree.nodes.len(), self.tree.nodes_gen(), self.scene.exiting()) {
+        let len = self.tree.nodes.len();
+        if let Some(exiting) = self.tree.exit_mask.get(i, len, self.tree.nodes_gen(), self.scene.exiting()) {
             return exiting;
         }
-        loop {
-            if self.is_exiting(self.tree.nodes[i].id) {
+        for _ in 0..len {
+            let Some(node) = self.tree.nodes.get(i) else {
+                return false;
+            };
+            if self.is_exiting(node.id) {
                 return true;
             }
-            let Some(parent) = self.tree.nodes[i].parent else {
+            let Some(parent) = node.parent() else {
                 return false;
             };
             i = parent;
         }
+        false
     }
 }

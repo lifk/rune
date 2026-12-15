@@ -2,6 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::{A11yItem, RuntimeCore};
+#[cfg(any(test, target_arch = "wasm32"))]
 use crate::runtime::Action;
 
 impl RuntimeCore {
@@ -36,6 +37,7 @@ impl RuntimeCore {
     }
 
     /// Dispatches assistive-tech activation of a mirrored button, inline link, or custom action.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool {
         let Some(path) = event["path"].as_str() else { return false };
         match event["kind"].as_str() {
@@ -43,20 +45,20 @@ impl RuntimeCore {
                 let Some(i) = self.live(path) else { return false };
                 if self.node_disabled(i) || !self.allowed(i) { return false; }
                 if self.tree.nodes[i].handlers.on_press.is_some() {
-                    self.frame.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary, false, None));
+                    self.frame.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary, false, None, 0));
                     true
                 } else if self.tree.nodes[i].input.is_some() {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::Focus(None));
                     true
                 } else {
-                    self.queue_a11y_delegate(i, accesskit::Action::Click)
+                    self.queue_a11y_delegate(i, rune_a11y::Action::Click)
                 }
             }
             Some("a11y_link") => {
                 let Some(k) = event["link"].as_u64().and_then(|n| usize::try_from(n).ok()) else { return false };
                 let Some(i) = self.live(path) else { return false };
-                if self.node_disabled(i) || !self.allowed(i) || self.tree.nodes[i].text.as_ref().is_none_or(|t| k >= t.cold.links.len()) { return false; }
-                self.frame.queue.push(Action::Link(path.to_owned(), k, crate::PointerButton::Primary));
+                if self.node_disabled(i) || !self.allowed(i) || self.tree.nodes[i].text().is_none_or(|t| k >= t.cold.links.len()) { return false; }
+                self.frame.queue.push(Action::Link(path.to_owned(), k, crate::PointerButton::Primary, false, None, 0));
                 true
             }
             Some("a11y_custom") => {

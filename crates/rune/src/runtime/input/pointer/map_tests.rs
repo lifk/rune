@@ -42,7 +42,7 @@ fn two_pane_view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                         .on_hover_change(|st: &mut UiState, h, _| st.hover_a.push(h))
                         .on_press(|st: &mut UiState| st.clicks_a += 1)
                         .on_secondary_press(|st: &mut UiState, _, _| st.secondary_a += 1)
-                        .on_middle_press(|st: &mut UiState, _| st.middle_a += 1),
+                        .on_middle_press(|st: &mut UiState| st.middle_a += 1),
                 )
                 .child(
                     el().key("drag_a")
@@ -137,7 +137,7 @@ fn project_tilted_quad(view_pt: (f32, f32), viewport: (f32, f32), yaw_rad: f32) 
 
 #[test]
 fn el_and_tx_sizes_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

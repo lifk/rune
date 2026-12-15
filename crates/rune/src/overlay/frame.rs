@@ -1,14 +1,18 @@
 //! An overlay frame's steps apart from its window: the animation step, the compositor or
 //! default draw, whether anything asks for another frame, and the submit and present.
 
+#[path = "frame/pacing.rs"]
+mod pacing;
+pub(super) use pacing::*;
+
 use super::app::OverlayApp;
 use super::{Backing, Live};
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
-use crate::machine::Effects;
 use crate::render::{Gpu, Renderer};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
+#[cfg(test)]
 use crate::window::Presented;
 
 /// Non-generic arguments passed to [`OverlayApp::render_compositor`], which constructs
@@ -112,242 +116,12 @@ pub(super) fn step_runtime_core(
     FrameStep { animating, dt, looped }
 }
 
-/// What a shown overlay's last frame drew while it rests, and whether only a due timer asked
-/// for the next. That frame builds before it takes a drawable or starts the display link, and
-/// draws nothing when it would draw the same pixels: a poll that wakes on a timer and changes
-/// nothing on screen presents nothing.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Quiet<P = Presented> {
-    /// What it presented isn't known: nothing drawn yet, or motion, a compositor or a prewarm
-    /// frame drew it, or it was covered or hidden since.
-    Unknown,
-    /// It rests on `presented`. `timer`: only a due timer asked for the next frame, which is
-    /// that frame's alone.
-    Rests { presented: P, timer: bool },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum QuietEvent<P = Presented> {
-    /// A due timer asks for a frame; `resting`: nothing else does (idle, nothing dirty).
-    TimerDue { resting: bool },
-    /// `draw_frame` begins.
-    FrameStarts,
-    /// A frame presented: it rests on `Some` (recorded into what `slot` took), or its pixels
-    /// are no longer known.
-    Presented(Option<P>),
-    /// Covered or hidden: what it last presented may not be what shows next.
-    Forget,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum QuietEffect {
-    /// The frame starting is a resting overlay's timer frame: it builds first, and draws
-    /// nothing when it would draw `presented` again.
-    TimerFrame,
-}
-
-// Not derived: that would put a `P: Default` bound on the impl, which `Quiet<Presented>` doesn't need.
-#[allow(clippy::derivable_impls)]
-impl<P> Default for Quiet<P> {
-    fn default() -> Self { Quiet::Unknown }
-}
-
-impl<P> Quiet<P> {
-    pub(super) fn step(&mut self, event: QuietEvent<P>) -> Effects<QuietEffect> {
-        match (self, event) {
-            (Quiet::Rests { timer, .. }, QuietEvent::TimerDue { resting: true }) => *timer = true,
-            (_, QuietEvent::TimerDue { .. }) => {}
-            (Quiet::Rests { timer, .. }, QuietEvent::FrameStarts) => if std::mem::take(timer) { return Effects::one(QuietEffect::TimerFrame) },
-            (Quiet::Unknown, QuietEvent::FrameStarts) => {}
-            (this, QuietEvent::Presented(Some(presented))) => *this = Quiet::Rests { presented, timer: false },
-            (this, QuietEvent::Presented(None) | QuietEvent::Forget) => *this = Quiet::Unknown,
-        }
-        Effects::none()
-    }
-
-    /// The frame it rests on.
-    pub(super) fn presented(&self) -> Option<&P> {
-        match self {
-            Quiet::Rests { presented, .. } => Some(presented),
-            Quiet::Unknown => None,
-        }
-    }
-
-    /// After a frame presents: it rests on that frame (`record` writes it over the last one's
-    /// buffers), or its pixels are no longer known (a prewarm frame, motion, a compositor).
-    pub(super) fn presented_frame(&mut self, rests: bool, record: impl FnOnce(&mut Option<P>)) {
-        let presented = rests.then(|| {
-            let mut slot = match std::mem::take(self) {
-                Quiet::Rests { presented, .. } => Some(presented),
-                Quiet::Unknown => None,
-            };
-            record(&mut slot);
-            slot
-        }).flatten();
-        self.step(QuietEvent::Presented(presented));
-    }
-}
-
-/// What a turn's frame does once the surface can draw, before it takes a drawable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Turn {
-    /// Shown but none of it on screen (macOS): it draws nothing. `recheck`: its retry is due,
-    /// or it has none, so a miss runs what the frame would have and waits again.
-    Occluded { recheck: bool },
-    /// Nothing changed and nothing moves.
-    Rest,
-    /// Waiting out a missed frame's retry, or the timer pacing unpaced motion.
-    BackedOff,
-    /// Waiting for a Wayland layer surface's `wl_surface.frame` callback from the last present
-    /// before acquiring or presenting again.
-    AwaitingFrame,
-    /// A frame is due. A timer frame may still find nothing new to present (`Quiet`).
-    Draw,
-}
-
-/// Whether this event-loop turn has already stepped or missed a frame for this overlay, so
-/// `wake_due` + occluded recheck or a paced `DisplayTick` miss + `about_to_wait` never advance
-/// the runtime twice in one turn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum TurnFrame {
-    #[default]
-    Idle,
-    /// `wake_due` already stepped the runtime for a due timer this turn.
-    WakeStepped,
-    /// A frame missed in this turn: wait for the next turn or tick instead of retrying in
-    /// `about_to_wait`.
-    Missed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TurnEvent {
-    NewEvents,
-    WakeStepped,
-    FrameMissed,
-}
-
-impl TurnFrame {
-    pub(super) fn step(&mut self, event: TurnEvent) {
-        *self = match (*self, event) {
-            (_, TurnEvent::NewEvents) => TurnFrame::Idle,
-            (TurnFrame::Idle, TurnEvent::WakeStepped) => TurnFrame::WakeStepped,
-            (state, TurnEvent::WakeStepped) => state,
-            (_, TurnEvent::FrameMissed) => TurnFrame::Missed,
-        };
-    }
-
-    pub(super) fn stepped(self) -> bool {
-        !matches!(self, TurnFrame::Idle)
-    }
-
-    pub(super) fn missed(self) -> bool {
-        matches!(self, TurnFrame::Missed)
-    }
-}
-
-/// What `turn` decides from. `occluded` is the panel's reading this turn (macOS);
-/// `awaiting_frame` is an outstanding Wayland layer-shell `wl_surface.frame` callback.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Gate {
-    pub(super) prewarm: bool,
-    pub(super) occluded: bool,
-    pub(super) awaiting_frame: bool,
-    pub(super) dirty: bool,
-    pub(super) idle: bool,
-    pub(super) retry: Option<Instant>,
-    pub(super) missed_this_turn: bool,
-    pub(super) held: bool,
-}
-
-/// Until it's uncovered, only the retry (or a due timer, in `wake_due`) steps an occluded
-/// overlay, however often other windows turn the loop; input waits for the retry too. While a
-/// Wayland layer surface awaits its `wl_surface.frame` callback, draws are skipped until the
-/// compositor answers. A prewarm frame draws regardless. `now` is read only where a retry is
-/// compared.
-pub(super) fn turn(gate: Gate, now: impl Fn() -> Instant) -> Turn {
-    if !gate.prewarm && gate.missed_this_turn {
-        return Turn::BackedOff;
-    }
-    if !gate.prewarm && gate.occluded {
-        return Turn::Occluded { recheck: gate.retry.is_none_or(|retry| retry <= now()) };
-    }
-    if !gate.prewarm && gate.held { return Turn::Rest; }
-    if !gate.dirty && gate.idle { return Turn::Rest; }
-    if !gate.prewarm && gate.awaiting_frame { return Turn::AwaitingFrame; }
-    if !gate.prewarm && gate.retry.is_some_and(|retry| retry > now()) { return Turn::BackedOff; }
-    Turn::Draw
-}
-
-/// Which backoff event, if any, an unoccluded reading emits given the overlay's prior
-/// `Presence` and whether this loop turn already recorded a missed frame.
-///
-/// Only a real shown covered-to-visible transition clears a pending occlusion retry (or pulls it
-/// to an immediate next-turn wake when the miss occurred in the same loop turn). A fading-out
-/// uncover keeps `BackoffEvent::Revealed` (preserving any pending deadline while resetting the
-/// next occluded wait). Duplicate visible reads and hidden states leave active backoff untouched.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn uncover_backoff(
-    prior: super::Presence,
-    missed_this_turn: bool,
-    now: Instant,
-) -> Option<crate::window::BackoffEvent> {
-    match prior {
-        super::Presence::Shown { occluded: true } => Some(
-            crate::window::BackoffEvent::OverlayUncovered {
-                immediate_wake: missed_this_turn.then_some(now),
-            },
-        ),
-        super::Presence::FadingOut { occluded: true, .. } => {
-            Some(crate::window::BackoffEvent::Revealed)
-        }
-        super::Presence::Shown { occluded: false }
-        | super::Presence::FadingOut { occluded: false, .. }
-        | super::Presence::Hidden { .. } => None,
-    }
-}
-
-/// Whether a Wayland layer surface must wait for its outstanding `wl_surface.frame` callback.
-/// Once the GPU device is lost, nothing was committed so the callback will never arrive and the
-/// surface must not wait on it.
-pub(super) fn is_awaiting_frame(frame_ready: bool, device_lost: bool) -> bool {
-    !frame_ready && !device_lost
-}
-
-/// Whether a non-macOS overlay asks the event loop to keep polling after presenting a frame.
-/// A layer surface awaiting its `wl_surface.frame` callback wakes through its watch thread rather
-/// than `ControlFlow::Poll`.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(super) fn wants_more(idle: bool, awaiting_frame: bool) -> bool {
-    !idle && !awaiting_frame
-}
-
-/// Whether no frame will come on its own to run due timers, updates, or drag ends.
-pub(super) fn is_frameless(drawing: bool, occluded: bool, awaiting_frame: bool) -> bool {
-    !drawing || occluded || awaiting_frame
-}
-
-/// Whether advancing a drawing overlay without pending input handlers only polls instead of
-/// rebuilding the view and laying out.
-pub(super) fn polls_only_when_drawing(shown: bool, occluded: bool, awaiting_frame: bool) -> bool {
-    shown && (occluded || awaiting_frame)
-}
-
-/// The runtime timer deadline for an overlay: while awaiting a Wayland layer frame callback,
-/// ambient visual loops pause until the compositor paints again while app timers still fire.
-pub(super) fn timer_deadline(rt: &RuntimeCore, awaiting_frame: bool) -> Option<Instant> {
-    if awaiting_frame {
-        crate::window::poll_timer_deadline_core(rt)
-    } else {
-        crate::window::timer_deadline_core(rt)
-    }
-}
-
 /// A resting overlay's timer frame, stepped before any drawable: `None` when it draws what
 /// `presented` shows and nothing asks for the next (`next_tick`: the display link's next tick,
 /// had it run), else the step's `(animating, dt)` to draw with.
 #[cfg(test)]
 pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, presented: &Presented,
-    config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
+    config: &rune_gpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
     let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
         app,
         OverlayApp::rt_mut,
@@ -367,7 +141,7 @@ pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, prese
 /// runs on every frame drawn) waits. An overlay without a compositor draws nothing then.
 pub(super) fn rests(app: &dyn OverlayApp, runtime_idle: bool, dirty: bool) -> bool {
     let rt = app.rt();
-    runtime_idle && !dirty && !app.has_poll() && !rt.tree.has_playground && rt.wake_deadline().is_none() && rt.rests()
+    runtime_idle && !dirty && !app.has_poll() && !rt.has_playground() && rt.wake_deadline().is_none() && rt.rests()
 }
 
 /// `step` for a runtime that `rests`: its clocks (`clock`, `t`) move to the frame as a step
@@ -397,9 +171,18 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
     {
         let rt = app.rt_mut();
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
-        f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
-        f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+        #[cfg(feature = "media")]
+        {
+            crate::runtime::hooks::build_gpu_surfaces(f.ui, f.device, rt);
+            crate::runtime::hooks::prepare_gpu_surfaces(f.ui, f.device, f.queue, rt, f.size);
+        }
         f.ui.set_element_shaders(rt.element_shaders());
+        f.ui.set_layer_masks(rt.layer_masks());
+        f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
+        f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+        f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
+        f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -408,6 +191,12 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
         f.ui.set_element_shaders(rt.element_shaders());
+        f.ui.set_layer_masks(rt.layer_masks());
+        f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
+        f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+        f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
+        f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false
@@ -430,14 +219,14 @@ pub(super) fn try_submit_on_macos_worker(
     renderer: &Renderer,
     gpu: &Gpu,
     rt: &RuntimeCore,
-    encoder: wgpu::CommandEncoder,
-    frame: wgpu::SurfaceTexture,
+    encoder: rune_gpu::CommandEncoder,
+    frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     terminal: bool,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
-) -> Result<(), (wgpu::CommandEncoder, wgpu::SurfaceTexture)> {
+) -> Result<(), (rune_gpu::CommandEncoder, rune_gpu::SurfaceTexture)> {
     #[cfg(target_os = "macos")]
-    if !terminal && !prewarm && live.materials.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
+    if !terminal && !prewarm && live.materials.presents_plainly() && live.native_views.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
         crate::system_material::announce(on_materials, rt);
         #[allow(irrefutable_let_patterns)]
         if let Backing::Window(w) = &live.backing {
@@ -447,10 +236,11 @@ pub(super) fn try_submit_on_macos_worker(
         if let Some(worker) = &mut live.present {
             let mut encoder = encoder;
             renderer.before_submit(&mut encoder);
-            renderer.note_plain_submit();
+            let submit_pins = renderer.note_plain_submit();
             let queue = gpu.queue.clone();
             worker.run(move || {
                 queue.submit([encoder.finish()]);
+                drop(submit_pins);
                 queue.present(frame);
             });
             return Ok(());
@@ -467,6 +257,8 @@ pub(super) fn try_submit_on_macos_worker(
 pub(super) struct PresentSubmitted {
     pub(super) materials_ok: bool,
     pub(super) after_presented_wait: Option<crate::frame::after_presented::WaitKind>,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) wayland_frame_id: Option<u64>,
 }
 
 /// Presents a frame whose command buffer has already been submitted on a healthy device.
@@ -476,7 +268,7 @@ pub(super) fn present_submitted(
     gpu: &Gpu,
     rt: &RuntimeCore,
     window_backdrop: crate::WindowBackdrop,
-    frame: wgpu::SurfaceTexture,
+    frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
@@ -492,7 +284,8 @@ pub(super) fn present_submitted(
     {
         let _ = (prewarm, window_backdrop);
         let (draws, scale) = crate::system_material::present_draws(rt);
-        live.materials.present(draws, scale, || gpu.queue.present(frame));
+        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        live.native_views.present(nv_draws, scale, || live.materials.present(draws, scale, || gpu.queue.present(frame)));
         let after_presented_wait = (want_present_feedback && !gpu.is_lost())
             .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
         PresentSubmitted { materials_ok: true, after_presented_wait }
@@ -500,10 +293,12 @@ pub(super) fn present_submitted(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (prewarm, window_backdrop);
-        #[cfg(not(any(all(target_os = "windows", feature = "windows-system-material"), all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let _ = rt;
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         let mut after_presented_wait = None;
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        let mut wayland_frame_id = None;
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if !gpu.is_lost() {
             if let Some(blur) = live.wayland_backdrop.as_mut() {
@@ -540,6 +335,7 @@ pub(super) fn present_submitted(
                         None
                     };
                     let wl_frame = layer.request_frame();
+                    wayland_frame_id = wl_frame;
                     if want_present_feedback {
                         after_presented_wait = crate::frame::after_presented::wayland_layer_wait(wp_seq, wl_frame);
                     }
@@ -569,6 +365,11 @@ pub(super) fn present_submitted(
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = live.backing.window().and_then(|w| crate::platform::win32::hwnd(w)) {
+            let (nv_draws, _) = crate::native_view::present_draws(rt);
+            live.native_views.sync(hwnd, nv_draws);
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let materials_ok = {
             let draws = crate::system_material::windows_present_draws(rt);
@@ -589,13 +390,19 @@ pub(super) fn present_submitted(
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if gpu.is_lost() {
             after_presented_wait = None;
+            wayland_frame_id = None;
         }
         #[cfg(not(all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         let after_presented_wait = (want_present_feedback && !gpu.is_lost())
             .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         let materials_ok = true;
-        PresentSubmitted { materials_ok, after_presented_wait }
+        PresentSubmitted {
+            materials_ok,
+            after_presented_wait,
+            #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+            wayland_frame_id,
+        }
     }
 }
 

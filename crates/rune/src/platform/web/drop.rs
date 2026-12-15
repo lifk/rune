@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use wasm_bindgen::{JsValue, prelude::*};
-use winit::window::Window;
+use rune_window::window::Window;
 
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::file_dialog::FileHandle;
@@ -42,6 +42,7 @@ fn format_drop_effect(op: Option<DragOperation>) -> &'static str {
         Some(DragOperation::Move) => "move",
         Some(DragOperation::Link) => "link",
         Some(DragOperation::Ask) => "copy",
+        Some(_) => "copy",
         None => "none",
     }
 }

@@ -33,26 +33,21 @@
 #![cfg_attr(not(target_os = "macos"), doc = "```ignore")]
 //! use objc2::rc::Retained;
 //! use objc2::runtime::ProtocolObject;
-//! use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
+//! use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 //! use objc2_app_kit::{NSApplication, NSApplicationDelegate};
-//! use objc2_foundation::{NSArray, NSURL, MainThreadMarker, NSObject, NSObjectProtocol};
+//! use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSURL};
 //! use winit::event_loop::EventLoop;
 //!
-//! declare_class!(
+//! define_class!(
+//!     #[unsafe(super(NSObject))]
+//!     #[thread_kind = MainThreadOnly]
+//!     #[name = "MyAppDelegate"]
 //!     struct AppDelegate;
-//!
-//!     unsafe impl ClassType for AppDelegate {
-//!         type Super = NSObject;
-//!         type Mutability = mutability::MainThreadOnly;
-//!         const NAME: &'static str = "MyAppDelegate";
-//!     }
-//!
-//!     impl DeclaredClass for AppDelegate {}
 //!
 //!     unsafe impl NSObjectProtocol for AppDelegate {}
 //!
 //!     unsafe impl NSApplicationDelegate for AppDelegate {
-//!         #[method(application:openURLs:)]
+//!         #[unsafe(method(application:openURLs:))]
 //!         fn application_openURLs(&self, application: &NSApplication, urls: &NSArray<NSURL>) {
 //!             // Note: To specifically get `application:openURLs:` to work, you _might_
 //!             // have to bundle your application. This is not done in this example.
@@ -63,7 +58,7 @@
 //!
 //! impl AppDelegate {
 //!     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-//!         unsafe { msg_send_id![super(mtm.alloc().set_ivars(())), init] }
+//!         unsafe { msg_send![super(mtm.alloc::<Self>().set_ivars(())), init] }
 //!     }
 //! }
 //!
@@ -170,6 +165,11 @@ pub trait WindowExtMacOS {
 
     /// Getter for the [`WindowExtMacOS::set_borderless_game`].
     fn is_borderless_game(&self) -> bool;
+
+    /// Rune: cancels any deferred hide armed while exiting macOS native full-screen, so
+    /// non-activating show paths (`orderFrontRegardless` / `orderFront:`) that bypass
+    /// [`Window::set_visible`] keep the window visible after `windowDidExitFullScreen:`.
+    fn cancel_pending_hide(&self);
 }
 
 impl WindowExtMacOS for Window {
@@ -251,6 +251,11 @@ impl WindowExtMacOS for Window {
     #[inline]
     fn is_borderless_game(&self) -> bool {
         self.window.maybe_wait_on_main(|w| w.is_borderless_game())
+    }
+
+    #[inline]
+    fn cancel_pending_hide(&self) {
+        self.window.maybe_queue_on_main(|w| w.cancel_pending_hide())
     }
 }
 
@@ -576,9 +581,28 @@ pub fn take_ime_replacement() -> Option<std::ops::Range<usize>> {
     crate::platform_impl::ime_text::REPLACEMENT.with_borrow_mut(|r| r.take())
 }
 
+/// Rune: non-`noop:` AppKit `doCommandBySelector:` selector names (in invocation order) recorded
+/// during the current `keyDown:`'s `interpretKeyEvents:` pass for `window_id`, once.
+pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String> {
+    crate::platform_impl::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|(id, _)| *id == window_id.0) {
+            slot.take().map_or_else(Vec::new, |(_, cmds)| cmds)
+        } else {
+            Vec::new()
+        }
+    })
+}
+
 /// Rune: whether AppKit's current `NSEvent` is the mouse-down event it just asked
 /// `WinitView::acceptsFirstMouse:` about (i.e. a click that brought an inactive window forward).
 /// Returns `false` off the main thread or for any other event.
 pub fn current_event_is_first_mouse() -> bool {
     crate::platform_impl::current_event_is_first_mouse()
+}
+
+/// Rune: logical top-down view point `(x, y)` from a pending macOS `WinitView::quickLookWithEvent:`
+/// (three-finger tap, force click, or `Ctrl+Cmd+D`) for `window_id`, consumed once. Returns `None`
+/// off the main thread or when no Look Up event is pending for `window_id`.
+pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)> {
+    crate::platform_impl::take_quick_look(window_id.0)
 }

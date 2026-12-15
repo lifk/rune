@@ -37,7 +37,7 @@ pub(super) fn prerender(scene: &Scene<'_>, bins: &Bins, tiles: &[u32], exec: &dy
         let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
         let d = [-t[0] as f32, -t[1] as f32];
         let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize].iter().map(|i| shifted(i, d)).collect();
-        let part = scene.part(&moved, (w, h));
+        let part = scene.part(&moved, (w, h), l.begin + 1);
         let part_bins = Bins::of(&part);
         let mut px = vec![0u8; w as usize * h as usize * 4];
         let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
@@ -63,7 +63,7 @@ impl Painter<'_, '_> {
         let l = self.bins.layers[plan];
         let Some(turn) = l.turn else { return };
         let begin = &self.scene.instances[l.begin as usize];
-        let clip = Clip::of_stops(begin, self.scene.fade_stops);
+        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = begin.fill[3];
         let ([c, s], pivot) = (turn.cs, turn.pivot);
         let (w, h) = (t.target[2] - t.target[0], t.target[3] - t.target[1]);
@@ -83,10 +83,14 @@ impl Painter<'_, '_> {
                 let f = [local[0] - base[0], local[1] - base[1]];
                 let (bx, by) = (base[0] as i32, base[1] as i32);
                 let color = mix(mix(texel(bx, by), texel(bx + 1, by), f[0]), mix(texel(bx, by + 1), texel(bx + 1, by + 1), f[0]), f[1]);
-                if color == [0.0; 4] { continue; }
+                let mode = l.blend_mode;
+                let skip_zero = mode.preserves_transparent_source();
+                if skip_zero && color == [0.0; 4] { continue; }
                 let a = opacity * clip.alpha(p) * hole_alpha(p, l.hole);
                 let out = color.map(|v| v * a);
-                if out != [0.0; 4] { self.put(x, y, out); }
+                if !skip_zero || out != [0.0; 4] {
+                    if mode.is_normal() { self.put(x, y, out); } else { self.put_mode(x, y, out, mode); }
+                }
             }
         }
     }

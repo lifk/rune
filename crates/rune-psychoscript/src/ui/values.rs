@@ -13,52 +13,6 @@ pub(crate) enum Value<'a> {
     Other(&'static str),
 }
 
-/// Owned prop value read from a JS [`Val`]. Call [`OwnedValue::as_ref`] to borrow as [`Value`].
-#[derive(Clone)]
-pub(crate) enum OwnedValue {
-    Nil,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Func,
-    Other(&'static str),
-}
-
-impl OwnedValue {
-    #[inline]
-    pub(crate) fn as_ref(&self) -> Value<'_> {
-        match self {
-            OwnedValue::Nil => Value::Nil,
-            OwnedValue::Bool(b) => Value::Bool(*b),
-            OwnedValue::Num(n) => Value::Num(*n),
-            OwnedValue::Str(s) => Value::Str(s.as_str()),
-            OwnedValue::Func => Value::Func,
-            OwnedValue::Other(t) => Value::Other(t),
-        }
-    }
-}
-
-/// Classifies `v` into an [`OwnedValue`].
-#[inline]
-pub(crate) fn read(ctx: &HostCtx<'_>, v: Val) -> OwnedValue {
-    if v.is_nullish() {
-        return OwnedValue::Nil;
-    }
-    if let Some(b) = v.as_bool() {
-        return OwnedValue::Bool(b);
-    }
-    if let Some(n) = v.as_f64() {
-        return OwnedValue::Num(n);
-    }
-    if let Some(s) = ctx.as_str(v) {
-        return OwnedValue::Str(s);
-    }
-    if ctx.is_fn(v) {
-        return OwnedValue::Func;
-    }
-    OwnedValue::Other(ctx.type_name(v))
-}
-
 /// Classifies `v` into a borrowed [`Value`] without allocating a `String` for JS string values.
 ///
 /// Note: `f` must not mutably borrow `ctx` while running.
@@ -104,7 +58,7 @@ pub(crate) enum Size {
 pub(crate) fn parse_size(prop: &str, v: Value<'_>) -> Result<Size, String> {
     match v {
         Value::Num(n) if n.is_finite() => Ok(Size::Points(n as f32)),
-        Value::Num(n) => Err(format!("{prop} must be a finite number, got {n}")),
+        Value::Num(n) => Err(bad_num(prop, FINITE, n)),
         Value::Str("full") => Ok(Size::Full),
         Value::Str(s) => {
             if let Some(pct) = s.strip_suffix('%')
@@ -114,40 +68,65 @@ pub(crate) fn parse_size(prop: &str, v: Value<'_>) -> Result<Size, String> {
             {
                 return Ok(Size::Frac(n / 100.0));
             }
-            Err(format!(
-                "{prop} must be a number, \"full\", or a percentage like \"40%\", got {s:?}"
-            ))
+            Err(bad_size_str(prop, s))
         }
-        other => Err(format!(
-            "{prop} must be a number, \"full\", or a percentage like \"40%\", got {}",
-            name(other)
-        )),
+        other => Err(bad_type(prop, SIZE, other)),
     }
+}
+
+const FINITE: &str = "a finite number";
+const NUMBER: &str = "a number";
+const SIZE: &str = "a number, \"full\", or a percentage like \"40%\"";
+
+/// `{prop} must be {rule}, got {n}`, built off the hot prop-parsing path.
+#[cold]
+#[inline(never)]
+fn bad_num(prop: &str, rule: &str, n: f64) -> String {
+    format!("{prop} must be {rule}, got {n}")
+}
+
+/// `{prop} must be {rule}, got {type}`, built off the hot prop-parsing path.
+#[cold]
+#[inline(never)]
+fn bad_type(prop: &str, rule: &str, v: Value<'_>) -> String {
+    format!("{prop} must be {rule}, got {}", name(v))
+}
+
+#[cold]
+#[inline(never)]
+fn bad_size_str(prop: &str, s: &str) -> String {
+    format!("{prop} must be {SIZE}, got {s:?}")
+}
+
+/// A finite-number error for a JS array or object item; `prefix` is `"expected"` or
+/// `"{prop}.{axis} must be"`.
+#[cold]
+#[inline(never)]
+fn bad_item(prefix: &dyn std::fmt::Display, got: &dyn std::fmt::Display) -> String {
+    format!("{prefix} a finite number, got {got}")
 }
 
 pub(crate) fn finite(prop: &str, v: Value<'_>) -> Result<f32, String> {
     match v {
         Value::Num(n) if n.is_finite() => Ok(n as f32),
-        Value::Num(n) => Err(format!("{prop} must be a finite number, got {n}")),
-        other => Err(format!("{prop} must be a number, got {}", name(other))),
+        Value::Num(n) => Err(bad_num(prop, FINITE, n)),
+        other => Err(bad_type(prop, NUMBER, other)),
     }
 }
 
 pub(crate) fn non_neg(prop: &str, v: Value<'_>) -> Result<f32, String> {
     match v {
         Value::Num(n) if n.is_finite() && n >= 0.0 => Ok(n as f32),
-        Value::Num(n) => Err(format!(
-            "{prop} must be a non-negative finite number, got {n}"
-        )),
-        other => Err(format!("{prop} must be a number, got {}", name(other))),
+        Value::Num(n) => Err(bad_num(prop, "a non-negative finite number", n)),
+        other => Err(bad_type(prop, NUMBER, other)),
     }
 }
 
 pub(crate) fn positive(prop: &str, v: Value<'_>) -> Result<f32, String> {
     match v {
         Value::Num(n) if n.is_finite() && n > 0.0 => Ok(n as f32),
-        Value::Num(n) => Err(format!("{prop} must be a positive finite number, got {n}")),
-        other => Err(format!("{prop} must be a number, got {}", name(other))),
+        Value::Num(n) => Err(bad_num(prop, "a positive finite number", n)),
+        other => Err(bad_type(prop, NUMBER, other)),
     }
 }
 
@@ -156,11 +135,8 @@ pub(crate) fn non_neg_int(prop: &str, v: Value<'_>) -> Result<usize, String> {
         Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u32::MAX as f64 => {
             Ok(n as usize)
         }
-        Value::Num(n) => Err(format!("{prop} must be a non-negative integer, got {n}")),
-        other => Err(format!(
-            "{prop} must be a non-negative integer, got {}",
-            name(other)
-        )),
+        Value::Num(n) => Err(bad_num(prop, "a non-negative integer", n)),
+        other => Err(bad_type(prop, "a non-negative integer", other)),
     }
 }
 
@@ -169,11 +145,8 @@ pub(crate) fn pos_int(prop: &str, v: Value<'_>) -> Result<usize, String> {
         Value::Num(n) if n.is_finite() && n >= 1.0 && n.fract() == 0.0 && n <= u32::MAX as f64 => {
             Ok(n as usize)
         }
-        Value::Num(n) => Err(format!("{prop} must be a positive integer, got {n}")),
-        other => Err(format!(
-            "{prop} must be a positive integer, got {}",
-            name(other)
-        )),
+        Value::Num(n) => Err(bad_num(prop, "a positive integer", n)),
+        other => Err(bad_type(prop, "a positive integer", other)),
     }
 }
 
@@ -192,13 +165,8 @@ pub(crate) fn numbers<const N: usize>(
         if let Some(v) = item.filter(|v| !v.is_nullish()) {
             match v.as_f64() {
                 Some(n) if n.is_finite() => *slot = Some(n as f32),
-                Some(n) => return Err(format!("expected a finite number, got {n}")),
-                None => {
-                    return Err(format!(
-                        "expected a finite number, got {}",
-                        ctx.type_name(v)
-                    ));
-                }
+                Some(n) => return Err(bad_item(&"expected", &n)),
+                None => return Err(bad_item(&"expected", &ctx.type_name(v))),
             }
         }
     }
@@ -219,12 +187,9 @@ pub(crate) fn xy_pair(
             Some(v) if v.is_nullish() => out[i] = default[i],
             Some(v) => match v.as_f64() {
                 Some(n) if n.is_finite() => out[i] = n as f32,
-                Some(n) => return Err(format!("{prop}.{axis} must be a finite number, got {n}")),
+                Some(n) => return Err(bad_item(&format_args!("{prop}.{axis} must be"), &n)),
                 None => {
-                    return Err(format!(
-                        "{prop}.{axis} must be a finite number, got {}",
-                        ctx.type_name(v)
-                    ));
+                    return Err(bad_item(&format_args!("{prop}.{axis} must be"), &ctx.type_name(v)));
                 }
             },
         }
@@ -232,35 +197,10 @@ pub(crate) fn xy_pair(
     Ok(out)
 }
 
-/// Maps a WAI-ARIA role name to the static string `El::set_role` expects.
+/// Maps a canonical Rune accessibility role name to the static string `El::set_role` expects.
+#[inline]
 pub(crate) fn role(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "none" => "none",
-        "group" => "group",
-        "region" => "region",
-        "button" => "button",
-        "link" => "link",
-        "switch" => "switch",
-        "checkbox" => "checkbox",
-        "radio" => "radio",
-        "tab" => "tab",
-        "tablist" => "tablist",
-        "list" => "list",
-        "listitem" => "listitem",
-        "heading" => "heading",
-        "img" => "img",
-        "status" => "status",
-        "timer" => "timer",
-        "alert" => "alert",
-        "slider" => "slider",
-        "spinbutton" => "spinbutton",
-        "textbox" => "textbox",
-        "progressbar" => "progressbar",
-        "dialog" => "dialog",
-        "combobox" => "combobox",
-        "tooltip" => "tooltip",
-        _ => return None,
-    })
+    rune::a11y::intern_role(s)
 }
 
 pub(crate) fn name(v: Value<'_>) -> &'static str {
@@ -282,11 +222,17 @@ pub(crate) fn weight(weights: [f32; 4], v: Value<'_>) -> Result<f32, String> {
         Value::Str("semibold") => Ok(weights[2]),
         Value::Str("bold") => Ok(weights[3]),
         Value::Num(n) if n.is_finite() && n > 0.0 => Ok(n as f32),
-        other => Err(format!(
-            "weight must be regular, medium, semibold, bold, or a positive number, got {}",
-            name(other)
-        )),
+        other => Err(bad_weight(other)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn bad_weight(other: Value<'_>) -> String {
+    format!(
+        "weight must be regular, medium, semibold, bold, or a positive number, got {}",
+        name(other)
+    )
 }
 
 pub(crate) fn parse_cursor(s: &str) -> Result<rune::Cursor, String> {
@@ -316,8 +262,14 @@ pub(crate) fn parse_cursor(s: &str) -> Result<rune::Cursor, String> {
         "zoom-in" => rune::Cursor::ZoomIn,
         "zoom-out" => rune::Cursor::ZoomOut,
         "wait" => rune::Cursor::Wait,
-        other => return Err(format!("unknown cursor {other}")),
+        other => return Err(unknown_cursor(other)),
     })
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_cursor(other: &str) -> String {
+    format!("unknown cursor {other}")
 }
 
 pub(crate) fn format_num(n: f64) -> String {
@@ -334,3 +286,7 @@ pub(crate) fn push_num(out: &mut String, n: f64) {
         write!(out, "{n}").ok();
     }
 }
+
+#[cfg(test)]
+#[path = "values_tests.rs"]
+mod tests;

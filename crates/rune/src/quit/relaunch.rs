@@ -4,8 +4,9 @@
 //! process waits for this one to exit before it goes on ([`wait_for_previous`], from
 //! [`single_instance`](crate::single_instance) and the event loop's start), so it finds the
 //! app's single-instance claim, files and windows free, as Electron's relauncher waits for the
-//! old process. macOS starts an app bundle again through Launch Services (`open -n`), as the
-//! Finder does, so it comes forward as a launch does.
+//! old process. macOS starts an app bundle again through a detached post-exit helper that waits
+//! for this process to exit and retire its Launch Services ASN before calling `/usr/bin/open`
+//! without `-n`, so Launch Services reuses the Dock tile cleanly instead of duplicating it.
 
 /// The variable that tells a relaunched process the pid it waits for.
 const AFTER: &str = "RUNE_RELAUNCH_AFTER";
@@ -42,25 +43,169 @@ pub(crate) fn spawn_with(args: Vec<std::ffi::OsString>, cwd: Option<std::path::P
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_launch_pid(var: &str) -> Option<u32> {
+    std::env::var_os(var)
+        .and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok()))
+        .filter(|pid| *pid != std::process::id())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn relaunched_after_pid() -> Option<u32> {
+    static AFTER_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *AFTER_PID.get_or_init(|| parse_launch_pid(AFTER))
+}
+
 /// The quitting process that handed this launch on (`spawn_with`), once.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn handed_from() -> Option<u32> {
-    std::env::var_os(HANDED).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())).filter(|pid| *pid != std::process::id())
+    static HANDED_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *HANDED_PID.get_or_init(|| parse_launch_pid(HANDED))
+}
+
+pub(super) const fn allows_relaunch(reason: Option<super::QuitReason>) -> bool {
+    !matches!(reason, Some(super::QuitReason::SessionEnd))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn strip_macos_psn_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    args.into_iter()
+        .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-psn_"))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_BUNDLE_RELAUNCH_SCRIPT: &str = r#"
+pid="$1"
+bundle="$2"
+wait_env="$3"
+shift 3
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge 1500 ]; then
+        exit 1
+    fi
+    sleep 0.02
+    i=$((i + 1))
+done
+if [ -x /usr/bin/lsappinfo ]; then
+    j=0
+    while [ "$j" -lt 100 ]; do
+        case "$(/usr/bin/lsappinfo find "pid=$pid" 2>/dev/null)" in
+            *ASN:*)
+                sleep 0.02
+                j=$((j + 1))
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+fi
+if kill -0 "$pid" 2>/dev/null; then
+    exit 1
+fi
+k=0
+while [ "$k" -lt 10 ]; do
+    if [ "$#" -gt 0 ]; then
+        /usr/bin/open --env "$wait_env" "$bundle" --args "$@" && exit 0
+    else
+        /usr/bin/open --env "$wait_env" "$bundle" && exit 0
+    fi
+    sleep 0.1
+    k=$((k + 1))
+done
+exit 1
+"#;
+
+#[cfg(target_os = "macos")]
+fn build_macos_bundle_relaunch_command(
+    pid: u32,
+    bundle: &std::path::Path,
+    wait_var: &str,
+    args: Vec<std::ffi::OsString>,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let clean_args = strip_macos_psn_args(args);
+    let wait_env = format!("{wait_var}={pid}");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(MACOS_BUNDLE_RELAUNCH_SCRIPT)
+        .arg("rune-relaunch")
+        .arg(pid.to_string())
+        .arg(bundle)
+        .arg(wait_env)
+        .args(clean_args)
+        .current_dir("/")
+        .env_remove(AFTER)
+        .env_remove(HANDED)
+        .env_remove("RUNE_INSPECT_SOCKET")
+        .env_remove("RUNE_INSPECT_BACKGROUND")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_bundle_relaunch(
+    pid: u32,
+    bundle: &std::path::Path,
+    wait_var: &str,
+    args: Vec<std::ffi::OsString>,
+) -> std::io::Result<()> {
+    build_macos_bundle_relaunch_command(pid, bundle, wait_var, args)
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAUNCH_ATTEMPTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_launch_attempt_probe<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LAUNCH_ATTEMPTS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(0)));
+    let result = f();
+    let attempts = TEST_LAUNCH_ATTEMPTS.get().unwrap_or(0);
+    (result, attempts)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_var: &str, token: Option<&str>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
+    if !allows_relaunch(super::quit_reason()) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(count) = TEST_LAUNCH_ATTEMPTS.get() {
+        TEST_LAUNCH_ATTEMPTS.set(Some(count + 1));
+        return Ok(());
+    }
     let exe = std::env::current_exe()?;
-    let pid = std::process::id().to_string();
+    let pid_num = std::process::id();
     #[cfg(target_os = "macos")]
     if let Some(bundle) = crate::platform::macos::launch_policy::bundle_of(&exe) {
-        let status = Command::new("/usr/bin/open").arg("-n").arg(&bundle).arg("--env").arg(format!("{wait_var}={pid}")).arg("--args").args(&args).status()?;
-        return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open -n exited with {status}"))) };
+        return spawn_macos_bundle_relaunch(pid_num, &bundle, wait_var, args);
     }
+    let pid = pid_num.to_string();
     let mut cmd = Command::new(&exe);
-    // Only this launch's wait goes to the new process, not one this process was started with.
-    cmd.args(&args).env_remove(AFTER);
+    // Only this launch's wait goes to the new process, not one this process was started with,
+    // and never carry live inspector automation environment overrides across a relaunch.
+    cmd.args(&args)
+        .env_remove(AFTER)
+        .env_remove("RUNE_INSPECT_SOCKET")
+        .env_remove("RUNE_INSPECT_BACKGROUND");
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     cmd.env_remove(HANDED);
     cmd.env(wait_var, &pid).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -100,9 +245,9 @@ pub(crate) fn wait_for_previous() {
 }
 
 /// The process this one was relaunched after (`Tx::relaunch`), if it isn't this one.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn relaunched_after() -> Option<u32> {
-    std::env::var_os(AFTER).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())).filter(|pid| *pid != std::process::id())
+    relaunched_after_pid()
 }
 
 /// [`wait_for_previous`] from the single-instance claim (Windows): the previous process lets go
@@ -119,10 +264,7 @@ fn wait_once(_claim: bool) {
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let Some(pid) = std::env::var_os(AFTER).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())) else { return };
-            if pid == std::process::id() {
-                return;
-            }
+            let Some(pid) = relaunched_after_pid() else { return };
             #[cfg(target_os = "windows")]
             wait(pid, _claim);
             #[cfg(not(target_os = "windows"))]
@@ -196,10 +338,125 @@ fn process(pid: u32) -> Option<(bool, bool)> {
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-fn wait(pid: u32) {
-    let deadline = crate::time::now() + WAIT;
+fn wait_poll(pid: u32, deadline: std::time::Instant) {
     while alive(pid) && crate::time::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn wait(pid: u32) {
+    wait_poll(pid, crate::time::now() + WAIT);
+}
+
+#[cfg(target_os = "macos")]
+fn wait(pid: u32) {
+    wait_for_relaunch_parent(pid, WAIT);
+}
+
+/// Waits up to `timeout` for process `pid` to exit using macOS `kqueue` (`EVFILT_PROC` /
+/// `NOTE_EXIT`), falling back to [`wait_poll`] if `kqueue` setup or waiting fails.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn wait_for_relaunch_parent(pid: u32, timeout: std::time::Duration) {
+    struct KqFd(libc::c_int);
+    impl Drop for KqFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid kqueue file descriptor owned exclusively by `KqFd`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid_t <= 0 || !alive(pid) {
+        return;
+    }
+    let deadline = crate::time::now() + timeout;
+
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1 on error.
+    let raw_kq = unsafe { libc::kqueue() };
+    if raw_kq < 0 {
+        wait_poll(pid, deadline);
+        return;
+    }
+    let kq = KqFd(raw_kq);
+
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT | libc::EV_RECEIPT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let mut receipt: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `kq.0` is open; `change` and `receipt` are valid single-element pointers.
+        let n = unsafe { libc::kevent(kq.0, &change, 1, &mut receipt, 1, std::ptr::null()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                if !alive(pid) || crate::time::now() >= deadline {
+                    return;
+                }
+                continue;
+            }
+            wait_poll(pid, deadline);
+            return;
+        }
+        if n == 0 {
+            wait_poll(pid, deadline);
+            return;
+        }
+        if (receipt.flags & libc::EV_ERROR) != 0 {
+            if receipt.data == 0 {
+                break;
+            }
+            if receipt.data == libc::ESRCH as libc::intptr_t {
+                return;
+            }
+            wait_poll(pid, deadline);
+            return;
+        }
+        if receipt.filter == libc::EVFILT_PROC && (receipt.fflags & libc::NOTE_EXIT) != 0 {
+            return;
+        }
+        break;
+    }
+
+    // Post-register race check in case `pid` exited right around filter registration.
+    if !alive(pid) {
+        return;
+    }
+
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let ts = libc::timespec {
+            tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+            tv_nsec: remaining.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: `kq.0` is open; `event` and `ts` are valid pointers for this call.
+        let n = unsafe { libc::kevent(kq.0, std::ptr::null(), 0, &mut event, 1, &ts) };
+        if n >= 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            if !alive(pid) {
+                return;
+            }
+            continue;
+        }
+        wait_poll(pid, deadline);
+        return;
     }
 }
 
@@ -219,3 +476,7 @@ pub(crate) fn alive(pid: u32) -> bool {
 fn alive(_pid: u32) -> bool {
     false
 }
+
+#[cfg(test)]
+#[path = "relaunch_tests.rs"]
+mod tests;

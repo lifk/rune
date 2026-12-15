@@ -116,6 +116,7 @@ pub(super) fn pa_format(format: SampleFormat) -> c_int {
 
 /// Computes frame-aligned `pa_buffer_attr` targeting ~60 ms `tlength` and ~10 ms `minreq`,
 /// leaving `maxlength`, `prebuf`, and `fragsize` at `u32::MAX` (server defaults).
+#[cfg(test)]
 pub(super) fn buffer_attr(sample_rate: u32, frame_bytes: usize) -> PaBufferAttr {
     buffer_attr_with_latency(sample_rate, frame_bytes, TARGET_LATENCY_MS)
 }
@@ -145,6 +146,8 @@ pub(super) fn usec_to_frames(usec: u64, sample_rate: u32) -> u64 {
     ((u128::from(usec) * u128::from(sample_rate)) / 1_000_000).min(u128::from(u64::MAX)) as u64
 }
 
+#[cold]
+#[inline(never)]
 pub(in crate::audio) fn pa_error(api: PulseFns, code: c_int) -> String {
     if let Some(strerror) = api.strerror {
         // SAFETY: `pa_strerror` returns a static NUL-terminated string (or NULL) for any error code.

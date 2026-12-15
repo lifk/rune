@@ -225,7 +225,16 @@ pub enum NavigationEffect<Id> {
     SwipeCommitted { progress: f32, velocity: f32 },
     SwipeCancelled { from_progress: f32, velocity: f32 },
     WakeAt { attempt: Attempt, due: f64 },
+    /// Move keyboard and assistive focus onto the newly active top page (leaving any inert
+    /// underlay or departing page) and politely announce its title.
     FocusTop,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TxNavFocus(Option<(u64, bool)>);
+
+impl PartialEq for TxNavFocus {
+    fn eq(&self, _other: &Self) -> bool { true }
 }
 
 /// App-owned, pure navigation stack state machine holding at least one root page (`depth() >= 1`).
@@ -235,6 +244,8 @@ pub struct NavigationStackState<Id> {
     phase: NavigationPhase<Id>,
     last_direction: Option<NavigationDirection>,
     seq: Seq,
+    focus_generation: u64,
+    tx_nav_focus: TxNavFocus,
     swipe: NavigationSwipeConfig,
     transition_secs: f64,
     reduced_motion: bool,
@@ -248,6 +259,8 @@ impl<Id> NavigationStackState<Id> {
             phase: NavigationPhase::Idle,
             last_direction: None,
             seq: Seq::default(),
+            focus_generation: 0,
+            tx_nav_focus: TxNavFocus::default(),
             swipe: NavigationSwipeConfig::default(),
             transition_secs: DEFAULT_TRANSITION_SECS,
             reduced_motion: false,
@@ -261,6 +274,8 @@ impl<Id> NavigationStackState<Id> {
             phase: NavigationPhase::Idle,
             last_direction: None,
             seq: Seq::default(),
+            focus_generation: 0,
+            tx_nav_focus: TxNavFocus::default(),
             swipe: NavigationSwipeConfig::default(),
             transition_secs: DEFAULT_TRANSITION_SECS,
             reduced_motion: false,
@@ -299,6 +314,24 @@ impl<Id> NavigationStackState<Id> {
     pub const fn is_swiping(&self) -> bool { self.phase.is_swiping() }
     pub const fn is_transitioning(&self) -> bool { !self.phase.is_idle() }
     pub const fn last_direction(&self) -> Option<NavigationDirection> { self.last_direction }
+    /// Monotonic counter incremented whenever the active top page changes (push, pop, or replace)
+    /// and [`NavigationEffect::FocusTop`] applies.
+    pub const fn focus_generation(&self) -> u64 { self.focus_generation }
+    /// Records that the current [`Self::focus_generation`] ran through a `Tx`-aware navigation
+    /// helper with focus-ring visibility `ring`.
+    #[doc(hidden)]
+    pub fn mark_tx_nav_focus(&mut self, ring: bool) {
+        self.tx_nav_focus.0 = Some((self.focus_generation, ring));
+    }
+    /// Returns the captured focus-ring visibility when the current [`Self::focus_generation`] was
+    /// marked via [`Self::mark_tx_nav_focus`].
+    #[doc(hidden)]
+    pub const fn tx_nav_focus(&self) -> Option<bool> {
+        match self.tx_nav_focus.0 {
+            Some((generation, ring)) if generation == self.focus_generation => Some(ring),
+            _ => None,
+        }
+    }
     pub const fn due(&self) -> Option<(Attempt, f64)> { self.phase.due() }
 
     pub fn swipe_progress(&self) -> f32 {
@@ -328,6 +361,7 @@ impl<Id> NavigationStackState<Id> {
         self.seq.next();
         self.phase = NavigationPhase::Idle;
         self.last_direction = Some(NavigationDirection::Replace);
+        self.focus_generation = self.focus_generation.wrapping_add(1);
         old
     }
 
@@ -420,6 +454,7 @@ impl<Id: Clone> NavigationStackState<Id> {
         let from = self.top().clone();
         self.entries.push(id.clone());
         self.last_direction = Some(NavigationDirection::Push);
+        self.focus_generation = self.focus_generation.wrapping_add(1);
         let mut effects = Effects::one(NavigationEffect::Pushed(id));
         let dur = self.effective_transition_secs();
         if dur > 0.0 {
@@ -527,6 +562,7 @@ impl<Id: Clone> NavigationStackState<Id> {
         from_swipe: bool,
     ) -> Effects<NavigationEffect<Id>> {
         self.last_direction = Some(NavigationDirection::Pop);
+        self.focus_generation = self.focus_generation.wrapping_add(1);
         let mut effects = Effects::none();
         if from_swipe {
             effects.push(NavigationEffect::SwipeCommitted { progress: start_progress, velocity });

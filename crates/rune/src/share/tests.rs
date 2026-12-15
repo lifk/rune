@@ -12,7 +12,7 @@ struct App {
 }
 
 fn view(_: &App, _: &mut Cx<App>) -> El {
-    el().key("share").size(80.0, 20.0).on_press_tx(|s: &mut App, tx: &mut Tx| {
+    el().key("share").size(80.0, 20.0).on_press(|s: &mut App, tx: &mut Tx| {
         tx.share(s.share.clone(), "share", |s: &mut App, result, _| s.heard.push(result));
     })
 }
@@ -248,6 +248,6 @@ fn cancel_shares_bounds_re_requesting_callbacks() {
 
 #[test]
 fn tx_and_el_sizes_stay_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

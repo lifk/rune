@@ -461,6 +461,79 @@ fn process_sampler_generation_rejects_stale_inflight_completion() {
     assert_eq!(sampler.latest(), Some(stale_sample));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stale_worker_exit_guard_preserves_newer_worker_state_and_current_resets() {
+    use crate::process::native::WorkerState;
+
+    let sampler = ProcessSampler::default();
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+
+    // Spawn worker A and hold its exit guard past the point where it transitions to Stopped.
+    let lease_a = sampler.subscribe();
+    let Some(gen_a) = sampler.step_request_for_test() else {
+        panic!("initial request must spawn worker A");
+    };
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    let guard_a = sampler.exit_guard_for_test(gen_a);
+    let read_gen_a = sampler.generation();
+    sampler.set_worker_state_for_test(WorkerState::Reading { queued: false });
+
+    // Last lease drops and worker A marks itself Stopped via complete_read before guard_a drops.
+    drop(lease_a);
+    let sample = MemorySample {
+        at: rune::time::now(),
+        usage: Usage::default(),
+        heap_live_bytes: None,
+    };
+    sampler.complete_read_for_test(read_gen_a, sample);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+
+    // UI re-subscribes and spawns worker B in the gap before worker A's guard runs Drop.
+    let lease_b = sampler.subscribe();
+    let Some(gen_b) = sampler.step_request_for_test() else {
+        panic!("re-subscribe request must spawn worker B");
+    };
+    assert_eq!(gen_b, gen_a.wrapping_add(1));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    let guard_b = sampler.exit_guard_for_test(gen_b);
+
+    // Dropping stale guard_a must leave worker B's Requested state intact and prevent a 3rd spawn.
+    drop(guard_a);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    assert_eq!(sampler.step_request_for_test(), None);
+
+    // Stale worker guards must also leave Reading (unqueued/queued) and Idle states untouched.
+    sampler.set_worker_state_for_test(WorkerState::Reading { queued: false });
+    drop(sampler.exit_guard_for_test(gen_a));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Reading { queued: false });
+    assert_eq!(sampler.step_request_for_test(), None);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Reading { queued: true });
+    drop(sampler.exit_guard_for_test(gen_a));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Reading { queued: true });
+    sampler.set_worker_state_for_test(WorkerState::Idle);
+    drop(sampler.exit_guard_for_test(gen_a));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Idle);
+
+    // Current worker B's guard still resets to Stopped even after a subscriber generation bump.
+    sampler.set_worker_state_for_test(WorkerState::Reading { queued: false });
+    let prev_sub_gen = sampler.generation();
+    drop(lease_b);
+    let _lease_c = sampler.subscribe();
+    assert_ne!(sampler.generation(), prev_sub_gen);
+    drop(guard_b);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+
+    // Subsequent request spawns a fresh worker C with the next monotonic generation.
+    let Some(gen_c) = sampler.step_request_for_test() else {
+        panic!("request after current worker exit must spawn worker C");
+    };
+    assert_eq!(gen_c, gen_b.wrapping_add(1));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    drop(sampler.exit_guard_for_test(gen_c));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+}
+
 #[test]
 fn record_cache_is_noop_while_hidden() {
     let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
@@ -506,4 +579,288 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
     // Control::Clear resets latest_frame to None.
     mon.control(Control::Clear, t(base, 201_000));
     assert_eq!(mon.latest_frame(), None);
+}
+
+#[test]
+fn stage_times_100b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 100);
+
+    let mut st = StageTimes::default();
+    st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
+    st.add_stage(FrameStage::Layout, Duration::from_nanos(987_654));
+    st.add_stage(FrameStage::Present, Duration::from_micros(2_500));
+    st.add_stage(FrameStage::Acquire, Duration::from_micros(400));
+    assert_eq!(st.get(FrameStage::View), Duration::from_nanos(123_456));
+    assert_eq!(st.get(FrameStage::Layout), Duration::from_nanos(987_654));
+    assert_eq!(st.pacing_calls(), Duration::from_micros(2_900));
+    assert_eq!(st.largest_non_pacing_stage(), Some(FrameStage::Layout));
+    assert_eq!(st.group(StageGroup::View), Duration::from_nanos(123_456));
+    assert_eq!(st.group(StageGroup::Pacing), Duration::from_micros(2_900));
+    assert_eq!(st.largest_in(StageGroup::Pacing), Some(FrameStage::Present));
+    let collected: Vec<_> = st.iter().collect();
+    assert_eq!(collected.len(), 4);
+
+    // Saturates cleanly at u32::MAX ns (~4.295 s) on single oversized adds and cumulative adds.
+    let sat = Duration::from_nanos(u64::from(u32::MAX));
+    st.add_stage(FrameStage::Paint, Duration::from_secs(10));
+    assert_eq!(st.get(FrameStage::Paint), sat);
+    st.add_stage(FrameStage::Encode, Duration::from_secs(3));
+    st.add_stage(FrameStage::Encode, Duration::from_secs(3));
+    assert_eq!(st.get(FrameStage::Encode), sat);
+    assert_eq!(st.largest_non_pacing_stage(), Some(FrameStage::Paint));
+
+    // StatsWindow input_to_frame packs Option<Duration> as u32 ns with u32::MAX sentinel without
+    // colliding when an oversized Some(Duration) saturates at u32::MAX - 1.
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    assert_eq!(mon.input_to_frame_p95(), None);
+    mon.observe_encoded_parts(
+        t(base, 2_000),
+        2,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        Some(Duration::from_secs(10)),
+        None,
+    );
+    assert_eq!(
+        mon.input_to_frame_p95(),
+        Some(Duration::from_nanos(u64::from(u32::MAX - 1)))
+    );
+}
+
+#[test]
+fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_count() {
+    assert_eq!(EXPORT_STAGE_COUNT, 25);
+    assert_eq!(STAGE_NAMES[17], "input");
+    assert_eq!(STAGE_NAMES[18], "motion");
+    assert_eq!(STAGE_NAMES[19], "a11y");
+    assert_eq!(STAGE_NAMES[20], "poll");
+    assert_eq!(STAGE_NAMES[21], "damage");
+    assert_eq!(STAGE_NAMES[22], "occlude");
+    assert_eq!(STAGE_NAMES[23], "layers");
+    assert_eq!(STAGE_NAMES[24], "other");
+    assert_eq!(default_stage_group(FrameStage::Input), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::Motion), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::A11y), StageGroup::Host);
+
+    let mut reducer = crate::stages::AttemptReducer::default();
+    let base = rune::time::now();
+    // Redraw (0..5000 us)
+    //   Runtime (100..4900 us)
+    //     Input (200..1500 us)
+    //       Text (400..1000 us) -> 600 us exclusive Text; 700 us exclusive Input
+    //     Motion (2000..4500 us)
+    //       Text (2100..2600 us) -> 500 us exclusive Text
+    //       Paint (3000..4000 us) -> 1000 us exclusive Paint; 1000 us exclusive Motion
+    let events = [
+        (0, FrameStage::Redraw, StageBoundary::Begin),
+        (100, FrameStage::Runtime, StageBoundary::Begin),
+        (200, FrameStage::Input, StageBoundary::Begin),
+        (400, FrameStage::Text, StageBoundary::Begin),
+        (1_000, FrameStage::Text, StageBoundary::End),
+        (1_500, FrameStage::Input, StageBoundary::End),
+        (2_000, FrameStage::Motion, StageBoundary::Begin),
+        (2_100, FrameStage::Text, StageBoundary::Begin),
+        (2_600, FrameStage::Text, StageBoundary::End),
+        (3_000, FrameStage::Paint, StageBoundary::Begin),
+        (4_000, FrameStage::Paint, StageBoundary::End),
+        (4_500, FrameStage::Motion, StageBoundary::End),
+        (4_900, FrameStage::Runtime, StageBoundary::End),
+        (5_000, FrameStage::Redraw, StageBoundary::End),
+    ];
+    for (us, stage, boundary) in events {
+        reducer.on_stage_parts(t(base, us), stage, boundary, Some(7));
+    }
+    let (stages, _, _) = reducer.take_for_encoded(7);
+    let stages = stages.expect("balanced nested Input/Motion/Text attempt");
+    assert_eq!(stages.get(FrameStage::Redraw), Duration::from_micros(200));
+    assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
+    assert_eq!(stages.get(FrameStage::Input), Duration::from_micros(700));
+    assert_eq!(stages.get(FrameStage::Motion), Duration::from_micros(1_000));
+    assert_eq!(stages.get(FrameStage::Text), Duration::from_micros(1_100));
+    assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_000));
+    assert_eq!(stages.group(StageGroup::Host), Duration::from_micros(2_900));
+    assert_eq!(stages.total_exclusive_nanos(), 5_000_000);
+
+    // FrameStage::A11y records under StageGroup::Host and reports pretty label "A11y".
+    let mut a11y_reducer = crate::stages::AttemptReducer::default();
+    a11y_reducer.on_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 100), FrameStage::A11y, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 850), FrameStage::A11y, StageBoundary::End, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(8));
+    let (a11y_stages, _, _) = a11y_reducer.take_for_encoded(8);
+    let a11y_stages = a11y_stages.expect("balanced A11y attempt");
+    assert_eq!(a11y_stages.get(FrameStage::A11y), Duration::from_micros(750));
+    assert_eq!(a11y_stages.get(FrameStage::Redraw), Duration::from_micros(250));
+    assert_eq!(a11y_stages.group(StageGroup::Host), Duration::from_micros(1_000));
+    assert_eq!(a11y_stages.largest_non_pacing_stage(), Some(FrameStage::A11y));
+}
+
+#[test]
+fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: Redraw + Layout closes and emits Encoded(1), THEN Host::a11y_turn emits
+    // FrameStage::A11y with seq = Some(1) (matching frame_reports.last_seq()).
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 1_100), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_200), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_250),
+        1,
+        FrameOutcome::Drawn,
+        Some(4.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 1_300), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 4_800), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let latest1 = mon.latest_frame().expect("frame 1 recorded");
+    let snap1 = mon.snapshot(t(base, 5_000));
+    let st1 = latest1.stages.expect("frame 1 has StageTimes");
+    assert_eq!(st1.get(FrameStage::A11y), Duration::from_micros(3_500));
+    assert_eq!(st1.get(FrameStage::Layout), Duration::from_micros(1_000));
+    assert_eq!(
+        snap1.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(3_500)
+    );
+    assert_eq!(snap1.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    // Frame 2: post-frame A11y emitted with seq = None also attaches to the latest drawn frame.
+    mon.observe_stage_parts(t(base, 10_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 10_500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(
+        t(base, 10_550),
+        2,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 10_600), FrameStage::A11y, StageBoundary::Begin, None);
+    mon.observe_stage_parts(t(base, 12_100), FrameStage::A11y, StageBoundary::End, None);
+
+    let latest2 = mon.latest_frame().expect("frame 2 recorded");
+    let snap2 = mon.snapshot(t(base, 13_000));
+    assert_eq!(
+        latest2.stages.expect("frame 2 stages").get(FrameStage::A11y),
+        Duration::from_micros(1_500)
+    );
+    assert_eq!(
+        snap2.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(2_500)
+    );
+
+    let export = mon.capture_export_at(
+        t(base, 13_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.frames.len(), 2);
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 3_500);
+    assert_eq!(export.frames[1].stage_us(a11y_idx), 1_500);
+}
+
+#[test]
+fn post_frame_a11y_accounts_in_frame_work_max_ms_and_breach() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: calm update+encode (1.5 ms < 5.0 ms budget), followed by a 55.0 ms post-frame A11y
+    // stall on the same frame sequence.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 900), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_500), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_550),
+        1,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    assert_eq!(mon.snapshot(t(base, 1_600)).latency().breaches(), 0);
+    assert_eq!(mon.snapshot(t(base, 1_600)).recent_breaches().count(), 0);
+
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 57_000), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let expected_work = Duration::from_micros(56_500);
+    let latest = mon.latest_frame().expect("frame 1 recorded");
+    let snap = mon.snapshot(t(base, 58_000));
+    assert_eq!(latest.work, Some(expected_work));
+    assert_eq!(
+        latest.stages.expect("stages").get(FrameStage::A11y),
+        Duration::from_millis(55),
+    );
+    assert_eq!(snap.latency().max(), Some(expected_work));
+    assert_eq!(snap.latency().breaches(), 1);
+    assert_eq!(snap.recent_breaches().count(), 1);
+    assert_eq!(
+        snap.held_peak().expect("held peak").work,
+        Some(expected_work),
+    );
+    assert_eq!(snap.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    let export = mon.capture_export_at(
+        t(base, 58_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.rolling.max_us, Some(56_500));
+    assert_eq!(export.rolling.breaches, 1);
+    assert_eq!(export.frames.len(), 1);
+    assert_eq!(export.frames[0].work_us(), Some(56_500));
+    assert!(export.frames[0].is_breach());
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 55_000);
+
+    // Armed trigger freezes on an A11y-induced breach and sets EXPORT_FLAG_TRIGGER_HIT.
+    let mut armed = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    armed.set_visible(true);
+    armed.set_export_recording(true);
+    armed.control(Control::Arm, t(base, 0));
+    armed.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    assert_eq!(armed.snapshot(t(base, 1_100)).capture(), Capture::ArmedTrigger);
+    armed.observe_stage_parts(t(base, 2_000), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    armed.observe_stage_parts(t(base, 12_000), FrameStage::A11y, StageBoundary::End, Some(1));
+    assert_eq!(armed.snapshot(t(base, 13_000)).capture(), Capture::Frozen);
+    let armed_export = armed.capture_export_at(t(base, 13_000), crate::ExportMeta::default(), None, "active");
+    assert_ne!(
+        armed_export.frames[0].flags & crate::export_ring::EXPORT_FLAG_TRIGGER_HIT,
+        0,
+        "A11y-induced armed trigger breach must set EXPORT_FLAG_TRIGGER_HIT",
+    );
 }

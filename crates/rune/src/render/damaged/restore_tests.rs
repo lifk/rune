@@ -1,4 +1,4 @@
-use super::{RestorePath, restore_via_copy};
+use super::{RestorePath, restore_via_copy, supports_scroll_blit};
 use super::super::*;
 
 fn last_restore(renderer: &Renderer) -> Option<RestorePath> {
@@ -12,7 +12,7 @@ fn render_copy_dst_target(
     renderer: &mut Renderer,
     rt: &mut Runtime<u8>,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     rects: Option<&[[u32; 4]]>,
     arm_copy_dst: bool,
 ) -> (Vec<u8>, Drawn, Option<RestorePath>) {
@@ -25,25 +25,25 @@ fn render_with_view_format(
     renderer: &mut Renderer,
     rt: &mut Runtime<u8>,
     size: (u32, u32),
-    tex_format: wgpu::TextureFormat,
-    view_format: wgpu::TextureFormat,
+    tex_format: rune_gpu::TextureFormat,
+    view_format: rune_gpu::TextureFormat,
     rects: Option<&[[u32; 4]]>,
     arm_copy_dst: bool,
 ) -> (Vec<u8>, Drawn, Option<RestorePath>) {
     let view_formats = if view_format != tex_format { &[view_format][..] } else { &[] };
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("damaged-restore-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: tex_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats,
     });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+    let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
         format: (view_format != tex_format).then_some(view_format),
         ..Default::default()
     });
@@ -66,7 +66,7 @@ fn render_with_view_format(
 
 #[test]
 fn restore_via_copy_disables_blit_encoder_on_metal_only() {
-    use wgpu::{Backend, TextureUsages as U};
+    use rune_gpu::{Backend, TextureUsages as U};
 
     let full_surface = U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST | U::TEXTURE_BINDING;
     let copy_only = U::RENDER_ATTACHMENT | U::COPY_DST;
@@ -91,6 +91,85 @@ fn restore_via_copy_disables_blit_encoder_on_metal_only() {
 }
 
 #[test]
+fn supports_scroll_blit_matrix_across_backends_usages_base_vertex_and_formats() {
+    use rune_gpu::{Backend, TextureFormat as F, TextureUsages as U};
+
+    let usages = [
+        U::empty(),
+        U::RENDER_ATTACHMENT | U::COPY_SRC,
+        U::RENDER_ATTACHMENT | U::COPY_DST,
+        U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST | U::TEXTURE_BINDING,
+    ];
+    let float_formats = [
+        F::Rgba8Unorm,
+        F::Rgba8UnormSrgb,
+        F::Bgra8Unorm,
+        F::Bgra8UnormSrgb,
+        F::Rgba16Float,
+        F::Rgb10a2Unorm,
+    ];
+    let non_float_formats = [F::Rgba8Uint, F::Rgba8Sint, F::Depth32Float, F::Stencil8];
+    let backends = [
+        Backend::Metal,
+        Backend::Dx12,
+        Backend::Vulkan,
+        Backend::Gl,
+        Backend::BrowserWebGpu,
+        Backend::Noop,
+    ];
+
+    // Metal keeps restore_via_copy = false unconditionally while enabling render-pass ScrollBlit
+    // whenever BASE_VERTEX (non-zero first_instance) and a float-sampleable view_format hold.
+    for usage in usages {
+        assert!(!restore_via_copy(usage, Backend::Metal));
+        for fmt in float_formats {
+            assert!(
+                supports_scroll_blit(usage, Backend::Metal, true, fmt),
+                "Metal with BASE_VERTEX + {fmt:?} (usage={usage:?}) must support ScrollBlit",
+            );
+            assert!(
+                !supports_scroll_blit(usage, Backend::Metal, false, fmt),
+                "Metal without BASE_VERTEX must fail closed for ScrollBlit ({fmt:?})",
+            );
+        }
+        for fmt in non_float_formats {
+            assert!(
+                !supports_scroll_blit(usage, Backend::Metal, true, fmt),
+                "Metal non-float {fmt:?} must fail closed for render-pass ScrollBlit",
+            );
+            assert!(
+                !supports_scroll_blit(usage, Backend::Metal, false, fmt),
+                "Metal non-float {fmt:?} without BASE_VERTEX must fail closed",
+            );
+        }
+    }
+
+    // Non-Metal backends allow COPY_DST copy-path unconditionally, and allow non-COPY_DST targets
+    // (e.g. WebGPU/render-pass surfaces) only when BASE_VERTEX and float-sampleable format hold.
+    for backend in backends.into_iter().filter(|&b| b != Backend::Metal) {
+        for usage in usages {
+            let can_copy = restore_via_copy(usage, backend);
+            for first_instance in [false, true] {
+                for fmt in float_formats {
+                    assert_eq!(
+                        supports_scroll_blit(usage, backend, first_instance, fmt),
+                        can_copy || first_instance,
+                        "{backend:?} usage={usage:?} first_instance={first_instance} fmt={fmt:?}",
+                    );
+                }
+                for fmt in non_float_formats {
+                    assert_eq!(
+                        supports_scroll_blit(usage, backend, first_instance, fmt),
+                        can_copy,
+                        "{backend:?} non-float {fmt:?} usage={usage:?} first_instance={first_instance}",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn blit_request_is_honored_even_when_target_texture_has_copy_dst() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let size = (128u32, 64u32);
@@ -107,7 +186,7 @@ fn blit_request_is_honored_even_when_target_texture_has_copy_dst() {
         };
         el().w_full()
             .h_full()
-            .fill(Color { r: 0.1, g: 0.11, b: 0.13, a: 1.0 })
+            .fill(Color { r: 0.125, g: 0.125, b: 0.1875, a: 1.0 })
             .child(el().absolute(8.0, 12.0).size(36.0, 36.0).fill(left))
             .child(el().absolute(76.0, 12.0).size(36.0, 36.0).fill(right))
     }
@@ -115,7 +194,7 @@ fn blit_request_is_honored_even_when_target_texture_has_copy_dst() {
     let cases = [
         (OFFSCREEN_FORMAT, true),
         (OFFSCREEN_FORMAT_LINEAR, false),
-        (wgpu::TextureFormat::Rgba16Float, false),
+        (rune_gpu::TextureFormat::Rgba16Float, false),
     ];
 
     for (format, srgb_blend) in cases {
@@ -124,13 +203,20 @@ fn blit_request_is_honored_even_when_target_texture_has_copy_dst() {
         rt.frame(0.0);
 
         let mut renderer = Renderer::new(&gpu.device, format);
+        renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
         renderer.set_srgb_blend(srgb_blend);
 
         // Target has COPY_DST (like CAMetalDrawable on macOS), but arm passes copy_dst = false.
+        // First armed frame primes directly without allocating retained texture; second allocates & blits.
+        let (_, d0, r0) = render_copy_dst_target(
+            &gpu, &mut renderer, &mut rt, size, format, Some(&[[72, 8, 44, 44]]), false,
+        );
+        assert_eq!(d0, Ok(KeptDraw::Whole), "{format:?}: first armed frame primes direct");
+        assert_eq!(r0, None, "{format:?}: priming frame draws directly without restore");
         let (frame1, d1, r1) = render_copy_dst_target(
             &gpu, &mut renderer, &mut rt, size, format, Some(&[[72, 8, 44, 44]]), false,
         );
-        assert_eq!(d1, Ok(KeptDraw::Whole), "{format:?}: first frame catches up whole");
+        assert_eq!(d1, Ok(KeptDraw::Whole), "{format:?}: second frame allocates and catches up whole");
         assert_eq!(r1, Some(RestorePath::Blit), "{format:?}: whole catch-up must use Blit, not Copy");
 
         let mut fresh_rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
@@ -199,6 +285,11 @@ fn mixed_srgb_texture_and_unorm_view_blits_exact_pixels() {
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
+    let (_, d0, r0) = render_with_view_format(
+        &gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT_LINEAR, OFFSCREEN_FORMAT, Some(&[[8, 6, 48, 36]]), false,
+    );
+    assert_eq!(d0, Ok(KeptDraw::Whole));
+    assert_eq!(r0, None);
     let (f1, d1, r1) = render_with_view_format(
         &gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT_LINEAR, OFFSCREEN_FORMAT, Some(&[[8, 6, 48, 36]]), false,
     );
@@ -241,7 +332,10 @@ fn toggling_copy_dst_on_same_renderer_switches_restore_path_and_reuses_retained(
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
-    // 1. Copy path does not allocate a Blit pipeline.
+    // 1. Copy path primes directly, then allocates retained without a Blit pipeline.
+    let (_, d0, r0) = render_copy_dst_target(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&rect), true);
+    assert_eq!(d0, Ok(KeptDraw::Whole));
+    assert_eq!(r0, None);
     let (_, d1, r1) = render_copy_dst_target(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&rect), true);
     assert_eq!(d1, Ok(KeptDraw::Whole));
     assert_eq!(r1, Some(RestorePath::Copy));
@@ -298,16 +392,16 @@ fn translucent_target_with_copy_dst_blits_without_ghosting_and_handles_backdrop_
     }
 
     let step = |renderer: &mut Renderer, rt: &mut Runtime<State>, arm: bool| -> (Vec<u8>, Drawn, Option<RestorePath>) {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("damaged-translucent-blit-target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -329,20 +423,17 @@ fn translucent_target_with_copy_dst_blits_without_ghosting_and_handles_backdrop_
         (readback.read(&gpu.device), drawn, restore)
     };
 
-    let mut rt = Runtime::new(State { label: "LongLabel", blur: true }, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    let mut rt = Runtime::new(State { label: "LongLabel", blur: false }, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.core_mut().transparent = true;
     rt.frame(0.0);
     assert_eq!(rt.clear_color(), [0.0; 4]);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
 
-    // Frame 1: backdrop_blur declines partial damage and draws whole directly without restoring.
-    let (_, d1, r1) = step(&mut renderer, &mut rt, true);
-    assert!(matches!(d1, Err("effect" | "backdrop blur")), "backdrop_blur must decline partial damage, got {d1:?}");
-    assert_eq!(r1, None);
-
-    // Frame 2: unmount backdrop_blur -> catches up whole into retained and blits into COPY_DST target.
-    rt.update(|s, tx| { s.blur = false; tx.instant(); });
-    rt.frame(0.0);
+    // Frame 1 primes directly; frame 2 catches up whole into retained and blits into COPY_DST target.
+    let (_, d_prime, r_prime) = step(&mut renderer, &mut rt, true);
+    assert_eq!(d_prime, Ok(KeptDraw::Whole));
+    assert_eq!(r_prime, None);
     let (f2, d2, r2) = step(&mut renderer, &mut rt, true);
     assert_eq!(d2, Ok(KeptDraw::Whole));
     assert_eq!(r2, Some(RestorePath::Blit));
@@ -361,6 +452,14 @@ fn translucent_target_with_copy_dst_blits_without_ghosting_and_handles_backdrop_
     let mut fresh_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let (fresh, _, _) = step(&mut fresh_renderer, &mut fresh_rt, false);
     assert_eq!(f3, fresh, "translucent blit partial redraw must not ghost previous glyphs");
+
+    // Frame 4: introducing a backdrop_blur over the current retained frame declines partial damage
+    // and draws whole directly without restoring.
+    rt.update(|s, tx| { s.blur = true; tx.instant(); });
+    rt.frame(0.0);
+    let (_, d4, r4) = step(&mut renderer, &mut rt, true);
+    assert!(matches!(d4, Err("effect" | "backdrop blur")), "backdrop_blur must decline partial damage, got {d4:?}");
+    assert_eq!(r4, None);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -384,9 +483,9 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
     }
 
     let size = (120u32, 48u32);
-    let surface_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    let surface_usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST;
     let host_copy_dst = restore_via_copy(surface_usage, gpu.backend());
-    let expected_host_restore = if gpu.backend() == wgpu::Backend::Metal {
+    let expected_host_restore = if gpu.backend() == rune_gpu::Backend::Metal {
         RestorePath::Blit
     } else {
         RestorePath::Copy
@@ -407,12 +506,12 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
                 rt.frame(0.0);
                 None
             };
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("damaged-loop-restore-target"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage: surface_usage,
                 view_formats: &[],
@@ -421,16 +520,15 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
             let readback = rune_staging::Readback::new(&gpu.device, "damaged-loop-readback", size.0, size.1, 4);
             let clear = rt.clear_color();
             renderer.set_fade_stops(rt.fade_stops());
-            renderer.next_instances(rt.core().paint_count(), looped.clone());
+            renderer.next_instances(rt.core().paint_count(), looped.clone(), &rt.instances);
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_loop = false;
             if let Some(p) = looped.as_deref()
-                && damage.can_patch_loop(&rt.instances, p, size, clear, 1, atlas).is_ok()
+                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, 1, atlas, rt.fade_stops()).is_ok()
                 && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, arm_copy_dst).is_ok()
             {
-                damage.patched(&rt.instances, p);
                 used_loop = true;
-            } else if let Plan::Part { draw, .. } = damage.plan(&rt.instances, size, clear, 1, atlas, true) {
+            } else if let Plan::Part { draw, .. } = damage.plan(renderer.last_instances(), &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true) {
                 renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, clear, size, OFFSCREEN_FORMAT, arm_copy_dst);
             }
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
@@ -443,9 +541,11 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
             (readback.read(&gpu.device), drawn, restore, used_loop)
         };
 
-        // Frame 1 seeds baseline (whole), frame 2 runs arm_loop (Whole catch-up), frame 3 runs Partial.
+        // Frame 1 baseline, frame 2 arm_loop primes direct, frame 3 allocates & catches up, frame 4 Partial.
         let (_, _, _, l1) = step_loop(&mut rt, &mut renderer, &mut damage, 0, false);
         assert!(!l1);
+        let (_, dp, rp, lp) = step_loop(&mut rt, &mut renderer, &mut damage, 125, true);
+        assert!(lp && dp == Ok(KeptDraw::Whole) && rp.is_none());
         let (_, d2, r2, l2) = step_loop(&mut rt, &mut renderer, &mut damage, 250, true);
         assert!(l2);
         assert_eq!(d2, Ok(KeptDraw::Whole));
@@ -468,18 +568,166 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
         assert!(!renderer.has_retained_damage());
         assert_eq!(lock(&renderer.damage).blit.is_some(), expected_restore == RestorePath::Blit);
 
-        // Resize + wake recovers cleanly via expected restore path.
+        // Resize + wake primes directly, then catches up cleanly via expected restore path.
         let size2 = (144u32, 64u32);
         rt.set_viewport((size2.0 as f32, size2.1 as f32), 1.0);
         rt.frame(0.75);
+        let (woke0, d_wake0, r_wake0) = render_copy_dst_target(
+            &gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT, Some(&[[8, 8, 32, 32]]), arm_copy_dst,
+        );
+        assert_eq!(d_wake0, Ok(KeptDraw::Whole));
+        assert_eq!(r_wake0, None);
         let (woke, d_wake, r_wake) = render_copy_dst_target(
             &gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT, Some(&[[8, 8, 32, 32]]), arm_copy_dst,
         );
         assert_eq!(d_wake, Ok(KeptDraw::Whole));
         assert_eq!(r_wake, Some(expected_restore));
+        assert_eq!(woke0, woke);
         let (fresh_wake, _, _) = render_copy_dst_target(
             &gpu, &mut fresh_renderer, &mut rt, size2, OFFSCREEN_FORMAT, None, arm_copy_dst,
         );
         assert_eq!(woke, fresh_wake);
+    }
+}
+
+#[test]
+fn preserving_three_buffer_ring_subrect_copy_matches_fresh_render_byte_for_byte() {
+    use rune_render::damaged::{CopyPlan, CopyRingTarget};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (160u32, 96u32);
+    fn box_color(step: u8, idx: u8) -> Color {
+        let changed = match idx {
+            0 if step >= 6 => 2u8,
+            0 if step >= 2 => 1,
+            1 if step >= 3 => 1,
+            2 if step >= 4 => 1,
+            3 if step >= 5 => 1,
+            _ => 0,
+        };
+        let base = if step >= 1 { 0.25 } else { 0.15 };
+        Color {
+            r: (base + 0.15 * f32::from(idx) + 0.25 * f32::from(changed)).min(1.0),
+            g: (0.8 - 0.12 * f32::from(idx) - 0.15 * f32::from(changed)).max(0.1),
+            b: (0.25 + 0.2 * f32::from(changed)).min(1.0),
+            a: 1.0,
+        }
+    }
+    fn view(step: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 })
+            .child(el().absolute(10.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 0)))
+            .child(el().absolute(50.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 1)))
+            .child(el().absolute(90.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 2)))
+            .child(el().absolute(130.0, 10.0).size(20.0, 20.0).fill(box_color(*step, 3)))
+    }
+
+    let make_bb = |label: &str| {
+        let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some(label),
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    };
+    let ring_buffers = [make_bb("ring-bb-0"), make_bb("ring-bb-1"), make_bb("ring-bb-2")];
+    let bpp = OFFSCREEN_FORMAT.block_copy_size(None).expect("color format bpp");
+    let readback = rune_staging::Readback::new(&gpu.device, "ring-subrect-readback", size.0, size.1, bpp);
+
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut fresh_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };
+
+    let box_rects: [[u32; 4]; 4] = [
+        [8, 8, 24, 24],
+        [48, 8, 24, 24],
+        [88, 8, 24, 24],
+        [128, 8, 24, 24],
+    ];
+
+    // Steps 0..=6 rotate across the 3 persistent back buffers:
+    // - Frame 0: priming whole direct to BB0
+    // - Frame 1: allocate kept & catch-up whole copy to BB1 (seeded = 1)
+    // - Frame 2: partial box 0, whole copy to BB2 (seeded = 2)
+    // - Frame 3: partial box 1, whole copy to BB0 (seeded = 3)
+    // - Frame 4: partial box 2 -> BB1 receives SubRects(box 0, box 1, box 2)
+    // - Frame 5: partial box 3 -> BB2 receives SubRects(box 1, box 2, box 3)
+    // - Frame 6: partial box 0 -> BB0 receives SubRects(box 0, box 2, box 3)
+    for frame in 0u8..=6 {
+        rt.update(|p, tx| {
+            *p = frame;
+            tx.instant();
+        });
+        rt.frame(f64::from(frame) * 0.016);
+        let clear = rt.clear_color();
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.set_damage_copy_target(target);
+        let rect = match frame {
+            0 | 1 => [0, 0, size.0, size.1],
+            2 => box_rects[0],
+            3 => box_rects[1],
+            4 => box_rects[2],
+            5 => box_rects[3],
+            _ => box_rects[0],
+        };
+        renderer.arm_damage(&gpu.device, &gpu.queue, &[rect], clear, size, OFFSCREEN_FORMAT, true);
+
+        let bb = usize::from(frame % 3);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &ring_buffers[bb].1, clear);
+        let plan = lock(&renderer.damage).last_copy_plan.get();
+        let drawn = renderer.damage_drawn();
+        readback.copy_from(&mut encoder, &ring_buffers[bb].0);
+        renderer.submit(&gpu.queue, encoder);
+        let got = readback.read(&gpu.device);
+
+        let (fresh, _, _) = render_copy_dst_target(
+            &gpu, &mut fresh_renderer, &mut rt, size, OFFSCREEN_FORMAT, None, true,
+        );
+        assert_eq!(got, fresh, "frame {frame} (bb={bb}, plan={plan:?}) must match fresh whole render");
+
+        match frame {
+            0 | 1 => {
+                assert_eq!(drawn, Ok(KeptDraw::Whole));
+                assert_eq!(plan, Some(CopyPlan::Whole));
+            }
+            2 | 3 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                assert_eq!(plan, Some(CopyPlan::Whole));
+            }
+            4 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                let Some(CopyPlan::SubRects(list)) = plan else {
+                    panic!("frame 4 must use CopyPlan::SubRects, got {plan:?}");
+                };
+                assert_eq!(list.as_slice(), &[box_rects[0], box_rects[1], box_rects[2]]);
+            }
+            5 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                let Some(CopyPlan::SubRects(list)) = plan else {
+                    panic!("frame 5 must use CopyPlan::SubRects, got {plan:?}");
+                };
+                assert_eq!(list.as_slice(), &[box_rects[1], box_rects[2], box_rects[3]]);
+            }
+            6 => {
+                assert_eq!(drawn, Ok(KeptDraw::Partial));
+                let Some(CopyPlan::SubRects(list)) = plan else {
+                    panic!("frame 6 must use CopyPlan::SubRects, got {plan:?}");
+                };
+                assert_eq!(list.as_slice(), &[box_rects[0], box_rects[2], box_rects[3]]);
+            }
+            _ => unreachable!(),
+        }
     }
 }

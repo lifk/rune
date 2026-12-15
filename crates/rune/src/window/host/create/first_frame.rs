@@ -4,12 +4,12 @@
 use super::*;
 
 impl Host {
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(unused_variables))]
     pub(in crate::window) fn first_frame_after_create(&mut self, event_loop: &ActiveEventLoop, visible: bool, launcher: bool) {
         if let Some(w) = self.win.as_mut() {
             let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
             #[cfg(target_os = "macos")]
-            if let Some(pacing) = &mut w.native.pacing { pacing.update_display(&w.window); }
+            crate::platform::display_link::DisplayLink::update_slot(&mut w.native.pacing, &w.window);
             let size = w.window.inner_size();
             let scale = crate::window::window_scale(&w.window);
             if size.width > 0 && size.height > 0 {
@@ -25,6 +25,11 @@ impl Host {
                     pacing.set_focused(focused);
                 }
             }
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            {
+                self.pacing_config.focused = focused;
+                w.set_frame_cap(self.pacing_config.frame_cap());
+            }
             if focused {
                 self.app.window_focus(true);
             }
@@ -36,7 +41,7 @@ impl Host {
         // The first frame, now, so the window comes on screen with it instead of empty for a
         // frame or two. AppKit has ordered the window in, but it reaches the screen with this
         // turn's Core Animation commit, so nothing reports it visible yet.
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(unused_mut))]
         let mut drew = false;
         #[cfg(target_os = "macos")]
         if visible && !self.closing_at_creation() && !self.life.finished() && !event_loop.exiting()
@@ -65,13 +70,12 @@ impl Host {
                 if let Some(w) = &self.win { sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar); }
                 if self.app.rt().stale() {
                     self.draw(true);
-                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) { l.set_live_resize(false); }
                 }
             }
             self.ime_waits = false;
             self.pacing_waits = false;
             drew = self.meter.totals().presents > presents;
-            if drew { crate::platform::macos::flush_while_launching(); }
+            if drew { crate::platform::macos::flush_launch_transaction(); }
             if let Some(w) = self.win.as_mut() {
                 w.set_launch_transaction(false);
                 if drew { w.arm_launch_display(); }
@@ -84,20 +88,111 @@ impl Host {
             }
             self.shell(event_loop);
         }
-        // The launch's menu bar, which waited for that frame: winit's default menu, the
-        // standard items, then this window's own.
+        // Keep lightweight drag-and-drop registration (< 0.1 ms, pure in-process NSView subclass
+        // and type list) synchronous right after Frame 0 flushes so early drags are never missed.
+        // Defer heavier post-flush Turn-0 chores (Window-menu listing, `menus.drain()`,
+        // `DisplayLink::new`, and deferred accessibility adapter creation) to the very first
+        // `Host::about_to_wait_in_turn`. (`Windows::resume_hosts` still calls `bar_ready()` at
+        // the end of `Resumed` after Frame 0 flushes so windowless launches also build their menu
+        // bar.)
         #[cfg(target_os = "macos")]
         {
-            if crate::native_menu::bar_ready() && visible && let Some(w) = &self.win { crate::native_menu::list_window(&w.window); }
-            self.menus.drain();
-            // The display link that waited for the first frame, or for a window not drawn here.
-            if let Some(w) = self.win.as_mut() && w.native.pacing.is_none() && !w.native.mode.cpu_draws() {
-                w.native.pacing = crate::platform::display_link::DisplayLink::new(&w.window, self.frame_wake.clone())
-                    .map(|p| self.pacing_config.apply(p));
+            if let Some(w) = self.win.as_mut()
+                && w.native._drop.is_none()
+            {
+                w.native._drop = crate::platform::macos::drop::install(&w.window);
+            }
+            let fx = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::Schedule);
+            debug_assert!(fx.is_empty());
+        }
+        // Direct-GPU windows on Windows and Linux X11 already have a live, configured swapchain
+        // right after `create()`: draw Frame 1 immediately instead of waiting an extra
+        // `request_redraw()` event-loop turn. Wayland stays on `request_redraw()` until the
+        // compositor delivers the initial `xdg_surface.configure` (protocol requires it before
+        // attaching a buffer).
+        #[cfg(target_os = "windows")]
+        if !drew
+            && visible
+            && !self.closing_at_creation()
+            && !self.life.finished()
+            && !event_loop.exiting()
+            && self.win.as_ref().is_some_and(|w| {
+                matches!(w.native.mode, crate::window::win32::handover::SurfaceMode::Gpu)
+                    && w.surface.is_some()
+                    && w.config.width > 0
+                    && w.config.height > 0
+                    && w.window.is_minimized() != Some(true)
+            })
+        {
+            let presents = self.meter.totals().presents;
+            self.redraw();
+            drew = self.meter.totals().presents > presents;
+            if drew {
+                self.shell(event_loop);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !drew
+            && visible
+            && !self.wayland
+            && !self.closing_at_creation()
+            && !self.life.finished()
+            && !event_loop.exiting()
+            && self.win.as_ref().is_some_and(|w| {
+                !w.native.mode.cpu_draws()
+                    && w.surface.is_some()
+                    && w.config.width > 0
+                    && w.config.height > 0
+                    && w.window.is_minimized() != Some(true)
+            })
+        {
+            let presents = self.meter.totals().presents;
+            self.redraw();
+            drew = self.meter.totals().presents > presents;
+            if drew {
+                self.shell(event_loop);
             }
         }
         if !drew && (visible || launcher) && let Some(w) = &self.win {
             w.request_redraw();
+        }
+    }
+
+    /// Steps [`MacPostFrameChores`] on the very first `Host::about_to_wait_in_turn`, reconciling
+    /// live window visibility (`self.life.shown()`) and running the deferred Window-menu sync,
+    /// `menus.drain()`, `DisplayLink` creation, and accessibility adapter installation once per
+    /// window creation.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn run_macos_post_frame_chores(&mut self) {
+        if self.life.finished() || self.win.is_none() {
+            let fx = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::Cancel);
+            debug_assert!(fx.is_empty());
+            return;
+        }
+        let effects = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::AboutToWait);
+        for effect in effects {
+            let MacPostFrameEffect::RunChores = effect;
+            crate::native_menu::hooks::bar_ready();
+            if self.life.shown()
+                && let Some(w) = &self.win
+            {
+                crate::native_menu::hooks::list_window(&w.window);
+            }
+            self.menus.drain();
+            // The display link that waited for the first frame, or for a window not drawn here.
+            if let Some(w) = self.win.as_mut()
+                && w.native.pacing.is_none()
+                && !w.native.mode.cpu_draws()
+            {
+                w.native.pacing = crate::platform::display_link::DisplayLink::new(
+                    &w.window,
+                    self.frame_wake.clone(),
+                )
+                .map(|p| self.pacing_config.apply(p));
+            }
+            // Install deferred macOS accessibility adapter (when no screen reader was active at
+            // creation); drag-and-drop is already installed synchronously right after Frame 0.
+            self.finish_macos_post_frame_setup();
         }
     }
 
@@ -141,9 +236,11 @@ impl Host {
         }
     }
 
-    /// Runs right after `window.uncovered` on macOS: if no drawable has displayed yet (for
-    /// example because a pre-order-in drawable was skipped or has not landed), redraws
-    /// immediately with urgent display-link admission instead of waiting for the next tick.
+    /// Runs right after `window.uncovered` on macOS: if a pre-order-in drawable was already
+    /// reported skipped (`skipped == true`) or no `LayerHook` confirmation is attached
+    /// (`has_confirmation == false`), redraws immediately with urgent display-link admission
+    /// instead of waiting for the next tick. Leaves an unskipped confirmed launch drawable
+    /// awaiting Metal's `addPresentedHandler` callback without re-encoding a redundant Frame 2.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn on_macos_window_uncovered(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_macos_launch_display(event_loop);
@@ -187,10 +284,13 @@ impl Host {
     /// first drawable has reached the display and no persistent consumer still needs it.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn maybe_detach_macos_launch_hook(&mut self) {
-        let has_persistent_log = self.present_log.is_some() || self.vsync;
         let has_pending_after = self.after_presented.has_pending_drawable()
-            || self.app.rt().has_pending_after_presented();
+            || self.app.rt().has_pending_after_presented()
+            || self.app.rt().wants_present_feedback()
+            || self.app.rt().has_pending_present_confirmations();
         let Some(w) = self.win.as_mut() else { return };
+        let has_persistent_log = self.present_log.is_some()
+            || crate::window::surface::present_mode_implies_vsync(w.config.present_mode);
         if w.native.present.is_none() {
             return;
         }

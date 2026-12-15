@@ -38,7 +38,7 @@ impl El {
         }
         let at = t.cold.isolates.partition_point(|r| r.0 < a);
         t.cold.isolates.insert(at, (a, b, dir));
-        t.shape = None;
+        t.clear_shape();
         self
     }
 }
@@ -103,8 +103,8 @@ impl TextSpec {
             let at = cold.uncopied.partition_point(|r| r.0 < b + before + MARK);
             cold.uncopied.insert(at, (b + before + MARK, b + before + 2 * MARK));
         }
-        self.content = content;
-        self.shape = None;
+        self.content = content.into();
+        self.clear_shape();
     }
 }
 

@@ -4,29 +4,44 @@
 //! same mip path as `ImageCache::rgba`. On native a URL without a scheme is a path and a `file:`
 //! URL names one; both load like `ImageCache::file`.
 use super::{Image, ImageCache, ImageError, Input, icon_pixels};
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 use super::Decoded;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 use crate::mips::maybe_downsample_rgba;
 #[cfg(test)]
 use crate::mips::mip_chain;
-#[cfg(all(test, any(feature = "svg", target_arch = "wasm32")))]
+#[cfg(all(test, any(feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 use crate::mips::mip_chain_with_intrinsic;
-#[cfg(all(test, feature = "svg"))]
+#[cfg(all(test, any(feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 use crate::svg::svg_rgba_with_size;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", feature = "svg"))]
 use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(test)]
 use super::MAX_SIDE;
-#[cfg(target_arch = "wasm32")]
-use super::{ImageLimits, animated, header};
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+use super::ImageLimits;
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+use super::{animated, header};
 
-#[cfg(target_arch = "wasm32")]
+/// Default browser fetch timeout for URL image loads (milliseconds).
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+const FETCH_TIMEOUT_MS: u32 = 30_000;
+
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/from_url.js")]
 extern "C" {
-    /// Resolves to `[isSvg, mimeType, Uint8Array]`, the raw bytes fetched from `url`.
+    /// Resolves to `[isSvg, mimeType, Uint8Array]`, the raw bytes fetched from `url`, rejecting
+    /// responses larger than `max_bytes`, aborting after `timeout_ms` ms, and registering an
+    /// `AbortController` under `cancel_id` so dropping the image aborts the in-flight request.
     #[wasm_bindgen(js_name = fetchBytes)]
-    fn fetch_bytes(url: &str) -> js_sys::Promise;
+    fn fetch_bytes(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
+    /// Like `fetchBytes`, refusing HTTP redirects so validated Lottie URLs cannot redirect to
+    /// unvalidated origins or private hosts.
+    #[wasm_bindgen(js_name = fetchBytesStrict)]
+    fn fetch_bytes_strict(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
+    /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
+    #[wasm_bindgen(js_name = cancelFetch)]
+    pub(crate) fn cancel_fetch(cancel_id: u32);
     /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA the browser decoded from
     /// encoded image bytes (PNG, JPEG, GIF's first frame, WebP, BMP, ICO, AVIF, JPEG XL).
     #[wasm_bindgen(js_name = decodeImage)]
@@ -72,7 +87,7 @@ impl ImageCache {
     /// [`ImageCache::load`].
     pub fn url(&self, url: &str, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-url\0");
         hash.update(url.as_bytes());
         hash.update(&[0]);
@@ -93,8 +108,16 @@ impl ImageCache {
         let Some(&(url, width)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
             return self.url("", size_pt, scale);
         };
-        let srcset: String = sorted.iter().map(|(u, w)| format!("{u} {w}w")).collect::<Vec<_>>().join(", ");
-        let mut hash = blake3::Hasher::new();
+        let mut srcset = String::with_capacity(
+            sorted.iter().map(|(u, _)| u.len() + 10).sum(),
+        );
+        for (i, (u, w)) in sorted.iter().enumerate() {
+            if i > 0 {
+                srcset.push_str(", ");
+            }
+            std::fmt::Write::write_fmt(&mut srcset, format_args!("{u} {w}w")).ok();
+        }
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-url-set\0");
         hash.update(url.as_bytes());
         hash.update(&[0]);
@@ -104,12 +127,12 @@ impl ImageCache {
 }
 
 /// What the browser handed back for a URL.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(super) enum Fetched {
     /// Straight-alpha sRGB RGBA8 the browser decoded.
     Rgba(u32, u32, Vec<u8>),
     /// SVG or SVGZ bytes, which Rune rasterizes at `px`.
-    #[cfg(any(feature = "svg", target_arch = "wasm32"))]
+    #[cfg(any(feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
     Svg(Vec<u8>),
 }
 
@@ -123,28 +146,27 @@ pub(super) fn land(url: &str, fetched: Fetched, px: u32) -> Result<Decoded, Imag
 /// mips.
 #[cfg(test)]
 pub(super) fn land_scaled(url: &str, fetched: Fetched, px: u32, max_raster_px: Option<u32>) -> Result<Decoded, ImageError> {
-    #[cfg(not(any(feature = "svg", target_arch = "wasm32")))]
+    #[cfg(not(any(feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
     let _ = px;
     match fetched {
         Fetched::Rgba(w, h, bytes) => maybe_downsample_rgba(w, h, bytes, max_raster_px)
             .and_then(|(w, h, bytes)| mip_chain(w, h, &bytes)),
-        #[cfg(any(feature = "svg", target_arch = "wasm32"))]
+        #[cfg(any(feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
         Fetched::Svg(bytes) => svg_rgba_with_size(&bytes, px)
             .and_then(|(w, h, intrinsic, bytes)| mip_chain_with_intrinsic(w, h, &bytes, Some(intrinsic))),
     }
     .map_err(|e| ImageError(format!("{url}: {e}")))
 }
 
-/// `land_scaled` on the browser's main thread, where frames draw too: the mips are built a
-/// slice at a time with a task between slices, so no slice holds a frame or input up for long.
-#[cfg(target_arch = "wasm32")]
-pub(super) async fn land_in_slices(
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+async fn build_mips_in_slices(
     url: &str,
-    fetched: Fetched,
-    px: u32,
-    max_raster_px: Option<u32>,
+    w: u32,
+    h: u32,
+    intrinsic: Option<[f32; 2]>,
+    bytes: &[u8],
     limits: ImageLimits,
-    keep_going: impl Fn() -> bool,
+    keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     /// About a few milliseconds of mip work on a phone.
     const SLICE: usize = 1 << 15;
@@ -152,26 +174,21 @@ pub(super) async fn land_in_slices(
         return None;
     }
     let named = |e: ImageError| ImageError(format!("{url}: {e}"));
-    let (w, h, intrinsic, bytes) = match fetched {
-        Fetched::Rgba(w, h, bytes) => {
-            let (w, h, bytes) = match maybe_downsample_rgba(w, h, bytes, max_raster_px) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(named(e))),
-            };
-            (w, h, None, bytes)
-        }
-        Fetched::Svg(bytes) => {
-            let (w, h, intrinsic, bytes) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(named(e))),
-            };
-            (w, h, Some(intrinsic), bytes)
-        }
-    };
-    if !keep_going() {
-        return None;
+    if !limits.mips() {
+        let (mip0, has_alpha) = match super::mips::build_mip0(w, h, bytes) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(named(e))),
+        };
+        return Some(Ok(Decoded {
+            mips: crate::MipChain::from_mip0_only(mip0),
+            blocks: None,
+            motion: None,
+            intrinsic,
+            gamut: crate::ColorGamut::Srgb,
+            opaque: !has_alpha,
+        }));
     }
-    let mut steps = match super::mips::MipSteps::new(w, h, &bytes) {
+    let mut steps = match super::mips::MipSteps::new(w, h, bytes) {
         Ok(steps) => steps,
         Err(e) => return Some(Err(named(e))),
     };
@@ -186,9 +203,68 @@ pub(super) async fn land_in_slices(
     Some(Ok(decoded))
 }
 
+/// Rasterizes SVG or SVGZ bytes natively through the browser's isolated `<img>` + Canvas 2D path
+/// and builds linear-light mips in main-thread slices when `rune-image`'s `svg` feature is off.
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+pub(super) async fn decode_svg_in_browser(
+    label: &str,
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !keep_going() {
+        return None;
+    }
+    let (w, h, intrinsic, rgba) = match crate::svg::header::rasterize_in_browser(label, bytes, px, limits).await {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    build_mips_in_slices(label, w, h, Some(intrinsic), &rgba, limits, keep_going).await
+}
+
+/// `land_scaled` on the browser's main thread, where frames draw too: the mips are built a
+/// slice at a time with a task between slices, so no slice holds a frame or input up for long.
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+pub(super) async fn land_in_slices(
+    url: &str,
+    fetched: Fetched,
+    px: u32,
+    max_raster_px: Option<u32>,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !keep_going() {
+        return None;
+    }
+    let (w, h, intrinsic, bytes) = match fetched {
+        Fetched::Rgba(w, h, bytes) => {
+            let (w, h, bytes) = match maybe_downsample_rgba(w, h, bytes, max_raster_px) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(ImageError(format!("{url}: {e}")))),
+            };
+            (w, h, None, bytes)
+        }
+        Fetched::Svg(bytes) => {
+            #[cfg(feature = "svg")]
+            let (w, h, intrinsic, bytes) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(ImageError(format!("{url}: {e}")))),
+            };
+            #[cfg(not(feature = "svg"))]
+            let (w, h, intrinsic, bytes) = match crate::svg::header::rasterize_in_browser(url, &bytes, px, limits).await {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            (w, h, Some(intrinsic), bytes)
+        }
+    };
+    build_mips_in_slices(url, w, h, intrinsic, &bytes, limits, keep_going).await
+}
+
 /// Builds linear-light mips for straight-alpha `bytes` in main-thread slices, stopping early and
 /// returning `None` if `keep_going` becomes false between slices.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn mip_chain_in_slices(
     width: u32,
     height: u32,
@@ -212,51 +288,114 @@ pub(super) async fn mip_chain_in_slices(
     Some(Ok(steps.finish()))
 }
 
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+fn next_fetch_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_FETCH_ID: AtomicU32 = AtomicU32::new(1);
+    loop {
+        let id = NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+struct FetchCancelGuard(u32);
+
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+impl Drop for FetchCancelGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            cancel_fetch(self.0);
+        }
+    }
+}
+
 /// Fetches `url` and decodes it in the browser, checking declared dimensions before decoding,
 /// animating GIF, WebP and APNG via WebCodecs `ImageDecoder` when available, and building mips
 /// in main-thread slices. Returns `None` if `keep_going` turns false mid-decode.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn fetch_and_land_in_slices(
     url: &str,
     px: u32,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, state, keep_going).await
+}
+
+/// Fetches `url` and decodes it under `limits` (`ImageCache::file_with_limits` on web).
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+pub(super) async fn fetch_and_land_with_limits_in_slices(
+    url: &str,
+    px: u32,
+    limits: ImageLimits,
+    state: &std::sync::Weak<crate::State>,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    let allow_anim = animated::web::allow_browser_animation(None, limits);
+    fetch_and_land_in_slices_with_limits(url, px, None, limits, allow_anim, state, keep_going).await
 }
 
 /// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
 /// `file_scaled_with_limits` on web).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn fetch_and_land_scaled_in_slices(
     url: &str,
     max_px: u32,
     limits: ImageLimits,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     let allow_anim = animated::web::allow_browser_animation(Some(max_px), limits);
-    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, state, keep_going).await
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 async fn fetch_and_land_in_slices_with_limits(
     url: &str,
     svg_px: u32,
     max_raster_px: Option<u32>,
     limits: ImageLimits,
     allow_animation: bool,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
+    use std::sync::atomic::Ordering;
     use wasm_bindgen::JsCast;
-    let reply: js_sys::Array = match js_await(url, fetch_bytes(url)).await {
-        Ok(v) => v.unchecked_into(),
-        Err(e) => return Some(Err(e)),
+    let max_bytes = if max_raster_px.is_some() {
+        limits.max_source_alloc()
+    } else {
+        limits.max_alloc()
     };
+    let Some(live_state) = state.upgrade() else {
+        return None;
+    };
+    let cancel_id = next_fetch_id();
+    let promise = fetch_bytes(url, max_bytes as f64, FETCH_TIMEOUT_MS, cancel_id);
+    live_state.fetch_cancel.store(cancel_id, Ordering::Release);
+    drop(live_state);
+    let mut guard = FetchCancelGuard(cancel_id);
+    let reply = js_await(url, promise).await;
+    guard.0 = 0;
+    if let Some(live_state) = state.upgrade() {
+        live_state.fetch_cancel.store(0, Ordering::Release);
+    }
     if !keep_going() {
         return None;
     }
+    let reply: js_sys::Array = match reply {
+        Ok(v) => v.unchecked_into(),
+        Err(e) => return Some(Err(e)),
+    };
     let is_svg = reply.get(0).as_bool().unwrap_or(false);
     let mime = reply.get(1).as_string().unwrap_or_default();
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
+    if crate::ktx2::is_ktx2(&bytes) {
+        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        return decode_fetched_ktx2(url, &bytes, max_raster_px, limits, keep_going);
+    }
     if is_svg {
         wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
         return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, keep_going).await;
@@ -264,12 +403,26 @@ async fn fetch_and_land_in_slices_with_limits(
     decode_and_land_in_browser(url, &bytes, &mime, limits, max_raster_px, allow_animation, keep_going).await
 }
 
+/// Decodes fetched KTX2 bytes through Rune's native KTX2 block decoder instead of the browser's
+/// raster image codecs, prefixing errors with `label`.
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+pub(super) fn decode_fetched_ktx2(
+    label: &str,
+    bytes: &[u8],
+    max_raster_px: Option<u32>,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    crate::ktx2::decode_bytes_with_limits(bytes, max_raster_px, limits, keep_going)
+        .map(|r| r.map_err(|e| ImageError(format!("{label}: {e}"))))
+}
+
 /// Encoded image bytes decoded by the browser's own codecs, off the main thread, so a web build
 /// carries no JPEG/GIF/WebP decoders of its own. Declared and returned dimensions are checked
 /// against `limits` before and after decoding; when `allow_animation` is set, animated GIF,
 /// WebP and APNG decode every frame through WebCodecs `ImageDecoder` where available and fall
 /// back to `createImageBitmap` (first frame) otherwise.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(super) async fn decode_and_land_in_browser(
     label: &str,
     bytes: &[u8],
@@ -281,6 +434,9 @@ pub(super) async fn decode_and_land_in_browser(
 ) -> Option<Result<Decoded, ImageError>> {
     if !keep_going() {
         return None;
+    }
+    if crate::ktx2::is_ktx2(bytes) {
+        return decode_fetched_ktx2(label, bytes, max_raster_px, limits, keep_going);
     }
     let preflight_limits = if max_raster_px.is_some() {
         limits.for_web_scaled_preflight()
@@ -328,30 +484,30 @@ pub(super) async fn decode_and_land_in_browser(
     land_in_slices(label, fetched, 0, max_raster_px, limits, keep_going).await
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 enum AnimatedBrowserOutcome {
     Decoded(Result<Decoded, ImageError>),
     Cancelled,
     FallbackToStill,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 enum FrameDecodeError {
     Limit(ImageError),
     Decode,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 struct AnimatedSession(wasm_bindgen::JsValue);
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 impl Drop for AnimatedSession {
     fn drop(&mut self) {
         close_animated_decoder(&self.0);
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 async fn decode_animated_in_browser(
     label: &str,
     bytes: &[u8],
@@ -415,10 +571,17 @@ async fn decode_animated_in_browser(
             Ok(v) => v,
             Err(e) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
         };
-        let mips = match mip_chain_in_slices(fw, fh, &rgba, keep_going).await {
-            Some(Ok(decoded)) => decoded.mips,
-            Some(Err(e)) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
-            None => return AnimatedBrowserOutcome::Cancelled,
+        let mips = if limits.mips() {
+            match mip_chain_in_slices(fw, fh, &rgba, keep_going).await {
+                Some(Ok(decoded)) => decoded.mips,
+                Some(Err(e)) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
+                None => return AnimatedBrowserOutcome::Cancelled,
+            }
+        } else {
+            match crate::mips::build_mip0(fw, fh, &rgba) {
+                Ok((mip0, _)) => crate::MipChain::from_mip0_only(mip0),
+                Err(e) => return AnimatedBrowserOutcome::Decoded(Err(named(e))),
+            }
         };
         drop(rgba);
         if builder.push_frame(duration_us, mips) != BrowserFrameStep::Continue {
@@ -432,7 +595,7 @@ async fn decode_animated_in_browser(
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 async fn decode_one_animated_frame(
     label: &str,
     session: &wasm_bindgen::JsValue,
@@ -464,8 +627,8 @@ async fn decode_one_animated_frame(
     Ok((w, h, duration_us, bytes))
 }
 
-#[cfg(target_arch = "wasm32")]
-async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::JsValue, ImageError> {
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+pub(crate) async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::JsValue, ImageError> {
     use wasm_bindgen::JsCast;
     wasm_bindgen_futures::JsFuture::from(promise).await.map_err(|e| {
         let why = e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message()));
@@ -473,7 +636,7 @@ async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::J
     })
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 async fn browser_reply(url: &str, promise: js_sys::Promise) -> Result<Fetched, ImageError> {
     use wasm_bindgen::JsCast;
     let reply: js_sys::Array = js_await(url, promise).await?.unchecked_into();
@@ -482,31 +645,106 @@ async fn browser_reply(url: &str, promise: js_sys::Promise) -> Result<Fetched, I
     Ok(Fetched::Rgba(side(0), side(1), bytes))
 }
 
+/// Fetches raw bytes from `url` in the browser under `max_bytes` and `FETCH_TIMEOUT_MS`,
+/// invoking `on_start` with the cancellation id before awaiting and `on_finish` after.
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+pub(crate) async fn fetch_raw_bytes(
+    url: &str,
+    max_bytes: u64,
+    on_start: impl FnOnce(u32),
+    on_finish: impl FnOnce(),
+) -> Result<Vec<u8>, ImageError> {
+    use wasm_bindgen::JsCast;
+    let cancel_id = next_fetch_id();
+    let promise = fetch_bytes_strict(url, max_bytes as f64, FETCH_TIMEOUT_MS, cancel_id);
+    on_start(cancel_id);
+    let mut guard = FetchCancelGuard(cancel_id);
+    let reply = js_await(url, promise).await;
+    guard.0 = 0;
+    on_finish();
+    let reply: js_sys::Array = reply?.unchecked_into();
+    Ok(reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec())
+}
+
+/// Returns `true` for Windows UNC network paths (`\\host\share`, `//host/share`, mixed
+/// `/\`, `\/`), Win32/NT device paths (`\\.\...`, `\\?\...`, `\??\...`), or reserved DOS
+/// device segments (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+pub(crate) fn is_unc_or_device_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+        return true;
+    }
+    if b.len() >= 4
+        && matches!(b[0], b'/' | b'\\')
+        && b[1] == b'?'
+        && b[2] == b'?'
+        && matches!(b[3], b'/' | b'\\')
+    {
+        return true;
+    }
+    for seg in path.split(['/', '\\']) {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        if stem.eq_ignore_ascii_case("con")
+            || stem.eq_ignore_ascii_case("prn")
+            || stem.eq_ignore_ascii_case("aux")
+            || stem.eq_ignore_ascii_case("nul")
+            || is_dos_port_device(stem)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_dos_port_device(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    b.len() == 4
+        && matches!(b[3], b'1'..=b'9')
+        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
+}
+
 /// The file a native `url` names: a path with no scheme, or a `file:` URL.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(super) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
+///
+/// Rejects Windows UNC network shares and device paths both bare and in `file:` URLs.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+pub(crate) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
     let scheme = url.split_once(':').map(|(s, _)| s)
         // A one-letter "scheme" is a Windows drive.
         .filter(|s| s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic())
             && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')));
-    let Some(scheme) = scheme else { return Ok(url.into()) };
+    let Some(scheme) = scheme else {
+        if is_unc_or_device_path(url) {
+            return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
+        }
+        return Ok(url.into());
+    };
     let unsupported = || ImageError(format!("{url}: only web fetches URLs; on native fetch the bytes and call ImageCache::load"));
     if !scheme.eq_ignore_ascii_case("file") { return Err(unsupported()); }
     let rest = &url[scheme.len() + 1..];
     let path = match rest.strip_prefix("//") {
-        Some(rest) => rest.strip_prefix("localhost").unwrap_or(rest),
+        Some(rest) if rest.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("localhost"))
+            && rest.as_bytes().get(9) == Some(&b'/') => &rest[9..],
+        Some(rest) => rest,
         None => rest,
     };
     if !path.starts_with('/') { return Err(unsupported()); }
     let path = percent_decode(path).ok_or_else(|| ImageError(format!("{url}: not a valid file URL")))?;
+    if is_unc_or_device_path(&path) {
+        return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
+    }
     // `file:///C:/x` names `C:/x` on Windows.
     #[cfg(windows)]
     let path = match path.as_bytes() { [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_owned(), _ => path };
+    #[cfg(windows)]
+    if is_unc_or_device_path(&path) {
+        return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
+    }
     Ok(path.into())
 }
 
 /// The bytes of the font file a native `url` names (`App::font_url`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn font_file(url: &str) -> Result<Vec<u8>, ImageError> {
     let path = file_path(url)?;
@@ -524,6 +762,6 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "icc"))]
 #[path = "from_url_tests.rs"]
 mod tests;

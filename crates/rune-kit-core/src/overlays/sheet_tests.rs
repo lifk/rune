@@ -1,0 +1,457 @@
+use std::cell::Cell;
+
+use rune::accesskit::{Action as Ak, ActionData};
+use rune::{
+    Cx, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col, el, row,
+    text,
+};
+
+use super::{
+    Sheet, SheetConfig, SheetDesktopPresentation, SheetDetent, SheetPresentation, SheetState,
+    sheet_grabber_key, sheet_key,
+};
+use crate::{Button, Kit, root};
+
+thread_local! {
+    static VIEW_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct App {
+    sheet: SheetState,
+    desktop: SheetDesktopPresentation,
+    with_trigger: bool,
+    show_close_btn: Option<bool>,
+    reduced: bool,
+    closes: usize,
+    detents: Vec<SheetDetent>,
+}
+
+impl App {
+    fn new(detent: SheetDetent) -> Self {
+        let mut sheet = SheetState::new();
+        drop(sheet.open_at(detent));
+        Self {
+            sheet,
+            desktop: SheetDesktopPresentation::Dialog,
+            with_trigger: false,
+            show_close_btn: None,
+            reduced: false,
+            closes: 0,
+            detents: Vec::new(),
+        }
+    }
+}
+
+fn view(s: &App, cx: &mut Cx<App>) -> El {
+    VIEW_BUILDS.with(|c| c.set(c.get() + 1));
+    if s.reduced {
+        cx.reduced_motion(true);
+    }
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    let mut builder = Sheet::new("details", &s.sheet)
+        .title("Share document")
+        .description("Choose who can view this file")
+        .desktop_presentation(s.desktop)
+        .child(text("Sheet body content").key("body-copy"))
+        .footer(
+            row().child(
+                Button::new("Done")
+                    .on_press(|s: &mut App| drop(s.sheet.close()))
+                    .build(&k)
+                    .key("done-btn"),
+            ),
+        )
+        .bind(|s: &mut App| &mut s.sheet)
+        .on_close(|s: &mut App| s.closes += 1)
+        .on_detent(|s: &mut App, d, _| s.detents.push(d));
+    if let Some(show) = s.show_close_btn {
+        builder = builder.close_button(show);
+    }
+    let base = if s.with_trigger {
+        let trigger = Button::new("Open")
+            .on_press(|s: &mut App| drop(s.sheet.open()))
+            .build(&k)
+            .key("open-trigger");
+        let anchored = builder.trigger(trigger).build_with_trigger(&k, cx, &mut layer);
+        col().padding(24.0).child(anchored)
+    } else {
+        builder.build(&k, cx, &mut layer);
+        col().padding(24.0).child(text("Background"))
+    };
+    root(base, layer)
+}
+
+fn settle(rt: &mut Runtime<App>) {
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+}
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v["key"] == key {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn a11y_bounds(v: &serde_json::Value) -> [f32; 4] {
+    let b = &v["bounds"];
+    if let Some(arr) = b.as_array() {
+        [
+            arr[0].as_f64().unwrap() as f32,
+            arr[1].as_f64().unwrap() as f32,
+            arr[2].as_f64().unwrap() as f32,
+            arr[3].as_f64().unwrap() as f32,
+        ]
+    } else {
+        let x0 = b["x0"].as_f64().or_else(|| b["x"].as_f64()).unwrap() as f32;
+        let y0 = b["y0"].as_f64().or_else(|| b["y"].as_f64()).unwrap() as f32;
+        let x1 = b["x1"].as_f64().unwrap_or(f64::from(x0) + b["width"].as_f64().unwrap_or(0.0)) as f32;
+        let y1 = b["y1"].as_f64().unwrap_or(f64::from(y0) + b["height"].as_f64().unwrap_or(0.0)) as f32;
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+}
+
+#[test]
+fn narrow_viewport_renders_sheet_with_grabber_and_respects_keyboard_inset() {
+    let mut rt = Runtime::new(App::new(SheetDetent::Large), view, (390.0, 844.0), Env::new(true, 1.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let sheet = find_a11y(&tree, &sheet_key("details")).expect("sheet dialog mounted");
+    assert_eq!(sheet["role"], "dialog");
+    assert_eq!(sheet["name"], "Share document");
+    let grabber = find_a11y(&tree, &sheet_grabber_key("details")).expect("grabber mounted");
+    assert_eq!(grabber["role"], "button");
+
+    let [_, y_open, w_open, h_open] = a11y_bounds(sheet);
+    assert!((w_open - 390.0).abs() < 1.0);
+    // Max height = 844 - 59 - 12 = 773.
+    assert!((h_open - 773.0).abs() < 1.5, "got h={h_open}");
+    assert!((y_open + h_open - 844.0).abs() < 1.5, "bottom should sit at viewport bottom");
+
+    // Raise software keyboard by 320 pt: sheet bottom rises by 320 pt and top stays below safe_top.
+    rt.set_keyboard_inset(320.0);
+    settle(&mut rt);
+    let tree_kb = rt.accessibility_json();
+    let sheet_kb = find_a11y(&tree_kb, &sheet_key("details")).expect("sheet still mounted");
+    let [_, y_kb, _, h_kb] = a11y_bounds(sheet_kb);
+    assert!((h_kb - 453.0).abs() < 1.5, "expected clamped height ~453, got {h_kb}");
+    assert!(y_kb >= 59.0 + 11.0, "sheet top must remain below top safe area + margin, got {y_kb}");
+    assert!(
+        (y_kb + h_kb - (844.0 - 320.0)).abs() < 1.5,
+        "sheet bottom must sit above keyboard inset: y={y_kb}, h={h_kb}"
+    );
+}
+
+#[test]
+fn touch_drag_to_detent_uses_live_only_and_emits_light_haptic() {
+    let mut rt = Runtime::new(App::new(SheetDetent::Medium), view, (390.0, 844.0), Env::new(true, 1.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    settle(&mut rt);
+    drop(rt.take_haptics());
+
+    let tree = rt.accessibility_json();
+    let [gx, gy, gw, gh] = a11y_bounds(find_a11y(&tree, &sheet_grabber_key("details")).unwrap());
+    let cx = gx + gw * 0.5;
+    let cy = gy + gh * 0.5;
+
+    VIEW_BUILDS.with(|c| c.set(0));
+    rt.touch(1, TouchPhase::Started, cx, cy, 0.0);
+    rt.touch(1, TouchPhase::Moved, cx, cy - 80.0, 0.2);
+    rt.touch(1, TouchPhase::Moved, cx, cy - 220.0, 0.5);
+    let builds_during_drag = VIEW_BUILDS.with(Cell::get);
+    assert_eq!(builds_during_drag, 0, "drag moves must run live-only without view rebuilds");
+
+    // Release slowly above midpoint -> snaps to Large.
+    rt.touch(1, TouchPhase::Ended, cx, cy - 220.0, 0.9);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sheet.detent(), SheetDetent::Large);
+    assert_eq!(rt.state.detents, vec![SheetDetent::Large]);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Impact(ImpactStrength::Light)]);
+}
+
+#[test]
+fn touch_drag_to_dismiss_closes_sheet_and_calls_on_close() {
+    let mut rt = Runtime::new(App::new(SheetDetent::Medium), view, (390.0, 844.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let [gx, gy, gw, gh] = a11y_bounds(find_a11y(&tree, &sheet_grabber_key("details")).unwrap());
+    let cx = gx + gw * 0.5;
+    let cy = gy + gh * 0.5;
+
+    // Drag down past 35% of 422 pt (147.7 pt) and release.
+    rt.touch(1, TouchPhase::Started, cx, cy, 0.0);
+    rt.touch(1, TouchPhase::Moved, cx, cy + 200.0, 0.3);
+    rt.touch(1, TouchPhase::Ended, cx, cy + 200.0, 0.6);
+    settle(&mut rt);
+
+    assert!(!rt.state.sheet.is_open());
+    assert_eq!(rt.state.closes, 1);
+    let after = rt.accessibility_json();
+    assert!(find_a11y(&after, &sheet_key("details")).is_none());
+}
+
+#[test]
+fn grabber_click_and_custom_a11y_actions_toggle_and_dismiss() {
+    let mut rt = Runtime::new(App::new(SheetDetent::Medium), view, (390.0, 844.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    drop(rt.take_haptics());
+
+    rt.click(&sheet_grabber_key("details"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sheet.detent(), SheetDetent::Large);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Selection]);
+
+    // Custom a11y actions on grabber expose Collapse + Close while at Large.
+    let tree = rt.accessibility_json();
+    let grabber = find_a11y(&tree, &sheet_grabber_key("details")).unwrap();
+    let actions = grabber["customActions"].as_array().expect("grabber customActions");
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["description"], "Collapse sheet");
+    let collapse_id = actions[0]["id"].as_i64().unwrap() as i32;
+    assert!(rt.accessibility_action(
+        &sheet_grabber_key("details"),
+        Ak::CustomAction,
+        Some(ActionData::CustomAction(collapse_id)),
+    ));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sheet.detent(), SheetDetent::Medium);
+}
+
+#[test]
+fn escape_and_scrim_dismiss_respect_dismissible_flag() {
+    let mut app = App::new(SheetDetent::Medium);
+    app.sheet.set_config(SheetConfig::default().dismissible(false));
+    let mut rt = Runtime::new(app, view, (390.0, 844.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sheet.is_open(), "non-dismissible sheet must ignore Escape");
+
+    // Scrim tap above sheet (y = 50) also ignored when non-dismissible.
+    rt.pointer_down(100.0, 50.0);
+    rt.pointer_up(100.0, 50.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sheet.is_open());
+
+    // Re-enable dismissible -> Escape dismisses.
+    rt.update(|s, _| s.sheet.set_config(SheetConfig::default().dismissible(true)));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert_eq!(rt.state.closes, 1);
+}
+
+#[test]
+fn desktop_width_defaults_to_dialog_even_when_trigger_is_present() {
+    let mut app = App::new(SheetDetent::Medium);
+    app.with_trigger = true;
+    // Note: default desktop presentation is explicitly Dialog (no automatic Popover switch).
+    let mut rt = Runtime::new(app, view, (1024.0, 768.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, &sheet_key("details")).is_none(), "narrow sheet key must not mount");
+    assert!(find_a11y(&tree, "details-dialog").is_some(), "desktop default must mount Dialog");
+
+    // Escape closes the desktop Dialog and invokes on_close.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert_eq!(rt.state.closes, 1);
+}
+
+#[test]
+fn explicit_desktop_popover_and_sheet_presentations_work() {
+    // Popover with trigger.
+    let mut app = App::new(SheetDetent::Medium);
+    app.desktop = SheetDesktopPresentation::Popover;
+    app.with_trigger = true;
+    let mut rt = Runtime::new(app, view, (1024.0, 768.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, &sheet_key("details")).is_none());
+    assert!(find_a11y(&tree, "details-content").is_some(), "explicit Popover mounts popover content");
+
+    // Outside click dismisses the non-modal desktop Popover and invokes on_close.
+    rt.pointer_down(900.0, 700.0);
+    rt.pointer_up(900.0, 700.0);
+    settle(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert_eq!(rt.state.closes, 1);
+
+    // Popover WITHOUT trigger gracefully falls back to Dialog so overlay is never dropped.
+    let state = SheetState::new();
+    let builder = Sheet::new("no-trig", &state).desktop_presentation(SheetDesktopPresentation::Popover);
+    assert_eq!(builder.resolved_presentation(1024.0), SheetPresentation::Dialog);
+
+    // Explicit Sheet keeps bottom sheet on desktop width + Reduce Motion settles cleanly.
+    let mut app2 = App::new(SheetDetent::Medium);
+    app2.desktop = SheetDesktopPresentation::Sheet;
+    app2.reduced = true;
+    let mut rt2 = Runtime::new(app2, view, (1024.0, 768.0), Env::new(true, 1.0));
+    settle(&mut rt2);
+    let tree2 = rt2.accessibility_json();
+    assert!(find_a11y(&tree2, &sheet_key("details")).is_some());
+}
+
+fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element key {key:?}"))
+}
+
+fn assert_near(actual: f32, expected: f32, msg: &str) {
+    assert!((actual - expected).abs() < 0.5, "{msg}: expected {expected}, got {actual}");
+}
+
+#[test]
+fn desktop_dialog_presentation_pads_body_matching_sheet_and_respects_custom_padding() {
+    struct PadApp {
+        sheet: SheetState,
+        with_header: bool,
+        with_footer: bool,
+        padding: Option<f32>,
+    }
+
+    fn pad_view(s: &PadApp, cx: &mut Cx<PadApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut builder = Sheet::new("pad", &s.sheet)
+            .reduced_motion(true)
+            .child(el().key("pad-content").w_full().h(40.0))
+            .bind(|s: &mut PadApp| &mut s.sheet);
+        if s.with_header {
+            builder = builder.title("Details").description("Summary text");
+        } else {
+            builder = builder.close_button(false);
+        }
+        if s.with_footer {
+            builder = builder.footer(
+                row().child(Button::new("OK").on_press(|_: &mut PadApp| {}).build(&k).key("pad-ok")),
+            );
+        }
+        if let Some(p) = s.padding {
+            builder = builder.padding(p);
+        }
+        builder.build(&k, cx, &mut layer);
+        root(col().w_full().h_full(), layer)
+    }
+
+    let mount = |with_header: bool, with_footer: bool, padding: Option<f32>, size: (f32, f32)| {
+        let mut sheet = SheetState::new();
+        drop(sheet.open_at(SheetDetent::Medium));
+        let mut rt = Runtime::new(
+            PadApp { sheet, with_header, with_footer, padding },
+            pad_view,
+            size,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt
+    };
+
+    // Default padding (16 pt) at >= 640 pt (including iPhone landscape 844x390) with header and
+    // no footer matches narrow Sheet horizontal and bottom padding without doubling the gap under
+    // the header.
+    let rt_narrow = mount(true, false, None, (390.0, 844.0));
+    let narrow_body = elem(&rt_narrow, "body");
+    assert_eq!(narrow_body.inset[0], 16.0);
+    assert_eq!(narrow_body.inset[2], 16.0);
+    assert_eq!(narrow_body.inset[3], 16.0);
+
+    for size in [(640.0, 480.0), (844.0, 390.0)] {
+        let rt = mount(true, false, None, size);
+        let panel = elem(&rt, "pad-dialog");
+        let header = elem(&rt, "header");
+        let body = elem(&rt, "body");
+        let content = elem(&rt, "pad-content");
+        assert_eq!(
+            body.inset,
+            [16.0, 0.0, 16.0, 16.0],
+            "size={size:?} header omits top pad [l, t, r, b]"
+        );
+        assert_eq!(body.inset[0], narrow_body.inset[0], "left padding matches sheet");
+        assert_eq!(body.inset[2], narrow_body.inset[2], "right padding matches sheet");
+        assert_eq!(body.inset[3], narrow_body.inset[3], "bottom padding matches sheet");
+        assert_near(content.rect[0], panel.rect[0] + 16.0, "left edge padded by 16 pt");
+        assert_near(content.rect[2], panel.rect[2] - 32.0, "right edge padded by 16 pt");
+        assert_near(content.rect[1], header.rect[1] + header.rect[3], "no doubled gap under header");
+        assert_near(
+            panel.rect[1] + panel.rect[3] - (content.rect[1] + content.rect[3]),
+            16.0,
+            "bottom edge padded by 16 pt",
+        );
+    }
+
+    // Header + footer: bottom padding separates body content from the footer divider.
+    let rt_footer = mount(true, true, None, (844.0, 390.0));
+    let f_body = elem(&rt_footer, "body");
+    let f_content = elem(&rt_footer, "pad-content");
+    let footer = elem(&rt_footer, "footer");
+    assert_eq!(f_body.inset, [16.0, 0.0, 16.0, 16.0]);
+    assert_near(
+        footer.rect[1] - (f_content.rect[1] + f_content.rect[3]),
+        16.0,
+        "bottom pad above footer",
+    );
+
+    // Header omitted (no title, description, or close button): pads all four sides.
+    let rt_no_hdr = mount(false, false, None, (844.0, 390.0));
+    assert!(rt_no_hdr.elements().iter().all(|e| e.key.as_deref() != Some("header")));
+    let nh_panel = elem(&rt_no_hdr, "pad-dialog");
+    let nh_body = elem(&rt_no_hdr, "body");
+    let nh_content = elem(&rt_no_hdr, "pad-content");
+    assert_eq!(nh_body.inset, [16.0; 4], "headerless dialog pads all four sides");
+    assert_near(nh_content.rect[1], nh_panel.rect[1] + 16.0, "top padded when header omitted");
+    assert_near(nh_panel.rect[3], 40.0 + 32.0, "panel height includes top and bottom padding");
+
+    // Custom padding (24 pt) with and without header.
+    let rt_custom = mount(true, false, Some(24.0), (844.0, 390.0));
+    let c_panel = elem(&rt_custom, "pad-dialog");
+    let c_body = elem(&rt_custom, "body");
+    let c_content = elem(&rt_custom, "pad-content");
+    assert_eq!(c_body.inset, [24.0, 0.0, 24.0, 24.0]);
+    assert_near(c_content.rect[0], c_panel.rect[0] + 24.0, "custom left pad");
+    assert_near(c_content.rect[2], c_panel.rect[2] - 48.0, "custom right pad");
+    assert_near(
+        c_panel.rect[1] + c_panel.rect[3] - (c_content.rect[1] + c_content.rect[3]),
+        24.0,
+        "custom bottom pad",
+    );
+
+    let rt_custom_no_hdr = mount(false, false, Some(24.0), (844.0, 390.0));
+    assert_eq!(elem(&rt_custom_no_hdr, "body").inset, [24.0; 4]);
+
+    // Zero padding opts out cleanly to edge-to-edge body layout (with and without header).
+    let rt_zero = mount(true, false, Some(0.0), (844.0, 390.0));
+    let z_panel = elem(&rt_zero, "pad-dialog");
+    let z_body = elem(&rt_zero, "body");
+    let z_content = elem(&rt_zero, "pad-content");
+    assert_eq!(z_body.inset, [0.0; 4]);
+    assert_near(z_content.rect[0], z_panel.rect[0], "zero padding starts at panel left edge");
+    assert_near(z_content.rect[2], z_panel.rect[2], "zero padding spans full panel width");
+    assert_near(
+        z_panel.rect[1] + z_panel.rect[3] - (z_content.rect[1] + z_content.rect[3]),
+        0.0,
+        "zero padding sits on panel bottom edge",
+    );
+
+    let rt_zero_no_hdr = mount(false, false, Some(0.0), (844.0, 390.0));
+    assert_eq!(elem(&rt_zero_no_hdr, "body").inset, [0.0; 4]);
+    assert_near(
+        elem(&rt_zero_no_hdr, "pad-dialog").rect[3],
+        40.0,
+        "zero padding headerless height",
+    );
+}

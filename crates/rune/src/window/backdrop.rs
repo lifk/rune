@@ -4,14 +4,14 @@
 ///
 /// On Windows 11 Build 22621 (22H2) and later, Rune applies this through the documented Win32
 /// attribute `DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ...)` when the window is
-/// transparent (`WindowOptions { transparent: true, .. }` or an overlay) and presenting on a
+/// transparent (`WindowOptions::default().transparent(true)` or an overlay) and presenting on a
 /// hardware GPU through DirectComposition (`Dx12SwapchainKind::DxgiFromVisual`,
 /// `CompositeAlphaMode::PreMultiplied`). Rune never calls undocumented APIs such as
 /// `SetWindowCompositionAttribute`, accent policies, or pre-22H2 `DWMWA_MICA_EFFECT`.
 ///
 /// Configure at creation with [`App::window_backdrop`](crate::App::window_backdrop),
 /// [`WindowSpec::window_backdrop`](crate::WindowSpec::window_backdrop), or
-/// [`ConfiguredOverlay::window_backdrop`](crate::ConfiguredOverlay::window_backdrop), update at
+/// [`OverlaySpec::window_backdrop`](crate::OverlaySpec::window_backdrop), update at
 /// runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop),
 /// [`WindowHandle::set_window_backdrop`](crate::WindowHandle::set_window_backdrop), or
 /// [`OverlayHandle::set_window_backdrop`](crate::OverlayHandle::set_window_backdrop), and read
@@ -36,13 +36,15 @@
 ///   zero DWM backdrop calls and existing windows, CPU-first launches, and headless renders stay
 ///   unchanged.
 /// - **Active state and system policies**: on Windows 11, `DWMWA_SYSTEMBACKDROP_TYPE` draws Mica,
-///   Mica Alt, and Desktop Acrylic only while the window is the foreground window and falls back
-///   to a solid neutral colour whenever the window is unfocused, in Battery Saver, in High
-///   Contrast mode, or when Transparency Effects are turned off in Windows Settings. Because this
+///   Mica Alt, and Desktop Acrylic on regular windows only while the window is the foreground
+///   window and falls back to a solid neutral colour whenever it is unfocused, in Battery Saver,
+///   in High Contrast mode, or when Transparency Effects are turned off in Windows Settings. For
+///   overlays, Rune keeps the non-client frame marked active (`WS_ACTIVECAPTION`) while a
+///   backdrop is active so non-activating overlays (`KeyPolicy::None`) render live material
+///   without stealing focus (system policies still show Windows' neutral fallback). Because this
 ///   is Windows' own rendering behaviour, [`Cx::window_backdrop`](crate::Cx::window_backdrop)
 ///   still reports the active variant (and `is_active()` stays `true`) once DWM accepts the
-///   attribute—including on a non-activating window or overlay (`KeyPolicy::None`) that never
-///   takes focus and therefore never shows the live material. Pair `cx.window_backdrop()` with
+///   attribute. On regular windows, pair `cx.window_backdrop()` with
 ///   [`App::on_focus`](crate::App::on_focus) or
 ///   [`El::on_window_focus`](crate::El::on_window_focus) if your view needs to tell "backdrop
 ///   active and window focused" from "backdrop active" and supply its own fill while unfocused.
@@ -82,7 +84,7 @@
 ///
 /// struct State { focused: bool }
 ///
-/// let opts = WindowOptions { transparent: true, ..Default::default() };
+/// let opts = WindowOptions::default().transparent(true);
 /// let spec = AppSpec::new("Notes", (800.0, 600.0), || State { focused: true }, |s, cx| {
 ///     let base = rune::tok::theme(cx.system_dark()).bg;
 ///     // Wayland blur is untinted (draw a translucent fill); Windows draws its own flat
@@ -126,10 +128,12 @@ impl WindowBackdrop {
     /// [`Self::MicaAlt`], [`Self::Acrylic`], or [`Self::Blur`]), and `false` for [`Self::None`].
     ///
     /// Note that on Windows 11, `cx.window_backdrop().is_active()` reports that DWM accepted the
-    /// backdrop attribute, not that the dynamic material is visibly drawn right now: Windows draws
-    /// Mica, Mica Alt, and Desktop Acrylic only while the window is the foreground window and
-    /// shows its own flat neutral fallback when unfocused (so a non-activating window or overlay
-    /// that never takes focus never shows the live material). Use
+    /// backdrop attribute, not that the dynamic material is visibly drawn right now: for regular
+    /// windows, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window is the
+    /// foreground window and shows its own flat neutral fallback when unfocused (overlays keep
+    /// `WS_ACTIVECAPTION` asserted while a backdrop is active so non-activating overlays still
+    /// render live material, subject to system policies such as Battery Saver, High Contrast, or
+    /// disabled Transparency Effects). Use
     /// [`App::on_focus`](crate::App::on_focus) or
     /// [`El::on_window_focus`](crate::El::on_window_focus) alongside `is_active()` if the view
     /// needs to distinguish focused from unfocused state. On Linux Wayland, `Blur` is
@@ -183,22 +187,6 @@ impl WindowBackdrop {
     }
 }
 
-#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-impl crate::runtime::RuntimeCore {
-    /// No OS backdrop behind the surface: `Cx::window_backdrop()` reads `WindowBackdrop::None`,
-    /// and no backdrop is supported.
-    pub(crate) fn clear_window_backdrop(&mut self) {
-        self.set_window_backdrop(WindowBackdrop::None);
-        self.set_window_backdrop_supported_mask(0);
-    }
-
-    /// [`Self::clear_window_backdrop`], and no compositor blur behind Wayland materials.
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(crate) fn clear_wayland_backdrop(&mut self) {
-        self.clear_window_backdrop();
-        self.set_wayland_blur_materials(false);
-    }
-}
 
 #[cfg(test)]
 #[path = "backdrop_tests.rs"]

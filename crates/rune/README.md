@@ -11,7 +11,7 @@ foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-imag
   `hello`, `kit-gallery`, `overlay`, `video-tiles`, `live-values`, `shapes`, `web-hello`).
 - **Companion docs:** [`rune-kit`](../rune-kit/README.md) (themable components),
   [`rune-cli`](../rune-cli/README.md) (`rune new`, `rune dev`, `rune check`),
-  [`WEB.md`](../../WEB.md), and [`ANDROID.md`](../../ANDROID.md).
+  [`REACT.md`](../../REACT.md) (migrating from React), [`WEB.md`](../../WEB.md), and [`ANDROID.md`](../../ANDROID.md).
 
 ![dark](../../demo/settings-dark.png)
 
@@ -27,19 +27,14 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Patch `winit` and `sctk-adwaita` together (Rune's `winit` calls
-`AdwaitaFrame::content_corner_radius`), and patch `accesskit_atspi_common` and `accesskit_unix`
-together on Linux so AT-SPI advertises and serves `TableCell`.
+Rune's other forks — the AccessKit adapters
+(`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
+patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
 
 ### From a mirror or without network
 
@@ -92,7 +87,7 @@ libraries at runtime. Windowed binaries on musl distributions (such as Alpine) n
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
-libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-control).
+libraries are linked (clipboard then uses Wayland data-control directly).
 
 ## Core model
 
@@ -102,7 +97,7 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
   `row()`, `col()`, `el()`, and `text()`. Explicit `.key(..)` strings preserve retained identity
   across commits; scope app keys (or use `"parent/child"` paths) so they don't collide with
   component internals.
-- **Queued handlers:** `.on_press(|s: &mut S| ..)`, `.on_press_tx(|s, tx| ..)`, and
+- **Queued handlers:** `.on_press(|s: &mut S| ..)`, `.on_press(|s: &mut S, tx: &mut Tx| ..)`, and
   `.on_drag(|s, drag, tx| ..)` queue mutations between frames with `&mut S`, then re-run `view`
   and retarget spring tracks. Pointer hover and press states retarget tracks directly without
   re-running `view`.
@@ -121,18 +116,20 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
 
 ### Derived data and reactive regions
 
-Keep a `Derived<T>` on the window state to cache a pure computation. It owns one `Rc<T>`
-and records the same `Tracked` reads as `region`. A hit checks those versions and returns
-the same `Rc`, without calling the closure; its dependencies still reach enclosing regions
-and other derived computations. The cache also works in polls and event handlers.
+Keep a `Selector<T>` on the window state to cache a pure computation (either `Selector::new()`
+for ad-hoc call-site closures with optional keys, or `Selector::computed(...)` for owned
+pull-validated selectors with early cutoff). It owns one `Rc<T>` and records the same `Tracked`
+reads as `region`. A hit checks those versions and returns the same `Rc`, without calling the
+closure; its output revision reaches enclosing regions and outer selectors. The cache also
+works in polls and event handlers.
 
 ```rust
-use rune::{Cx, Derived, El, Tracked, region, text};
+use rune::{Cx, El, Selector, Tracked, region, text};
 
 #[derive(Default)]
 struct State {
     names: Tracked<Vec<String>>,
-    joined: Derived<String>,
+    joined: Selector<String>,
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -181,6 +178,17 @@ layout width unless `.border_layout()` is set.
   clamps both axes so long menus scroll). `.sticky_top`, `.sticky_bottom`, and `.sticky_left` pin
   headers during paint and hit testing without re-running layout.
 
+#### Layout differences from CSS
+
+- **Items do not shrink by default (`flex-shrink: 0`):** unlike browser Flexbox (`flex-shrink: 1`),
+  children overflow a narrow row or column unless you opt in with `.shrink()`, `.grow(..)`, or a
+  truncation helper (`.truncate()`, `.truncate_middle()`, `.truncate_head()`, `.truncate_fade()`).
+- **Content-hugging items need an explicit cap:** a `.self_start()` or `.w_fit()` chip inside a
+  column does not clamp to its parent automatically; add `.max_w_full()` (CSS `max-width: 100%`)
+  or `.max_h_full()` (CSS `max-height: 100%`) to keep it within the parent bounds.
+- **Text stays single-line until `.wrap()` is set**, and **borders consume `0 pt`** of layout
+  space unless `.border_layout()` is set.
+
 ### Motion, rendering, and materials
 
 - **Analytic springs:** `Spring::new(duration, bounce)` tracks retarget keeping exact position and
@@ -218,6 +226,19 @@ clauses and reconversion), Wayland (`zwp_text_input_v3`), Android (`InputConnect
 (sliding-window `<textarea>`), plus platform spellchecking (`rune-spell`), cross-block
 `selectable(true)` text, and `positioned_text(&PositionedText)` for glyph-less selectable and
 accessible text layers over externally rendered pages (such as PDF bitmaps).
+
+`text_input(&state.body, style)` is multi-line by default, but multi-line layout does not imply
+newline insertion on Return: plain Return follows the submit or `default_button` path (while
+Shift+Return and Option+Return insert `\n`). Document and code editors should opt in with
+`.return_inserts_newline(true)` so plain Return inserts a newline and `⌘Return` / `Ctrl+Return`
+submits:
+
+```rust
+text_input(&state.body, type_::BODY)
+    .min_h(160.0)
+    .return_inserts_newline(true)
+    .on_edit(|s: &mut State| &mut s.body)
+```
 
 ### Key routing
 
@@ -339,8 +360,10 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 ## Agent tooling
 
 Debug builds always include headless CLI flags; release builds opt in with
-`features = ["tooling"]`. Headless runs use the real renderer and layout engine on a deterministic
-virtual clock with no display server:
+`features = ["tooling"]`. The `--keys` and `--pointer` screencast overlays require
+`features = ["keys-overlay"]` (for example `--features keys-overlay`) in both debug and release
+builds. Headless runs use the real renderer and layout engine on a deterministic virtual clock
+with no display server:
 
 ```sh
 S=target/debug/settings
@@ -360,6 +383,43 @@ $S --window KEY --list-windows                 # select a secondary window or ov
 - **Playground (`App::playground`):** register component stories via `rune-register` and launch
   with `--playground` to browse stories across themes, scales, and reduced motion, or snapshot
   them headlessly by story ID.
+
+### Headless input scripts
+
+`--script FILE.json` replays a JSON array (or `{"events": [...]}`) of timestamped steps against
+the virtual clock.
+
+- **Focus before `type`:** A `"type"` step sends character key events to whichever element
+  currently has focus. Unlike pointer steps (`"tap"`, `"click"`, `"drag"`, `"wheel"`, `"scroll"`),
+  `"type"` does not focus or target an element named by a `"key"` field — a `"key"` field on
+  `"type"` is ignored as a typing target. Focus the editor first with `"tap"` or `"focus_key"`:
+
+  ```json
+  [
+    {"t": 0.10, "type": "tap", "key": "body-editor"},
+    {"t": 0.25, "type": "type", "text": "hello", "every": 0.02}
+  ]
+  ```
+
+  Use `{"t": 0.10, "focus_key": "body-editor"}` to move focus directly without a pointer click.
+
+- **Modifier flags (`cmd` versus `ctrl`):** `"key"`, `"key-up"`, and `"wheel"` steps accept
+  boolean modifier flags mapped through `mods_from_script`:
+
+  | Flag | Meaning | Use for |
+  | --- | --- | --- |
+  | `"cmd": true` | Cross-platform primary shortcut modifier (`Mods::cmd`, paired with `logo` / Command on macOS and iOS, and with `ctrl` / Control on Linux and Windows; dispatches `Key::Command` for single-byte ASCII `"name"` values) | Portable application shortcuts such as Save (`⌘S` / `Ctrl+S`) |
+  | `"ctrl": true` | Physical Control key only (`Mods::ctrl`; leaves `Mods::cmd` false — still matches `mod+...` via `Chord::matches` on Linux/Windows, but not `Mods::cmd` / `Key::Command` checks or `mod+...` on macOS/iOS) | Shortcuts that intentionally distinguish physical Control from the primary modifier (such as `Ctrl+Tab`) |
+  | `"shift": true` | Shift (`Mods::shift`) | Shifted chords and selection |
+  | `"alt": true` | Alt / Option (`Mods::alt`) | Alternate chords |
+  | `"logo": true` | Physical Super / Windows / Command key (`Mods::logo`; leaves `Mods::cmd` false) | Explicit Super / Win / Command bindings |
+
+  On Linux and Windows, use `"cmd": true` — not `"ctrl": true` — to exercise primary shortcuts
+  like Ctrl+S on the application command path:
+
+  ```json
+  {"t": 0.50, "type": "key", "name": "s", "cmd": true}
+  ```
 
 ### Recording clips
 

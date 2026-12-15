@@ -17,6 +17,7 @@ mod combobox;
 mod controls;
 pub mod date_time;
 mod dialog;
+pub mod diff;
 mod disclosure;
 mod dismiss;
 pub mod dock;
@@ -24,7 +25,11 @@ mod floating;
 pub mod grip;
 pub mod list_nav;
 mod listbox;
+pub mod markdown;
+pub mod menu_aim;
 pub mod navigation_stack;
+#[cfg(feature = "node-graph")]
+pub mod node_graph;
 pub mod number_field;
 mod overlay;
 mod popover;
@@ -36,6 +41,9 @@ mod select;
 pub mod sheet;
 pub mod shortcut;
 pub mod slider;
+pub mod sortable;
+pub mod split;
+pub mod split_drag;
 pub mod swipe_row;
 pub mod tab_strip;
 pub mod table;
@@ -53,7 +61,6 @@ pub use color_picker::ColorPickerLabel;
 pub use color_picker::Hsv;
 pub use color_picker::Hsva;
 pub use combobox::Combobox;
-pub use combobox::ErasedCombobox;
 pub use combobox::ComboboxEffect;
 pub use combobox::ComboboxEvent;
 pub use combobox::ComboboxFilter;
@@ -62,13 +69,21 @@ pub use combobox::ComboboxKeyOutcome;
 pub use combobox::ComboboxOption;
 pub use combobox::ComboboxOptionState;
 pub use combobox::ComboboxPhase;
+pub use combobox::ComboboxSearchKeyConfig;
+pub use combobox::ComboboxSearchKeyOutcome;
 pub use combobox::ComboboxState;
+pub use combobox::ErasedCombobox;
+pub use combobox::combobox_chip_key;
+pub use combobox::combobox_chip_remove_key;
 pub use combobox::combobox_option_key;
 pub use combobox::combobox_search_label;
 pub use combobox::filter_combobox_options;
 pub use combobox::handle_combobox_search_key;
+pub use combobox::handle_combobox_search_key_with;
 pub use combobox::on_combobox_option_hover;
 pub use combobox::on_combobox_search_change;
+pub use combobox::resolve_combobox_multi_trigger_value;
+pub use combobox::resolve_combobox_selected_labels;
 pub use combobox::resolve_combobox_trigger_label;
 pub use combobox::score_combobox_match;
 pub use combobox::toggle_combobox;
@@ -82,6 +97,32 @@ pub use dialog::Dialog;
 pub use dialog::dialog_focus_shield;
 pub use dialog::dialog_key;
 pub use dialog::dialog_layer_key;
+pub use diff::DiffActionHandler;
+pub use diff::DiffBacking;
+pub use diff::DiffHighlight;
+pub use diff::DiffKeyAction;
+pub use diff::DiffLineRange;
+pub use diff::DiffLineRef;
+pub use diff::DiffMode;
+pub use diff::DiffOptions;
+pub use diff::DiffRowRender;
+pub use diff::DiffState;
+pub use diff::DiffStateRef;
+pub use diff::DiffVisibleRow;
+pub use diff::FileDiff;
+pub use diff::FileStatus;
+pub use diff::HeadlessDiff;
+pub use diff::Hunk;
+pub use diff::Line;
+pub use diff::LineKind;
+pub use diff::LineRef;
+pub use diff::Side;
+pub use diff::SplitRow;
+pub use diff::aria_diff_file;
+pub use diff::aria_diff_line;
+pub use diff::aria_diff_region;
+pub use diff::pair_lines;
+pub use diff::word_diff;
 pub use disclosure::Disclosure;
 pub use disclosure::DisclosureEffect;
 pub use disclosure::DisclosureEvent;
@@ -126,6 +167,38 @@ pub use listbox::ListboxItem;
 pub use listbox::ListboxItemState;
 pub use listbox::Menu;
 pub use listbox::MenuItem;
+pub use markdown::CodeBlockCtx;
+pub use markdown::CodeBlockSlot;
+pub use markdown::DiagramBlockCtx;
+pub use markdown::DiagramSlot;
+pub use markdown::HeadingSlot;
+pub use markdown::InlineImageCtx;
+pub use markdown::InlineImageSlot;
+pub use markdown::MarkdownAlignment;
+pub use markdown::MarkdownBlock;
+pub use markdown::MarkdownDocument;
+pub use markdown::MarkdownHighlight;
+pub use markdown::MarkdownHighlightState;
+pub use markdown::MarkdownInline;
+pub use markdown::MarkdownListItem;
+pub use markdown::MarkdownSlots;
+pub use markdown::MarkdownTaskState;
+pub use markdown::MathBlockCtx;
+pub use markdown::MathSlot;
+pub use markdown::ParagraphSlot;
+pub use markdown::TaskBoxSlot;
+pub use markdown::TaskToggleHandler;
+pub use markdown::apply_task_toggle;
+pub use markdown::aria_markdown_document;
+pub use markdown::aria_markdown_heading;
+pub use markdown::aria_markdown_task;
+pub use markdown::find_source_ranges;
+pub use markdown::markdown_highlight_key;
+pub use menu_aim::AimMoveIntent;
+pub use menu_aim::MenuAimConfig;
+pub use menu_aim::MenuAimTracker;
+pub use menu_aim::evaluate_aim_move;
+pub use menu_aim::resolve_submenu_side;
 pub use navigation_stack::DEFAULT_COMMIT_PROGRESS;
 pub use navigation_stack::DEFAULT_COMMIT_VELOCITY;
 pub use navigation_stack::DEFAULT_EDGE_WIDTH;
@@ -143,6 +216,23 @@ pub use navigation_stack::NavigationStackState;
 pub use navigation_stack::NavigationSwipeConfig;
 pub use navigation_stack::decode_navigation_key;
 pub use navigation_stack::page_offsets;
+#[cfg(feature = "node-graph")]
+pub use node_graph::{
+    ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_GROUP_SIZE,
+    DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS,
+    DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter, EdgeStroke,
+    EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
+    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
+    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
+    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
+    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
+    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
+    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
+    edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint, port_el_key,
+    port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase,
+    validate_connection, would_create_cycle,
+};
 pub use number_field::CodecCommitOutcome;
 pub use number_field::CodecDraft;
 pub use number_field::CodecScrubContext;
@@ -242,6 +332,51 @@ pub use slider::RangeSliderSpec;
 pub use slider::Slider;
 pub use slider::SliderChangeHandler;
 pub use slider::SliderSpec;
+pub use sortable::AutoScrollConfig;
+pub use sortable::AutoScrollStep;
+pub use sortable::DEFAULT_EDGE_ZONE;
+pub use sortable::DEFAULT_INTERVAL;
+pub use sortable::DEFAULT_MAX_SPEED;
+pub use sortable::DEFAULT_MIN_SPEED;
+pub use sortable::MAX_AUTO_SCROLL_DT;
+pub use sortable::SORTABLE_DRAG_SLOP;
+pub use sortable::SortableAxis;
+pub use sortable::SortableDropOnto;
+pub use sortable::SortableEffect;
+pub use sortable::SortableEvent;
+pub use sortable::SortableItemBounds;
+pub use sortable::SortableKeyboardMode;
+pub use sortable::SortableMove;
+pub use sortable::SortableMultiMove;
+pub use sortable::SortablePhase;
+pub use sortable::SortableState;
+pub use sortable::SortableTarget;
+pub use sortable::announce_sortable;
+pub use sortable::apply_multi_move;
+pub use sortable::apply_single_move;
+pub use sortable::aria_sortable_item;
+pub use sortable::aria_sortable_list;
+pub use sortable::compute_auto_scroll;
+pub use sortable::compute_auto_scroll_axis;
+pub use sortable::is_multi_move_noop;
+pub use sortable::resolve_sortable_target;
+pub use split::SplitScope;
+pub use split_drag::DragAnchor;
+pub use split_drag::DragDirection;
+pub use split_drag::SplitDragConfig;
+pub use split_drag::SplitDragEffect;
+pub use split_drag::SplitDragEffects;
+pub use split_drag::SplitDragEvent;
+pub use split_drag::SplitDragState;
+pub use split_drag::SplitKeyAxis;
+pub use split_drag::SplitKeyConfig;
+pub use split_drag::SplitKeyOutcome;
+pub use split_drag::clamp_ratio;
+pub use split_drag::clamp_value;
+pub use split_drag::is_primary_click;
+pub use split_drag::ratio_bounds;
+pub use split_drag::step as step_split_drag;
+pub use split_drag::step_key as step_split_key;
 pub use swipe_row::DEFAULT_ACTION_WIDTH;
 pub use swipe_row::DEFAULT_FULL_SWIPE_FRACTION;
 pub use swipe_row::DEFAULT_FULL_SWIPE_HYSTERESIS;
@@ -262,14 +397,58 @@ pub use swipe_row::swipe_menu_key;
 pub use tab_strip::aria_tab;
 pub use tab_strip::aria_tab_list;
 pub use tab_strip::next_active_after_close;
+pub use tab_strip::TAB_DRAG_SLOP;
+pub use tab_strip::TabDragCommit;
+pub use tab_strip::TabDragPhase;
+pub use tab_strip::TabDragState;
+pub use tab_strip::TabReorderHandler;
+pub use tab_strip::TabStrip;
+pub use tab_strip::TabStripItem;
+pub use tab_strip::TabStripItemState;
+pub use tab_strip::aria_tab_close;
 pub use tab_strip::next_active_after_close_id;
+pub use tab_strip::tab_partition_for_groups;
+pub use tab_strip::tab_strip_drag_auto_scroll;
 pub use table::CellCoord;
 pub use table::CellSelection;
 pub use table::ColumnResizeDrag;
+pub use table::GridCellEdit;
+pub use table::GridCommitKind;
+pub use table::GridCommitOutcome;
+pub use table::GridEditEffect;
+pub use table::GridEditEvent;
+pub use table::GridEditKeyAction;
+pub use table::GridEditPhase;
+pub use table::GridEditState;
+pub use table::GridEditorKeyOutcome;
+pub use table::GridMove;
 pub use table::SortDir;
 pub use table::TableRole;
 pub use table::TableRowNesting;
+pub use table::Table;
+pub use table::TableCellSelectHandler;
+pub use table::TableColumnSpec;
+pub use table::TableHeaderRender;
+pub use table::TableHeaderRenderState;
+pub use table::TableRowIdFn;
+pub use table::TableRowNestingFn;
+pub use table::TableRowRender;
+pub use table::TableRowRenderState;
+pub use table::TableSortHandler;
+pub use table::TableState;
+pub use table::TableStateRef;
 pub use table::TreeGridKeyAction;
+pub use table::aria_cell_selected;
+pub use table::aria_row_header;
+pub use table::format_tsv;
+pub use table::format_tsv_range;
+pub use table::parse_tsv;
+pub use table::plan_tsv_paste;
+pub use table::plan_tsv_paste_in_range;
+pub use table::step_cell_coord;
+pub use table::step_grid_edit;
+pub use table::table_cell_key;
+pub use table::table_row_key;
 pub use tabs::TabActivation;
 pub use tabs::TabItem;
 pub use tabs::TabState;
@@ -308,8 +487,21 @@ pub use tree::TreeNodeState;
 pub use tree::TreeRow;
 pub use tree::TreeState;
 pub use tree::VisibleTreeRow;
+pub use tree::DEFAULT_TREE_DROP_EDGE_FRACTION;
+pub use tree::Tree;
+pub use tree::TreeDropPosition;
+pub use tree::TreeDropTarget;
+pub use tree::TreeRowRender;
+pub use tree::TreeRowRenderState;
+pub use tree::TreeStateRef;
+pub use tree::TreeToggleHandler;
+pub use tree::can_drop_tree_node;
 pub use tree::flatten_visible;
+pub use tree::resolve_tree_drop;
+pub use tree::resolve_tree_reparent;
+pub use tree::tree_item_key;
 pub use zoom_pan::CanvasBounds;
+pub use zoom_pan::WheelMode;
 pub use zoom_pan::ZoomPan;
 pub use zoom_pan::ZoomPanEffect;
 pub use zoom_pan::ZoomPanEvent;
@@ -320,7 +512,7 @@ pub use zoom_pan::ZoomPanView;
 
 use std::rc::Rc;
 
-use rune::{El, StateAccess, Tx, TxHandler};
+use rune::{El, IntoPressHandler, StateAccess, Tx, TxHandler};
 
 /// Type-erased notification callback taking `(state, value, tx)`.
 pub type Notify<T> = Rc<dyn Fn(StateAccess<'_>, T, &mut Tx)>;
@@ -350,11 +542,9 @@ pub(crate) fn pin_opt_lens<T, F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut T
     f
 }
 
-type Apply = Box<dyn FnOnce(El) -> El>;
-
 /// Handlers collected by a builder and attached to its root once built (unless disabled).
 #[derive(Default)]
-pub struct Acts(Vec<Apply>);
+pub struct Acts(Vec<TxHandler>);
 
 impl Acts {
     /// Creates an empty handler collection.
@@ -367,25 +557,25 @@ impl Acts {
     }
     /// Queues a state-typed press handler.
     pub fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press(f)));
+        self.0.push(f.into_tx_handler());
     }
     /// Queues a state-typed press handler receiving [`Tx`].
     pub fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
+        self.0.push(TxHandler::new(f));
     }
     /// Queues a state-independent press handler receiving [`Tx`].
     pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
+        self.0.push(TxHandler::any(f));
     }
     /// Queues a pre-erased [`TxHandler`] press handler (dropped when disabled).
     pub fn press_handler(&mut self, handler: TxHandler) {
-        self.0.push(Box::new(move |e: El| e.on_press_handler(handler)));
+        self.0.push(handler);
     }
     /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
     pub fn apply(self, mut e: El, enabled: bool) -> El {
         if enabled {
-            for f in self.0 {
-                e = f(e);
+            for handler in self.0 {
+                e = e.on_press(handler);
             }
         }
         e

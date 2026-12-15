@@ -120,15 +120,15 @@ fn a_window_event_keeps_the_owed_frame_but_draws_it_in_full() {
     assert_eq!(frame, TimerFrame::QuietPending { asked: now }, "a later ask keeps the first ask's time");
 }
 
-fn surface_config_sized(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn surface_config_sized(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width,
         height,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 1,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -322,4 +322,184 @@ fn acquire_checked_counts_native_metal_occluded_as_skipped_not_failed() {
     assert_eq!(res, Err(Missed::Timeout));
     assert_eq!(meter.totals().skipped, 1);
     assert_eq!(meter.totals().timeouts, 1);
+}
+
+#[test]
+fn acquire_slot_busy_counts_as_skipped_while_next_drawable_nil_counts_as_timeout() {
+    use std::sync::Arc;
+    use super::{Missed, TimeoutCause, acquire_checked_with_timeout_cause};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("slot-busy", Arc::default());
+    let mut cause = None;
+
+    let res: Result<(), Missed> = acquire_checked_with_timeout_cause(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        Some(&mut cause),
+        || Err(Missed::Timeout),
+        || TimeoutCause::SlotBusy,
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(cause, Some(TimeoutCause::SlotBusy));
+    assert_eq!(meter.totals().skipped, 1, "expected GPU-slot pressure counts as skipped");
+    assert_eq!(meter.totals().timeouts, 0, "expected GPU-slot pressure must not count as timeout");
+
+    let res: Result<(), Missed> = acquire_checked_with_timeout_cause(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        Some(&mut cause),
+        || Err(Missed::Timeout),
+        || TimeoutCause::NextDrawableNil,
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(cause, Some(TimeoutCause::NextDrawableNil));
+    assert_eq!(meter.totals().timeouts, 1, "nextDrawable nil counts as a real timeout");
+}
+
+#[test]
+fn acquire_reconfigure_failure_emits_surface_configure_failed_and_recovery_resets_window() {
+    use std::sync::{Arc, Mutex};
+    use super::{Missed, acquire_checked_with};
+    use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            crate::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("pacing-win", Arc::default());
+
+    let res: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        false,
+        || Err(Missed::Outdated),
+        || Err("swapchain refused".into()),
+    );
+    assert_eq!(res, Err(Missed::Unconfigured));
+    {
+        let list = crate::sync::lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Surface);
+        assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+        assert_eq!(list[0].code(), DiagnosticCode::SurfaceConfigureFailed);
+        assert_eq!(list[0].window(), Some("pacing-win"));
+        assert!(list[0].message().contains("swapchain refused"));
+    }
+
+    // A successful reconfigure resets this window's dedup bucket so a later identical failure surfaces.
+    let mut attempts = 0u8;
+    let recovered: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        false,
+        || {
+            attempts += 1;
+            if attempts == 1 { Err(Missed::Outdated) } else { Ok(()) }
+        },
+        || Ok(()),
+    );
+    assert_eq!(recovered, Ok(()));
+
+    let again: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        0,
+        &mut meter,
+        false,
+        false,
+        || Err(Missed::Outdated),
+        || Err("swapchain refused".into()),
+    );
+    assert_eq!(again, Err(Missed::Unconfigured));
+    assert_eq!(crate::sync::lock_unpoisoned(&seen).len(), 2);
+}
+
+#[test]
+fn windows_qpc_validation_rejects_bogus_samples_and_falls_back_to_60hz_without_panicking() {
+    use super::super::poll_pace::{
+        dwm_grid_from_raw, next_vblank_from_raw, validated_refresh_interval,
+    };
+
+    let now = crate::time::now();
+    let freq = 10_000_000i64; // 10 MHz
+    let p60 = 166_667u64;
+
+    // Zero qpcVBlank, non-positive qpc_now, wrapped > i64::MAX, future > period, stale > 1 s,
+    // absurd periods (1 Hz RDP sentinel, 0, i64::MAX), and absurd frequencies all fall back
+    // cleanly to 60 Hz TIMER_FRAME without panicking.
+    let invalid_cases = [
+        (i64::MAX / 2, freq, 0u64, p60, 60u32, 1u32),
+        (0, freq, 1_000_000, p60, 60, 1),
+        (-10, freq, 1_000_000, p60, 60, 1),
+        (1_000_000, freq, i64::MAX as u64 + 1, p60, 60, 1),
+        (1_000_000, freq, 1_000_000, i64::MAX as u64 + 1, 60, 1),
+        (1_000_000, freq, 1_500_000, p60, 60, 1),         // +50 ms future (> 16.67 ms period)
+        (50_000_000, freq, 30_000_000, p60, 60, 1),       // -2 s stale (> 1 s)
+        (1_000_000, freq, 1_000_000, 10_000_000, 1, 1),   // 1 Hz RDP sentinel
+        (1_000_000, freq, 1_000_000, 290, 0, 0),          // 29 us period, no rateRefresh
+        (1_000_000, freq, 1_000_000, i64::MAX as u64, 0, 0),
+        (1_000_000, 0, 1_000_000, p60, 60, 1),            // zero freq
+        (1_000_000, -10_000_000, 1_000_000, p60, 60, 1),  // negative freq
+        (1_000_000, 1, 1_000_000, p60, 60, 1),            // absurd 1 Hz freq
+        (1_000_000, i64::MAX, 1_000_000, p60, 60, 1),     // absurd huge freq
+    ];
+    for (qpc_now, qpc_freq, qpc_vblank, qpc_period, r_num, r_den) in invalid_cases {
+        assert_eq!(
+            dwm_grid_from_raw(now, qpc_now, qpc_freq, qpc_vblank, qpc_period, r_num, r_den),
+            None,
+            "invalid QPC sample ({qpc_now}, {qpc_freq}, {qpc_vblank}, {qpc_period}, {r_num}/{r_den}) must be rejected"
+        );
+        assert_eq!(
+            next_vblank_from_raw(now, qpc_now, qpc_freq, qpc_vblank, qpc_period, r_num, r_den),
+            now + super::TIMER_FRAME
+        );
+    }
+
+    // Valid past and immediate upcoming (<= 1 period) vblanks snap cleanly into the future
+    // without skipping a full refresh or returning a 0 ns spin.
+    let next_past = next_vblank_from_raw(now, 1_000_000, freq, 950_000, p60, 60, 1);
+    assert!(next_past > now + Duration::from_millis(10) && next_past < now + Duration::from_millis(13));
+    let next_upcoming = next_vblank_from_raw(now, 1_000_000, freq, 1_050_000, p60, 60, 1);
+    assert_eq!(next_upcoming, now + Duration::from_millis(5));
+
+    // Refresh-rate validator rejects unknown, 0, 1 Hz RDP sentinel, sub-10 Hz, and >1000 Hz.
+    assert_eq!(validated_refresh_interval(None), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(0)), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(1_000)), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(5_000)), super::TIMER_FRAME);
+    assert_eq!(validated_refresh_interval(Some(2_000_000)), super::TIMER_FRAME);
+    assert_eq!(
+        validated_refresh_interval(Some(120_000)),
+        Duration::from_nanos(1_000_000_000_000 / 120_000)
+    );
 }

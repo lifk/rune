@@ -19,36 +19,110 @@ pub(in crate::runtime) mod joined;
 pub(in crate::runtime) struct Reorder {
     /// How far each moved row's top jumped: where it was drawn, less where it now lays out.
     jumps: HashMap<NodeId, f32>,
+    old_at: HashMap<NodeId, usize>,
+    kept: Vec<(NodeId, usize)>,
+    before: Vec<(usize, NodeId)>,
+    was: HashMap<NodeId, f32>,
 }
 
 impl Reorder {
     /// Measures a commit taking the stack from `old` to `new` presented order, given each row's
-    /// presented height (`None` for a row with none) and the gap between rows. A commit that
-    /// lands its changes (`animates` false) moves nothing.
-    pub(in crate::runtime) fn measure(&mut self, animates: bool, old: &[NodeId], new: &[NodeId], gap: f32, h: impl Fn(NodeId) -> Option<f32>) {
+    /// presented height (`None` for a row with none), its old and new effective vertical margins
+    /// `(top, bottom)`, and the gap between rows. A commit that lands its changes (`animates`
+    /// false) moves nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn measure(
+        &mut self,
+        animates: bool,
+        old: &[NodeId],
+        new: &[NodeId],
+        gap: f32,
+        h: impl Fn(NodeId) -> Option<f32>,
+        old_margin: impl Fn(NodeId) -> (f32, f32),
+        new_margin: impl Fn(NodeId) -> (f32, f32),
+    ) {
         self.jumps.clear();
-        if !animates || old == new { return; }
-        let old_at: HashMap<NodeId, usize> = old.iter().enumerate().filter(|(_, id)| h(**id).is_some()).map(|(k, id)| (*id, k)).collect();
-        let kept: Vec<(NodeId, usize)> = new.iter().filter_map(|id| old_at.get(id).map(|&k| (*id, k))).collect();
-        if kept.windows(2).all(|w| w[0].1 < w[1].1) { return; }
-        let mut before: Vec<(usize, NodeId)> = kept.iter().map(|&(id, k)| (k, id)).collect();
-        before.sort_unstable_by_key(|&(k, _)| k);
+        if !animates || old == new {
+            return;
+        }
+        self.old_at.clear();
+        self.old_at.extend(
+            old.iter()
+                .enumerate()
+                .filter(|(_, id)| h(**id).is_some())
+                .map(|(k, id)| (*id, k)),
+        );
+        self.kept.clear();
+        self.kept.extend(
+            new.iter()
+                .filter_map(|id| self.old_at.get(id).map(|&k| (*id, k))),
+        );
+        if self.kept.windows(2).all(|w| w[0].1 < w[1].1) {
+            return;
+        }
+        self.before.clear();
+        self.before.extend(self.kept.iter().map(|&(id, k)| (k, id)));
+        self.before.sort_unstable_by_key(|&(k, _)| k);
         let mut top = 0.0;
-        let mut was: HashMap<NodeId, f32> = HashMap::default();
-        for (_, id) in before {
-            was.insert(id, top);
-            top += h(id).unwrap_or(0.0) + gap;
+        self.was.clear();
+        for (idx, &(_, id)) in self.before.iter().enumerate() {
+            if idx > 0 {
+                top += gap;
+            }
+            let (mt, mb) = old_margin(id);
+            top += mt;
+            self.was.insert(id, top);
+            top += h(id).unwrap_or(0.0) + mb;
         }
         let mut top = 0.0;
-        for (id, _) in kept {
-            let jump = was[&id] - top;
-            if jump.abs() > 1.0 / 64.0 { self.jumps.insert(id, jump); }
-            top += h(id).unwrap_or(0.0) + gap;
+        for (idx, &(id, _)) in self.kept.iter().enumerate() {
+            if idx > 0 {
+                top += gap;
+            }
+            let (mt, mb) = new_margin(id);
+            top += mt;
+            let jump = self.was[&id] - top;
+            if jump.abs() > 1.0 / 64.0 {
+                self.jumps.insert(id, jump);
+            }
+            top += h(id).unwrap_or(0.0) + mb;
         }
     }
 
     pub(in crate::runtime) fn jump(&self, id: NodeId) -> f32 {
         self.jumps.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// Clears and releases transient reorder scratch buffers while idle and trims excess `jumps`
+    /// capacity.
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::{shrink_clear, shrink_map};
+        shrink_map(&mut self.jumps, 16);
+        self.old_at.clear();
+        shrink_map(&mut self.old_at, 0);
+        shrink_clear(&mut self.kept, 0);
+        shrink_clear(&mut self.before, 0);
+        self.was.clear();
+        shrink_map(&mut self.was, 0);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.jumps
+            .capacity()
+            .saturating_mul(size_of::<(NodeId, f32)>() + 1)
+            .saturating_add(
+                self.old_at
+                    .capacity()
+                    .saturating_mul(size_of::<(NodeId, usize)>() + 1),
+            )
+            .saturating_add(self.kept.capacity().saturating_mul(size_of::<(NodeId, usize)>()))
+            .saturating_add(self.before.capacity().saturating_mul(size_of::<(usize, NodeId)>()))
+            .saturating_add(
+                self.was
+                    .capacity()
+                    .saturating_mul(size_of::<(NodeId, f32)>() + 1),
+            )
     }
 }
 
@@ -75,18 +149,18 @@ impl RuntimeCore {
     /// both together avoids first moving by the tray's height and then back by the row's.
     pub(in crate::runtime) fn live_tail(&self, nodes: &[Node], i: usize, tx: &Tx, stack: &mut Stack) -> Option<std::ops::Range<usize>> {
         let node = &nodes[i];
-        if !matches!(tx.commit, Commit::Animate | Commit::Unprompted) || node.instant_changes || !tx.growth_asked().iter().any(|(key, _)| node.named(key)) { return None; }
-        let list = self.commit.virtuals.get(&node.path)?;
+        if !matches!(tx.commit, Commit::Animate | Commit::Unprompted) || node.instant_changes() || !tx.growth_asked().iter().any(|(key, _)| node.named(key)) { return None; }
+        let list = self.commit.virtuals.get(node.path.as_str())?;
         let scroll = self.tree.id_of_path(&list.scroll_path)?;
         if list.nested || list.replaced_view() || list.drawn.is_empty() || !self.scroll.scrolls.get(&scroll)?.pinned() { return None; }
         // The list's own tail is the viewport's tail only if nothing extends below it.
         // A toolbar *after* the list may cover even its last overscanned rows.
-        let parent = node.parent?;
-        if nodes[parent].id != scroll || nodes[i + 1..].iter().take_while(|n| n.parent >= Some(parent))
-            .any(|n| n.parent == Some(parent) && n.target[3] > node.target[3]) { return None; }
+        let parent = node.parent()?;
+        if nodes[parent].id != scroll || nodes[i + 1..].iter().take_while(|n| n.parent() >= Some(parent))
+            .any(|n| n.parent() == Some(parent) && n.target[3] > node.target[3]) { return None; }
         let range = list.visible_range(0.0, true);
         if (stack.viewport_height - list.viewport).abs() >= 1.0 / 64.0
-            && let Some((_, row, room)) = tx.tail_rooms_asked().iter().rev().find(|(key, _, _)| node.named(key))
+            && let Some((_, row, room)) = tx.tail_rooms_asked().iter().rfind(|(key, _, _)| node.named(key))
         {
             if !range.contains(&list.index_of(row)?) { return None; }
             stack.handoff = self.tree.tail_handoff(&self.scene, &self.motion.grows, nodes, i, parent, row, room)?;
@@ -96,7 +170,7 @@ impl RuntimeCore {
 
     /// How far node `i`, a growth row, jumped because its stack's rows changed order this commit.
     pub(in crate::runtime) fn reorder_jump(&self, nodes: &[Node], i: usize) -> f32 {
-        nodes[i].parent.and_then(|p| self.motion.stacks.get(&nodes[p].id)).map_or(0.0, |s| s.reorder.jump(nodes[i].id))
+        nodes[i].parent().and_then(|p| self.motion.stacks.get(&nodes[p].id)).map_or(0.0, |s| s.reorder.jump(nodes[i].id))
     }
 
     /// Starts row `id`'s offset `jump` points down from where it shows, so it stays where it was

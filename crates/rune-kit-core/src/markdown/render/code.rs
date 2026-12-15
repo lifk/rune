@@ -1,0 +1,497 @@
+//! Monospace and fenced blocks: code blocks, syntax spans, diff fences, Mermaid diagrams, and
+//! deeply nested plain tails.
+
+mod overflow;
+
+use super::super::*;
+use super::Renderer;
+pub(in crate::markdown) use overflow::code_overflows_at;
+#[cfg(test)]
+use overflow::{test_overflow_cache_counts, test_rest_code_caches};
+
+/// Shell languages, which [`MarkdownStyle::shell_code`] styles apart (`markdown.tsx`'s list).
+const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "terminal"];
+/// Plain-text fence names, which [`MarkdownStyle::plain_code_text`] colours as a fence with none.
+const PLAIN_TEXT: [&str; 4] = ["text", "txt", "plain", "plaintext"];
+
+/// Prepares `code`, `spans`, and `highlights` for rich rendering in `style`, returning
+/// `(shown_text, spans, highlights, uncopied_pad_ranges)`.
+///
+/// Monospace styles (or inputs without tabs) keep `spans` and its [`rune::text::SpanProof`]
+/// intact. Non-monospace styles containing tabs pad each tab with uncopied spaces to the next
+/// four-column stop and remap byte offsets via [`rune::text::CertifiedSpans::remap_ranges`],
+/// invalidating the pre-shift proof.
+fn prepare_code_spans<'a>(
+    code: &'a str,
+    mut spans: rune::text::CertifiedSpans,
+    mut highlights: Vec<TextHighlight>,
+    style: TextStyle,
+) -> (
+    std::borrow::Cow<'a, str>,
+    rune::text::CertifiedSpans,
+    Vec<TextHighlight>,
+    Vec<(usize, usize)>,
+) {
+    if !code.contains('\t') || matches!(style.family, Family::Mono | Family::SystemMono) {
+        return (std::borrow::Cow::Borrowed(code), spans, highlights, Vec::new());
+    }
+    let mut shown = String::with_capacity(code.len() + code.len() / 8);
+    // (source byte, shown byte, pad, padding so far including this tab's)
+    let mut tabs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut col = 0;
+    for (i, c) in code.char_indices() {
+        if c == '\t' {
+            let pad = 3 - col % 4;
+            let total = tabs.last().map_or(0, |t| t.3) + pad;
+            tabs.push((i, shown.len(), pad, total));
+            shown.push('\t');
+            shown.extend(std::iter::repeat_n(' ', pad));
+            col += pad + 1;
+            continue;
+        }
+        col = if c == '\n' { 0 } else { col + 1 };
+        shown.push(c);
+    }
+    let shift = |b: u32| match tabs.partition_point(|t| (t.0 as u32) < b) {
+        0 => b,
+        n => b + tabs[n - 1].3 as u32,
+    };
+    spans.remap_ranges(|start, end| (shift(start), shift(end)));
+    for hl in &mut highlights {
+        (hl.start, hl.end) = (shift(hl.start), shift(hl.end));
+    }
+    let uncopied = tabs.into_iter().map(|t| (t.1 + 1, t.1 + 1 + t.2)).collect();
+    (std::borrow::Cow::Owned(shown), spans, highlights, uncopied)
+}
+
+/// Code as rich text with `spans` and `highlights` (byte ranges of `code`). Text layout widens
+/// tabs in a monospace `style` to four-column stops itself; in any other family it draws a tab
+/// as one space, so each tab is padded with uncopied spaces to the next stop: lines line up and a
+/// copy still gets the tab.
+fn tabbed(
+    code: &str,
+    spans: rune::text::CertifiedSpans,
+    highlights: Vec<TextHighlight>,
+    style: TextStyle,
+) -> El {
+    let (shown, spans, highlights, uncopied) = prepare_code_spans(code, spans, highlights, style);
+    uncopied.into_iter().fold(
+        El::rich_certified(shown, spans).text_highlights(highlights),
+        |el, (start, end)| el.uncopied(start..end),
+    )
+}
+
+impl Renderer<'_> {
+    pub(in crate::markdown) fn wrap_code_default(&self) -> bool {
+        self.code_frame.as_ref().is_some_and(|w| w.wrap_default)
+    }
+
+    pub(in crate::markdown) fn wraps_code(&self, index: usize, code: &str) -> bool {
+        match self.code_frame.as_ref().and_then(|w| w.wrap.as_ref()) {
+            Some(f) => f(index, code),
+            None => self.wrap_code_default(),
+        }
+    }
+
+    pub(in crate::markdown) fn code(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> El {
+        let s = &self.s;
+        let highlights = self.text_highlights_for(code, map);
+        let shell = s.shell.filter(|_| source.and_then(|src| src.lang.as_deref()).is_some_and(|l| SHELLS.iter().any(|sh| l.eq_ignore_ascii_case(sh))));
+        let plain = source.and_then(|src| src.lang.as_deref()).is_none_or(|l| PLAIN_TEXT.iter().any(|p| l.eq_ignore_ascii_case(p)));
+        let (fill, border, ink) = match shell {
+            Some(sh) => (sh.fill, sh.border, sh.text),
+            None if plain => (s.code_block_fill, s.code_block_border, s.plain_code_text.or(s.code_text).unwrap_or(s.text)),
+            None => (s.code_block_fill, s.code_block_border, s.code_text.unwrap_or(s.text)),
+        };
+        let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
+        let body = if shell.is_some() {
+            tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
+        } else if !needs_tab_pad && !s.syntax.has_weights() {
+            match self.color_syntax_spans(code, source) {
+                Some(cspans) if !cspans.is_empty() => rich(code, Vec::new()).color_spans_shared(cspans),
+                _ => rich(code, Vec::new()),
+            }
+            .text_highlights(highlights)
+        } else if !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
+            match shared {
+                rune::SharedSpans::Empty => rich(code, Vec::new()),
+                rune::SharedSpans::Shared(rc) => El::rich_shared(code, rc),
+                other => rich(code, other.into_vec()),
+            }
+            .text_highlights(highlights)
+        } else {
+            let spans = self.certified_syntax_spans(code, source);
+            tabbed(code, spans, highlights, s.code_block)
+        }
+        .font(s.code_block)
+        .color(ink)
+        .by_line();
+        // Under `scroll_wide`, unwrapped code sits inside `scroll_x()` with unconstrained width
+        // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
+        // and keeps `shape_key`/`style_key` identical across wrap toggles so already-shaped lines
+        // rebreak in place without reshaping.
+        let body = if wrapped || self.scroll_wide {
+            body.wrap_anywhere().wrap_greedy()
+        } else if self.wrap_anywhere {
+            body.wrap_anywhere()
+        } else {
+            body
+        };
+        let body = self.with_reveal(body).copy_breaks(2, 2);
+        // `.highlights`' `border: 0.5px` takes its device pixel each side, inside which the padding sits.
+        // Code reads left to right in any document, as `markdown.css` isolates it.
+        let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
+        let frame = if self.has_streaming_motion() { frame.growth_card(0.0, 36.0) } else { frame };
+        if self.scroll_wide {
+            // Keep `frame -> scroll -> pad -> body` in both states so toggling wrap keeps `body`'s
+            // `NodeId` (preventing word-reveal replay and selection loss), while leaving the
+            // unwrapped tree identical to `scroll_wide(true)` without wrapping.
+            let viewport = if wrapped {
+                col().key("scroll").w_full()
+            } else {
+                let v = col().key("scroll").w_full().scroll_x();
+                if s.wide_fade > 0.0 { v.scroll_edge_fade(s.wide_fade) } else { v }
+            };
+            let inner = col().px(s.code_block_pad[0]).py(s.code_block_pad[1]);
+            let inner = if wrapped {
+                inner.w_full().child(self.select(body.w_full()))
+            } else {
+                inner.child(self.select(body))
+            };
+            return frame.child(viewport.child(inner));
+        }
+        frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
+    }
+
+    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` whenever
+    /// `!self.s.syntax.has_weights()`, avoiding 92-byte [`Span`] allocation while reusing the
+    /// streaming lexer's settled frontier on open fences.
+    pub(in crate::markdown) fn color_syntax_spans(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+    ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
+        if self.s.syntax.has_weights() {
+            return None;
+        }
+        let src = source.filter(|_| self.s.highlight)?;
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(std::rc::Rc::from([]));
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(std::rc::Rc::from([]));
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(std::rc::Rc::from([]));
+        }
+        if self.streaming && src.open {
+            self.highlighter.color_spans_streaming(lang, prefix, &self.s.syntax, 0)
+        } else {
+            self.highlighter.shared_color_spans(lang, prefix, &self.s.syntax, 0)
+        }
+    }
+
+    /// Cached shared spans for settled code fences (returns `None` while an open streaming fence
+    /// is still growing so streaming fences keep reusing the incremental lexer frontier).
+    fn shared_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<rune::SharedSpans> {
+        let src = source.filter(|_| self.s.highlight)?;
+        if self.streaming && src.open {
+            return None;
+        }
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        Some(rune::SharedSpans::from_shared(
+            self.highlighter.shared_spans(lang, prefix, &self.s.syntax, 0),
+        ))
+    }
+
+    /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual
+    /// emitted token spans under `self.s.syntax` (including any theme weights) and reusing the
+    /// streaming highlighter's settled frontier while an open fence grows.
+    pub(in crate::markdown) fn certified_syntax_spans(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+    ) -> rune::text::CertifiedSpans {
+        let Some(src) = source.filter(|_| self.s.highlight) else {
+            return rune::text::CertifiedSpans::new();
+        };
+        let lang = src.lang.as_deref();
+        // The built-in highlighter leaves other languages plain (and all languages plain without
+        // the `syntax` feature); skip the cache for those.
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return rune::text::CertifiedSpans::new();
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return rune::text::CertifiedSpans::new();
+        }
+        let Some(prefix) = code.get(..src.coloured) else {
+            return rune::text::CertifiedSpans::new();
+        };
+        if prefix.is_empty() {
+            return rune::text::CertifiedSpans::new();
+        }
+        if self.streaming && src.open {
+            self.highlighter
+                .certified_spans_streaming(lang, prefix, &self.s.syntax, 0)
+        } else {
+            self.highlighter
+                .certified_spans(lang, prefix, &self.s.syntax, 0)
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::markdown) fn syntax_spans(&self, code: &str, source: Option<&Source>) -> Vec<Span> {
+        self.certified_syntax_spans(code, source).into_vec()
+    }
+
+    /// One row per line, so added and removed lines are tinted opaquely edge to edge and text
+    /// colours meet the style's active contrast floor against the painted row fill.
+    pub(in crate::markdown) fn diff(&self, src: &str, map: Option<&SpanMap>) -> El {
+        let s = &self.s;
+        let all_hl = self.text_highlights_for(src, map);
+        let base_fill = Color { a: 1.0, ..s.code_block_fill };
+        let mut c = col().role("code").dir(rune::Direction::Ltr).w_full().py(s.code_block_pad[1]).radius(s.code_block_radius).fill(s.code_block_fill).border(0.5, s.code_block_border).border_layout();
+        if self.streaming_motion {
+            c = c.growth_card(s.code_block_pad[1], s.code_block_pad[1] * 2.0);
+        }
+        let mut line_start = 0usize;
+        let last = src.split('\n').count() - 1;
+        for (n, line) in src.split('\n').enumerate() {
+            let line_end = line_start + line.len();
+            let line_hl: Vec<TextHighlight> = all_hl
+                .iter()
+                .filter_map(|h| {
+                    let r = h.range();
+                    let a = r.start.max(line_start);
+                    let b = r.end.min(line_end);
+                    (a < b).then(|| h.clone().with_range((a - line_start)..(b - line_start)))
+                })
+                .collect();
+            line_start = line_end + 1;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let header = ["@@", "diff ", "index ", "--- ", "+++ "].iter().any(|p| line.starts_with(p));
+            let (tint, color) = match line.as_bytes().first() {
+                _ if header => (None, s.diff_hunk),
+                Some(b'+') => (Some(s.diff_add), s.diff_add_text),
+                Some(b'-') => (Some(s.diff_remove), s.diff_remove_text),
+                _ => (None, s.text),
+            };
+            let row_fill = tint.map(|t| crate::tokens::legible::opaque_over(t, base_fill));
+            let color = crate::legible(color, row_fill.unwrap_or(base_fill), s.text_floor);
+            let shown = if line.is_empty() { " " } else { line };
+            let mut line_text = tabbed(shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
+            if self.wrap_anywhere {
+                line_text = line_text.wrap_anywhere();
+            }
+            let mut r = row()
+                .key(format!("l{n}"))
+                .w_full()
+                .px(s.code_block_pad[0])
+                .child(self.select(self.with_reveal(line_text).w_full()
+                    .copy_breaks(if n == 0 { 2 } else { 1 }, if n == last { 2 } else { 1 })));
+            if let Some(t) = row_fill {
+                r = r.fill(t);
+            }
+            c = c.child(r);
+        }
+        c
+    }
+
+    /// A diagram, drawn from its complete lines while its fence is still open; until any read
+    /// (or for a type it doesn't draw), its source as a code block. While [`Renderer::streaming`],
+    /// a fence whose header may yet draw shows nothing until it does, so the source never
+    /// flashes before the diagram.
+    ///
+    /// Only a live open fence is drawn from complete lines: a closed fence, or an open one whose
+    /// stream ended, is final and draws all its bytes, last unfinished line included.
+    pub(in crate::markdown) fn mermaid(
+        &self,
+        src: &str,
+        source: Option<&Source>,
+        map: Option<&SpanMap>,
+        index: usize,
+        avail_width: Option<f32>,
+    ) -> El {
+        let open = source.is_some_and(|s| s.open);
+        let live = self.streaming && open;
+        let lines = if live { source.and_then(|s| src.get(..s.coloured)).unwrap_or(src) } else { src };
+        let ctx = FenceContext {
+            language: "mermaid",
+            style: self.s,
+            ink: self.flow.get().ink.unwrap_or(self.s.text),
+            available_width: avail_width,
+            streaming: self.streaming,
+            streaming_motion: self.has_streaming_motion(),
+            open,
+            scroll_wide: self.scroll_wide,
+            index,
+        };
+        let rendered = if let Some(res) = self.renderers.as_ref().and_then(|r| r.render_diagram(lines, &ctx)) {
+            Some((false, res))
+        } else if let Some(global_fn) = renderers::global_diagram_renderer() {
+            Some((false, global_fn(lines, &ctx)))
+        } else {
+            #[cfg(feature = "mermaid")]
+            {
+                let fence = self.fence_doc.map(|document| rune_mermaid::FenceId {
+                    document,
+                    index,
+                    offset: map.and_then(|m| m.0.first()).map_or(0, |entry| entry.src_start as usize),
+                });
+                Some((
+                    true,
+                    crate::mermaid::diagram(
+                        lines,
+                        self.s,
+                        crate::mermaid::FenceState { streaming: self.streaming, open },
+                        fence,
+                    ),
+                ))
+            }
+            #[cfg(not(feature = "mermaid"))]
+            {
+                None
+            }
+        };
+        // The card sits in a bare holder, so a fence that draws nothing yet holds its place
+        // and the card mounts into it (fading in) rather than the block turning into one.
+        let holder = || col().w_full().transition(rune::Transition::none());
+        match rendered {
+            Some((_, Some(d))) => {
+                // Motion off: every change lands at once, and so does every node, edge and frame
+                // the drawing gains (its own transition would otherwise draw or grow them in).
+                let card = if self.streaming_motion { d } else { d.instant_changes().instant_entrances() }.key("card");
+                let card = match &self.diagram_frame {
+                    Some(f) => f(card, &DiagramFrame { index, source: lines, open }),
+                    None => card,
+                };
+                holder().child(card)
+            }
+            Some((_builtin, None)) => {
+                #[cfg(feature = "mermaid")]
+                if _builtin && live && crate::mermaid::may_draw(lines) {
+                    return holder();
+                }
+                // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.
+                col().w_full().child(self.code(src, source, map, false).key("source"))
+            }
+            None => {
+                if let Some(placeholder) = self
+                    .renderers
+                    .as_ref()
+                    .and_then(|r| r.render_diagram_placeholder(lines, &ctx))
+                    .or_else(|| renderers::global_diagram_placeholder().and_then(|f| f(lines, &ctx)))
+                {
+                    return holder().child(placeholder.key("placeholder"));
+                }
+                // Mermaid source fallback stays unwrapped; wrapping applies to regular code blocks.
+                self.code(src, source, map, false)
+            }
+        }
+    }
+
+    pub(super) fn deep_tail(&self, inl: &Inline, lines: usize, map: &SpanMap) -> El {
+        const CHUNK_CAP: usize = 32 * 1024;
+        let s = &self.s;
+        let flow = self.flow.get();
+        let pad = " ".repeat(flow.cols);
+        let label = rune::labels::label(rune::Label::MoreNestedLines(lines));
+        let header = el()
+            .key("more")
+            .role("note")
+            .label(label.clone())
+            .w_full()
+            .child(self.with_reveal(text(label)).font(s.code_block).color(s.muted).w_full().a11y_hidden());
+        let all_hl = self.text_highlights_for(&inl.text, Some(map));
+        let ink = flow.ink.unwrap_or(s.text);
+        let mut card = col()
+            .key("deep-tail")
+            .w_full()
+            .gap(4.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(s.code_block_radius)
+            .fill(s.code_block_fill)
+            .border(0.5, s.code_block_border)
+            .border_layout()
+            .child(header);
+
+        let full = inl.text.as_str();
+        let mut start = 0usize;
+        let mut chunk_idx = 0usize;
+        while start < full.len() || chunk_idx == 0 {
+            let max_end = (start + CHUNK_CAP).min(full.len());
+            let end = if max_end == full.len() {
+                full.len()
+            } else if let Some(rel_nl) = full.as_bytes()[start..max_end].iter().rposition(|&b| b == b'\n') {
+                start + rel_nl
+            } else {
+                let mut boundary = max_end;
+                while boundary > start && !full.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                if boundary > start {
+                    boundary
+                } else {
+                    let mut fwd = max_end + 1;
+                    while fwd < full.len() && !full.is_char_boundary(fwd) {
+                        fwd += 1;
+                    }
+                    fwd
+                }
+            };
+            let slice = &full[start..end];
+            let chunk_hl: Vec<TextHighlight> = all_hl
+                .iter()
+                .filter_map(|h| {
+                    let r = h.range();
+                    let a = r.start.max(start);
+                    let b = r.end.min(end);
+                    (a < b).then(|| h.clone().with_range((a - start)..(b - start)))
+                })
+                .collect();
+            let is_last = end >= full.len();
+            let mut chunk_text = tabbed(slice, rune::text::CertifiedSpans::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap().wrap_greedy();
+            if self.wrap_anywhere {
+                chunk_text = chunk_text.wrap_anywhere();
+            }
+            let node = self
+                .select(
+                    self.with_reveal(chunk_text)
+                        .w_full()
+                        .copy_prefix(pad.clone())
+                        .copy_breaks(if chunk_idx == 0 { 2 } else { 1 }, if is_last { 2 } else { 1 }),
+                )
+                .key(format!("c{chunk_idx}"));
+            card = card.child(node);
+            chunk_idx += 1;
+            if is_last {
+                break;
+            }
+            start = if full.as_bytes().get(end) == Some(&b'\n') { end + 1 } else { end };
+        }
+        card
+    }
+}
+
+#[cfg(test)]
+#[path = "code_tests.rs"]
+mod tests;

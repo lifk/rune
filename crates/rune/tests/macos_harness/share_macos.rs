@@ -17,7 +17,6 @@ pub fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::RefCell;
-    use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
@@ -27,6 +26,8 @@ mod mac {
     use objc2::{class, msg_send};
     use objc2_foundation::NSString;
     use rune::*;
+
+    use crate::menu_key_equivalent_macos::cg::{CFRelease, CGEvent, CGEventCreateKeyboardEvent};
 
     struct Main;
     struct Second;
@@ -192,7 +193,7 @@ mod mac {
                 let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                 let Some(&rune_window) = baseline.iter().find(|&&w| {
                     let class: *const AnyObject = msg_send![w as *mut AnyObject, className];
-                    (*(class as *const NSString)).to_string().starts_with("Winit")
+                    (*(class as *const NSString)).to_string().starts_with("RuneWindow")
                 }) else {
                     panic!("no winit window to click");
                 };
@@ -222,9 +223,7 @@ mod mac {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightPostEventAccess() -> bool;
-        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
-        fn CGEventPostToPid(pid: i32, event: *mut c_void);
-        fn CFRelease(object: *mut c_void);
+        fn CGEventPostToPid(pid: i32, event: *mut CGEvent);
     }
 
     fn real_escape_key() {
@@ -235,7 +234,7 @@ mod mac {
                 let event = CGEventCreateKeyboardEvent(std::ptr::null(), 53, down);
                 assert!(!event.is_null(), "CoreGraphics made the Escape key event");
                 CGEventPostToPid(std::process::id() as i32, event);
-                CFRelease(event);
+                CFRelease(event.cast_const().cast());
             }
         }
     }

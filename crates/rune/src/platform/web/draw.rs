@@ -24,6 +24,19 @@ pub(super) enum CpuFallbackOutcome {
     Unchanged,
 }
 
+/// Boxed transient hand-over payload holding both canvases while the GPU warms up so [`Draw`]
+/// stays sized to `max(Cpu, Gpu)` instead of `Cpu + Gpu`.
+pub(super) struct HandingOver {
+    pub(super) cpu: cpu_canvas::CpuCanvas,
+    pub(super) side: GpuSide,
+    pub(super) seq: crate::machine::Seq,
+    pub(super) state: HandoverState,
+    /// `Gpu::error_gen` snapshot when hand-over began; any increment fails hand-over closed.
+    pub(super) baseline_error_gen: u64,
+    /// Keeps WebGL2's rAF sync poll alive until the active barrier resolves or is dropped.
+    pub(super) barrier: Option<DoneBarrier>,
+}
+
 /// Who draws the page's frames, and how far the GPU is (the native CPU-first window's
 /// `SurfaceMode`, with two canvases for its two surfaces).
 pub(super) enum Draw {
@@ -36,14 +49,7 @@ pub(super) enum Draw {
     /// `WaitingChecks`, and `WaitingDone`, the CPU canvas keeps painting animations and input
     /// redraws while zero extra GPU frames are submitted; once `onSubmittedWorkDone` resolves,
     /// `ReadyToFlip` draws an up-to-date GPU frame on the next rAF and swaps canvas visibility.
-    HandingOver {
-        cpu: cpu_canvas::CpuCanvas,
-        side: GpuSide,
-        seq: crate::machine::Seq,
-        state: HandoverState,
-        /// Keeps WebGL2's rAF sync poll alive until the active barrier resolves or is dropped.
-        barrier: Option<DoneBarrier>,
-    },
+    HandingOver(Box<HandingOver>),
     Gpu(GpuSide),
     /// WebGL2 context lost on a GPU-first inline or document page that cannot overlay a CPU
     /// canvas; redraws pause until `webglcontextrestored` rebuilds `GpuSide`.
@@ -54,25 +60,56 @@ pub(super) enum Draw {
     Moving,
 }
 
+const _: () = assert!(
+    std::mem::size_of::<Draw>()
+        < std::mem::size_of::<cpu_canvas::CpuCanvas>() + std::mem::size_of::<GpuSide>()
+);
+
 impl Draw {
+    pub(super) fn handing_over(
+        cpu: cpu_canvas::CpuCanvas,
+        side: GpuSide,
+        barrier: Option<DoneBarrier>,
+    ) -> Self {
+        let baseline_error_gen = side.gpu.error_gen();
+        Self::HandingOver(Box::new(HandingOver {
+            cpu,
+            side,
+            seq: crate::machine::Seq::default(),
+            state: HandoverState::default(),
+            baseline_error_gen,
+            barrier,
+        }))
+    }
+
     pub(super) fn gpu(&self) -> Option<&GpuSide> {
         match self {
-            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
+            Draw::HandingOver(h) => Some(&h.side),
+            Draw::Gpu(side) => Some(side),
             Draw::Cpu { .. } | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
         }
     }
 
     pub(super) fn gpu_mut(&mut self) -> Option<&mut GpuSide> {
         match self {
-            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
+            Draw::HandingOver(h) => Some(&mut h.side),
+            Draw::Gpu(side) => Some(side),
             Draw::Cpu { .. } | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
+        }
+    }
+
+    pub(super) fn cpu_mut(&mut self) -> Option<&mut cpu_canvas::CpuCanvas> {
+        match self {
+            Draw::Cpu { cpu, .. } => Some(cpu),
+            Draw::HandingOver(h) => Some(&mut h.cpu),
+            Draw::Gpu(_) | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
         }
     }
 
     pub(super) fn mode(&self) -> WebDrawMode {
         match self {
             Draw::Cpu { reason, .. } => WebDrawMode::Cpu(*reason),
-            Draw::HandingOver { .. } => WebDrawMode::HandingOver,
+            Draw::HandingOver(_) => WebDrawMode::HandingOver,
             Draw::Gpu(_) => WebDrawMode::Gpu,
             Draw::ContextLost => WebDrawMode::ContextLost,
             Draw::TerminalFailed => WebDrawMode::TerminalFailed,
@@ -128,7 +165,8 @@ impl Draw {
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
-                    Draw::HandingOver { cpu, side, .. } => {
+                    Draw::HandingOver(h) => {
+                        let HandingOver { cpu, side, .. } = *h;
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
@@ -152,8 +190,9 @@ impl Draw {
         }
     }
 
-    /// Transitions any draw state to `Draw::TerminalFailed`, destroying any live GPU device.
-    pub(super) fn enter_terminal_failed(&mut self) {
+    /// Transitions any draw state to `Draw::TerminalFailed`, unconfiguring any live WebGPU
+    /// surface and destroying the GPU device only when `destroy_device` is true.
+    pub(super) fn enter_terminal_failed(&mut self, destroy_device: bool) {
         let mut mode = self.mode();
         let release = mode
             .step(WebDrawEvent::TerminalLatch)
@@ -162,9 +201,19 @@ impl Draw {
         let old = std::mem::replace(self, Draw::TerminalFailed);
         if release {
             match old {
-                Draw::Gpu(side) | Draw::HandingOver { side, .. } => {
-                    side.gpu.device.destroy();
+                Draw::Gpu(mut side) => {
+                    let _ = super::gpu::unconfigure_surface(&mut side);
+                    if destroy_device {
+                        side.gpu.device.destroy();
+                    }
                     drop(side);
+                }
+                Draw::HandingOver(mut h) => {
+                    let _ = super::gpu::unconfigure_surface(&mut h.side);
+                    if destroy_device {
+                        h.side.gpu.device.destroy();
+                    }
+                    drop(h);
                 }
                 _ => {}
             }
@@ -199,9 +248,14 @@ impl Draw {
             return false;
         }
         match std::mem::replace(self, Draw::ContextLost) {
-            Draw::Gpu(side) | Draw::HandingOver { side, .. } => {
+            Draw::Gpu(side) => {
                 side.gpu.device.destroy();
                 drop(side);
+                true
+            }
+            Draw::HandingOver(h) => {
+                h.side.gpu.device.destroy();
+                drop(h);
                 true
             }
             other => {
@@ -220,9 +274,10 @@ impl Draw {
         {
             return None;
         }
-        let Draw::HandingOver { cpu, side, .. } = std::mem::replace(self, Draw::Moving) else {
+        let Draw::HandingOver(h) = std::mem::replace(self, Draw::Moving) else {
             unreachable!("CompleteHandover only fires from WebDrawMode::HandingOver");
         };
+        let HandingOver { cpu, side, .. } = *h;
         *self = Draw::Gpu(side);
         Some(cpu)
     }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::render::{KIND_GLYPH, KIND_RECT};
-use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
+use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el, row, text};
 
 fn edges(id: NodeId, top: f64, bottom: f64) -> Option<TailEdges> {
     Some(TailEdges { id, top, bottom })
@@ -76,18 +76,19 @@ fn snap_phase_cancels_virtual_window_slide_and_resets_on_scale_change() {
         tail_settled: false, virtual_before: 0.0, scale: 1.25,
     });
     assert!(sp_u.needs_sample(2, true, 1.25), "unsettled anchor must keep sampling until settled");
-    // Animation settles on same commit_gen=2 at drawn=350, tail=450 (no absorption).
+    // Animation settles on same commit_gen=2 at drawn=350, tail=450: absorbs the +50 pt (+62.5 px)
+    // compensated reflow from the pre-animation settled baseline (#4527).
     let p_settle = sp_u.step(SnapEvent::Paint {
         commit_gen: 2, drawn: 350.0, exact: 350.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
-    assert_eq!(p_settle, 0.0);
+    assert_eq!(p_settle, -0.5);
     // Next commit: viewport shrinks +20 pt with NO content reflow (tail stays 450, drawn=370).
     let p_after = sp_u.step(SnapEvent::Paint {
         commit_gen: 3, drawn: 370.0, exact: 370.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
-    assert_eq!(p_after, 0.0, "must not falsely absorb after unsettled growth settled");
+    assert_eq!(p_after, p_settle, "must not falsely absorb after unsettled growth settled");
 
     // Scale change resets phase to 0.
     let p2 = sp.step(SnapEvent::Paint {
@@ -147,7 +148,7 @@ fn pinned_growth_stack_rows_and_text_stay_pixel_stable_across_reflow() {
                             .child(stack),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -218,7 +219,7 @@ fn non_growth_wrapped_column_stays_pixel_stable_across_reflow() {
                             .child(inner),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -290,7 +291,7 @@ fn sticky_top_header_stays_flush_with_viewport_top_after_reflow() {
                             .child(section),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -358,7 +359,7 @@ fn paint_keep_scroll_shift_still_hits_after_reflow_at_fractional_scales() {
                             .child(stack),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -431,7 +432,7 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
                             .child(stack),
                     ),
             )
-            .child(el().key("reflow").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("reflow").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.top_h = s.next_h;
             }))
@@ -508,7 +509,7 @@ fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
         // Mixed reflow (+20 pt) + real viewport shrink (+10 pt => drawn +30 pt) still absorbs only +20 pt.
         let h64 = f64::from(h);
         let before_drawn = grid(base_off + h, scale);
-        let p_before = sp.step(SnapEvent::Still { drawn: before_drawn, exact: base_off64 + h64 });
+        let p_before = sp.step(SnapEvent::Still { drawn: f64::from(before_drawn), exact: base_off64 + h64 });
         let after_drawn = grid(base_off + h + 30.0, scale);
         let p_mixed = sp.step(SnapEvent::Paint {
             commit_gen: commit_gen + 1, drawn: after_drawn, exact: base_off64 + h64 + 30.0, pinned: true,
@@ -784,3 +785,184 @@ fn snap_phase_absorbs_tail_row_internal_growth_and_ignores_uncancelled_reshape()
         assert_eq!(p_mixed, p_both, "scale {scale}: uncancelled internal reshape should not alter phase");
     }
 }
+
+fn pinned_fold_compare(
+    initial_fold: f32,
+    initial_bottom: f32,
+    final_fold: f32,
+    final_bottom: f32,
+    scale: f32,
+) -> (f32, f32, Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    #[derive(Default)]
+    struct State { fold: f32, bottom: f32 }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = col()
+            .w_full()
+            .pb(s.bottom)
+            .growth(GrowthSpec::default())
+            .instant_changes()
+            .virtual_rows_append_only()
+            .virtual_rows_version(s.fold.to_bits())
+            .virtual_rows(
+                36,
+                44.,
+                |_: &State, i| format!("row-{i}").into(),
+                |s: &State, i| match i {
+                    0..=33 => el().h(44.),
+                    34 => el().h(44. + s.fold),
+                    _ => col()
+                        .w_full()
+                        .child(el().h(56.))
+                        .child(col().key("fixed").w_full().child(text("Unchanged detail")))
+                        .child(el().h(64.125)),
+                },
+            );
+        col().size(300., 420.).pt(40.25).child(
+            col().size(300., 310.).key("viewport").scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+
+    let make_rt = || {
+        let mut rt = Runtime::new(
+            State { fold: final_fold, bottom: initial_bottom },
+            view,
+            (300., 420.),
+            Env::new(true, scale),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.);
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("viewport"));
+        for _ in 0..8 { rt.frame(1. / 120.); }
+        rt
+    };
+    let set = |rt: &mut Runtime<State>, fold: f32, bottom: f32| {
+        rt.update(move |s, _| *s = State { fold, bottom });
+        rt.frame(0.);
+    };
+    let snapshot = |rt: &Runtime<State>| -> (f32, Vec<[f32; 4]>) {
+        assert_eq!(rt.scroll_at_bottom("viewport"), Some(true));
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let elements = rt.elements();
+        let fixed = elements.iter().find(|e| e.key.as_deref() == Some("fixed")).unwrap();
+        assert!(fixed.visible[3] > 10.);
+        let glyphs: Vec<_> = rt.instances.iter()
+            .filter(|i| i.params[1] == KIND_GLYPH)
+            .map(|i| i.rect)
+            .collect();
+        assert_eq!(glyphs.len(), 15);
+        (fixed.rect[1], glyphs)
+    };
+
+    let (mut control, mut folded) = (make_rt(), make_rt());
+    set(&mut folded, initial_fold, initial_bottom);
+    let before = snapshot(&control);
+    let mid = snapshot(&folded);
+    assert!(
+        (before.0 - mid.0).abs() <= 1.0 / (64.0 * scale) + 1e-4,
+        "changing earlier row alone drifted layout Y: {} vs {}",
+        before.0, mid.0
+    );
+    if scale == 1.8 && initial_bottom == 0.0 && final_fold == 0.0 && initial_fold == 8.375 {
+        assert_eq!(before, mid, "opening alone must not move the text");
+    } else if (before.0 - mid.0).abs() == 0.0 {
+        assert_eq!(before.1, mid.1, "changing earlier row alone must not move the text");
+    }
+
+    set(&mut control, final_fold, final_bottom);
+    set(&mut folded, final_fold, final_bottom);
+    let (a, b) = (snapshot(&control), snapshot(&folded));
+    assert_eq!(a.0, b.0, "final layout Y must match");
+    let db = final_bottom - initial_bottom;
+    if db.abs() > 0.25 {
+        assert!((before.0 - a.0 - db).abs() < 0.05, "control must follow tail change {db}");
+    } else if db == 0.0 {
+        assert_eq!(before.0, a.0);
+    }
+    let changed = a.1.iter().zip(&b.1).filter(|(a, b)| a != b).count();
+    eprintln!(
+        "scale={scale} fold={initial_fold}->{final_fold} bottom={initial_bottom}->{final_bottom}: layout_y={:.5}/{:.5}, changed={changed}, first_glyph_y={}/{}",
+        a.0, b.0, a.1[0][1], b.1[0][1]
+    );
+    (a.0, b.0, a.1, b.1)
+}
+
+#[test]
+fn pinned_fold_shrink_only_and_mixed_tail_change_match_control() {
+    // Regression test for anomalyco/rune#4267 (reported by @wanwanhhh):
+    // 1. Shrink only: earlier row closes by 8.375 pt with no tail change.
+    let (_, _, ctrl0, fold0) = pinned_fold_compare(8.375, 0.0, 0.0, 0.0, 1.8);
+    assert_eq!(ctrl0, fold0, "shrink only shifted glyphs");
+
+    // 2. Shrink + tail growth in the same frame (|G| < |S|, exact repro from #4267).
+    let (_, _, ctrl_sg, fold_sg) = pinned_fold_compare(8.375, 0.0, 0.0, 0.5, 1.8);
+    assert_eq!(ctrl_sg, fold_sg, "closing an older row during tail growth added paint motion");
+
+    // 3. Shrink + larger tail growth in the same frame (|G| > |S|, reverses sign of delta_exact).
+    let (_, _, ctrl_sg_big, fold_sg_big) = pinned_fold_compare(0.5, 0.0, 0.0, 8.375, 1.8);
+    assert_eq!(ctrl_sg_big, fold_sg_big, "shrink + larger tail growth shifted glyphs");
+
+    // 4. Opposite sign: earlier row grows while tail shrinks in the same frame (|G| < |S| and |G| > |S|).
+    for (fold_from, fold_to, bot_from, bot_to) in [
+        (0.0, 8.375, 0.5, 0.0),
+        (0.0, 0.5, 8.375, 0.0),
+        (0.0, 8.375, 8.375, 0.0),
+        (8.375, 0.0, 0.0, 8.375),
+    ] {
+        let (_, _, c, f) = pinned_fold_compare(fold_from, bot_from, fold_to, bot_to, 1.8);
+        assert_eq!(c, f, "fold {fold_from}->{fold_to}, bottom {bot_from}->{bot_to} shifted glyphs");
+    }
+
+    // 5. Same-sign mixed reflow across fractional scales (shrink + tail shrink, grow + tail grow).
+    for scale in [1.1f32, 1.25, 1.5, 1.6, 1.75, 1.8, 2.0] {
+        for (fold_from, fold_to, bot_from, bot_to) in [
+            (8.375, 0.0, 0.0, 0.5),
+            (0.0, 8.375, 0.5, 0.0),
+            (8.375, 0.0, 0.5, 0.0),
+            (0.0, 8.375, 0.0, 0.5),
+        ] {
+            let (_, _, c, f) = pinned_fold_compare(fold_from, bot_from, fold_to, bot_to, scale);
+            assert_eq!(c, f, "scale {scale} fold {fold_from}->{fold_to} bottom {bot_from}->{bot_to} shifted glyphs");
+        }
+    }
+}
+#[test]
+fn snap_phase_mixed_rigid_cycles_leave_zero_residual_and_guard_non_overflow() {
+    let tail = NodeId(88);
+    for scale in [1.1f32, 1.25, 1.5, 1.6, 1.75, 1.8, 2.0] {
+        let mut sp = SnapPhase::default();
+        let (mut exact, base_y, mut cg) = (1366.375f64, 1644.25f64, 1u64);
+        let _ = sp.step(SnapEvent::Paint {
+            commit_gen: cg, drawn: grid(exact as f32, scale), exact, pinned: true,
+            tail: edges(tail, base_y, base_y + 120.0), tail_settled: true, virtual_before: 220.0, scale,
+        });
+        // 40 open (+8.375) then mixed close (-8.375) + tail grow (+0.5) cycles must leave 0 phase.
+        for _ in 0..40 {
+            cg += 1;
+            let open_e = exact + 8.375;
+            let _ = sp.step(SnapEvent::Paint {
+                commit_gen: cg, drawn: grid(open_e as f32, scale), exact: open_e, pinned: true,
+                tail: edges(tail, base_y + 8.375, base_y + 128.375), tail_settled: true, virtual_before: 220.0, scale,
+            });
+            cg += 1;
+            exact += 0.5;
+            let p = sp.step(SnapEvent::Paint {
+                commit_gen: cg, drawn: grid(exact as f32, scale), exact, pinned: true,
+                tail: edges(tail, base_y, base_y + 120.0), tail_settled: true, virtual_before: 220.0, scale,
+            });
+            assert_eq!(p, 0.0, "scale {scale} cg {cg}: mixed cycle leaked phase {p}");
+        }
+    }
+    // Non-overflowing viewport (exact == 0 on both frames) must not absorb un-scrolled layout shift.
+    let mut sp0 = SnapPhase::default();
+    let _ = sp0.step(SnapEvent::Paint {
+        commit_gen: 1, drawn: 0.0, exact: 0.0, pinned: true,
+        tail: edges(tail, 40.0, 80.0), tail_settled: true, virtual_before: 0.0, scale: 1.8,
+    });
+    let p_no_scroll = sp0.step(SnapEvent::Paint {
+        commit_gen: 2, drawn: 0.0, exact: 0.0, pinned: true,
+        tail: edges(tail, 48.375, 88.375), tail_settled: true, virtual_before: 0.0, scale: 1.8,
+    });
+    assert_eq!(p_no_scroll, 0.0, "non-overflowing viewport must not absorb phase");
+}
+

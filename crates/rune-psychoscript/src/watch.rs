@@ -43,23 +43,23 @@ enum WatchEffect {
 }
 
 impl WatchSlot {
-    fn step(&mut self, event: WatchEvent) -> WatchEffect {
+    fn step(&mut self, event: WatchEvent) -> (WatchEffect, WatchSlot) {
         match event {
-            WatchEvent::BeginSave => {
-                *self = WatchSlot::Saving;
-                WatchEffect::None
-            }
-            WatchEvent::FinishSave(result) => {
-                *self = WatchSlot::Ready(result);
-                WatchEffect::None
-            }
+            WatchEvent::BeginSave => (
+                WatchEffect::None,
+                std::mem::replace(self, WatchSlot::Saving),
+            ),
+            WatchEvent::FinishSave(result) => (
+                WatchEffect::None,
+                std::mem::replace(self, WatchSlot::Ready(result)),
+            ),
             WatchEvent::Poll => match std::mem::take(self) {
-                WatchSlot::Idle => WatchEffect::None,
+                WatchSlot::Idle => (WatchEffect::None, WatchSlot::Idle),
                 WatchSlot::Saving => {
                     *self = WatchSlot::Saving;
-                    WatchEffect::Prewarm
+                    (WatchEffect::Prewarm, WatchSlot::Idle)
                 }
-                WatchSlot::Ready(result) => WatchEffect::Apply(result),
+                WatchSlot::Ready(result) => (WatchEffect::Apply(result), WatchSlot::Idle),
             },
         }
     }
@@ -89,12 +89,17 @@ impl Script {
     /// Reloads from `dir` whenever a `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), or `.json`
     /// file changes, debouncing bursts by 40 ms (capped at 500 ms) so multi-file saves trigger
     /// a single reload.
+    #[inline]
     pub fn watch(&self, dir: impl AsRef<Path>) -> notify::Result<()> {
-        let dir: PathBuf = dir.as_ref().to_owned();
+        self.watch_inner(dir.as_ref())
+    }
+
+    fn watch_inner(&self, dir: &Path) -> notify::Result<()> {
         let ready: Ready = Arc::default();
         let shared = self.inner().shared.clone();
         let slot = ready.clone();
-        let root = dir.clone();
+        // Only the worker thread needs an owned path; the watcher below borrows `dir`.
+        let root: PathBuf = dir.to_owned();
         let explicit_entry = self
             .inner()
             .sources
@@ -133,9 +138,11 @@ impl Script {
                     {
                         continue;
                     }
-                    if let Ok(mut slot) = slot.lock() {
-                        slot.step(WatchEvent::BeginSave);
-                    }
+                    let prev = slot
+                        .lock()
+                        .ok()
+                        .map(|mut s| s.step(WatchEvent::BeginSave).1);
+                    drop(prev);
                     shared.mark();
                     shared.wake();
                     let start = rune::time::now();
@@ -147,9 +154,11 @@ impl Script {
                         last = Some((sources.clone(), Some(compiled.clone())));
                         Ok((sources, compiled, start.elapsed()))
                     });
-                    if let Ok(mut slot) = slot.lock() {
-                        slot.step(WatchEvent::FinishSave(result));
-                    }
+                    let prev = slot
+                        .lock()
+                        .ok()
+                        .map(|mut s| s.step(WatchEvent::FinishSave(result)).1);
+                    drop(prev);
                     shared.mark();
                     shared.wake();
                 }
@@ -167,7 +176,7 @@ impl Script {
                 }
                 tx.send(()).ok();
             })?;
-        watcher.watch(&dir, RecursiveMode::Recursive)?;
+        watcher.watch(dir, RecursiveMode::Recursive)?;
         *self.inner().watch.borrow_mut() = Some(Watch {
             _watcher: watcher,
             ready,
@@ -198,7 +207,7 @@ pub(crate) fn apply(inner: &Inner) -> bool {
         .watch
         .borrow()
         .as_ref()
-        .and_then(|w| w.ready.lock().ok().map(|mut s| s.step(WatchEvent::Poll)))
+        .and_then(|w| w.ready.lock().ok().map(|mut s| s.step(WatchEvent::Poll).0))
         .unwrap_or(WatchEffect::None);
     match effect {
         WatchEffect::None => false,

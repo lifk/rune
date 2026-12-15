@@ -1,6 +1,31 @@
 //! The browser's clipboard: reads and writes go through the Clipboard API and DOM paste events.
 
 use super::*;
+use std::time::Duration;
+
+mod web_file_js {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
+    extern "C" {
+        #[wasm_bindgen(js_name = claimWebFile)]
+        pub(super) fn claim_web_file(id: u32) -> bool;
+        #[wasm_bindgen(js_name = webFile)]
+        pub(super) fn web_file(id: u32) -> JsValue;
+        #[wasm_bindgen(js_name = releaseWebFile)]
+        pub(super) fn release_web_file(id: u32);
+        #[wasm_bindgen(js_name = readWebFile)]
+        pub(super) fn read_web_file(id: u32, max: u32) -> js_sys::Promise;
+    }
+}
+
+pub(super) fn register_web_file_ops() {
+    rune_transfer::clipboard::web_file::register_ops(rune_transfer::clipboard::web_file::WebFileOps {
+        claim_web_file: web_file_js::claim_web_file,
+        web_file: web_file_js::web_file,
+        release_web_file: web_file_js::release_web_file,
+        read_web_file: web_file_js::read_web_file,
+    });
+}
 
 impl Client {
     pub(super) fn read_for(&self, purpose: Purpose) {
@@ -39,7 +64,7 @@ impl Client {
         self.paste_event_core(rt.core_mut(), content, png);
     }
     pub(crate) fn paste_event_core(&self, rt: &mut crate::runtime::RuntimeCore, content: ClipboardContent, png: Option<impl FnOnce() -> js_sys::Promise>) {
-        let purpose = Purpose::paste(rt, rt.paste_target());
+        let purpose = paste_purpose(rt, rt.paste_target());
         // A paste or drop of only an image or files never pastes empty text into a target that
         // takes neither: it would replace the selection with nothing.
         let has_text = |c: &ClipboardContent| !c.text().is_empty() || (!c.is_rich() && png.is_none());
@@ -60,10 +85,11 @@ impl Client {
         });
     }
     pub(crate) fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) {
-        if rt.edit.has_clipboard() { return flush_memory(rt); }
+        if rt.has_memory_clipboard() { return flush_memory(rt); }
         #[cfg(test)]
         if let Some(m) = &self.memory { return flush_to_memory(rt, m); }
-        rt.edit.clear_secret_request = false;
+        let pending = rt.take_clipboard_requests();
+        let _ = pending.clear_secret;
         if let Some(copy) = rt.copy_request.take() {
             if copy.is_secret() {
                 if let Some(slot) = copy.slot() {
@@ -190,7 +216,12 @@ impl Client {
                     });
                     let content = copy.content();
                     let png = content.image().map_or(&[][..], ClipboardImage::png);
-                    let promise = crate::platform::web::platform::write_clipboard(content.text(), content.html().unwrap_or(""), png);
+                    let text = if !content.text().is_empty() {
+                        content.text()
+                    } else {
+                        content.url().unwrap_or("")
+                    };
+                    let promise = crate::platform::web::platform::write_clipboard(text, content.html().unwrap_or(""), png);
                     wasm_bindgen_futures::spawn_local(async move {
                         match wasm_bindgen_futures::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },
@@ -207,19 +238,26 @@ impl Client {
                 }
             }
         }
-        if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
-        for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
-        for id in std::mem::take(&mut rt.edit.format_list_requests) {
-            if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in std::mem::take(&mut rt.edit.format_read_requests) {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
-        }
-        for id in std::mem::take(&mut rt.edit.primary_read_requests) {
-            if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+        for paste in pending.pastes { self.read_for(paste_queued_purpose(rt, paste)); }
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => self.read_for(Purpose::Read(req.id)),
+                ClipboardReadKind::Formats => {
+                    if self.sender.send(Reply::Formats { id: req.id, formats: Vec::new() }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::PrimarySelection => {
+                    if self.sender.send(Reply::PrimaryText { id: req.id, text: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::Format { .. } | ClipboardReadKind::PrimarySelectionFormat { .. } => {
+                    if self.sender.send(Reply::FormatData { id: req.id, data: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+            }
         }
     }
 }
@@ -255,6 +293,8 @@ fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
     ClipboardImage::from_png(bytes.to_vec())
 }
 
+#[cold]
+#[inline(never)]
 fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
     js_sys::Reflect::get(err, &"message".into())
         .ok()

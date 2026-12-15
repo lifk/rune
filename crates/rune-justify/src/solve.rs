@@ -74,7 +74,10 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
     let ending = if last && start > 0 {
         match o.ending {
             Ending::Fit => o.widow_penalty / 300.0 * (100.0 * cube(missing / p.space.max(gaps * p.space * o.stretch + track_budget))).min(10000.0),
-            Ending::Soft => o.widow_penalty * (missing / width).powi(2),
+            Ending::Soft => {
+                let ratio = missing / width;
+                o.widow_penalty * (ratio * ratio)
+            }
         }
     } else {
         0.0
@@ -226,7 +229,9 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
     let balanced_first = o.mode == Mode::Balanced && o.emergency_stretch > 0.0;
     for pass in 0..2 {
         emergency = pass == 1;
-        costs.fill(f64::INFINITY);
+        if pass > 0 {
+            costs.fill(f64::INFINITY);
+        }
         costs[s.origin] = 0.0;
         let mut count = 1;
         reachable[0] = 0;
@@ -280,7 +285,14 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
         }
     }
     let terminal = cheapest(&costs, n * s.states + s.finals_from, s.finals);
-    let mut lines = Vec::new();
+    // Walk the break chain once so `lines` is allocated at its exact length.
+    let mut breaks = 0;
+    let mut slot = terminal;
+    while slot >= s.states {
+        breaks += 1;
+        slot = previous[slot];
+    }
+    let mut lines = Vec::with_capacity(breaks);
     let mut slot = terminal;
     while slot >= s.states {
         let source = previous[slot];

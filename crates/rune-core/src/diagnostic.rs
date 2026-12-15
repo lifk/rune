@@ -15,12 +15,14 @@
 //!
 //! Each installed hook or scoped tap maintains its own bounded per-code deduplication table
 //! ([`MAX_DISTINCT_PER_CODE`] distinct `(window, message)` pairs per [`DiagnosticCode`], each
-//! truncated to [`MAX_DIAGNOSTIC_MESSAGE_BYTES`] UTF-8 bytes) so broken render loops cannot flood
-//! callbacks or grow memory without bound.
+//! truncated to [`MAX_DIAGNOSTIC_MESSAGE_BYTES`] UTF-8 bytes; discrete lifecycle events such as
+//! [`DiagnosticCode::GpuDeviceLost`] are counted up to [`MAX_DISTINCT_PER_CODE`] rather than
+//! deduplicated by message and reset on recovery) so broken render loops cannot flood callbacks
+//! or grow memory without bound.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::sync::lock_unpoisoned;
@@ -60,6 +62,12 @@ impl DiagnosticSeverity {
     }
 }
 
+impl std::fmt::Display for DiagnosticSeverity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Which Rune subsystem emitted a [`Diagnostic`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +94,12 @@ impl DiagnosticSubsystem {
             Self::Overlay => "overlay",
             Self::Image => "image",
         }
+    }
+}
+
+impl std::fmt::Display for DiagnosticSubsystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -123,6 +137,61 @@ pub enum DiagnosticCode {
     /// A window exhausted GPU recovery retries (or had no software adapter) and gave up its GPU
     /// surface.
     GpuSurfaceGiveUp,
+    /// A window, embedded, mobile, or web surface refused its configuration, resize, latency, or
+    /// alpha-mode update.
+    SurfaceConfigureFailed,
+    /// Requested surface transparency was unavailable or could not be switched; drawing opaque.
+    SurfaceTransparencyUnavailable,
+    /// A surface feature (blend switch, Metal `COPY_SRC`, video clip layer, or click-through) was
+    /// refused and fell back.
+    SurfaceFeatureFallback,
+    /// A CPU-first window stayed on the CPU renderer or its GPU handover/swap-chain rebind failed.
+    SurfaceCpuFallback,
+    /// No surface, frame buffer, or renderer could be attached or allocated for a host surface.
+    SurfaceUnavailable,
+    /// A surface's acquire or present loop spun above the safety threshold.
+    SurfaceSpinDetected,
+    /// A native Windows system material (Mica/Acrylic) was unavailable or failed and fell back to
+    /// a flat fill or tint.
+    SurfaceMaterialFallback,
+    /// A display-link watchdog expired without receiving a native tick (on cold start or after
+    /// foreground/reattach) and fell back to 60 Hz main-queue timer pacing.
+    DisplayLinkWatchdogTripped,
+    /// An optional GPU rendering pipeline (isolation, plus-lighter, or layer blur) was refused and
+    /// fell back to a simpler path.
+    ShaderPipelineFallback,
+    /// A custom element shader failed to compile; the element is drawn unshaded.
+    ShaderElementFailed,
+    /// A text shader path fell back (outline/Windfoil glyphs to atlas/Classic, or LCD subpixel
+    /// text to grayscale).
+    ShaderTextFallback,
+    /// An offscreen layer target exceeded `max_texture_dimension_2d` and was drawn inline without
+    /// layer isolation.
+    ShaderLayerInlineFallback,
+    /// Precompiled shader bytecode or metallib was missing, stale, or refused (or Metal lowered
+    /// its MSL version), falling back to runtime compilation.
+    ShaderPrecompiledFallback,
+    /// An overlay window or Wayland layer-shell surface could not show or lost its display
+    /// connection.
+    OverlayUnavailable,
+    /// An overlay feature fell back (opaque transparency, CPU overlay GPU-only degradation,
+    /// compositor GPU override, CPU layered fallback to GPU, or Metal `COPY_SRC` refusal).
+    OverlayFeatureFallback,
+    /// Presenting, fading, or committing an overlay surface failed.
+    OverlayPresentFailed,
+    /// The Wayland layer-shell keyboard watchdog released an exclusive keyboard grab after the
+    /// overlay event loop stalled.
+    OverlayKeyboardWatchdogReleased,
+    /// An image codec or Lottie background loader panicked inside its worker and was caught.
+    ImageDecodePanic,
+    /// An image decode or Lottie background worker thread could not start or respawn.
+    ImageWorkerUnavailable,
+    /// A pixel mip-chain update failed and was dropped.
+    ImagePixelUpdateDropped,
+    /// A custom cursor image was rejected and fell back to the default arrow cursor.
+    ImageCursorRejected,
+    /// A font asset or fetched font payload failed to load or decode.
+    ImageFontLoadFailed,
     /// Further diagnostics for a code (or per-device uncaptured GPU errors) were suppressed after
     /// reaching the bounded distinct-message limit.
     DiagnosticsMuted,
@@ -144,8 +213,85 @@ impl DiagnosticCode {
             Self::GpuSoftwareFallback => "gpu_software_fallback",
             Self::GpuSurfaceReplaceRetry => "gpu_surface_replace_retry",
             Self::GpuSurfaceGiveUp => "gpu_surface_give_up",
+            Self::SurfaceConfigureFailed => "surface_configure_failed",
+            Self::SurfaceTransparencyUnavailable => "surface_transparency_unavailable",
+            Self::SurfaceFeatureFallback => "surface_feature_fallback",
+            Self::SurfaceCpuFallback => "surface_cpu_fallback",
+            Self::SurfaceUnavailable => "surface_unavailable",
+            Self::SurfaceSpinDetected => "surface_spin_detected",
+            Self::SurfaceMaterialFallback => "surface_material_fallback",
+            Self::DisplayLinkWatchdogTripped => "display_link_watchdog_tripped",
+            Self::ShaderPipelineFallback => "shader_pipeline_fallback",
+            Self::ShaderElementFailed => "shader_element_failed",
+            Self::ShaderTextFallback => "shader_text_fallback",
+            Self::ShaderLayerInlineFallback => "shader_layer_inline_fallback",
+            Self::ShaderPrecompiledFallback => "shader_precompiled_fallback",
+            Self::OverlayUnavailable => "overlay_unavailable",
+            Self::OverlayFeatureFallback => "overlay_feature_fallback",
+            Self::OverlayPresentFailed => "overlay_present_failed",
+            Self::OverlayKeyboardWatchdogReleased => "overlay_keyboard_watchdog_released",
+            Self::ImageDecodePanic => "image_decode_panic",
+            Self::ImageWorkerUnavailable => "image_worker_unavailable",
+            Self::ImagePixelUpdateDropped => "image_pixel_update_dropped",
+            Self::ImageCursorRejected => "image_cursor_rejected",
+            Self::ImageFontLoadFailed => "image_font_load_failed",
             Self::DiagnosticsMuted => "diagnostics_muted",
         }
+    }
+
+    /// The [`DiagnosticSubsystem`] that owns this code, or `None` for cross-subsystem notices
+    /// such as [`Self::DiagnosticsMuted`].
+    pub const fn subsystem(self) -> Option<DiagnosticSubsystem> {
+        match self {
+            Self::GpuBackendFeatureMissing
+            | Self::GpuBackendUnavailable
+            | Self::GpuBackendOsUnsupported
+            | Self::GpuBackendFeatureFallback
+            | Self::GpuNoAdapter
+            | Self::GpuAdapterFallback
+            | Self::GpuDirectVulkanFallback
+            | Self::GpuDeviceLost
+            | Self::GpuUncapturedError
+            | Self::GpuSoftwareFallback
+            | Self::GpuSurfaceReplaceRetry
+            | Self::GpuSurfaceGiveUp => Some(DiagnosticSubsystem::Gpu),
+            Self::SurfaceConfigureFailed
+            | Self::SurfaceTransparencyUnavailable
+            | Self::SurfaceFeatureFallback
+            | Self::SurfaceCpuFallback
+            | Self::SurfaceUnavailable
+            | Self::SurfaceSpinDetected
+            | Self::SurfaceMaterialFallback
+            | Self::DisplayLinkWatchdogTripped => Some(DiagnosticSubsystem::Surface),
+            Self::ShaderPipelineFallback
+            | Self::ShaderElementFailed
+            | Self::ShaderTextFallback
+            | Self::ShaderLayerInlineFallback
+            | Self::ShaderPrecompiledFallback => Some(DiagnosticSubsystem::Shader),
+            Self::OverlayUnavailable
+            | Self::OverlayFeatureFallback
+            | Self::OverlayPresentFailed
+            | Self::OverlayKeyboardWatchdogReleased => Some(DiagnosticSubsystem::Overlay),
+            Self::ImageDecodePanic
+            | Self::ImageWorkerUnavailable
+            | Self::ImagePixelUpdateDropped
+            | Self::ImageCursorRejected
+            | Self::ImageFontLoadFailed => Some(DiagnosticSubsystem::Image),
+            Self::DiagnosticsMuted => None,
+        }
+    }
+
+    /// Whether each emission represents a discrete lifecycle event (such as a GPU device loss)
+    /// rather than a repeatable per-frame error: repeated occurrences with identical text are
+    /// still delivered up to [`MAX_DISTINCT_PER_CODE`] and reset on recovery.
+    const fn is_discrete(self) -> bool {
+        matches!(self, Self::GpuDeviceLost | Self::DisplayLinkWatchdogTripped)
+    }
+}
+
+impl std::fmt::Display for DiagnosticCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -207,6 +353,7 @@ enum DedupDecision {
 #[derive(Default)]
 struct CodeBucket {
     seen: Vec<(Option<String>, String)>,
+    delivered: usize,
     silenced: bool,
 }
 
@@ -233,6 +380,14 @@ impl DiagnosticDedup {
         if bucket.silenced {
             return DedupDecision::Suppress;
         }
+        if code.is_discrete() {
+            if bucket.delivered < MAX_DISTINCT_PER_CODE {
+                bucket.delivered += 1;
+                return DedupDecision::Emit;
+            }
+            bucket.silenced = true;
+            return DedupDecision::Mute;
+        }
         if bucket.seen.iter().any(|(w, m)| w.as_deref() == window && m == message) {
             return DedupDecision::Suppress;
         }
@@ -243,6 +398,25 @@ impl DiagnosticDedup {
             bucket.silenced = true;
             DedupDecision::Mute
         }
+    }
+
+    fn clear_code(&mut self, code: DiagnosticCode) {
+        self.buckets.retain(|(c, _)| *c != code);
+    }
+
+    fn clear_window_code(&mut self, code: DiagnosticCode, window: Option<&str>) {
+        if code.is_discrete() {
+            self.clear_code(code);
+            return;
+        }
+        if let Some((_, bucket)) = self.buckets.iter_mut().find(|(c, _)| *c == code) {
+            let before = bucket.seen.len();
+            bucket.seen.retain(|(w, _)| w.as_deref() != window);
+            if bucket.seen.len() < before && bucket.seen.len() < MAX_DISTINCT_PER_CODE {
+                bucket.silenced = false;
+            }
+        }
+        self.buckets.retain(|(_, b)| b.silenced || b.delivered > 0 || !b.seen.is_empty());
     }
 }
 
@@ -263,16 +437,24 @@ impl Sink {
         match self.dedup.check(base.code, base.window.as_deref(), &base.message) {
             DedupDecision::Emit => Some((Arc::clone(&self.hook), base.clone())),
             DedupDecision::Mute => {
-                let message = format!(
-                    "{MAX_DISTINCT_PER_CODE} distinct `{}` diagnostics emitted; further diagnostics for this code are muted",
-                    base.code.as_str(),
-                );
+                let message = if base.code.is_discrete() {
+                    format!(
+                        "{MAX_DISTINCT_PER_CODE} `{}` diagnostics emitted; further diagnostics for this code are muted",
+                        base.code.as_str(),
+                    )
+                } else {
+                    format!(
+                        "{MAX_DISTINCT_PER_CODE} distinct `{}` diagnostics emitted; further diagnostics for this code are muted",
+                        base.code.as_str(),
+                    )
+                };
                 let muted = Diagnostic {
                     subsystem: base.subsystem,
                     severity: DiagnosticSeverity::Degraded,
                     code: DiagnosticCode::DiagnosticsMuted,
                     message: truncate_to_bytes(&message, MAX_DIAGNOSTIC_MESSAGE_BYTES),
-                    window: base.window.clone(),
+                    // Muting applies to the code across every window, not just the overflowing one.
+                    window: None,
                     at: base.at,
                 };
                 Some((Arc::clone(&self.hook), muted))
@@ -297,6 +479,10 @@ impl Registry {
         }
     }
 
+    fn bump_epoch(&self) {
+        LISTENER_EPOCH.fetch_add(1, Ordering::Release);
+    }
+
     fn sync_count(&self) {
         let count = usize::from(self.hook.is_some()) + self.taps.len();
         ACTIVE_LISTENERS.store(count, Ordering::Release);
@@ -304,6 +490,7 @@ impl Registry {
 }
 
 static ACTIVE_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+static LISTENER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
 thread_local! {
@@ -355,10 +542,17 @@ impl Drop for DiagnosticGuard {
 /// locks, perform synchronous I/O, or call back into Rune GPU/window creation. Re-entrant
 /// diagnostic emissions on the same thread while `f` executes are dropped.
 pub fn on_diagnostic(f: impl Fn(&Diagnostic) + Send + Sync + 'static) {
-    let sink = Sink::new(Arc::new(f));
+    install_hook(Arc::new(f));
+}
+
+/// Non-generic body of [`on_diagnostic`], so each hook closure type only instantiates the thin
+/// shell above.
+fn install_hook(hook: HookFn) {
+    let sink = Sink::new(hook);
     let previous = {
         let mut reg = lock_unpoisoned(&REGISTRY);
         let prev = reg.hook.replace(sink);
+        reg.bump_epoch();
         reg.sync_count();
         prev
     };
@@ -389,7 +583,13 @@ pub fn clear_diagnostic_hook() {
 /// The same **non-blocking, non-reentrant** contract as [`on_diagnostic`] applies; panics inside
 /// `f` are caught with [`std::panic::catch_unwind`].
 pub fn tap_diagnostics(f: impl Fn(&Diagnostic) + Send + Sync + 'static) -> DiagnosticGuard {
-    let sink = Sink::new(Arc::new(f));
+    push_tap(Arc::new(f))
+}
+
+/// Non-generic body of [`tap_diagnostics`], so each tap closure type only instantiates the thin
+/// shell above.
+fn push_tap(hook: HookFn) -> DiagnosticGuard {
+    let sink = Sink::new(hook);
     let id = {
         let mut reg = lock_unpoisoned(&REGISTRY);
         let mut id = reg.next_id.wrapping_add(1);
@@ -398,6 +598,7 @@ pub fn tap_diagnostics(f: impl Fn(&Diagnostic) + Send + Sync + 'static) -> Diagn
         }
         reg.next_id = id;
         reg.taps.push((id, sink));
+        reg.bump_epoch();
         reg.sync_count();
         id
     };
@@ -438,6 +639,68 @@ fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Returns `true` when the process-wide diagnostic hook or at least one scoped tap is active.
+#[doc(hidden)]
+pub fn has_listeners() -> bool {
+    ACTIVE_LISTENERS.load(Ordering::Acquire) != 0
+}
+
+/// Returns a non-zero generation counter while at least one diagnostic listener is active, or `0`
+/// when none are installed. Increments when a hook or tap installs or deduplication resets so hot
+/// paths can skip formatting once emitted for the current listener set.
+#[doc(hidden)]
+pub fn listener_epoch() -> u64 {
+    if ACTIVE_LISTENERS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    LISTENER_EPOCH.load(Ordering::Acquire)
+}
+
+fn normalize_window(window: Option<&str>) -> Option<String> {
+    window
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|w| truncate_to_bytes(w, MAX_DIAGNOSTIC_MESSAGE_BYTES))
+}
+
+/// Clears per-sink deduplication and mute state for `code` across the installed process hook and
+/// all active scoped taps (for example, resetting [`DiagnosticCode::GpuDeviceLost`] after
+/// successful GPU recovery so future device losses continue to be delivered).
+#[doc(hidden)]
+pub fn reset_code(code: DiagnosticCode) {
+    if !has_listeners() {
+        return;
+    }
+    let mut reg = lock_unpoisoned(&REGISTRY);
+    if let Some(sink) = reg.hook.as_mut() {
+        sink.dedup.clear_code(code);
+    }
+    for (_, sink) in &mut reg.taps {
+        sink.dedup.clear_code(code);
+    }
+    reg.bump_epoch();
+}
+
+/// Clears per-sink deduplication entries matching `window` for `code` (and un-mutes the code if
+/// entries were freed below [`MAX_DISTINCT_PER_CODE`]) so recovering a window's surface after
+/// resize-configure failures lets future failures on that window surface again without discarding
+/// other windows' deduplication state.
+#[doc(hidden)]
+pub fn reset_code_for_window(code: DiagnosticCode, window: Option<&str>) {
+    if !has_listeners() {
+        return;
+    }
+    let normalized = normalize_window(window);
+    let mut reg = lock_unpoisoned(&REGISTRY);
+    if let Some(sink) = reg.hook.as_mut() {
+        sink.dedup.clear_window_code(code, normalized.as_deref());
+    }
+    for (_, sink) in &mut reg.taps {
+        sink.dedup.clear_window_code(code, normalized.as_deref());
+    }
+    reg.bump_epoch();
+}
+
 /// Emits a structured runtime diagnostic to the installed [`on_diagnostic`] hook and any active
 /// [`tap_diagnostics`] guards.
 ///
@@ -466,6 +729,13 @@ fn emit_at(
     message: &str,
     at: Instant,
 ) {
+    debug_assert!(
+        code.subsystem().is_none_or(|expected| expected == subsystem),
+        "diagnostic code {:?} belongs to {:?}, emitted under {:?}",
+        code,
+        code.subsystem(),
+        subsystem,
+    );
     if IN_DISPATCH.with(Cell::get) {
         return;
     }
@@ -474,10 +744,7 @@ fn emit_at(
         severity,
         code,
         message: truncate_message(message, code.as_str()),
-        window: window
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-            .map(|w| truncate_to_bytes(w, MAX_DIAGNOSTIC_MESSAGE_BYTES)),
+        window: normalize_window(window),
         at,
     };
 

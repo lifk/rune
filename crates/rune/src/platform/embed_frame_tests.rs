@@ -376,7 +376,7 @@ fn embed_frame_honors_on_popup_menu_fallback_and_cancels_when_unregistered() {
         picks: Vec<Option<String>>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        el().key("anchor").size(120.0, 32.0).on_press_tx(|_: &mut S, tx: &mut Tx| {
+        el().key("anchor").size(120.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
             let menu = PopupMenu::new()
                 .item(PopupItem::new("light", "Light"))
                 .item(PopupItem::new("dark", "Dark"));
@@ -500,6 +500,471 @@ fn run_embed_frame_at_none_matches_untimed_embed_frame_entry_point() {
     assert!(out_plain.drew);
     assert_eq!(s_none.rt.core().frame.frame_target(), Some(s_none.clock.last()));
     assert_eq!(s_plain.rt.core().frame.frame_target(), Some(s_plain.clock.last()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod damage_tests {
+    use super::*;
+    use crate::Color;
+    use crate::render::{Gpu, KeptDraw, OFFSCREEN_FORMAT, Renderer};
+
+    #[derive(Clone, Copy)]
+    struct CaretScene {
+        caret_on: bool,
+        blur: bool,
+        overlap_blur: bool,
+    }
+
+    fn caret_view(s: &CaretScene, _: &mut Cx<CaretScene>) -> El {
+        let bg = Color { r: 0.08, g: 0.08, b: 0.1, a: 1.0 };
+        let (cx, cy) = if s.overlap_blur { (20.0, 20.0) } else { (200.0, 200.0) };
+        let caret = el()
+            .absolute(cx, cy)
+            .size(2.0, 20.0)
+            .fill(if s.caret_on { Color::WHITE } else { bg });
+        let root = el().w_full().h_full().fill(bg).child(caret);
+        if s.blur {
+            root.child(
+                el().absolute(10.0, 10.0)
+                    .size(60.0, 30.0)
+                    .backdrop_blur(4.0)
+                    .fill(Color { r: 0.2, g: 0.2, b: 0.25, a: 0.4 }),
+            )
+        } else {
+            root
+        }
+    }
+
+    fn halo_caret_view(caret_on: &bool, _: &mut Cx<bool>) -> El {
+        let bg = Color { r: 0.06, g: 0.07, b: 0.1, a: 1.0 };
+        el().w_full().h_full().fill(bg)
+            .child(el().absolute(24.0, 0.0).size(36.0, 140.0).fill(Color { r: 0.9, g: 0.25, b: 0.2, a: 1.0 }))
+            .child(el().absolute(78.0, 0.0).size(36.0, 140.0).fill(Color { r: 0.2, g: 0.65, b: 0.95, a: 1.0 }))
+            .child(el().absolute(16.0, 12.0).size(160.0, 36.0).radius(12.0).backdrop_blur(10.0).fill(Color { r: 0.14, g: 0.15, b: 0.19, a: 0.42 }))
+            // Strictly after toolbar blur, inside +3σ (32 px) reach (y=58 < 80), outside blur.rect+1 (49).
+            .child(el().absolute(44.0, 58.0).size(2.0, 18.0).fill(if *caret_on { Color::WHITE } else { bg }))
+    }
+
+    struct PreparedHeadless {
+        encoder: rune_gpu::CommandEncoder,
+        size: (u32, u32),
+    }
+
+    struct HeadlessEmbedSurface {
+        gpu: Gpu,
+        renderer: Renderer,
+        damage: EmbedDamage,
+        health: EmbedSurfaceHealth,
+        clock: FrameClock,
+        rt: Runtime<CaretScene>,
+        _texture: rune_gpu::Texture,
+        view: rune_gpu::TextureView,
+        size: (u32, u32),
+        format: rune_gpu::TextureFormat,
+        usage: rune_gpu::TextureUsages,
+        swap: u64,
+        has_compositor: bool,
+        has_alpha: bool,
+        last_was_armed: bool,
+        step_now: Instant,
+    }
+
+    impl HeadlessEmbedSurface {
+        fn new(
+            gpu: Gpu,
+            size: (u32, u32),
+            format: rune_gpu::TextureFormat,
+            usage: rune_gpu::TextureUsages,
+            srgb_blend: bool,
+            initial: CaretScene,
+        ) -> Self {
+            let mut renderer = Renderer::new(&gpu.device, format);
+            renderer.attach_gpu(&gpu);
+            renderer.set_srgb_blend(srgb_blend);
+            let texture = Self::make_texture(&gpu.device, size, format, usage);
+            let view = texture.create_view(&Default::default());
+            let start = crate::time::now();
+            let mut rt = Runtime::new(
+                initial,
+                caret_view,
+                (size.0 as f32, size.1 as f32),
+                Env::new(true, 1.0),
+            );
+            rt.core_mut().set_srgb_blend(srgb_blend);
+            rt.wall_start = Some(start);
+            Self {
+                gpu,
+                renderer,
+                damage: EmbedDamage::default(),
+                health: EmbedSurfaceHealth::default(),
+                clock: FrameClock::new(start),
+                rt,
+                _texture: texture,
+                view,
+                size,
+                format,
+                usage,
+                swap: 1,
+                has_compositor: false,
+                has_alpha: false,
+                last_was_armed: false,
+                step_now: start,
+            }
+        }
+
+        fn make_texture(
+            device: &rune_gpu::Device,
+            size: (u32, u32),
+            format: rune_gpu::TextureFormat,
+            usage: rune_gpu::TextureUsages,
+        ) -> rune_gpu::Texture {
+            device.create_texture(&rune_gpu::TextureDescriptor {
+                label: Some("embed damage test target"),
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: rune_gpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        }
+
+        fn resize(&mut self, size: (u32, u32)) {
+            self.size = size;
+            self.swap += 1;
+            self._texture = Self::make_texture(&self.gpu.device, size, self.format, self.usage);
+            self.view = self._texture.create_view(&Default::default());
+            self.rt.core_mut().set_viewport((size.0 as f32, size.1 as f32), 1.0);
+        }
+
+        fn tick(&mut self) -> Result<KeptDraw, &'static str> {
+            self.step_now += FRAME_60HZ;
+            let summary = run_embed_frame_at(self, Some(self.step_now));
+            assert!(summary.drew, "headless embed frame must draw");
+            self.damage.last_drawn().expect("finish must record damage_drawn")
+        }
+
+        fn toggle_caret(&mut self) -> Result<KeptDraw, &'static str> {
+            self.rt.update(|s, tx| {
+                s.caret_on = !s.caret_on;
+                tx.instant();
+            });
+            self.tick()
+        }
+    }
+
+    impl EmbedSurface for HeadlessEmbedSurface {
+        type Drawable = ();
+        type Prepared = PreparedHeadless;
+
+        fn suspended(&self) -> bool { false }
+        fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.health }
+        fn renderer_srgb_blend(&self) -> bool { self.renderer.srgb_blend() }
+        fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
+        fn reblend(&mut self) -> bool {
+            self.damage.reset();
+            true
+        }
+        fn acquire(&mut self) -> Acquire<()> { Acquire::Ready(()) }
+        fn prepare(&mut self, (): ()) -> PreparedHeadless {
+            let target = EmbedDamageTarget {
+                size: self.size,
+                format: self.format,
+                usage: self.usage,
+                swap: self.swap,
+                has_compositor: self.has_compositor,
+                has_alpha: self.has_alpha,
+            };
+            self.damage.prepare(&mut self.renderer, &self.gpu, self.rt.core_mut(), target);
+            self.last_was_armed = self.damage.is_armed();
+            let encoder = self.gpu.device.create_command_encoder(&Default::default());
+            PreparedHeadless { encoder, size: self.size }
+        }
+        fn compositor_animating(&self) -> bool { false }
+        fn render(&mut self, prepared: &mut PreparedHeadless, _dt: f64, _update_ms: f64) -> bool {
+            let clear = self.rt.core().clear_color();
+            host_step::draw_ui(
+                &mut self.renderer,
+                &self.gpu,
+                &mut prepared.encoder,
+                &self.view,
+                self.rt.core_mut(),
+                prepared.size,
+                clear,
+            );
+            self.damage.finish(&self.renderer);
+            false
+        }
+        fn submit_and_present(&mut self, prepared: PreparedHeadless) -> Instant {
+            self.renderer.submit(&self.gpu.queue, prepared.encoder);
+            self.step_now
+        }
+        fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {
+            (&mut self.clock, self.rt.core_mut())
+        }
+        fn with_driver<R>(
+            &mut self,
+            f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R,
+        ) -> R {
+            let (rt, mut app) = self.rt.split_mut();
+            f(&mut self.clock, rt, &mut app)
+        }
+    }
+
+    #[test]
+    fn embed_damage_blinking_caret_draws_partial_beside_disjoint_blur_and_resets_on_hazard() {
+        let copy_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC;
+        let blit_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+        for usage in [copy_and_src, blit_and_src] {
+            let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+            let mut host = HeadlessEmbedSurface::new(
+                gpu,
+                (240, 240),
+                OFFSCREEN_FORMAT,
+                usage,
+                true,
+                CaretScene { caret_on: true, blur: true, overlap_blur: false },
+            );
+
+            // Frame 1 seeds baseline whole.
+            assert_eq!(host.tick(), Err("not armed"), "frame 1 draws whole ({usage:?})");
+            assert!(!host.last_was_armed);
+
+            // Frame 2 primes without allocating retained texture; frame 3 allocates and catches up whole.
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole), "frame 2 primes retained ({usage:?})");
+            assert!(host.last_was_armed && !host.renderer.has_retained_damage());
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole), "frame 3 catches up retained ({usage:?})");
+            assert!(host.last_was_armed && host.renderer.has_retained_damage());
+
+            // Frame 4 & 5 redraw only the blinking caret beside the stationary backdrop blur.
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial), "frame 4 draws partial ({usage:?})");
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial), "frame 5 draws partial ({usage:?})");
+
+            // Moving the caret onto the blur triggers a hazard abort and resets Damage.
+            host.rt.update(|s, tx| {
+                s.overlap_blur = true;
+                s.caret_on = !s.caret_on;
+                tx.instant();
+            });
+            assert_eq!(host.tick(), Err("backdrop blur"), "overlapping blur must abort ({usage:?})");
+            assert!(host.last_was_armed);
+
+            // Next frame after hazard abort draws whole (unarmed) because finish() reset Damage.
+            host.rt.update(|s, tx| {
+                s.overlap_blur = false;
+                s.caret_on = !s.caret_on;
+                tx.instant();
+            });
+            assert_eq!(host.tick(), Err("not armed"), "post-abort frame must re-seed whole ({usage:?})");
+            assert!(!host.last_was_armed);
+
+            // Subsequent disjoint caret blinks cleanly return to Whole -> Partial.
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+        }
+    }
+
+    #[test]
+    fn embed_damage_resets_on_explicit_reset_swap_resize_alpha_and_compositor() {
+        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST;
+        let mut host = HeadlessEmbedSurface::new(
+            gpu,
+            (240, 240),
+            OFFSCREEN_FORMAT,
+            usage,
+            true,
+            CaretScene { caret_on: true, blur: false, overlap_blur: false },
+        );
+
+        assert_eq!(host.tick(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+
+        // Explicit reset (detach_surface / trim_memory / scale change / MetalCopySrc reconfigure).
+        host.damage.reset();
+        assert_eq!(host.toggle_caret(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+
+        // Swapchain generation bump (Surface::configure on Outdated / reblend).
+        host.swap += 1;
+        assert_eq!(host.toggle_caret(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+
+        // Surface resize drops stale retained texture, primes, catches up whole, then resumes partial.
+        host.resize((280, 220));
+        assert_eq!(host.toggle_caret(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+
+        // Active straight-alpha pass forces whole and leaves retained behind.
+        host.has_alpha = true;
+        assert_eq!(host.toggle_caret(), Err("not armed"));
+        host.has_alpha = false;
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+
+        // Custom compositor forces whole and leaves retained behind.
+        host.has_compositor = true;
+        assert_eq!(host.toggle_caret(), Err("not armed"));
+        host.has_compositor = false;
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+    }
+
+    #[test]
+    fn embed_damage_rejects_root_blur_without_copy_src_and_resets_baseline() {
+        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        // Android GLES swapchain lacking COPY_SRC.
+        let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
+        let mut host = HeadlessEmbedSurface::new(
+            gpu,
+            (240, 240),
+            OFFSCREEN_FORMAT,
+            usage,
+            true,
+            CaretScene { caret_on: true, blur: true, overlap_blur: false },
+        );
+
+        assert_eq!(host.tick(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Err("backdrop blur"));
+        assert!(!host.damage.is_armed());
+        // Baseline was reset on hazard abort so the following frame re-seeds whole.
+        assert_eq!(host.toggle_caret(), Err("not armed"));
+        assert!(!host.last_was_armed);
+    }
+
+    #[test]
+    fn embed_damage_wide_color_rgba16float_uses_blit_partial_redraw() {
+        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        // Metal wide-color (Rgba16Float, linear blend) with framebufferOnly (RENDER_ATTACHMENT only).
+        let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
+        let mut host = HeadlessEmbedSurface::new(
+            gpu,
+            (240, 240),
+            rune_gpu::TextureFormat::Rgba16Float,
+            usage,
+            false,
+            CaretScene { caret_on: true, blur: false, overlap_blur: false },
+        );
+
+        assert_eq!(host.tick(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+    }
+
+    #[test]
+    fn embed_damage_caret_after_blur_halo_pixel_parity_and_hidden_release() {
+        let copy_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC;
+        let blit_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+        let size = (200u32, 140u32);
+        let read_tex = |gpu: &Gpu, tex: &rune_gpu::Texture| {
+            let rb = rune_staging::Readback::new(&gpu.device, "embed-parity-rb", size.0, size.1, 4);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            rb.copy_from(&mut enc, tex);
+            gpu.queue.submit([enc.finish()]);
+            rb.read(&gpu.device)
+        };
+        for usage in [copy_and_src, blit_and_src] {
+            let Some(gpu) = Gpu::test_headless() else { return };
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.attach_gpu(&gpu);
+            let mut damage = EmbedDamage::default();
+            let tex = HeadlessEmbedSurface::make_texture(&gpu.device, size, OFFSCREEN_FORMAT, usage);
+            let view = tex.create_view(&Default::default());
+            let mut rt = Runtime::new(true, halo_caret_view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+            let target = EmbedDamageTarget { size, format: OFFSCREEN_FORMAT, usage, swap: 1, has_compositor: false, has_alpha: false };
+            let draw = |renderer: &mut Renderer, damage: &mut EmbedDamage, rt: &mut Runtime<bool>, on: bool| {
+                rt.update(|s, tx| { *s = on; tx.instant(); });
+                rt.frame(0.0);
+                damage.prepare(renderer, &gpu, rt.core_mut(), target);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                let clear = rt.core().clear_color();
+                host_step::draw_ui(renderer, &gpu, &mut enc, &view, rt.core_mut(), size, clear);
+                damage.finish(renderer);
+                renderer.submit(&gpu.queue, enc);
+                (read_tex(&gpu, &tex), damage.last_drawn().expect("finish records drawn"))
+            };
+            let fresh = |rt_core: &mut RuntimeCore| {
+                let mut fr = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+                fr.attach_gpu(&gpu);
+                let ft = HeadlessEmbedSurface::make_texture(&gpu.device, size, OFFSCREEN_FORMAT, usage);
+                let fv = ft.create_view(&Default::default());
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                let clear = rt_core.clear_color();
+                host_step::draw_ui(&mut fr, &gpu, &mut enc, &fv, rt_core, size, clear);
+                fr.submit(&gpu.queue, enc);
+                read_tex(&gpu, &ft)
+            };
+
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Err("not armed"));
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, false).1, Ok(KeptDraw::Whole));
+            assert!(!renderer.has_retained_damage());
+            let (px_whole, d_whole) = draw(&mut renderer, &mut damage, &mut rt, true);
+            assert_eq!(d_whole, Ok(KeptDraw::Whole));
+            assert_eq!(px_whole, fresh(rt.core_mut()));
+            assert!(renderer.has_retained_damage());
+
+            let (px_off, d_off) = draw(&mut renderer, &mut damage, &mut rt, false);
+            assert_eq!(d_off, Ok(KeptDraw::Partial));
+            assert_eq!(px_off, fresh(rt.core_mut()));
+            assert_ne!(px_off, px_whole, "caret pixels must change across blink");
+
+            let (px_on, d_on) = draw(&mut renderer, &mut damage, &mut rt, true);
+            assert_eq!(d_on, Ok(KeptDraw::Partial));
+            assert_eq!(px_on, fresh(rt.core_mut()));
+
+            // Mirrors hidden Android page teardown (`release_hidden_damage`): drops retained texture and re-primes cleanly.
+            damage.reset();
+            renderer.release_damage_retained();
+            assert!(!renderer.has_retained_damage());
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Err("not armed"));
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, false).1, Ok(KeptDraw::Whole));
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Ok(KeptDraw::Whole));
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, false).1, Ok(KeptDraw::Partial));
+        }
+    }
+
+    #[test]
+    fn embed_damage_recovers_after_mid_frame_panic_even_after_reset() {
+        for reset_before_retry in [false, true] {
+            let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+            let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST;
+            let mut host = HeadlessEmbedSurface::new(
+                gpu, (160, 120), OFFSCREEN_FORMAT, usage, true,
+                CaretScene { caret_on: true, blur: false, overlap_blur: false },
+            );
+            assert_eq!(host.tick(), Err("not armed"));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+
+            // Simulate a mid-frame panic caught by Android `jni_guard`: prepare() arms and sets `pending`, skipping finish().
+            host.rt.update(|s, tx| { s.caret_on = !s.caret_on; tx.instant(); });
+            host.rt.frame(0.0);
+            let target = EmbedDamageTarget {
+                size: host.size, format: host.format, usage: host.usage,
+                swap: host.swap, has_compositor: false, has_alpha: false,
+            };
+            host.damage.prepare(&mut host.renderer, &host.gpu, host.rt.core_mut(), target);
+            assert!(host.damage.is_armed());
+            if reset_before_retry { host.damage.reset(); }
+
+            // Next frame drains stale renderer damage state and draws whole (unarmed).
+            assert_eq!(host.toggle_caret(), Err("not armed"), "reset_before_retry={reset_before_retry}");
+            assert!(!host.last_was_armed);
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
+        }
+    }
 }
 
 

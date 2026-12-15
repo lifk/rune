@@ -1,6 +1,7 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
+use rune_core::fx::FxHashMap;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
@@ -20,7 +21,7 @@ use crate::platform::wayland::drop::watch::{
 
 thread_local! {
     /// One unwatched serial listener per `wl_display`, ref-counted by active guards.
-    static LISTENERS: RefCell<HashMap<usize, SerialListener>> = RefCell::new(HashMap::new());
+    static LISTENERS: RefCell<FxHashMap<usize, SerialListener>> = RefCell::new(FxHashMap::default());
 }
 
 /// RAII guard keeping the per-display serial listener alive while at least one subsystem
@@ -32,8 +33,8 @@ pub(crate) struct SerialGuard {
 
 impl Drop for SerialGuard {
     fn drop(&mut self) {
-        LISTENERS.try_with(|map| {
-            let mut map = map.borrow_mut();
+        let removed = LISTENERS.try_with(|map| {
+            let Ok(mut map) = map.try_borrow_mut() else { return None };
             let remove = if let Some(listener) = map.get_mut(&self.display) {
                 if let Some(surface_id) = self.surface {
                     let drop_surface = if let Some((_, count)) = listener.live_surfaces.get_mut(&surface_id) {
@@ -55,10 +56,9 @@ impl Drop for SerialGuard {
             } else {
                 false
             };
-            if remove {
-                map.remove(&self.display);
-            }
-        }).ok();
+            if remove { map.remove(&self.display) } else { None }
+        }).ok().flatten();
+        drop(removed);
     }
 }
 
@@ -68,7 +68,6 @@ impl Drop for SerialGuard {
 pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuard> {
     let (display_ptr, surface_id, surface_obj_id) = wayland_surface_id(window)?;
     LISTENERS.with(|map| {
-        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
         let listener = match map.entry(display_ptr) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -91,7 +90,6 @@ pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuar
 /// count. Returns `None` if registry initialization fails.
 pub(crate) fn attach(display_ptr: usize) -> Option<SerialGuard> {
     LISTENERS.with(|map| {
-        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
         let listener = match map.entry(display_ptr) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -177,6 +175,21 @@ pub(crate) fn latest_press(display_ptr: usize, surface: SurfaceId) -> Option<Cap
 }
 
 /// Dispatches already-read events sitting in the private serial queue (non-blocking
+/// `dispatch_pending`) and returns the latest press/down serial (pointer button press, touch-down,
+/// or keyboard key press) strictly scoped to `surface`, for `xdg_popup.grab`.
+pub(crate) fn latest_popup_grab(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
+    LISTENERS
+        .try_with(|map| {
+            let mut map = map.borrow_mut();
+            let listener = map.get_mut(&display_ptr)?;
+            listener.drain_pending();
+            listener.state.tracker.latest_popup_grab_for_surface(surface)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Dispatches already-read events sitting in the private serial queue (non-blocking
 /// `dispatch_pending`) and returns the latest pointer, keyboard, or touch serial.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn latest_input(display_ptr: usize) -> Option<CapturedSerial> {
@@ -220,7 +233,9 @@ pub(crate) fn latest_activation_input(
 /// after a fatal display error or once winit has closed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     LISTENERS.try_with(|map| {
-        if let Some(listener) = map.borrow_mut().get_mut(&display_ptr) {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(listener) = map.get_mut(&display_ptr)
+        {
             listener.dead = true;
         }
     }).ok();
@@ -228,9 +243,10 @@ pub(crate) fn mark_display_dead(display_ptr: usize) {
 
 /// Tears down all remaining serial listeners on event-loop exit.
 pub(crate) fn shutdown() {
-    LISTENERS.try_with(|map| {
-        map.borrow_mut().clear();
-    }).ok();
+    let drained = LISTENERS
+        .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
+        .unwrap_or_default();
+    drop(drained);
 }
 
 struct SeatProxies {
@@ -241,7 +257,7 @@ struct SeatProxies {
 }
 
 struct QueueState {
-    seats: HashMap<u32, SeatProxies>,
+    seats: FxHashMap<u32, SeatProxies>,
     tracker: SerialState,
     needs_flush: bool,
     tearing_down: bool,
@@ -250,7 +266,7 @@ struct QueueState {
 impl QueueState {
     fn new() -> Self {
         Self {
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             tracker: SerialState::default(),
             needs_flush: false,
             tearing_down: false,
@@ -258,11 +274,14 @@ impl QueueState {
     }
 
     fn bind_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32, version: u32) {
-        if self.tearing_down || self.seats.contains_key(&name) {
+        if self.tearing_down {
             return;
         }
+        let Entry::Vacant(entry) = self.seats.entry(name) else {
+            return;
+        };
         let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
-        self.seats.insert(name, SeatProxies { seat, pointer: None, touch: None, keyboard: None });
+        entry.insert(SeatProxies { seat, pointer: None, touch: None, keyboard: None });
         let _ = step(&mut self.tracker, SerialEvent::SeatAdded { seat: name });
         self.needs_flush = true;
     }
@@ -501,11 +520,12 @@ impl Dispatch<WlKeyboard, u32> for QueueState {
 }
 
 struct SerialListener {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
     state: QueueState,
-    live_surfaces: HashMap<SurfaceId, (ObjectId, usize)>,
+    live_surfaces: FxHashMap<SurfaceId, (ObjectId, usize)>,
     focused_surface: Option<SurfaceId>,
     refs: usize,
     dead: bool,
@@ -514,6 +534,7 @@ struct SerialListener {
 impl SerialListener {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
         // SAFETY: winit owns `wl_display` while windows are open; `SerialGuard`s drop before
         // winit closes `wl_display` and `shutdown()` clears any remaining listeners on exit.
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
@@ -530,19 +551,26 @@ impl SerialListener {
         state.needs_flush = false;
         queue.flush().ok();
         Some(Self {
+            liveness,
             conn,
             globals: Some(globals),
             queue,
             state,
-            live_surfaces: HashMap::new(),
+            live_surfaces: FxHashMap::default(),
             focused_surface: None,
             refs: 0,
             dead: false,
         })
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn drain_pending(&mut self) {
-        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
             self.dead = true;
             return;
         }
@@ -562,7 +590,8 @@ impl SerialListener {
 impl Drop for SerialListener {
     fn drop(&mut self) {
         self.state.tearing_down = true;
-        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }

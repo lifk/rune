@@ -8,7 +8,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use skrifa::instance::NormalizedCoord;
 use skrifa::{FontRef, MetadataProvider, Tag};
@@ -21,6 +21,10 @@ use crate::{Atlas, AtlasGlyph, Rasterized};
 /// Faces (a font at one set of variation coordinates), and font sources, kept before the cache
 /// starts over.
 const MAX_FACES: usize = 256;
+/// Retention cap below which active `TextSystem::trim_unused` and idle `TextSystem::rest` calls
+/// preserve warm DirectWrite faces/sources and the in-memory font file loader instead of forcing
+/// synchronous COM rebuilds on the next uncached glyph, while retiring cleanly above the cap.
+const SOFT_TRIM_MAX_FACES: usize = 64;
 
 /// One glyph to rasterise: `key` names the face (font blob id, index, coordinates hash).
 pub(crate) struct Job<'a> {
@@ -42,6 +46,8 @@ pub(crate) struct Job<'a> {
     /// A subpixel mask (`FontSmoothing::ClearType`): ClearType's three coverages a pixel, each
     /// through Skia's gamma, rather than their average.
     pub lcd: bool,
+    /// When `lcd` is true, swap the outer red and blue subpixel coverages for a BGR panel.
+    pub bgr: bool,
 }
 
 /// Fields drop in order: the faces and sources, whose files the loader serves, before the loader
@@ -50,7 +56,9 @@ pub(crate) struct DirectWrite {
     faces: HashMap<(u64, u32, u64), Option<IDWriteFontFace>>,
     /// Per font blob and index: its resource and the `gasp` facts the rendering mode needs.
     sources: HashMap<(u64, u32), Option<Source>>,
-    loader: IDWriteInMemoryFontFileLoader,
+    /// Retired (unregistered and dropped) when sources clear so DirectWrite releases in-memory
+    /// font file entries and their `Owner` blob references, then lazily recreated on the next miss.
+    loader: Option<IDWriteInMemoryFontFileLoader>,
     /// The same factory as IDWriteFactory2, whose glyph analysis takes a grid-fit mode.
     factory2: IDWriteFactory2,
     factory: IDWriteFactory6,
@@ -61,10 +69,13 @@ pub(crate) struct DirectWrite {
 struct Source {
     resource: IDWriteFontResource,
     /// The `gasp` ranges (max ppem, behaviour) when its version is 1 or later.
-    gasp: Option<Vec<(u16, u16)>>,
+    gasp: Option<Box<[(u16, u16)]>>,
     /// The font has TrueType bytecode (`maxp.maxSizeOfInstructions` above zero).
     hinted: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Source>() <= 32);
 
 impl DirectWrite {
     /// The shared DirectWrite factory, or None where the system lacks variable-font support
@@ -76,7 +87,7 @@ impl DirectWrite {
             let factory2 = factory.cast().ok()?;
             let loader = factory.CreateInMemoryFontFileLoader().ok()?;
             factory.RegisterFontFileLoader(&loader).ok()?;
-            Some(DirectWrite { faces: HashMap::new(), sources: HashMap::new(), loader, factory2, factory, tables: Default::default(), scratch: Vec::new() })
+            Some(DirectWrite { faces: HashMap::default(), sources: HashMap::default(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
         }
     }
 
@@ -124,6 +135,10 @@ impl DirectWrite {
                         self.scratch[i] = ((rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) / 3) as u8;
                     }
                     self.scratch.truncate((w * h) as usize);
+                } else if job.bgr {
+                    // DirectWrite `CLEARTYPE_3x1` emits spatial left-to-right coverages; swap outer
+                    // R/B channels so the shared RGB `lcd_mask` shader drives BGR panels accurately.
+                    crate::raster::subpixel::swap_lcd_bgr(&mut self.scratch);
                 }
                 Ok((bounds, w, h))
             })
@@ -150,14 +165,13 @@ impl DirectWrite {
         if (self.faces.len() >= MAX_FACES && !self.faces.contains_key(&job.key))
             || (self.sources.len() >= MAX_FACES && !self.sources.contains_key(&source_key))
         {
-            self.faces.clear();
-            self.sources.clear();
+            self.retire_loader();
         }
-        if !self.sources.contains_key(&source_key) {
-            let source = self.source(job.font, job.blob, job.key.1);
-            self.sources.insert(source_key, source);
-        }
-        let source = self.sources.get(&source_key)?.as_ref()?;
+        let source = self
+            .sources
+            .entry(source_key)
+            .or_insert_with(|| Self::make_source(&self.factory, &mut self.loader, job.font, job.blob, job.key.1))
+            .as_ref()?;
         let (mode, em) = rendering_mode(source, job.ppem);
         let face = self.faces.entry(job.key).or_insert_with(|| {
             let axes = axis_values(job.font, job.coords);
@@ -167,21 +181,106 @@ impl DirectWrite {
         Some((face.clone()?, mode, em))
     }
 
-    pub(crate) fn trim(&mut self) {
-        self.scratch.clear();
-        if self.scratch.capacity() > 4096 {
-            self.scratch.shrink_to(4096);
+    /// Drops faces, sources, and the registered in-memory loader so DirectWrite releases every
+    /// in-memory font file reference and its `Owner` blob instead of accumulating them across resets.
+    fn retire_loader(&mut self) {
+        // Faces and sources reference files the loader serves: release them first.
+        self.faces.clear();
+        self.sources.clear();
+        if let Some(loader) = self.loader.take() {
+            // SAFETY: `loader` was registered with `self.factory` in `new` or `source`.
+            unsafe { self.factory.UnregisterFontFileLoader(&loader) }.ok();
         }
     }
 
-    fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
+    /// Unconditionally retires cached DirectWrite faces, sources, and the registered in-memory
+    /// font file loader, releasing every `Owner` blob reference and freeing backing capacities.
+    pub(crate) fn clear(&mut self) {
+        if !self.faces.is_empty() || !self.sources.is_empty() || self.loader.is_some() {
+            self.retire_loader();
+        }
+        self.scratch.clear();
+        self.scratch.shrink_to(0);
+        self.faces.shrink_to(0);
+        self.sources.shrink_to(0);
+    }
+
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
+        self.scratch.clear();
+        let scratch_cap = if idle_rest { 0 } else { 4096 };
+        if self.scratch.capacity() > scratch_cap {
+            self.scratch.shrink_to(scratch_cap);
+        }
+        if self.faces.len() > SOFT_TRIM_MAX_FACES
+            || self.sources.len() > SOFT_TRIM_MAX_FACES
+        {
+            if !self.faces.is_empty() || !self.sources.is_empty() || self.loader.is_some() {
+                self.retire_loader();
+            }
+            if self.faces.capacity() > 16 {
+                self.faces.shrink_to(0);
+            }
+            if self.sources.capacity() > 16 {
+                self.sources.shrink_to(0);
+            }
+        } else if idle_rest {
+            // Keep warm `IDWriteFontFace` / `Source` entries (<= `SOFT_TRIM_MAX_FACES`) and the
+            // registered in-memory loader alive across idle rest so the next uncached glyph avoids
+            // synchronous COM loader + font face reconstruction (~1.4-1.6 ms), while shrinking
+            // excess hash-map capacity with 2x hysteresis.
+            let face_cap = self.faces.len().saturating_mul(2).max(16);
+            if self.faces.capacity() > face_cap {
+                self.faces.shrink_to(face_cap);
+            }
+            let source_cap = self.sources.len().saturating_mul(2).max(16);
+            if self.sources.capacity() > source_cap {
+                self.sources.shrink_to(source_cap);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_counts(&self) -> (usize, usize) {
+        (self.faces.len(), self.sources.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_dummy_faces_for_test(&mut self, count: usize) {
+        for i in 0..count {
+            self.faces.insert((u64::MAX - i as u64, 0, 0), None);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loader_file_count(&self) -> u32 {
+        // SAFETY: `GetFileCount` is a read-only COM query on a live `IDWriteInMemoryFontFileLoader`.
+        self.loader.as_ref().map_or(0, |l| unsafe { l.GetFileCount() })
+    }
+
+    fn make_source(
+        factory: &IDWriteFactory6,
+        loader_slot: &mut Option<IDWriteInMemoryFontFileLoader>,
+        font: &FontRef<'_>,
+        blob: &parley::fontique::Blob<u8>,
+        index: u32,
+    ) -> Option<Source> {
+        if loader_slot.is_none() {
+            // SAFETY: plain COM loader creation and registration on `factory`.
+            let loader = unsafe {
+                let loader = factory.CreateInMemoryFontFileLoader().ok()?;
+                factory.RegisterFontFileLoader(&loader).ok()?;
+                loader
+            };
+            *loader_slot = Some(loader);
+        }
+        let loader = loader_slot.as_ref()?;
         let data = blob.as_ref();
         // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
         // so it reads the bytes in place instead of copying them.
         let resource = unsafe {
             let owner = owner::new(blob.clone());
-            let file = self.loader.CreateInMemoryFontFileReference(&self.factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
-            self.factory.CreateFontResource(&file, index).ok()?
+            let file = loader.CreateInMemoryFontFileReference(factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
+            factory.CreateFontResource(&file, index).ok()?
         };
         Some(Source { resource, gasp: gasp(font), hinted: hinted(font) })
     }
@@ -189,11 +288,7 @@ impl DirectWrite {
 
 impl Drop for DirectWrite {
     fn drop(&mut self) {
-        // The faces and sources reference files the loader serves: release them first.
-        self.faces.clear();
-        self.sources.clear();
-        // SAFETY: the loader was registered with this factory in `new`.
-        unsafe { self.factory.UnregisterFontFileLoader(&self.loader) }.ok();
+        self.clear();
     }
 }
 
@@ -212,7 +307,7 @@ fn rendering_mode(source: &Source, ppem: f32) -> (DWRITE_RENDERING_MODE, f32) {
     if ppem > 20.0 || !source.hinted { (DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, ppem) } else { (DWRITE_RENDERING_MODE_NATURAL, gdi) }
 }
 
-fn gasp(font: &FontRef<'_>) -> Option<Vec<(u16, u16)>> {
+fn gasp(font: &FontRef<'_>) -> Option<Box<[(u16, u16)]>> {
     let t = font.table_data(Tag::new(b"gasp"))?;
     let t = t.as_bytes();
     let u16_at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
@@ -255,4 +350,124 @@ fn axis_values(font: &FontRef<'_>, coords: &[i16]) -> Vec<DWRITE_FONT_AXIS_VALUE
             DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(v.tag().to_be_bytes())), value }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_rest_preserves_warm_faces_up_to_soft_cap_and_retires_above_cap() {
+        let mut text = crate::TextSystem::default();
+        text.set_font_smoothing(crate::FontSmoothing::DirectWrite);
+        text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
+        let style = crate::TextStyle::new(16.0, 400.0);
+        let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
+        let mut quads = Vec::new();
+        text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+        assert!(!quads.is_empty());
+
+        let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
+        let initial_files = text.windows.direct_write_loader_file_count();
+        assert!(initial_faces > 0 && initial_faces <= SOFT_TRIM_MAX_FACES);
+        assert!(initial_sources > 0 && initial_sources <= SOFT_TRIM_MAX_FACES);
+        assert!(initial_files > 0);
+
+        // Both active soft trim (`trim_unused`) and idle `rest()` preserve warm COM faces/sources
+        // and the registered loader while within `SOFT_TRIM_MAX_FACES` (64).
+        text.trim_unused();
+        assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+        assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+
+        text.rest();
+        assert_eq!(
+            text.windows.direct_write_cached_counts(),
+            (initial_faces, initial_sources),
+            "idle rest must preserve warm DirectWrite faces/sources within SOFT_TRIM_MAX_FACES",
+        );
+        assert_eq!(
+            text.windows.direct_write_loader_file_count(),
+            initial_files,
+            "idle rest must keep the DirectWrite in-memory loader warm within SOFT_TRIM_MAX_FACES",
+        );
+
+        // Exceeding `SOFT_TRIM_MAX_FACES` (64) retires faces, sources, and loader on idle rest too.
+        text.windows.direct_write_insert_dummy_faces_for_test(SOFT_TRIM_MAX_FACES + 1);
+        assert!(text.windows.direct_write_cached_counts().0 > SOFT_TRIM_MAX_FACES);
+        text.rest();
+        assert_eq!(text.windows.direct_write_cached_counts(), (0, 0));
+        assert_eq!(text.windows.direct_write_loader_file_count(), 0);
+    }
+
+    #[test]
+    fn trim_shrinks_scratch_while_clear_and_drop_release_loader_and_owner_blobs() {
+        let Some(mut dw) = DirectWrite::new() else {
+            return;
+        };
+        let mut text = crate::TextSystem::default();
+        let style = crate::TextStyle::new(16.0, 400.0);
+        let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
+        let (font_blob, font_index, glyph_id) = layout
+            .lines()
+            .flat_map(|line| line.items())
+            .find_map(|item| match item {
+                parley::PositionedLayoutItem::GlyphRun(run) => {
+                    let r = run.run();
+                    let font = r.font();
+                    let g = run.glyphs().next()?;
+                    Some((font.data.clone(), font.index, g.id as u16))
+                }
+                _ => None,
+            })
+            .expect("layout has a glyph run with at least one glyph");
+        let font_ref = FontRef::from_index(font_blob.as_ref(), font_index).expect("valid font blob");
+        let baseline_refs = font_blob.strong_count();
+
+        let mut atlas = Atlas::new();
+        let job = Job {
+            font: &font_ref,
+            blob: &font_blob,
+            key: (1, font_index, 0),
+            coords: &[],
+            glyph: glyph_id,
+            ppem: 16.0,
+            phase_x: 0.0,
+            shift_y: 0.0,
+            skew: 0,
+            lum: 0,
+            lcd: false,
+            bgr: false,
+        };
+        assert!(dw.rasterize(&mut atlas, &job).is_some());
+        assert_eq!(dw.cached_counts(), (1, 1));
+        assert_eq!(dw.loader_file_count(), 1);
+        assert!(font_blob.strong_count() > baseline_refs);
+
+        // Active trim keeps warm face + loader and caps scratch at 4096 B.
+        dw.scratch.reserve(16_384);
+        dw.trim(false);
+        assert_eq!(dw.cached_counts(), (1, 1));
+        assert_eq!(dw.loader_file_count(), 1);
+        assert!(dw.scratch.capacity() <= 4096);
+
+        // Idle rest keeps warm face + loader while shrinking scratch to 0 B.
+        dw.trim(true);
+        assert_eq!(dw.cached_counts(), (1, 1));
+        assert_eq!(dw.loader_file_count(), 1);
+        assert_eq!(dw.scratch.capacity(), 0);
+
+        // Explicit `clear()` retires the loader and releases every `Owner` blob ref cleanly.
+        dw.clear();
+        assert_eq!(dw.cached_counts(), (0, 0));
+        assert_eq!(dw.loader_file_count(), 0);
+        assert_eq!(font_blob.strong_count(), baseline_refs);
+
+        // Lazy reload after `clear()` works, and `Drop` releases the `Owner` blob ref cleanly.
+        assert!(dw.rasterize(&mut atlas, &job).is_some());
+        assert_eq!(dw.cached_counts(), (1, 1));
+        assert_eq!(dw.loader_file_count(), 1);
+        assert!(font_blob.strong_count() > baseline_refs);
+        drop(dw);
+        assert_eq!(font_blob.strong_count(), baseline_refs);
+    }
 }

@@ -18,6 +18,9 @@ use crate::states::{States, StatesRef};
 /// playground vtable or UI code.
 pub(crate) trait PlaygroundDriver {
     fn is_open(&self) -> bool;
+    fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(), String>;
+    fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32);
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String>;
     fn is_shortcut(&self, ev: &KeyEvent) -> bool;
     fn request(&mut self, requests: Vec<Request>);
     fn has_pending(&self) -> bool;
@@ -30,6 +33,8 @@ pub(crate) trait PlaygroundDriver {
     fn set_pressing(&mut self, pressing: bool);
     fn app_time_scale(&self) -> f32;
     fn set_app_time_scale(&mut self, scale: f32);
+    fn reset_story_time_scale(&mut self);
+    fn take_step(&mut self) -> f64;
     fn region(&self) -> Region;
     fn region_at(&self, x: f32, width: f32) -> Region;
     fn saw_focus(&self, focus: Option<&str>) -> bool;
@@ -62,16 +67,32 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_key_capture(&self) -> bool;
     fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
+    fn has_on_key_up_capture(&self) -> bool;
+    fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_focus(&self) -> bool;
     fn on_focus(&mut self, focused: bool, tx: &mut Tx);
+    fn has_on_focus_exit(&self) -> bool;
+    fn on_focus_exit(&mut self, exit: crate::FocusExit, tx: &mut Tx);
     fn has_on_mods(&self) -> bool;
     fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool;
     fn has_on_visibility(&self) -> bool;
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
+    fn has_on_url_change(&self) -> bool;
+    fn on_url_change(&mut self, url: &str, tx: &mut Tx);
+    fn has_on_network_change(&self) -> bool;
+    fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx);
+    fn has_on_clock_change(&self) -> bool;
+    fn on_clock_change(&mut self, kind: crate::ClockChangeKind, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx);
+    fn has_on_frame_landed(&self) -> bool;
+    fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx);
     fn has_on_ime(&self) -> bool;
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool;
+    fn has_on_magic_tap(&self) -> bool;
+    fn on_magic_tap(&mut self, tx: &mut Tx) -> bool;
+    fn has_on_back_gesture(&self) -> bool;
+    fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool;
     fn has_on_field_menu(&self) -> bool;
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
@@ -80,16 +101,30 @@ pub(crate) trait AppDriver: ViewDriver {
     fn has_hot_setup(&self) -> bool;
     #[cfg(feature = "hot")]
     fn run_hot_setup(&mut self);
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    fn poll_hot_slot_in_frame(&mut self) -> HotSlotPoll;
     fn has_on_panic(&self) -> bool;
     fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver>;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_apply(&mut self, clock: f64) -> bool;
     fn playground_typing(&self) -> bool;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64;
     /// Records that app state `S` may have been mutated during this driver borrow so any peer
     /// windows sharing `S` mark dirty and wake for the next frame.
     fn notify_state_changed(&mut self) {}
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum HotSlotPoll {
+    /// No hot slot attached, no staged cdylib, or swap finished/ignored without requiring restart.
+    Continue,
+    /// State schema changed (`ReloadOutcome::RestartRequired`): skip re-running stale `setup`
+    /// and rebuilding while the host saves `DevState` and restarts cleanly.
+    RestartRequired,
 }
 
 type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
@@ -103,17 +138,27 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
     pub(crate) map_pointer: Option<PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    pub(crate) on_clock_change: Option<crate::clock::OnClockChange<S>>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
+    pub(crate) on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    pub(crate) on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
     pub(crate) turn_scope_open: bool,
     #[cfg(feature = "hot")]
     pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    pub(crate) hot_slot: Option<crate::hot::HotViewSlot<S>>,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &super::PanicReport, &mut Cx<S>) -> El>>,
     #[allow(clippy::type_complexity)]
@@ -129,17 +174,27 @@ impl<S: 'static> RuntimeHooks<S> {
             view,
             map_pointer: None,
             on_focus: None,
+            on_focus_exit: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
+            on_url_change: None,
+            on_network_change: None,
+            on_clock_change: None,
             on_file_drag: None,
+            on_frame_landed: None,
             on_ime: None,
+            on_magic_tap: None,
+            on_back_gesture: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
             turn_scope_open: false,
             #[cfg(feature = "hot")]
             setup: None,
+            #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+            hot_slot: None,
             panic_fallback: None,
             on_panic: None,
             playground: None,
@@ -174,6 +229,27 @@ impl<'a, S: 'static> AppRef<'a, S> {
 
     fn view_inner(self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore) {
         let mut cx = Cx { core: cx, _s: PhantomData };
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if let Some(slot) = &self.hooks.hot_slot {
+            let root = match self.hooks.playground.as_deref() {
+                Some(playground) => {
+                    let view = if crate::hot::originals_only() {
+                        slot.fallback_table().view
+                    } else {
+                        slot.table().view
+                    };
+                    playground.view(self.state, view, &mut cx, viewport)
+                }
+                None => {
+                    if crate::hot::originals_only() {
+                        (slot.fallback_table().view)(self.state, &mut cx)
+                    } else {
+                        slot.view(self.state, &mut cx)
+                    }
+                }
+            };
+            return (root, cx.core);
+        }
         let root = match self.hooks.playground.as_deref() {
             Some(playground) => playground.view(self.state, self.hooks.view, &mut cx, viewport),
             None => crate::playground::call(self.hooks.view, self.state, &mut cx),
@@ -254,19 +330,53 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     }
 
     fn has_poll(&self) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if self
+            .hooks
+            .hot_slot
+            .as_ref()
+            .is_some_and(crate::hot::HotViewSlot::has_poll)
+        {
+            return true;
+        }
         self.poll.is_some()
     }
 
     fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if let Some(slot) = &self.hooks.hot_slot
+            && slot.has_poll()
+        {
+            return slot.poll(self.state, clock, tx);
+        }
         let Some(poll) = self.poll else { return false };
         app_call!(poll, self.state, clock, tx)
     }
 
     fn has_on_key(&self) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if self
+            .hooks
+            .hot_slot
+            .as_ref()
+            .is_some_and(crate::hot::HotViewSlot::has_on_key)
+        {
+            return true;
+        }
         self.on_key.is_some()
     }
 
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if let Some(slot) = &self.hooks.hot_slot
+            && slot.has_on_key()
+        {
+            let state = match &mut self.hooks.playground {
+                Some(playground) => playground.key_state(self.state),
+                None => Some(&mut *self.state),
+            };
+            return state.is_some_and(|state| slot.on_key(state, ev.clone(), tx));
+        }
         let Some(f) = self.on_key else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
@@ -288,6 +398,19 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         state.is_some_and(|state| app_call!(f, state, ev, tx))
     }
 
+    fn has_on_key_up_capture(&self) -> bool {
+        self.hooks.on_key_up_capture.is_some()
+    }
+
+    fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_key_up_capture else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| app_call!(f, state, ev, tx))
+    }
+
     fn has_on_focus(&self) -> bool {
         self.hooks.on_focus.is_some()
     }
@@ -295,6 +418,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_focus(&mut self, focused: bool, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_focus {
             app_call!(f, self.state, focused, tx);
+        }
+    }
+
+    fn has_on_focus_exit(&self) -> bool {
+        self.hooks.on_focus_exit.is_some()
+    }
+
+    fn on_focus_exit(&mut self, exit: crate::FocusExit, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_focus_exit {
+            app_call!(f, self.state, exit, tx);
         }
     }
 
@@ -323,6 +456,36 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         }
     }
 
+    fn has_on_url_change(&self) -> bool {
+        self.hooks.on_url_change.is_some()
+    }
+
+    fn on_url_change(&mut self, url: &str, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_url_change {
+            app_call!(f, self.state, url, tx);
+        }
+    }
+
+    fn has_on_network_change(&self) -> bool {
+        self.hooks.on_network_change.is_some()
+    }
+
+    fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_network_change {
+            app_call!(f, self.state, status, tx);
+        }
+    }
+
+    fn has_on_clock_change(&self) -> bool {
+        self.hooks.on_clock_change.is_some()
+    }
+
+    fn on_clock_change(&mut self, kind: crate::ClockChangeKind, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_clock_change {
+            app_call!(f, self.state, kind, tx);
+        }
+    }
+
     fn has_on_file_drag(&self) -> bool {
         self.hooks.on_file_drag.is_some()
     }
@@ -330,6 +493,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx) {
         if let Some(f) = &self.hooks.on_file_drag {
             f(self.state, active, tx);
+        }
+    }
+
+    fn has_on_frame_landed(&self) -> bool {
+        self.hooks.on_frame_landed.is_some()
+    }
+
+    fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx) {
+        if let Some(f) = &self.hooks.on_frame_landed {
+            f(self.state, landed, tx);
         }
     }
 
@@ -341,6 +514,32 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         let Some(f) = self.hooks.on_ime else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) if !playground.stage_hears(self.state) => None,
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| Tx::took(app_call!(f, state, ev, tx), tx))
+    }
+
+    fn has_on_magic_tap(&self) -> bool {
+        self.hooks.on_magic_tap.is_some()
+    }
+
+    fn on_magic_tap(&mut self, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_magic_tap else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| Tx::took(app_call!(f, state, tx), tx))
+    }
+
+    fn has_on_back_gesture(&self) -> bool {
+        self.hooks.on_back_gesture.is_some()
+    }
+
+    fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_back_gesture else { return false };
+        let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
         };
@@ -369,13 +568,80 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     #[cfg(feature = "hot")]
     fn has_hot_setup(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .hooks
+            .hot_slot
+            .as_ref()
+            .is_some_and(crate::hot::HotViewSlot::has_setup)
+        {
+            return true;
+        }
         self.hooks.setup.is_some()
     }
 
     #[cfg(feature = "hot")]
     fn run_hot_setup(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(slot) = &self.hooks.hot_slot
+            && slot.has_setup()
+        {
+            let waker = slot
+                .setup_waker()
+                .or_else(|| self.hooks.setup.as_ref().map(|(_, w)| w.clone()))
+                .unwrap_or_else(|| std::sync::Arc::new(|| {}));
+            slot.setup(self.state, waker);
+            return;
+        }
         if let Some((f, waker)) = &self.hooks.setup {
             crate::hot::patched_or_original!("setup", *f, self.state, waker.clone());
+        }
+    }
+
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    #[allow(unsafe_code)]
+    fn poll_hot_slot_in_frame(&mut self) -> HotSlotPoll {
+        let Some(slot) = self.hooks.hot_slot.as_mut() else {
+            return HotSlotPoll::Continue;
+        };
+        // SAFETY: caller upheld `Runtime::set_hot_view_slot`'s `unsafe` contract (trusted staged
+        // `cdylib`s matching `S` and valid descriptor/entry symbols); `HotViewSlot` additionally
+        // validates `HotAbiDescriptor` before resolving or calling any Rust entry symbol.
+        let result = unsafe { slot.poll_staged_in_frame() };
+        let Some(result) = result else {
+            return HotSlotPoll::Continue;
+        };
+        match result {
+            Ok(crate::hot::ReloadOutcome::InPlace { .. }) => HotSlotPoll::Continue,
+            Ok(crate::hot::ReloadOutcome::RestartRequired {
+                generation,
+                previous_schema,
+                new_schema,
+            }) => {
+                eprintln!(
+                    "rune-hot: state schema changed on gen-{generation} ({previous_schema:#x} -> {new_schema:#x}); requesting clean restart"
+                );
+                HotSlotPoll::RestartRequired
+            }
+            Ok(crate::hot::ReloadOutcome::AbiMismatch {
+                generation,
+                mismatch,
+            }) => {
+                eprintln!(
+                    "rune-hot: rejected cdylib gen-{generation} due to ABI mismatch: {mismatch:?}"
+                );
+                HotSlotPoll::Continue
+            }
+            Ok(crate::hot::ReloadOutcome::Panicked { generation }) => {
+                eprintln!(
+                    "rune-hot: cdylib gen-{generation} panicked while loading view table; keeping previous generation"
+                );
+                HotSlotPoll::Continue
+            }
+            Err(err) => {
+                eprintln!("rune-hot: failed to load staged cdylib: {err}");
+                HotSlotPoll::Continue
+            }
         }
     }
 
@@ -397,6 +663,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         self.hooks.playground.as_deref_mut().map(crate::playground::Live::driver_mut)
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_apply(&mut self, clock: f64) -> bool {
         self.hooks.playground.as_deref_mut().is_some_and(|p| p.apply(clock, self.state))
     }
@@ -405,6 +672,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         self.hooks.playground.as_deref().is_some_and(|p| p.typing(self.state))
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64 {
         match self.hooks.playground.as_deref() {
             Some(p) => p.played,

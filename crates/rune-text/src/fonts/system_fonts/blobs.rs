@@ -1,58 +1,99 @@
-//! Process-wide bounded cache of memory-mapped system font files (`Blob<u8>`), so each
+//! Process-wide bounded cache of memory-mapped system font files (`FontBlob`), so each
 //! fallback font file is opened and mapped at most once across threads and `TextSystem`s, and
-//! prewarmed or asynchronously loaded fallbacks register into a `Collection` with zero UI-thread
-//! file I/O.
+//! prewarmed or asynchronously loaded fallbacks register into a `FontCollection` with zero
+//! UI-thread file I/O.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(not(target_arch = "wasm32"))]
-use parley::fontique::{Blob, SourceCache, SourceId, SourceInfo, SourceKind};
+use rune_core::fx::FxHashMap;
+
+use crate::fonts::blob::FontBlob;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BLOB_ENTRIES: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_BLOB_ENTRIES: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
-    map: HashMap<PathBuf, Option<Blob<u8>>>,
+    map: FxHashMap<PathBuf, Option<FontBlob>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
+    /// Sum of mapped font file lengths across resident `Some(FontBlob)` entries (total cached file
+    /// lengths, not OS resident pages; kept separate from the Rust-heap `rune.text.fonts` gauge).
+    mapped_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    gauge: procwatch::Lease,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BlobCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             order: VecDeque::new(),
             bytes: 0,
+            mapped_bytes: 0,
             max_entries,
             max_bytes,
+            gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
         }
     }
 
-    fn entry_bytes(path: &Path, blob: &Option<Blob<u8>>) -> usize {
-        path.as_os_str().len() + blob.as_ref().map_or(0, |b| b.as_ref().len())
+    fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        // Count Rust heap table/path metadata only (never OS-mapped font bytes).
+        let map_table = self.map.capacity() * (std::mem::size_of::<(PathBuf, Option<FontBlob>)>() + 1);
+        let order_buf = self.order.capacity() * std::mem::size_of::<PathBuf>();
+        let paths: usize = self.map.keys().map(|p| p.as_os_str().len() * 2).sum();
+        self.gauge.set(map_table + order_buf + paths);
     }
 
-    fn get(&self, path: &Path) -> Option<Option<Blob<u8>>> {
+    fn blob_bytes(blob: &Option<FontBlob>) -> usize {
+        blob.as_ref().map_or(0, FontBlob::len)
+    }
+
+    fn entry_bytes(path: &Path, blob: &Option<FontBlob>) -> usize {
+        path.as_os_str().len() + Self::blob_bytes(blob)
+    }
+
+    fn mapped_file_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    fn get(&self, path: &Path) -> Option<Option<FontBlob>> {
         self.map.get(path).cloned()
     }
 
-    fn insert(&mut self, path: PathBuf, blob: Option<Blob<u8>>) {
-        if self.map.contains_key(&path) {
-            return;
+    fn insert_into(&mut self, path: PathBuf, blob: Option<FontBlob>, evicted: &mut Vec<FontBlob>) {
+        match self.map.get(&path) {
+            Some(Some(_)) => return,
+            Some(None) if blob.is_none() => return,
+            Some(None) => {
+                self.map.remove(&path);
+                self.bytes = self.bytes.saturating_sub(path.as_os_str().len());
+                if let Some(pos) = self.order.iter().position(|p| p == &path) {
+                    self.order.remove(pos);
+                }
+            }
+            None => {}
         }
         let cost = Self::entry_bytes(&path, &blob);
         if self.max_entries == 0 || cost > self.max_bytes {
+            self.sync_gauge();
             return;
         }
         while self.order.len() >= self.max_entries || self.bytes.saturating_add(cost) > self.max_bytes {
@@ -61,11 +102,71 @@ impl BlobCache {
             };
             if let Some(old_blob) = self.map.remove(&old_path) {
                 self.bytes = self.bytes.saturating_sub(Self::entry_bytes(&old_path, &old_blob));
+                self.mapped_bytes = self.mapped_bytes.saturating_sub(Self::blob_bytes(&old_blob));
+                if let Some(b) = old_blob {
+                    evicted.push(b);
+                }
             }
         }
         self.bytes = self.bytes.saturating_add(cost);
+        self.mapped_bytes = self.mapped_bytes.saturating_add(Self::blob_bytes(&blob));
         self.order.push_back(path.clone());
         self.map.insert(path, blob);
+        self.sync_gauge();
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, path: PathBuf, blob: Option<FontBlob>) {
+        let mut evicted = Vec::new();
+        self.insert_into(path, blob, &mut evicted);
+    }
+
+    fn shrink_tables(&mut self) {
+        let cap = self.map.len().saturating_mul(2).max(IDLE_BLOB_ENTRIES);
+        if self.map.capacity() > crate::hash_usable_cap(cap) {
+            self.map.shrink_to(cap);
+        }
+        self.order.shrink_to(cap);
+        self.sync_gauge();
+    }
+
+    fn trim_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
+        if self.map.len() <= max_entries && self.bytes <= max_bytes {
+            self.shrink_tables();
+            return;
+        }
+        let map = &mut self.map;
+        let bytes = &mut self.bytes;
+        let mapped_bytes = &mut self.mapped_bytes;
+        self.order.retain(|path| {
+            if map.len() <= max_entries && *bytes <= max_bytes {
+                return true;
+            }
+            let evictable = match map.get(path) {
+                Some(Some(blob)) => blob.strong_count() == 1,
+                Some(None) => true,
+                None => return false,
+            };
+            if evictable {
+                if let Some(old_blob) = map.remove(path) {
+                    *bytes = bytes.saturating_sub(Self::entry_bytes(path, &old_blob));
+                    *mapped_bytes = mapped_bytes.saturating_sub(Self::blob_bytes(&old_blob));
+                    if let Some(b) = old_blob {
+                        evicted.push(b);
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.shrink_tables();
+    }
+
+    #[cfg(test)]
+    fn trim_idle(&mut self, max_entries: usize, max_bytes: usize) {
+        let mut evicted = Vec::new();
+        self.trim_idle_into(max_entries, max_bytes, &mut evicted);
     }
 
     #[cfg(test)]
@@ -80,54 +181,79 @@ impl BlobCache {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static CACHE: OnceLock<Mutex<BlobCache>> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
 fn shared_cache() -> &'static Mutex<BlobCache> {
-    static CACHE: OnceLock<Mutex<BlobCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BlobCache::new(MAX_BLOB_ENTRIES, MAX_BLOB_BYTES)))
 }
 
-/// Memory-maps `path` into a `Blob<u8>` through fontique's `SourceCache` (no heap copy for
-/// large CJK TTC files).
 #[cfg(not(target_arch = "wasm32"))]
-fn map_font_file(path: &Path) -> Option<Blob<u8>> {
-    let source = SourceInfo::new(SourceId::new(), SourceKind::Path(Arc::from(path)));
-    SourceCache::default().get(&source)
-}
-
-/// Returns the memory-mapped `Blob<u8>` for `path`, mapping the file at most once per process
-/// while the entry stays resident in the bounded cache.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn load_blob(path: &Path) -> Option<Blob<u8>> {
-    if let Some(hit) = try_cached_blob(path) {
-        return hit;
+pub(crate) fn trim_idle() {
+    let mut evicted = Vec::new();
+    if let Some(cache) = CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_idle_into(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES, &mut evicted);
     }
-    let blob = map_font_file(path);
-    shared_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf(), blob.clone());
-    blob
+    drop(evicted);
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn load_blob(_: &std::path::Path) -> Option<parley::fontique::Blob<u8>> {
+pub(crate) fn trim_idle() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn mapped_file_bytes() -> usize {
+    CACHE.get().map_or(0, |cache| {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).mapped_file_bytes()
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn load_blob(path: &Path) -> Option<FontBlob> {
+    {
+        let cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(path) {
+            return hit;
+        }
+    }
+    let blob = super::mmap::load_file(path);
+    let mut evicted = Vec::new();
+    let (result, retired_blob) = {
+        let mut cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
+        match cache.get(path) {
+            Some(Some(existing)) => (Some(existing), blob),
+            Some(None) if blob.is_none() => (None, None),
+            Some(None) | None => {
+                cache.insert_into(path.to_path_buf(), blob.clone(), &mut evicted);
+                (blob, None)
+            }
+        }
+    };
+    drop(retired_blob);
+    drop(evicted);
+    result
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn load_blob(_: &std::path::Path) -> Option<FontBlob> {
     None
 }
 
-/// Non-blocking cache lookup for `path`: returns `Some(blob_opt)` if resident (zero file I/O),
-/// or `None` on a cache miss.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn try_cached_blob(path: &Path) -> Option<Option<Blob<u8>>> {
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+pub(super) fn try_cached_blob(path: &Path) -> Option<Option<FontBlob>> {
     shared_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(path)
 }
 
-/// Memory-maps every file in `paths` into the process-wide blob cache, returning the paths that
-/// mapped cleanly alongside their `Blob<u8>`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, Blob<u8>)> {
-    let mut out = Vec::new();
+pub(super) fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, FontBlob)> {
+    let paths = paths.into_iter();
+    let mut out = Vec::with_capacity(paths.size_hint().0);
     for path in paths {
         if let Some(blob) = load_blob(&path) {
             out.push((path, blob));
@@ -136,10 +262,8 @@ pub(super) fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(Pa
     out
 }
 
-/// Returns `Some(entries)` when every path in `paths` is already cached in memory (zero file
-/// I/O), or `None` if any path still needs disk/mmap I/O.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn try_cached_paths(paths: &[PathBuf]) -> Option<Vec<(PathBuf, Blob<u8>)>> {
+pub(super) fn try_cached_paths(paths: &[PathBuf]) -> Option<Vec<(PathBuf, FontBlob)>> {
     let cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {

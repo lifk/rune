@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Return addresses kept per sample, innermost first.
 pub(crate) const DEPTH: usize = 32;
@@ -234,7 +234,13 @@ mod mac {
             // SAFETY: as above, the image's NUL-terminated path.
             let path = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
             let image = path.rsplit('/').next().unwrap_or("").trim_end_matches(".dylib");
-            if !image.is_empty() { name = format!("{name} ({image})"); }
+            if !image.is_empty() {
+                // Append in place: one exact reserve instead of a second formatted `String`.
+                name.reserve(image.len() + 3);
+                name.push_str(" (");
+                name.push_str(image);
+                name.push(')');
+            }
         }
         Frame { name: name.into(), app }
     }
@@ -256,7 +262,10 @@ pub(crate) fn frames(_: &Raw) -> Vec<Frame> { Vec::new() }
 /// `symbol` demangled, without its hash, cut to 160 characters.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn demangled(symbol: &str) -> String {
+    #[cfg(feature = "devtools")]
     let mut name = format!("{:#}", rustc_demangle::demangle(symbol.strip_prefix('_').filter(|s| s.starts_with("_ZN") || s.starts_with("_R")).unwrap_or(symbol)));
+    #[cfg(not(feature = "devtools"))]
+    let mut name = symbol.to_owned();
     if name.len() > 160 {
         let mut cut = 157;
         while !name.is_char_boundary(cut) { cut -= 1; }

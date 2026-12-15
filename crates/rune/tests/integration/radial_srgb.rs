@@ -1,14 +1,16 @@
 use std::f32::consts::{FRAC_PI_4, PI};
+#[cfg(feature = "media")]
 use std::sync::Arc;
 
 use rune::color::{hex, srgb_encode};
+#[cfg(feature = "media")]
 use rune::compose::{Compositor, Frame};
+#[cfg(feature = "media")]
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::render::{Gpu, KIND_RADIAL, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
-use rune::{
-    App, AppSpec, Color, Cx, El, Env, Image, ImageCache,
-    NativeSurface, Pixels, Runtime, SurfaceFit, el,
-};
+#[cfg(feature = "media")]
+use rune::{Image, ImageCache, NativeSurface, Pixels, SurfaceFit};
+use rune::{App, AppSpec, Color, Cx, El, Env, Runtime, el};
 
 fn render_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let format = if rt.srgb_blend() {
@@ -20,6 +22,7 @@ fn render_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Ve
     renderer.set_srgb_blend(rt.srgb_blend());
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    #[cfg(feature = "media")]
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -122,7 +125,7 @@ fn radial_gradient_multi_stop_elliptical_quad_shrinking_and_validation() {
     }
 
     let mut rt = Runtime::new(false, multi_view, (140.0, 100.0), Env::new(true, 1.0));
-    rt.transparent = true;
+    rt.set_transparent(true);
     rt.frame(0.0);
 
     // Verify inner radial band's quad is shrunk to the bbox of centre ± t1*r (52×27 vs full 120×80).
@@ -327,6 +330,7 @@ fn srgb_blend_matches_css_and_core_animation_glow_reference() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn srgb_blend_images_surfaces_keycaps_and_compositor() {
     if !Gpu::test_adapter_available() { return; }
@@ -436,41 +440,44 @@ fn srgb_blend_images_surfaces_keycaps_and_compositor() {
     );
 
     // 4. Secondary runtime (`--keys` and `--pointer` overlay) propagates srgb_blend.
-    let dir = std::env::temp_dir().join(format!("rune-keys-srgb-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let script_path = dir.join("script.json");
-    std::fs::write(
-        &script_path,
-        r#"[{"t": 0.0, "type": "key", "name": "a"}, {"t": 0.0, "type": "click", "x": 90, "y": 20}]"#,
-    )
-    .unwrap();
-    let (_, _, px_keys_srgb) = snap_app(
-        App::new(AppSpec::new("keys-srgb", (160.0, 80.0), || (), |_, _| el().size(160.0, 80.0).fill(hex("#808080").unwrap())))
-            .srgb_blend(true),
-        "keys-srgb",
-        &[
-            "--script",
-            script_path.to_str().unwrap(),
-            "--keys",
-            "bottom-left",
-            "--keys-theme",
-            "dark",
-            "--pointer",
-            "--at",
-            "0.25",
-        ],
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-    // Dark keycap at bottom-left (x=30, y=45) has fill oklcha(0.22, 0, 0, 0.96):
-    // sRGB-encoded fill is ~24/255 (blended ~26), whereas unpropagated linear fill into non-sRGB was ~4/255.
-    let p_cap = pixel(&px_keys_srgb, 160, 30, 45);
-    assert!(
-        p_cap[0] >= 20 && p_cap[0] <= 35,
-        "keycaps overlay runtime should encode cap fill in sRGB space (~26, not ~4), got {p_cap:?}"
-    );
+    #[cfg(feature = "keys-overlay")]
+    {
+        let dir = std::env::temp_dir().join(format!("rune-keys-srgb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("script.json");
+        std::fs::write(
+            &script_path,
+            r#"[{"t": 0.0, "type": "key", "name": "a"}, {"t": 0.0, "type": "click", "x": 90, "y": 20}]"#,
+        )
+        .unwrap();
+        let (_, _, px_keys_srgb) = snap_app(
+            App::new(AppSpec::new("keys-srgb", (160.0, 80.0), || (), |_, _| el().size(160.0, 80.0).fill(hex("#808080").unwrap())))
+                .srgb_blend(true),
+            "keys-srgb",
+            &[
+                "--script",
+                script_path.to_str().unwrap(),
+                "--keys",
+                "bottom-left",
+                "--keys-theme",
+                "dark",
+                "--pointer",
+                "--at",
+                "0.25",
+            ],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Dark keycap at bottom-left (x=30, y=45) has fill oklcha(0.22, 0, 0, 0.96):
+        // sRGB-encoded fill is ~24/255 (blended ~26), whereas unpropagated linear fill into non-sRGB was ~4/255.
+        let p_cap = pixel(&px_keys_srgb, 160, 30, 45);
+        assert!(
+            p_cap[0] >= 20 && p_cap[0] <= 35,
+            "keycaps overlay runtime should encode cap fill in sRGB space (~26, not ~4), got {p_cap:?}"
+        );
+    }
 
     // 5. A Compositor sees the blend mode and the matching non-sRGB target format.
-    static COMP_STATE: std::sync::OnceLock<(bool, wgpu::TextureFormat)> = std::sync::OnceLock::new();
+    static COMP_STATE: std::sync::OnceLock<(bool, rune_gpu::TextureFormat)> = std::sync::OnceLock::new();
     struct CheckComp;
     impl Compositor<()> for CheckComp {
         fn render(&mut self, f: &mut Frame<'_, ()>) {

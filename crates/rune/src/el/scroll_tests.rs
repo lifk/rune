@@ -1,3 +1,5 @@
+use crate::el::{KeyboardDismissMode, col};
+
 use super::ScrollSpec;
 
 #[test]
@@ -35,6 +37,118 @@ fn scroll_resize_proportion_builder_toggles_without_growing_el_or_tx() {
     enabled.set_scroll_resize_proportion(false);
     assert!(!enabled.cold.scroll_edges.resize_proportion);
 
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
+
+#[test]
+fn scroll_x_wheel_builder_toggles_without_growing_el_or_tx() {
+    let plain = crate::el().scroll_x();
+    assert!(!plain.cold.scroll_edges.x_wheel);
+
+    let mut enabled = plain.scroll_x_wheel(true);
+    assert!(enabled.cold.scroll_edges.x_wheel);
+
+    enabled.set_scroll_x_wheel(false);
+    assert!(!enabled.cold.scroll_edges.x_wheel);
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
+
+#[test]
+fn stick_bottom_stop_at_normalizes_and_clears_without_growing_el_or_tx() {
+    let plain = crate::el().scroll(ScrollSpec::stick_bottom());
+    assert!(plain.cold.stick_bottom_stop.is_none());
+
+    let mut guarded = plain.stick_bottom_stop_at("reply-1", 12.0);
+    let (k, off) = guarded.cold.stick_bottom_stop.as_ref().expect("guard set");
+    assert_eq!(k.as_ref(), "reply-1");
+    assert_eq!(*off, 12.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0] {
+        guarded.set_stick_bottom_stop_at("reply-2", bad);
+        let (k, off) = guarded.cold.stick_bottom_stop.as_ref().expect("guard set");
+        assert_eq!(k.as_ref(), "reply-2");
+        assert_eq!(off.to_bits(), 0.0f32.to_bits());
+    }
+
+    guarded.set_stick_bottom_stop_at("reply-3", -8.0);
+    assert_eq!(guarded.cold.stick_bottom_stop.as_ref().unwrap().1, -8.0);
+
+    // Passing an empty key clears the guard.
+    guarded.set_stick_bottom_stop_at("", 4.0);
+    assert!(guarded.cold.stick_bottom_stop.is_none());
+
+    // Passing an empty key on a fresh El does not allocate ElCold.
+    let untouched = crate::el().stick_bottom_stop_at("", 4.0);
+    assert!(untouched.cold.stick_bottom_stop.is_none());
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
+
+#[test]
+fn overscroll_behavior_builders_and_invariants() {
+    use super::OverscrollBehavior;
+
+    assert_eq!(OverscrollBehavior::default(), OverscrollBehavior::Auto);
+    assert!(!OverscrollBehavior::Auto.stops_chaining());
+    assert!(OverscrollBehavior::Auto.allows_rubber_band());
+    assert!(OverscrollBehavior::Contain.stops_chaining());
+    assert!(OverscrollBehavior::Contain.allows_rubber_band());
+    assert!(OverscrollBehavior::None.stops_chaining());
+    assert!(!OverscrollBehavior::None.allows_rubber_band());
+
+    // Default Auto does not allocate ElCold on a plain element.
+    let plain = crate::el().overscroll_behavior(OverscrollBehavior::Auto);
+    assert!(plain.cold.is_empty());
+    assert_eq!(plain.cold.scroll_edges.overscroll(true), OverscrollBehavior::Auto);
+    assert_eq!(plain.cold.scroll_edges.overscroll(false), OverscrollBehavior::Auto);
+
+    let mut both = crate::el()
+        .scroll(ScrollSpec::default())
+        .overscroll_behavior(OverscrollBehavior::Contain);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::Contain);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Contain);
+
+    both.set_overscroll_behavior_x(OverscrollBehavior::None);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::None);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Contain);
+
+    both.set_overscroll_behavior_y(OverscrollBehavior::Auto);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::None);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Auto);
+
+    both.set_overscroll_behavior(OverscrollBehavior::Auto);
+    assert_eq!(both.cold.scroll_edges.overscroll_x, OverscrollBehavior::Auto);
+    assert_eq!(both.cold.scroll_edges.overscroll_y, OverscrollBehavior::Auto);
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
+
+#[test]
+fn keyboard_dismiss_mode_defaults_to_none_and_updates_in_cold_storage() {
+    let plain = col().scroll(ScrollSpec::default());
+    assert_eq!(plain.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::None);
+
+    let mut on_drag = col()
+        .scroll(ScrollSpec::default())
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
+    assert_eq!(on_drag.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::OnDrag);
+
+    on_drag.set_keyboard_dismiss_mode(KeyboardDismissMode::Interactive);
+    assert_eq!(on_drag.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::Interactive);
+
+    on_drag.set_keyboard_dismiss_mode(KeyboardDismissMode::None);
+    assert_eq!(on_drag.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::None);
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<crate::El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    }
 }

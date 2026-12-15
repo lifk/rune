@@ -308,6 +308,23 @@ impl Surface {
             .and_then(|sc| sc.as_any().downcast_ref::<swapchain::NativeSwapchain>())
             .is_some_and(swapchain::NativeSwapchain::presents_rects)
     }
+
+    /// Rune: caps the timeout of the next `acquire_texture` call on this surface's active native
+    /// Vulkan swap chain (one-shot, consumed by that acquire). Passing `None` clears any pending
+    /// cap. Returns `true` when applied to a configured native Vulkan swap chain, or `false` when
+    /// unconfigured or not backed by a native Vulkan swap chain.
+    pub fn set_next_acquire_timeout(&self, timeout: Option<core::time::Duration>) -> bool {
+        let mut swapchain = self.swapchain.write();
+        if let Some(sc) = swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+        {
+            sc.set_next_acquire_timeout(timeout);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -464,6 +481,10 @@ struct PrivateCapabilities {
     /// The data size parameter is just this * the group count, so we store this to not
     /// require an unnecessary parameter.
     ray_tracing_pipeline_group_data_size: u32,
+
+    /// Rune: true if `VkMemoryDedicatedAllocateInfo` may be chained onto `VkMemoryAllocateInfo`
+    /// (core Vulkan 1.1+ on both instance and device, or `VK_KHR_dedicated_allocation` enabled).
+    dedicated_allocation: bool,
 }
 
 bitflags::bitflags!(
@@ -556,6 +577,14 @@ struct DeviceShared {
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
+    /// Rune: live host-visible buffers holding a dedicated allocation slot, capped at
+    /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
+    dedicated_host_buffers: core::sync::atomic::AtomicU32,
+    dedicated_host_buffer_cap: u32,
+    /// Rune: live device-local textures holding a dedicated allocation slot, capped at
+    /// `dedicated_device_image_cap` to stay well below `maxMemoryAllocationCount`.
+    dedicated_device_images: core::sync::atomic::AtomicU32,
+    dedicated_device_image_cap: u32,
 
     /// Because we have cached framebuffers which are not deleted from until
     /// the device is destroyed, if the implementation of vulkan re-uses handles
@@ -721,7 +750,11 @@ impl Drop for Queue {
 }
 #[derive(Debug)]
 enum BufferMemoryBacking {
-    Managed(gpu_allocator::vulkan::Allocation),
+    Managed {
+        allocation: gpu_allocator::vulkan::Allocation,
+        /// Rune: true when this buffer reserved a slot in `DeviceShared::dedicated_host_buffers`.
+        dedicated_host: bool,
+    },
     VulkanMemory {
         memory: vk::DeviceMemory,
         offset: u64,
@@ -731,19 +764,19 @@ enum BufferMemoryBacking {
 impl BufferMemoryBacking {
     fn memory(&self) -> vk::DeviceMemory {
         match self {
-            Self::Managed(m) => unsafe { m.memory() },
+            Self::Managed { allocation, .. } => unsafe { allocation.memory() },
             Self::VulkanMemory { memory, .. } => *memory,
         }
     }
     fn offset(&self) -> u64 {
         match self {
-            Self::Managed(m) => m.offset(),
+            Self::Managed { allocation, .. } => allocation.offset(),
             Self::VulkanMemory { offset, .. } => *offset,
         }
     }
     fn size(&self) -> u64 {
         match self {
-            Self::Managed(m) => m.size(),
+            Self::Managed { allocation, .. } => allocation.size(),
             Self::VulkanMemory { size, .. } => *size,
         }
     }
@@ -853,9 +886,14 @@ pub enum TextureMemory {
 pub struct Texture {
     raw: vk::Image,
     memory: TextureMemory,
+    /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
+    pub(crate) dedicated_slot: bool,
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,
+    /// Rune: component swizzle applied when creating `VkImageView`s for this texture
+    /// (default `IDENTITY`; used to force alpha = `ONE` for direct-sampled Android `RGBX8` AHBs).
+    view_components: vk::ComponentMapping,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -1108,6 +1146,13 @@ pub struct CommandEncoder {
     /// These could be in any Vulkan state except "pending".
     discarded: Vec<vk::CommandBuffer>,
 
+    /// Rune: spike-cooldown state machine that recreates bloated `TRANSIENT` command pools
+    /// even when buffer count remains steady (e.g. a single-buffer command spike).
+    pool_trim: command::PoolTrimState,
+
+    /// Rune: recorded command count accumulated between `reset_all` calls.
+    current_submission_commands: u32,
+
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.
     rpass_debug_marker_active: bool,
@@ -1183,7 +1228,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
 pub enum ShaderModule {
     Raw(vk::ShaderModule),
     Intermediate {
-        naga_shader: crate::NagaShader,
+        naga_shader: Arc<RwLock<Option<crate::NagaShader>>>,
         runtime_checks: wgt::ShaderRuntimeChecks,
     },
 }

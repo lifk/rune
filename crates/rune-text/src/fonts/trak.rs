@@ -3,10 +3,9 @@
 //! HarfRust, but Parley hands HarfRust the font size in device pixels as the point size, so on a
 //! 2x display 14 pt text was tracked as 28 pt text. [`Trak::spacing`] corrects for that.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use parley::fontique::Blob;
+use super::blob::BlobBytes;
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, Tag};
 
@@ -104,14 +103,59 @@ impl Trak {
     }
 }
 
-/// Fonts' `trak` tables (None for an untracked font), by blob and index.
-pub(crate) type Traks = HashMap<(u64, u32), Option<Rc<Trak>>>;
+/// Fonts' `trak` tables (None for an untracked font), by blob and index, fronted by a 1-slot
+/// cache for consecutive runs from the same face.
+#[derive(Default)]
+pub(crate) struct Traks {
+    last: Option<((u64, u32), Option<Rc<Trak>>)>,
+    map: rune_core::HashMap<(u64, u32), Option<Rc<Trak>>>,
+}
 
-pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Option<Rc<Trak>> {
-    traks
-        .entry((data.id(), index))
-        .or_insert_with(|| FontRef::from_index(data.as_ref(), index).ok().and_then(|f| Trak::of(&f)).map(Rc::new))
-        .clone()
+impl Traks {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn resolve(&mut self, data: &(impl BlobBytes + ?Sized), index: u32) -> &Option<Rc<Trak>> {
+        let key = (data.blob_id(), index);
+        if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
+            return &self.last.as_ref().unwrap().1;
+        }
+        let resolved = self
+            .map
+            .entry(key)
+            .or_insert_with(|| {
+                FontRef::from_index(data.blob_bytes(), index)
+                    .ok()
+                    .and_then(|f| Trak::of(&f))
+                    .map(Rc::new)
+            })
+            .clone();
+        self.last = Some((key, resolved));
+        &self.last.as_ref().unwrap().1
+    }
+
+    /// Returns whether `(data, index)` has an AAT `trak` table without cloning `Rc<Trak>`.
+    #[inline]
+    pub(crate) fn has_trak(&mut self, data: &(impl BlobBytes + ?Sized), index: u32) -> bool {
+        self.resolve(data, index).is_some()
+    }
+}
+
+pub(crate) fn font_trak(traks: &mut Traks, data: &(impl BlobBytes + ?Sized), index: u32) -> Option<Rc<Trak>> {
+    traks.resolve(data, index).clone()
+}
+
+pub(crate) fn traks_heap_bytes(traks: &Traks) -> usize {
+    let table = traks.map.capacity() * (std::mem::size_of::<((u64, u32), Option<Rc<Trak>>)>() + 1);
+    let inner: usize = traks
+        .map
+        .values()
+        .filter_map(|t| t.as_ref())
+        .map(|t| std::mem::size_of::<Trak>() + t.sizes.capacity() * std::mem::size_of::<(f32, f32)>())
+        .sum();
+    table + inner
 }
 
 #[cfg(test)]

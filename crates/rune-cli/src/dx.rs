@@ -3,6 +3,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::REQUIRED_DX_VERSION;
 
@@ -25,6 +26,17 @@ impl DxStatus {
     }
 }
 
+fn explicit_dx_env() -> Option<&'static Path> {
+    static EXPLICIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    EXPLICIT
+        .get_or_init(|| {
+            env::var_os("RUNE_DX")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .as_deref()
+}
+
 /// Locates `dx` (checking `RUNE_DX`, `CARGO_HOME/bin`, `~/.cargo/bin`, and `PATH`) and checks
 /// that it is a supported Dioxus CLI binary.
 ///
@@ -35,14 +47,12 @@ impl DxStatus {
 /// non-Dioxus binaries such as Deno's `dx`).
 pub fn detect() -> DxStatus {
     let unpinned = is_unpinned_env();
-    let explicit = env::var_os("RUNE_DX")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if let Some(path) = explicit {
+    if let Some(path) = explicit_dx_env() {
         if !path.is_file() {
             return DxStatus::Missing;
         }
-        let version = read_version(&path);
+        let version = read_version(path);
+        let path = path.to_path_buf();
         if accepts_version(&version, true, unpinned) {
             return DxStatus::Ready { path, version };
         }
@@ -50,23 +60,29 @@ pub fn detect() -> DxStatus {
     }
 
     let candidates = auto_candidate_paths();
-    let mut fallback_wrong: Option<(PathBuf, String)> = None;
+    let mut fallback_wrong: Option<(&Path, String)> = None;
 
     for path in candidates {
         if !path.is_file() {
             continue;
         }
-        let version = read_version(&path);
+        let version = read_version(path);
         if accepts_version(&version, false, unpinned) {
-            return DxStatus::Ready { path, version };
+            return DxStatus::Ready {
+                path: path.clone(),
+                version,
+            };
         }
         if fallback_wrong.is_none() {
-            fallback_wrong = Some((path, version));
+            fallback_wrong = Some((path.as_path(), version));
         }
     }
 
     match fallback_wrong {
-        Some((path, version)) => DxStatus::WrongVersion { path, version },
+        Some((path, version)) => DxStatus::WrongVersion {
+            path: path.to_path_buf(),
+            version,
+        },
         None => DxStatus::Missing,
     }
 }
@@ -76,19 +92,24 @@ pub fn is_required_dioxus_version(version_output: &str) -> bool {
     if !is_any_dioxus_version(version_output) {
         return false;
     }
-    let lower = version_output.to_ascii_lowercase();
     // Match exact token `0.7.10` (avoiding e.g. `0.7.100`).
-    lower
+    version_output
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
         .any(|tok| {
-            tok == REQUIRED_DX_VERSION || tok.strip_prefix('v') == Some(REQUIRED_DX_VERSION)
+            tok.eq_ignore_ascii_case(REQUIRED_DX_VERSION)
+                || tok
+                    .strip_prefix(['v', 'V'])
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(REQUIRED_DX_VERSION))
         })
 }
 
 /// Returns `true` if `version_output` identifies any Dioxus CLI build (excluding unrelated
 /// binaries such as Deno's `dx`).
 pub fn is_any_dioxus_version(version_output: &str) -> bool {
-    version_output.to_ascii_lowercase().contains("dioxus")
+    version_output
+        .as_bytes()
+        .windows(b"dioxus".len())
+        .any(|window| window.eq_ignore_ascii_case(b"dioxus"))
 }
 
 /// Decides whether a `dx --version` string is accepted under the active pin policy.
@@ -104,67 +125,76 @@ pub fn accepts_version(version_output: &str, explicit_override: bool, unpinned: 
 
 /// Parses an env-var flag value for `RUNE_DX_UNPINNED` (`1`, `true`, `yes`, `on`).
 pub fn parse_unpinned_flag(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    let trimmed = value.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
 }
 
 fn is_unpinned_env() -> bool {
-    env::var_os("RUNE_DX_UNPINNED")
-        .and_then(|v| v.into_string().ok())
-        .is_some_and(|v| parse_unpinned_flag(&v))
+    static UNPINNED: OnceLock<bool> = OnceLock::new();
+    *UNPINNED.get_or_init(|| {
+        env::var_os("RUNE_DX_UNPINNED")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| parse_unpinned_flag(&v))
+    })
 }
 
 fn read_version(path: &Path) -> String {
     match Command::new(path).arg("--version").output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if !stdout.is_empty() {
-                stdout.lines().next().unwrap_or("").to_string()
-            } else if !stderr.is_empty() {
-                stderr.lines().next().unwrap_or("").to_string()
-            } else {
-                format!("exit {}", out.status.code().unwrap_or(-1))
-            }
-        }
+        Ok(out) => first_line(&out.stdout)
+            .or_else(|| first_line(&out.stderr))
+            .unwrap_or_else(|| format!("exit {}", out.status.code().unwrap_or(-1))),
         Err(err) => format!("failed to execute: {err}"),
     }
 }
 
-fn auto_candidate_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let bin_name = if cfg!(windows) { "dx.exe" } else { "dx" };
+/// The first line of `bytes` once trimmed, or `None` when nothing but whitespace is left.
+fn first_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim().lines().next().map(str::to_owned)
+}
 
-    if let Some(cargo_home) = env::var_os("CARGO_HOME")
-        && !cargo_home.is_empty()
-    {
-        out.push(PathBuf::from(cargo_home).join("bin").join(bin_name));
-    }
+fn auto_candidate_paths() -> &'static [PathBuf] {
+    static CANDIDATES: OnceLock<Box<[PathBuf]>> = OnceLock::new();
+    CANDIDATES.get_or_init(|| {
+        let mut out = Vec::new();
+        let bin_name = if cfg!(windows) { "dx.exe" } else { "dx" };
 
-    if let Some(home) = home_dir() {
-        let p = home.join(".cargo").join("bin").join(bin_name);
-        if !out.contains(&p) {
-            out.push(p);
+        if let Some(cargo_home) = env::var_os("CARGO_HOME")
+            && !cargo_home.is_empty()
+        {
+            out.push(PathBuf::from(cargo_home).join("bin").join(bin_name));
         }
-    }
 
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if !out.contains(&candidate) {
-                out.push(candidate);
+        if let Some(home) = home_dir() {
+            let p = home.join(".cargo").join("bin").join(bin_name);
+            if !out.contains(&p) {
+                out.push(p);
             }
         }
-    }
 
-    out
+        if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                let candidate = dir.join(bin_name);
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+            }
+        }
+
+        out.into_boxed_slice()
+    })
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(|| {
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+    .clone()
 }

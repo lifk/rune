@@ -43,6 +43,15 @@ impl El {
         self.flags.set(ElFlags::STREAMING, on);
         self
     }
+    /// Follow the cadence of wrapped text on a [streaming](Self::streaming) growth row.
+    /// Slow lines get a shallower feather. Closely spaced lines share one continuous
+    /// climb. `clearance` is empty space the caller reserves below the row, in points:
+    /// only the feather can extend into it, never layout or hit targets. Use zero
+    /// when the next row has no gap. Keep this on the row while the last line lands.
+    pub fn adaptive_stream(mut self, clearance: f32) -> Self {
+        self.vis.cold_mut().adaptive_stream = Some(clearance.max(0.0));
+        self
+    }
     /// A growth-stack row whose content arrives complete, like a sent message: its height
     /// changes glide on the growth spring alone, without the speed limits that pace streaming
     /// text, so a large insert and the pinned viewport following it move in one quick glide.
@@ -51,12 +60,15 @@ impl El {
         self
     }
     /// A growth-stack row that folds open and shut, like a disclosure: its height changes glide
-    /// on its own `spring`, in place of the stack's, for the spring's own time however far
-    /// they go, keeping their velocity when a change reverses one mid-glide. Only what shows
-    /// moves: the part of a change below the window's bottom edge (where the row last drew)
-    /// lands at once, before the glide when shutting and after it when opening. Hold the row's
-    /// header with [`crate::Tx::keep_on_screen`] so its top stays put. Implies
-    /// [`El::arrives_whole`].
+    /// on its own `spring`, in place of the stack's, keeping their velocity when a change
+    /// reverses one mid-glide. Opening from rest at a pinned stack end floors the spring
+    /// duration at `GROWTH.duration * sqrt(span / WHOLE_REACH)` to bound opening acceleration.
+    /// Fully visible folds settle smoothly down to within `1/16 pt` (`SETTLE`) before coming
+    /// to rest, while partially visible pinned glides land their off-screen remainder using a
+    /// `0.5 pt` base scaled by lift. Only what shows moves: the part of a change below the
+    /// window's bottom edge (where the row last drew) lands at once, before the glide when
+    /// shutting and after it when opening. Hold the row's header with
+    /// [`crate::Tx::keep_on_screen`] so its top stays put. Implies [`El::arrives_whole`].
     pub fn fold_glide(mut self, spring: rune_motion::Spring) -> Self {
         self.flags.set(ElFlags::WHOLE, true);
         self.cold_mut().glide = Some(crate::growth::FoldGlide { spring, feather: self.cold.glide.and_then(|g| g.feather) });
@@ -68,7 +80,7 @@ impl El {
     /// `fold_glide`.
     pub fn fold_feather(mut self, pt: f32) -> Self {
         debug_assert!(self.cold.glide.is_some(), "fold_feather without fold_glide");
-        if let Some(g) = self.cold.get_mut_if_some().and_then(|c| c.glide.as_mut()) {
+        if let Some(g) = self.cold.rare_get_mut_if_some().and_then(|r| r.glide.as_mut()) {
             g.feather = Some(pt.max(0.0));
         }
         self

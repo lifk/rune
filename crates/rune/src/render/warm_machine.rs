@@ -44,6 +44,40 @@ pub(crate) enum ShutdownOutcome {
     TimedOut { remaining: usize },
 }
 
+/// Outcome of a background GPU warm-up build (`make`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum BuildOutcome<T> {
+    /// A GPU device and warm renderer were built and are ready to park.
+    Ready(T),
+    /// A `hardware_only` probe found only software adapters and stopped before `request_device`.
+    NoHardwareAdapter,
+    /// Build failed or was cancelled.
+    Failed,
+}
+
+/// Completion class recorded for the most recent warm-up build in [`WarmSlot`].
+#[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildFinish {
+    Ready,
+    NoHardwareAdapter,
+    Failed,
+}
+
+/// Outcome reported to `warm_then_checked`'s `done` callback.
+#[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmOutcome {
+    /// A warmed device waited in the slot and `frame` completed.
+    Ready,
+    /// A `hardware_only` build rejected software-only adapters before `request_device` and
+    /// shader compilation, leaving the slot clean for other windows or explicit software work.
+    NoHardwareAdapter,
+    /// No device could be built (missing drivers, transient failure, or lost device).
+    Failed,
+}
+
 /// Explicit lifecycle state of GPU warm-up ownership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
@@ -51,7 +85,10 @@ pub(crate) enum State {
     /// that are unwinding to exit (0 at rest).
     NotStarted { draining: usize },
     /// A warm-up build (`make`) or offscreen warm-frame (`frame`) is in flight.
-    Running { until: Instant, workers: usize },
+    /// `linger` is measured once the payload finishes and enters [`Self::Parked`], so a slow build
+    /// never expires before completion. `discarded` records an explicit [`Event::Discard`] while
+    /// running so the finished payload is dropped instead of parked.
+    Running { linger: Duration, discarded: bool, workers: usize },
     /// A ready device is parked in the slot until `until`.
     Parked { until: Instant, workers: usize },
     /// Exit cancelled warm-up while `workers > 0` threads are still finishing; once
@@ -89,24 +126,28 @@ impl State {
 /// Inputs to [`step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
-    /// Start warming a GPU (or extend the linger deadline if already running/parked).
-    Start { until: Instant },
+    /// Start warming a GPU (parking for `linger` once built), or extend the linger window if
+    /// already running (`linger.max`) or parked (`until.max(now + linger)`).
+    Start { linger: Duration, now: Instant },
     /// Attach an auxiliary tracked worker (`rune-gpu-window` or live-device `prepare`) unless
     /// warm-up is cancelled or done.
     AttachWorker,
     /// Park a finished overlay device until `until` with a linger watcher thread.
     Park { until: Instant },
-    /// The warm-up build finished (`ok` = device/renderer produced).
+    /// The warm-up build finished (`ok` = device/renderer produced). Parks until `now + linger`
+    /// when `ok` and not discarded.
     BuildFinished { ok: bool, now: Instant },
-    /// `warm_then` claims the parked device to draw its offscreen warm frame.
-    BeginWarmFrame,
-    /// `warm_then` finished its offscreen warm frame (`ok` = device still usable).
+    /// `warm_then` claims the parked device to draw its offscreen warm frame, keeping `linger` for
+    /// re-parking once [`Self::FinishWarmFrame`] completes.
+    BeginWarmFrame { linger: Duration },
+    /// `warm_then` finished its offscreen warm frame (`ok` = device still usable). Re-parks until
+    /// `now + linger` when `ok` and not discarded.
     FinishWarmFrame { ok: bool, now: Instant },
     /// A surface claims the parked device (`take`).
     Take,
-    /// Non-blocking discard (during launch or headless): drops parked work or expires in-flight
-    /// linger without blocking.
-    Discard { now: Instant },
+    /// Non-blocking discard (during launch, policy change, or headless): drops parked work or
+    /// marks an in-flight build so its payload is dropped on completion without blocking.
+    Discard,
     /// Non-blocking early cancellation as soon as `Windows::exiting` begins, before the event
     /// loop returns and `Shutdown` starts the bounded wait.
     Cancel,
@@ -143,15 +184,16 @@ pub(crate) enum Effect {
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     let mut fx = Effects::none();
     match (*state, event) {
-        (State::NotStarted { draining }, Event::Start { until }) => {
-            *state = State::Running { until, workers: draining + 1 };
+        (State::NotStarted { draining }, Event::Start { linger, .. }) => {
+            *state = State::Running { linger, discarded: false, workers: draining + 1 };
             fx.push(Effect::SpawnWorker);
         }
-        (State::Running { until: cur, workers }, Event::Start { until }) => {
-            *state = State::Running { until: cur.max(until), workers };
+        (State::Running { linger: cur, discarded: false, workers }, Event::Start { linger, .. }) => {
+            *state = State::Running { linger: cur.max(linger), discarded: false, workers };
         }
-        (State::Parked { until: cur, workers }, Event::Start { until }) => {
-            *state = State::Parked { until: cur.max(until), workers };
+        (State::Running { discarded: true, .. }, Event::Start { .. }) => {}
+        (State::Parked { until: cur, workers }, Event::Start { linger, now }) => {
+            *state = State::Parked { until: cur.max(now + linger), workers };
         }
         (State::Cancelled { .. } | State::Done { .. }, Event::Start { .. }) => {}
 
@@ -159,8 +201,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             *state = State::NotStarted { draining: draining + 1 };
             fx.push(Effect::WorkerAttached);
         }
-        (State::Running { until, workers }, Event::AttachWorker) => {
-            *state = State::Running { until, workers: workers + 1 };
+        (State::Running { linger, discarded, workers }, Event::AttachWorker) => {
+            *state = State::Running { linger, discarded, workers: workers + 1 };
             fx.push(Effect::WorkerAttached);
         }
         (State::Parked { until, workers }, Event::AttachWorker) => {
@@ -185,10 +227,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             fx.push(Effect::DropPayload);
         }
 
-        (State::Running { until, workers }, Event::BuildFinished { ok: true, now })
-            if now < until =>
-        {
-            *state = State::Parked { until, workers };
+        (State::Running { linger, discarded: false, workers }, Event::BuildFinished { ok: true, now }) => {
+            *state = State::Parked { until: now + linger, workers };
             fx.push(Effect::StorePayload);
             fx.push(Effect::NotifyWaiters);
         }
@@ -201,17 +241,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             fx.push(Effect::DropPayload);
         }
 
-        (State::Parked { until, workers }, Event::BeginWarmFrame) => {
-            *state = State::Running { until, workers };
+        (State::Parked { workers, .. }, Event::BeginWarmFrame { linger }) => {
+            *state = State::Running { linger, discarded: false, workers };
             fx.push(Effect::TakePayload);
             fx.push(Effect::NotifyWaiters);
         }
-        (_, Event::BeginWarmFrame) => {}
+        (_, Event::BeginWarmFrame { .. }) => {}
 
-        (State::Running { until, workers }, Event::FinishWarmFrame { ok: true, now })
-            if now < until =>
-        {
-            *state = State::Parked { until, workers };
+        (State::Running { linger, discarded: false, workers }, Event::FinishWarmFrame { ok: true, now }) => {
+            *state = State::Parked { until: now + linger, workers };
             fx.push(Effect::StorePayload);
             fx.push(Effect::NotifyWaiters);
             fx.push(Effect::NotifyDone);
@@ -233,16 +271,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         (_, Event::Take) => {}
 
-        (State::Parked { workers, .. }, Event::Discard { .. }) => {
+        (State::Parked { workers, .. }, Event::Discard) => {
             *state = State::NotStarted { draining: workers };
             fx.push(Effect::DropPayload);
             fx.push(Effect::NotifyWaiters);
         }
-        (State::Running { workers, .. }, Event::Discard { now }) => {
-            *state = State::Running { until: now, workers };
+        (State::Running { linger, workers, .. }, Event::Discard) => {
+            *state = State::Running { linger, discarded: true, workers };
             fx.push(Effect::NotifyWaiters);
         }
-        (State::NotStarted { .. } | State::Cancelled { .. } | State::Done { .. }, Event::Discard { .. }) => {}
+        (State::NotStarted { .. } | State::Cancelled { .. } | State::Done { .. }, Event::Discard) => {}
 
         (State::NotStarted { draining: 0 }, Event::Cancel) => {
             *state = State::Done { timed_out_workers: 0 };
@@ -308,8 +346,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         (State::NotStarted { draining }, Event::WorkerExited) => {
             *state = State::NotStarted { draining: draining.saturating_sub(1) };
         }
-        (State::Running { until, workers }, Event::WorkerExited) => {
-            *state = State::Running { until, workers: workers.saturating_sub(1) };
+        (State::Running { linger, discarded, workers }, Event::WorkerExited) => {
+            let remaining = workers.saturating_sub(1);
+            if remaining == 0 {
+                *state = State::NotStarted { draining: 0 };
+                fx.push(Effect::NotifyWaiters);
+            } else {
+                *state = State::Running { linger, discarded, workers: remaining };
+            }
         }
         (State::Parked { until, workers }, Event::WorkerExited) => {
             *state = State::Parked { until, workers: workers.saturating_sub(1) };

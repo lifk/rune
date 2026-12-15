@@ -12,10 +12,14 @@
 //! it's the platform whose first frame is filled on the CPU, and the one whose image carries a
 //! link stamp to key by.
 
+mod atlas_masks;
+mod codec;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::fill::{QueuedFill, Residency};
+use super::fill::QueuedFill;
+use codec::decode;
 use crate::*;
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
@@ -31,23 +35,11 @@ pub const BUDGET: usize = 1 << 20;
 const SETTLE: f64 = 3.0;
 const BETWEEN: f64 = 30.0;
 
-/// A mask's key with the font named by its identity (`font_identity`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct StableKey {
-    font: u64,
-    index: u32,
-    glyph: u32,
-    size: u32,
-    coords: u64,
-    dilation: u32,
-    subpx: u8,
-    subpy: u8,
-    apple: u8,
-    skew: u8,
-    bold: bool,
-    /// A colour glyph's RGBA image (`color_glyphs`), not an alpha or LCD mask.
-    color: bool,
-}
+/// 32-byte packed key with the font named by its identity (`font_identity`), reusing `GlyphKey`'s
+/// packed layout and `4 × u64` FxHash while keeping the 40-byte `FORMAT = 2` wire bytes identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StableKey(GlyphKey);
+const _: () = assert!(std::mem::size_of::<StableKey>() == 32);
 
 /// The font an icon's mask is stored under: no font's identity (`font_identity` hashes a file).
 const ICON_FONT: u64 = u64::from_le_bytes(*b"runeicon");
@@ -55,53 +47,60 @@ const KEY_BYTES: usize = 40;
 const ENTRY_BYTES: usize = KEY_BYTES + 16;
 
 impl StableKey {
-    fn of(key: &GlyphKey, font: u64) -> StableKey {
-        StableKey { font, index: key.index, glyph: key.glyph, size: key.size, coords: key.coords, dilation: key.dilation, subpx: key.subpx, subpy: key.subpy, apple: key.apple, skew: key.skew, bold: key.bold, color: false }
+    fn of(key: &GlyphKey, font: u64) -> StableKey { StableKey(key.with_font(font, false)) }
+
+    fn from_icon_id(id: u64, size: u32, stroke_scale: u16) -> StableKey {
+        StableKey(GlyphKey::from_raw(ICON_FONT, u32::from(stroke_scale), ((id >> 32) as u32) & GlyphKey::MAX_GLYPH, size, id, 0, 0, 0, 0, 0, false, false))
     }
 
-    /// An icon's drawing at `size` (the atlas's word for it: canvas, shortfall and facing) and
-    /// quantized `stroke_scale`, named by what it draws, so the same icon is the same key in every
-    /// launch of a build.
+    /// An icon's drawing at `size` (canvas, shortfall and facing) and quantized `stroke_scale`.
     fn icon(icon: &Icon, size: u32, stroke_scale: u16) -> StableKey {
         use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         icon.body.hash(&mut h);
         icon.view.to_bits().hash(&mut h);
-        let id = h.finish();
-        StableKey { font: ICON_FONT, index: u32::from(stroke_scale), glyph: (id >> 32) as u32, size, coords: id, dilation: 0, subpx: 0, subpy: 0, apple: 0, skew: 0, bold: false, color: false }
+        Self::from_icon_id(h.finish(), size, stroke_scale)
     }
 
     /// Colour glyph `key`'s (its `color_key`).
-    fn color(key: &GlyphKey, font: u64) -> StableKey {
-        StableKey { color: true, ..StableKey::of(key, font) }
-    }
-
-    fn put(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.font.to_le_bytes());
-        out.extend_from_slice(&self.coords.to_le_bytes());
-        for v in [self.index, self.glyph, self.size, self.dilation] { out.extend_from_slice(&v.to_le_bytes()); }
-        out.extend_from_slice(&[self.subpx, self.subpy, self.apple, self.skew, u8::from(self.bold), u8::from(self.color), 0, 0]);
-    }
-
-    fn read(b: &[u8]) -> StableKey {
-        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap_or_default());
-        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap_or_default());
-        StableKey { font: u64_at(0), coords: u64_at(8), index: u32_at(16), glyph: u32_at(20), size: u32_at(24), dilation: u32_at(28), subpx: b[32], subpy: b[33], apple: b[34], skew: b[35], bold: b[36] != 0, color: b[37] != 0 }
-    }
+    fn color(key: &GlyphKey, font: u64) -> StableKey { StableKey(key.with_font(font, true)) }
 }
 
-/// A stored mask: texels `w` x `h` (three a pixel when `lcd`, four RGBA bytes when `color`),
-/// its offset from the pen, and where its bytes start in the cache's data. A glyph that draws
-/// nothing is 0 x 0.
+/// Whether a non-empty mask rect (`w > 0 && h > 0`) has zero coverage across every byte.
+///
+/// Legitimate blank glyphs (whitespace) are stored with `w == 0 || h == 0`. A non-empty alpha,
+/// LCD subpixel (3 texels/px), or RGBA colour mask whose bytes are all `0x00` indicates a
+/// poisoned/dropped-outline rasterization and must neither be persisted nor served from cache.
+#[inline]
+pub(super) fn is_poisoned_zero_mask(w: u32, h: u32, bytes: &[u8]) -> bool {
+    w > 0 && h > 0 && bytes.iter().all(|&b| b == 0)
+}
+
+const ENTRY_LCD: u8 = 1 << 0;
+const ENTRY_COLOR: u8 = 1 << 1;
+
+/// Packed 16-byte stored mask descriptor (`w` × `h` `<= ATLAS_SIZE`, `left`/`top` bearings,
+/// byte offset `at` in `MaskCache::data`, and `lcd`/`color` flags).
 #[derive(Clone, Copy)]
-struct Entry { w: u32, h: u32, left: i32, top: i32, lcd: bool, color: bool, at: usize }
+struct Entry { at: u32, w: u16, h: u16, left: i16, top: i16, flags: u8 }
+const _: () = assert!(std::mem::size_of::<Entry>() == 16);
 
 impl Entry {
-    /// Its bytes, saturated: a corrupt entry's `w * h` is checked against the file, never
-    /// multiplied into a panic.
-    fn len(&self) -> usize {
-        (self.w as usize).saturating_mul(self.h as usize).saturating_mul(if self.color { 4 } else { 1 })
+    #[inline]
+    const fn new(at: u32, w: u16, h: u16, left: i16, top: i16, lcd: bool, color: bool) -> Self {
+        let mut flags = 0;
+        if lcd { flags |= ENTRY_LCD; }
+        if color { flags |= ENTRY_COLOR; }
+        Self { at, w, h, left, top, flags }
     }
+    #[inline] const fn lcd(self) -> bool { self.flags & ENTRY_LCD != 0 }
+    #[inline] const fn color(self) -> bool { self.flags & ENTRY_COLOR != 0 }
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.w).saturating_mul(usize::from(self.h)).saturating_mul(if self.color() { 4 } else { 1 })
+    }
+    #[inline]
+    fn range(&self) -> std::ops::Range<usize> { let s = self.at as usize; s..s + self.len() }
 }
 
 /// Masks an earlier launch of this build saved, decoded.
@@ -111,6 +110,7 @@ pub struct MaskCache {
     data: Vec<u8>,
     /// It holds colour glyphs, so a colour font's lookups are worth naming it.
     color: bool,
+    _gauge: crate::layout::cache::CacheLease,
 }
 
 impl MaskCache {
@@ -126,51 +126,75 @@ impl MaskCache {
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 }
 
-fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
-    let stamp = stamp?;
-    let rest = bytes.strip_prefix(&MAGIC)?;
-    let u32_at = |b: &[u8], i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
-    if u32_at(rest, 0)? != FORMAT || rest.get(4..12)? != stamp.to_le_bytes() { return None; }
-    let count = u32_at(rest, 12)? as usize;
-    // A count or an entry larger than the bytes that hold it is no cache: a corrupt or hostile
-    // file must not overflow the table's or a mask's size and be read as something it isn't.
-    let table_len = count.checked_mul(ENTRY_BYTES)?;
-    let data_at = 16usize.checked_add(table_len)?;
-    let table = rest.get(16..data_at)?;
-    let data = rest.get(data_at..)?.to_vec();
-    let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());
-    let table = table.as_chunks::<ENTRY_BYTES>().0;
-    for e in table {
-        let at = |i: usize| u32_at(e, KEY_BYTES + i).unwrap_or_default();
-        let (wl, h, left, top) = (at(0), at(4), at(8) as i32, at(12) as i32);
-        let (w, lcd, color) = (wl & 0x3fff_ffff, wl >> 31 != 0, wl >> 30 & 1 != 0);
-        // A mask wider or taller than an atlas page is no cache, whatever the file claims.
-        if w > crate::atlas::ATLAS_SIZE || h > crate::atlas::ATLAS_SIZE { return None; }
-        let entry = Entry { w, h, left, top, lcd, color, at: 0 };
-        entries.insert(StableKey::read(&e[..KEY_BYTES]), entry);
+/// Thread-safe slot holding the decoded boot-time mask snapshot until startup settles.
+struct OfferedSlot {
+    cache: Mutex<Option<Arc<MaskCache>>>,
+    /// Fast lock-free mirror of `cache.is_some()`, updated while holding `cache`.
+    present: AtomicBool,
+}
+
+impl OfferedSlot {
+    const fn new() -> Self {
+        Self { cache: Mutex::new(None), present: AtomicBool::new(false) }
     }
-    // Bytes follow in the table's order.
-    let mut at = 0usize;
-    for e in table {
-        let Some(entry) = entries.get_mut(&StableKey::read(&e[..KEY_BYTES])) else { continue };
-        entry.at = at;
-        at = at.checked_add(entry.len())?;
+
+    fn set(&self, cache: MaskCache) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        } else {
+            *guard = Some(Arc::new(cache));
+            self.present.store(true, Ordering::Release);
+        }
     }
-    let color = entries.values().any(|e| e.color);
-    (at == data.len()).then_some(MaskCache { entries, data, color })
+
+    fn get(&self) -> Option<Arc<MaskCache>> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn holds_same(&self, target: &Arc<MaskCache>) -> bool {
+        if !self.present.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+    }
+
+    /// Clears the slot only if it still holds the exact `Arc<MaskCache>` snapshot `consumed`,
+    /// so a settled window can never discard a newer `offer()`.
+    fn clear_if_same(&self, consumed: &Arc<MaskCache>) {
+        if !self.present.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, consumed)) {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_present(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
 }
 
 /// The masks offered for the text systems made from now on, and those already running.
-static OFFERED: Mutex<Option<Arc<MaskCache>>> = Mutex::new(None);
+static OFFERED: OfferedSlot = OfferedSlot::new();
 /// Where text systems hand the masks they save.
 static SINK: OnceLock<fn(Vec<u8>)> = OnceLock::new();
 
 /// Gives every text system the masks an earlier launch saved (`bytes` as [`save_with`]'s sink
 /// got them): decoded here, on the caller's thread. Call it as early as the bytes are read, on
-/// any thread; a text system takes it at its next frame, the first one included.
+/// any thread; a text system takes it at its next frame, the first one included, and releases it
+/// once startup saving settles.
 pub fn offer(bytes: &[u8]) {
-    let cache = MaskCache::decode(bytes);
-    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cache));
+    OFFERED.set(MaskCache::decode(bytes));
 }
 
 /// Where text systems hand the masks to keep: `sink` gets the encoded bytes on a thread of the
@@ -222,6 +246,9 @@ pub(super) enum SavingEvent {
     /// A timer's poll on a window that draws nothing new: it writes when due, but never starts
     /// the settling (the first frame does).
     Poll { now: Instant, placed: u64 },
+    /// A rest or trim check: advances a completed background write (`Writing` -> `Written`)
+    /// without starting settling or scheduling a new write.
+    Settle { now: Instant },
 }
 
 #[derive(PartialEq, Eq)]
@@ -234,19 +261,33 @@ pub(super) enum SavingEffect {
 
 impl Saving {
     pub(super) fn step(&mut self, event: SavingEvent) -> Effects<SavingEffect> {
-        let (now, placed, frame) = match event {
-            SavingEvent::Frame { now, placed } => (now, placed, true),
-            SavingEvent::Poll { now, placed } => (now, placed, false),
-        };
-        match self {
-            Saving::Unstarted if frame => {
-                *self = Saving::Settling { since: now };
-                return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+        match event {
+            SavingEvent::Settle { now } => {
+                if let Saving::Writing { done, placed } = self
+                    && done.load(Ordering::Acquire)
+                {
+                    *self = Saving::Written { at: now, placed: *placed };
+                }
             }
-            Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => return Effects::one(SavingEffect::Write),
-            Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => *self = Saving::Written { at: now, placed: *p },
-            Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => return Effects::one(SavingEffect::Write),
-            _ => {}
+            SavingEvent::Frame { now, placed } | SavingEvent::Poll { now, placed } => {
+                let frame = matches!(event, SavingEvent::Frame { .. });
+                match self {
+                    Saving::Unstarted if frame => {
+                        *self = Saving::Settling { since: now };
+                        return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+                    }
+                    Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => {
+                        *self = Saving::Written { at: now, placed: *p };
+                    }
+                    Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    _ => {}
+                }
+            }
         }
         Effects::none()
     }
@@ -266,154 +307,68 @@ pub(crate) struct Masks {
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
+    /// Reusable live-font scratch set for `TextSystem::trim_masks` so repeat `rest()` calls
+    /// perform zero temporary allocations.
+    live_fonts_scratch: FxHashSet<u64>,
     saving: Saving,
 }
 
-impl TextSystem {
-    /// The cached mask for `key` (a Windfoil mask's), placed in the atlas as one the CPU drew;
-    /// None when there's no cache or it lacks the mask.
-    pub(crate) fn cached_mask(&mut self, key: &GlyphKey, face: &Face) -> Option<Rasterized> {
-        let cache = self.masks.offered.clone()?;
-        if cache.is_empty() { return None; }
-        let font = self.font_hash(face);
-        let entry = *cache.entries.get(&StableKey::of(key, font))?;
-        if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
-        if entry.w == 0 || entry.h == 0 {
-            self.atlas.map.insert(*key, Residency::Blank);
-            return Some(Rasterized::Empty);
-        }
-        let bytes = &cache.data[entry.at..entry.at + entry.len()];
-        let mut mask = self.atlas.put(entry.w, entry.h, bytes, entry.left, entry.top)?;
-        mask.lcd = entry.lcd;
-        self.atlas.map.insert(*key, Residency::Uploaded(mask));
-        Some(Rasterized::Placed(mask))
+impl Masks {
+    /// Drops this text system's retained boot-time mask snapshot and clears `OFFERED` (only if
+    /// `Arc::ptr_eq` matches the snapshot this window consumed) once this window's own write has
+    /// settled—or on idle `rest()` when no save sink / build stamp is configured—and drops a stale
+    /// local clone once another settled window has retired that snapshot.
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
+        self.trim_with(&OFFERED, idle_rest, SINK.get().is_some() && build_stamp().is_some());
     }
 
-    /// The mask an earlier launch saved for `icon` on a `px` canvas (`key` is the atlas's),
-    /// placed as a fresh drawing is; None when there's no cache or it lacks the icon. Either way
-    /// the icon is noted, so a write can name it.
-    pub(crate) fn cached_icon(&mut self, icon: &Icon, px: u32, key: super::IconKey) -> Option<Rasterized> {
-        let stable = StableKey::icon(icon, key.size, key.stroke_scale);
-        self.masks.icons.insert(key, stable);
-        let cache = self.masks.offered.clone()?;
-        let entry = *cache.entries.get(&stable)?;
-        if entry.w == 0 || entry.h == 0 {
-            if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
-            return Some(Rasterized::Empty);
-        }
-        if entry.w != px || entry.h != px || entry.color { return None; }
-        let (slot, _) = self.atlas.put_bordered(px, &cache.data[entry.at..entry.at + entry.len()])?;
-        if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
-        Some(Rasterized::Placed(slot))
-    }
-
-    /// The colour glyph an earlier launch saved for `key` (its `color_key`), as a fresh paint
-    /// gives it: the image and its placement. None when there's no cache or it lacks the glyph.
-    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, zeno::Placement)> {
-        let cache = self.masks.offered.clone()?;
-        if !cache.color { return None; }
-        let font = self.font_hash(face);
-        let entry = *cache.entries.get(&StableKey::color(key, font))?;
-        if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
-        let pixels = rune_image::pixels::Pixels::new();
-        pixels.set(entry.w, entry.h, cache.data[entry.at..entry.at + entry.len()].to_vec());
-        Some((pixels, zeno::Placement { left: entry.left, top: entry.top, width: entry.w, height: entry.h }))
-    }
-
-    /// Notes the font of a Windfoil mask, so a write can name it by its bytes.
-    pub(crate) fn note_mask_font(&mut self, face: &Face) {
-        self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
-    }
-
-    /// `face`'s font's identity, worked out once.
-    fn font_hash(&mut self, face: &Face) -> u64 {
-        let entry = self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
-        *entry.1.get_or_insert_with(|| font_identity(face.font.data.as_ref()))
-    }
-
-    /// Each frame (and each timer poll, `frame` false): takes the masks offered, and starts a
-    /// write when it's due. Returns when the window should wake for the first write.
-    #[doc(hidden)]
-    pub fn mask_cache_frame(&mut self, frame: bool) -> Option<std::time::Duration> {
-        if self.masks.offered.is_none() {
-            self.masks.offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        }
-        let &sink = SINK.get()?;
-        let placed = self.atlas.rasterized + self.color_placed;
-        let now = rune_core::time::now();
-        let event = if frame { SavingEvent::Frame { now, placed } } else { SavingEvent::Poll { now, placed } };
-        let mut write = false;
-        let mut wake = None;
-        for effect in self.masks.saving.step(event) {
-            match effect {
-                SavingEffect::Write => write = true,
-                SavingEffect::WakeIn(after) => wake = Some(after),
+    fn trim_with(&mut self, slot: &OfferedSlot, idle_rest: bool, has_sink_and_stamp: bool) {
+        let _ = self.saving.step(SavingEvent::Settle { now: rune_core::time::now() });
+        let settled = matches!(self.saving, Saving::Written { .. })
+            || (idle_rest && !has_sink_and_stamp);
+        if settled {
+            if let Some(consumed) = self.offered.take() {
+                slot.clear_if_same(&consumed);
             }
+        } else if let Some(cur) = &self.offered
+            && !slot.holds_same(cur)
+        {
+            self.offered = None;
         }
-        if !write { return wake; }
-        let Some(stamp) = build_stamp() else { return wake };
-        let snapshot = self.mask_snapshot(stamp);
-        let done = Arc::new(AtomicBool::new(false));
-        self.masks.saving.writing(done.clone(), placed);
-        let spawned = std::thread::Builder::new().name("rune-mask-cache".into()).spawn(move || {
-            sink(snapshot.encode());
-            done.store(true, Ordering::Release);
-        });
-        if spawned.is_err() { self.masks.saving = Saving::Written { at: rune_core::time::now(), placed }; }
-        wake
     }
 
-    /// What a write needs, copied: the Windfoil masks the atlas holds (their bytes, or their
-    /// fills for those the GPU filled), the outline records those read, the fonts, and the
-    /// masks offered, kept after these.
-    fn mask_snapshot(&self, stamp: u64) -> Snapshot {
-        let mut items = Vec::new();
-        let mut fills = Vec::new();
-        for (key, residency) in self.atlas.map.iter() {
-            if key.apple & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.fonts.contains_key(&key.font) { continue; }
-            match *residency {
-                Residency::Blank => items.push((*key, Item::Blank)),
-                Residency::Uploaded(g) => {
-                    let Some(page) = self.atlas.page_data(g.page as usize) else { continue };
-                    let bytes = (0..g.h).flat_map(|row| {
-                        let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-                        page[at..at + g.w as usize].iter().copied()
-                    }).collect();
-                    items.push((*key, Item::Bytes(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, bytes)));
-                }
-                Residency::Pending(g, fill) | Residency::Filled(g, fill) => {
-                    items.push((*key, Item::Fill(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, fills.len())));
-                    fills.push(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill });
-                }
-            }
+    /// Retires icon-cache keys whose atlas slots have already been evicted.
+    pub(crate) fn retain_icons<S: std::hash::BuildHasher>(
+        &mut self,
+        live: &std::collections::HashMap<super::IconKey, Option<AtlasGlyph>, S>,
+    ) {
+        if self.icons.is_empty() {
+            return;
         }
-        // Colour glyphs after the masks, each its RGBA image under its `color_key`.
-        for (key, glyph) in self.color_glyphs.iter() {
-            if !self.masks.fonts.contains_key(&key.font) { continue; }
-            let Some(pixels) = self.color_pixels.get(glyph.index as usize - 1) else { continue };
-            let bytes = pixels.rgba();
-            if bytes.len() != (glyph.w * glyph.h * 4) as usize { continue; }
-            items.push((*key, Item::Bytes(Mask { w: glyph.w, h: glyph.h, left: glyph.left, top: glyph.top, lcd: false, color: true }, bytes)));
+        self.icons.retain(|k, _| live.contains_key(k));
+        let cap = self.icons.len().saturating_mul(2).max(16);
+        if self.icons.capacity() > crate::hash_usable_cap(cap) {
+            self.icons.shrink_to(cap);
         }
-        // Icons, each its coverage inside its slot's one-texel border.
-        let mut icons = Vec::new();
-        for (key, slot) in self.atlas.icons.iter() {
-            let Some(&stable) = self.masks.icons.get(key) else { continue };
-            let Some(g) = *slot else {
-                icons.push((stable, Item::Blank));
-                continue;
-            };
-            let Some(page) = self.atlas.page_data(g.page as usize) else { continue };
-            let px = g.w.saturating_sub(2);
-            let bytes = (0..px).flat_map(|row| {
-                let at = ((g.y + 1 + row) * ATLAS_SIZE + g.x + 1) as usize;
-                page[at..at + px as usize].iter().copied()
-            }).collect();
-            icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
+    }
+
+    /// Retires font blobs whose masks, colour glyphs, and outline records are no longer live.
+    pub(crate) fn retain_fonts(&mut self, live: &FxHashSet<u64>) {
+        if self.fonts.is_empty() {
+            return;
         }
-        let store = (!fills.is_empty()).then(|| outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec()));
-        let fonts = self.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect();
-        Snapshot { stamp, items, icons, fills, store, fonts, earlier: self.masks.offered.clone() }
+        self.fonts.retain(|id, _| live.contains(id));
+        let cap = self.fonts.len().saturating_mul(2).max(8);
+        if self.fonts.capacity() > crate::hash_usable_cap(cap) {
+            self.fonts.shrink_to(cap);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Masks {
+    pub(crate) fn has_icon_key(&self, key: IconCacheKey) -> bool {
+        self.icons.keys().any(|k| k.icon == key)
     }
 }
 
@@ -426,6 +381,17 @@ enum Item {
     Bytes(Mask, Vec<u8>),
     /// Filled on the GPU: its fill, by index.
     Fill(Mask, usize),
+    /// Settled GPU-only mask (`Residency::GpuMask`): reconstructed lazily on `"rune-mask-cache"`
+    /// only while the encoded snapshot remains within [`BUDGET`].
+    GpuMask(Mask),
+}
+
+/// Compact metadata captured when `OutlineBacking::Gpu` has dropped CPU texels so the background
+/// mask-cache thread can re-extract only the unique records referenced by `Snapshot::fills`.
+struct OutlineRebuild {
+    records: FxHashMap<u32, outline::Key>,
+    hints: FxHashMap<u32, [u32; 11]>,
+    coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
 }
 
 /// A write's inputs, owned, for its thread.
@@ -435,71 +401,19 @@ struct Snapshot {
     icons: Vec<(StableKey, Item)>,
     fills: Vec<QueuedFill>,
     store: Option<outline::OutlineStore>,
+    rebuild: Option<OutlineRebuild>,
+    /// Variation coordinates (`(font_id, face_index, coords_key) -> coords`) for `Item::GpuMask`.
+    gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
+    /// CoreGraphics pipeline snapshot when any `Item::GpuMask` uses `OutlineHint::CoreGraphics`.
+    apple_pipeline: Option<ApplePipeline>,
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     earlier: Option<Arc<MaskCache>>,
 }
 
-impl Snapshot {
-    /// The cache's bytes: the masks in use (the GPU's filled again here), then earlier ones not
-    /// among them, until [`BUDGET`].
-    fn encode(self) -> Vec<u8> {
-        let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
-        if let Some(store) = &self.store {
-            for group in outline::share_rows(&self.fills) {
-                let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                outline::fill_shared::<outline::F4>(store, &self.fills, &group, &mut outs, None);
-                for (&i, bytes) in group.iter().zip(outs) { filled[i as usize] = bytes; }
-            }
-        }
-        let font = |id: u64| self.fonts.get(&id).map(|(blob, hash)| hash.unwrap_or_else(|| font_identity(blob.as_ref())));
-        let mut sums: FxHashMap<u64, u64> = FxHashMap::default();
-        let mut table = Vec::new();
-        let mut data = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
-            if table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
-            key.put(table);
-            let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
-            for v in [m.w | (u32::from(m.lcd) << 31) | (u32::from(m.color) << 30), m.h, m.left as u32, m.top as u32] { table.extend_from_slice(&v.to_le_bytes()); }
-            data.extend_from_slice(bytes);
-        };
-        for (key, item) in &self.items {
-            let Some(hash) = sums.get(&key.font).copied().or_else(|| font(key.font)) else { continue };
-            sums.insert(key.font, hash);
-            let stable = match item {
-                Item::Bytes(m, _) if m.color => StableKey::color(key, hash),
-                _ => StableKey::of(key, hash),
-            };
-            match item {
-                Item::Blank => add(stable, None, &[], &mut table, &mut data),
-                Item::Bytes(m, bytes) => add(stable, Some(*m), bytes, &mut table, &mut data),
-                Item::Fill(m, i) => add(stable, Some(*m), &filled[*i], &mut table, &mut data),
-            }
-        }
-        for (key, item) in &self.icons {
-            match item {
-                Item::Blank => add(*key, None, &[], &mut table, &mut data),
-                Item::Bytes(m, bytes) => add(*key, Some(*m), bytes, &mut table, &mut data),
-                Item::Fill(..) => {}
-            }
-        }
-        if let Some(earlier) = &self.earlier {
-            for (key, e) in &earlier.entries {
-                let bytes = &earlier.data[e.at..e.at + e.len()];
-                add(*key, Some(Mask { w: e.w, h: e.h, left: e.left, top: e.top, lcd: e.lcd, color: e.color }), bytes, &mut table, &mut data);
-            }
-        }
-        let count = (table.len() / ENTRY_BYTES) as u32;
-        let mut out = Vec::with_capacity(8 + 16 + table.len() + data.len());
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&FORMAT.to_le_bytes());
-        out.extend_from_slice(&self.stamp.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&table);
-        out.extend_from_slice(&data);
-        out
-    }
-}
+const _: () = {
+    const fn assert_send<T: Send + 'static>() {}
+    assert_send::<Snapshot>();
+};
 
 /// A font's identity across launches, cheap enough for a 100 MB emoji file at its first lookup:
 /// its length, its first and last 64 KiB (the table directory, and the tables at the end), and
@@ -508,7 +422,7 @@ impl Snapshot {
 fn font_identity(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     const EDGE: usize = 64 * 1024;
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);

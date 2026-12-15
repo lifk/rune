@@ -102,3 +102,202 @@ fn default_scene_delegate_assigned_only_for_unconfigured_application_window_scen
     ));
     assert!(!should_assign_default_scene_delegate(false, None));
 }
+
+#[test]
+fn ios_auto_prewarm_gate_respects_cpu_only_env_override_and_custom_gpu() {
+    use super::host::should_auto_prewarm;
+    use crate::CpuFirst;
+
+    let cases = [
+        (CpuFirst::Auto, None, false, true),
+        (CpuFirst::Gpu, None, false, true),
+        (CpuFirst::Off, None, false, true),
+        (CpuFirst::Only, None, false, false),
+        (CpuFirst::Auto, Some("only"), false, false),
+        (CpuFirst::Gpu, Some("only"), false, false),
+        (CpuFirst::Off, Some("ONLY"), false, false),
+        (CpuFirst::Only, Some("auto"), false, true),
+        (CpuFirst::Only, Some("gpu"), false, true),
+        (CpuFirst::Only, Some("prefer-gpu"), false, true),
+        (CpuFirst::Only, Some("off"), false, true),
+        (CpuFirst::Only, Some("0"), false, true),
+        (CpuFirst::Only, Some("bogus"), false, false),
+        (CpuFirst::Auto, Some("bogus"), false, true),
+        (CpuFirst::Gpu, Some("bogus"), false, true),
+        (CpuFirst::Auto, None, true, false),
+        (CpuFirst::Gpu, None, true, false),
+        (CpuFirst::Off, Some("0"), true, false),
+        (CpuFirst::Only, Some("auto"), true, false),
+        (CpuFirst::Only, Some("gpu"), true, false),
+    ];
+    for (mode, env, has_gpu, expected) in cases {
+        assert_eq!(
+            should_auto_prewarm(mode, env, has_gpu),
+            expected,
+            "mode={mode:?} env={env:?} has_gpu={has_gpu}"
+        );
+    }
+}
+
+#[test]
+fn ios_auto_prewarm_is_idempotent_after_explicit_prewarm_and_skips_when_cpu_only() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::host::should_auto_prewarm;
+    use crate::CpuFirst;
+
+    let started = OnceLock::new();
+    let count = AtomicUsize::new(0);
+    let trigger = || {
+        started.get_or_init(|| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+    };
+
+    // CPU-only launch never triggers prewarm.
+    if should_auto_prewarm(CpuFirst::Only, None, false) {
+        trigger();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // Explicit prewarm followed by App::run auto-prewarm invokes startup once.
+    trigger();
+    if should_auto_prewarm(CpuFirst::Auto, None, false) {
+        trigger();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ios_surface_config_propagates_frame_latency_and_wide_color_from_app_spec() {
+    use super::host::IosSurfaceConfig;
+    use crate::{WideColorBlend, WideColorDepth};
+
+    let make_spec = || AppSpec::new("IosFrameLatency", (390.0, 844.0), || (), |_, _| el());
+
+    // Unset App keeps frame_latency = None (platform default: 3 drawables).
+    let default_cfg = IosSurfaceConfig::from_app(&App::new(make_spec()));
+    assert_eq!(default_cfg.frame_latency, None);
+    assert!(!default_cfg.wide_color);
+    assert_eq!(default_cfg.wide_color_blend, WideColorBlend::Linear);
+    assert_eq!(default_cfg.wide_color_depth, WideColorDepth::Float16);
+
+    // Explicit requests clamp to 1..=2 and propagate alongside wide-color settings.
+    for (input, expected) in [(0, 1), (1, 1), (2, 2), (3, 2), (u32::MAX, 2)] {
+        let app = App::new(make_spec())
+            .frame_latency(input)
+            .wide_color(true)
+            .wide_color_blend(WideColorBlend::Srgb)
+            .wide_color_depth(WideColorDepth::Compact);
+        let cfg = IosSurfaceConfig::from_app(&app);
+        assert_eq!(cfg.frame_latency, Some(expected), "input={input}");
+        assert!(cfg.wide_color);
+        assert_eq!(cfg.wide_color_blend, WideColorBlend::Srgb);
+        assert_eq!(cfg.wide_color_depth, WideColorDepth::Compact);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
+    use super::host::IosSurfaceConfig;
+    use crate::window::{FRAME_LATENCY, effective_frame_latency, surface_config_from_caps};
+
+    let make_spec = || AppSpec::new("IosMetalSurface", (390.0, 844.0), || (), |_, _| el());
+    let metal_caps = rune_gpu::SurfaceCapabilities {
+        formats: vec![rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8UnormSrgb],
+        format_capabilities: vec![
+            rune_gpu::SurfaceFormatCapabilities {
+                format: rune_gpu::TextureFormat::Bgra8Unorm,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
+            },
+            rune_gpu::SurfaceFormatCapabilities {
+                format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
+            },
+        ],
+        present_modes: vec![rune_gpu::PresentMode::Fifo],
+        alpha_modes: vec![
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
+        ],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+    };
+
+    // Unset -> default latency 2 -> 3 drawables.
+    let unset = IosSurfaceConfig::from_app(&App::new(make_spec()));
+    assert_eq!(unset.effective_frame_latency(), 2);
+    assert_eq!(unset.metal_drawable_count(), 3);
+
+    // Every possible raw request clamps strictly to Metal's valid 2..=3 drawable range.
+    for (raw, expected_latency, expected_drawables) in [
+        (None, 2u32, 3usize),
+        (Some(0), 1, 2),
+        (Some(1), 1, 2),
+        (Some(2), 2, 3),
+        (Some(3), 2, 3),
+        (Some(99), 2, 3),
+        (Some(u32::MAX), 2, 3),
+    ] {
+        let resolved = effective_frame_latency(raw, true, FRAME_LATENCY, None);
+        assert_eq!(resolved, expected_latency, "raw={raw:?}");
+        let drawables = resolved.clamp(1, 2) as usize + 1;
+        assert_eq!(drawables, expected_drawables, "raw={raw:?}");
+        assert!((2..=3).contains(&drawables), "Metal only permits 2..=3 drawables");
+    }
+
+    // End-to-end App::frame_latency(1) -> IosSurfaceConfig -> wgpu::SurfaceConfiguration on Metal,
+    // preserving desired_maximum_frame_latency across resize, scale/orientation, and reattach.
+    let low_cfg = IosSurfaceConfig::from_app(&App::new(make_spec()).frame_latency(1));
+    assert_eq!(low_cfg.effective_frame_latency(), 1);
+    assert_eq!(low_cfg.metal_drawable_count(), 2);
+
+    let mut portrait = surface_config_from_caps(
+        &metal_caps,
+        rune_gpu::Backend::Metal,
+        (1170, 2532),
+        true,
+        false,
+        low_cfg.wide_color,
+        low_cfg.wide_color_blend,
+        true,
+        low_cfg.effective_frame_latency(),
+    )
+    .expect("iOS portrait Metal surface config");
+    assert_eq!(portrait.desired_maximum_frame_latency, 1);
+
+    // Resize / rotation mutates only dimensions on the live config.
+    (portrait.width, portrait.height) = (2532, 1170);
+    assert_eq!(portrait.desired_maximum_frame_latency, 1);
+
+    // Surface reattach rebuilds from the preserved IosSurfaceConfig and keeps latency 1.
+    let reattached = surface_config_from_caps(
+        &metal_caps,
+        rune_gpu::Backend::Metal,
+        (2532, 1170),
+        true,
+        false,
+        low_cfg.wide_color,
+        low_cfg.wide_color_blend,
+        true,
+        low_cfg.effective_frame_latency(),
+    )
+    .expect("iOS reattached Metal surface config");
+    assert_eq!(reattached.desired_maximum_frame_latency, 1);
+
+    // Default (unset) iOS Metal surface keeps desired_maximum_frame_latency = 2 (3 drawables).
+    let default_surface = surface_config_from_caps(
+        &metal_caps,
+        rune_gpu::Backend::Metal,
+        (1170, 2532),
+        true,
+        false,
+        unset.wide_color,
+        unset.wide_color_blend,
+        true,
+        unset.effective_frame_latency(),
+    )
+    .expect("iOS default Metal surface config");
+    assert_eq!(default_surface.desired_maximum_frame_latency, 2);
+}

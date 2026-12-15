@@ -1,50 +1,82 @@
 //! In a browser, a face of last resort that the platform draws. A page can't read the system's
-//! fonts, and the web build carries only the app's (Latin, Greek, Cyrillic), so Japanese,
-//! Chinese, Korean, Arabic, Hebrew, Hindi, Thai and emoji would draw as empty boxes. Every
-//! family stack ends in "Rune Platform", a font with no outlines whose character map covers
-//! everything; the run Parley gives it isn't shaped by HarfRust but by the browser
-//! (`parley_engine::platform`): each unit a line can't break inside (a word, an ideograph, an
-//! emoji) is measured on an offscreen 2D canvas at the run's size, weight and style, its
-//! graphemes' advances from measuring its prefixes. It's drawn there grapheme by grapheme, or
-//! whole where its letters join (Arabic, Indic scripts), its first glyph in visual order
-//! carrying the word's image. An image is an atlas mask like any glyph's (text) or an
-//! RGBA image like an emoji's (colour), so the CPU and GPU renderers draw it as they draw any.
-//! The system's fonts, shaping and colour emoji, at zero bytes.
+//! fonts, and web builds without embedded faces (or before late WOFF2 fonts arrive, or for
+//! scripts like CJK/Arabic/Hindi/Thai and colour emoji) delegate to the browser. Every family
+//! stack ends in "Rune Platform", a font with no outlines whose character map covers everything;
+//! the run Parley gives it isn't shaped by HarfRust but by the browser (`parley_engine::platform`):
+//! each unit a line can't break inside (a word, an ideograph, an emoji) is measured on an
+//! offscreen 2D canvas using the run's resolved CSS family stack (preserving monospace, serif,
+//! system UI, and host-page `@font-face` families), size, weight and style, its graphemes'
+//! advances from measuring its prefixes. It's drawn there grapheme by grapheme, or whole where
+//! its letters join (Arabic, Indic scripts), its first glyph in visual order carrying the word's
+//! image. An image is an atlas mask like any glyph's (text) or an RGBA image like an emoji's
+//! (colour), so the CPU and GPU renderers draw it as they draw any.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
-use parley::fontique::{Blob, Collection};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::FontCollection as Collection;
 #[cfg(feature = "parley-patches")]
 use parley_engine::platform::{PlatformGlyph, PlatformText};
 use wasm_bindgen::prelude::*;
 
+use super::web_fallback::{
+    DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope, format_canvas_font,
+};
+
 /// The family every stack ends in.
-pub(crate) const FAMILY: &[&str] = &["Rune Platform"];
-/// The family the browser draws with: its UI font, and its own fallback for every script.
-const CSS_FAMILY: &str = "system-ui, sans-serif";
+pub(crate) const FAMILY: &[&str] = &[PLATFORM_FAMILY_NAME];
 /// The glyph that draws nothing: a unit's graphemes after the one carrying its image, a space.
 const BLANK: u32 = 1;
 
 #[wasm_bindgen(module = "/src/fonts/platform_text.js")]
 extern "C" {
-    #[wasm_bindgen(js_name = measurePrefixes)]
-    fn measure_prefixes(font: &str, text: &str, rtl: bool, lang: &str, ends: &[u32]) -> Vec<f64>;
+    #[wasm_bindgen(js_name = measureRun)]
+    fn measure_run(
+        font: &str,
+        text: &str,
+        rtl: bool,
+        lang: &str,
+        spans: &[u32],
+        ends: &[u32],
+    ) -> Vec<f64>;
     fn rasterize(font: &str, text: &str, rtl: bool, lang: &str, phase: f64) -> Vec<u8>;
+    #[wasm_bindgen(js_name = rasterizeBatch)]
+    fn rasterize_batch_js(
+        font: &str,
+        rtl: bool,
+        lang: &str,
+        texts: &str,
+        text_ends: &[u32],
+        phases: &[f64],
+    ) -> Vec<u8>;
 }
 
-static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
+static BLOB: OnceLock<FontBlob> = OnceLock::new();
+/// Incremented whenever the host page's `document.fonts` finishes loading external CSS faces so
+/// every `TextSystem` drops shaped caches and platform glyphs re-rasterize with the loaded faces.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
 
-#[cfg_attr(not(feature = "parley-patches"), allow(dead_code))]
-fn blob() -> Blob<u8> {
-    BLOB.get_or_init(|| Blob::new(Arc::new(font()))).clone()
+/// Advances the browser platform font generation after external `document.fonts` faces load.
+#[doc(hidden)]
+pub fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Current browser platform font generation, read lock-free.
+pub(crate) fn generation() -> u32 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "parley-patches")]
+fn blob() -> FontBlob {
+    BLOB.get_or_init(|| FontBlob::from_vec(font())).clone()
 }
 
 /// Adds the face to `collection` and gives Parley its shaper.
 pub(crate) fn register(collection: &mut Collection) {
-    // Without Rune's vendored parley there is no platform shaper to install; the browser face
-    // stays unregistered and the embedded fonts draw the text.
     #[cfg(feature = "parley-patches")]
     {
         let blob = blob();
@@ -60,14 +92,57 @@ pub(crate) fn is(font: &parley::FontData) -> bool {
     BLOB.get().is_some_and(|b| b.id() == font.data.id())
 }
 
-/// What a glyph id draws: a unit of text in a style.
+/// What a glyph id draws: a unit of text in a style and browser CSS family stack.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Unit {
     text: String,
+    family: String,
     weight: u16,
     italic: bool,
     rtl: bool,
     lang: String,
+    generation: u32,
+}
+
+/// Bounded per-font cache of measured whitespace advances so shaping avoids per-space JS calls.
+const MAX_SPACE_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SpaceFontKey {
+    font: String,
+    rtl: bool,
+    lang: String,
+}
+
+#[derive(Default)]
+struct SpaceCache {
+    generation: u32,
+    entries: usize,
+    by_font: HashMap<SpaceFontKey, HashMap<String, f32>>,
+}
+
+impl SpaceCache {
+    fn sync_generation(&mut self, gen_id: u32) {
+        if self.generation != gen_id {
+            self.by_font.clear();
+            self.entries = 0;
+            self.generation = gen_id;
+        }
+    }
+
+    fn insert(&mut self, font_key: &SpaceFontKey, space: &str, width: f32) {
+        if self.entries >= MAX_SPACE_CACHE_ENTRIES {
+            self.by_font.clear();
+            self.entries = 0;
+        }
+        let bucket = match self.by_font.get_mut(font_key) {
+            Some(b) => b,
+            None => self.by_font.entry(font_key.clone()).or_default(),
+        };
+        if bucket.insert(space.to_owned(), width).is_none() {
+            self.entries += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,72 +153,205 @@ struct Units {
 
 thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
+    static SPACE_CACHE: RefCell<SpaceCache> = RefCell::default();
+    static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
+}
+
+struct ScopeGuard(Option<PlatformFamilyScope>);
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        FAMILY_SCOPE.with_borrow_mut(|slot| {
+            *slot = prev;
+        });
+    }
+}
+
+/// Installs `scope` on this thread while `f` shapes a layout so `platform_face::shape` inherits
+/// the exact CSS family stack (sans, mono, or named host/system families) for each byte range.
+pub(crate) fn with_family_scope<R>(scope: PlatformFamilyScope, f: impl FnOnce() -> R) -> R {
+    let prev = FAMILY_SCOPE.with_borrow_mut(|slot| slot.replace(scope));
+    let _guard = ScopeGuard(prev);
+    f()
 }
 
 fn id_of(unit: Unit) -> u32 {
     UNITS.with_borrow_mut(|u| {
-        if let Some(&id) = u.ids.get(&unit) { return id; }
-        let id = u.units.len() as u32 + BLANK + 1;
-        u.units.push(unit.clone());
-        u.ids.insert(unit, id);
-        id
+        // One hash probe for a hit or a miss: the vacant entry inserts without hashing again.
+        let Units { ids, units } = u;
+        match ids.entry(unit) {
+            std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let id = units.len() as u32 + BLANK + 1;
+                units.push(slot.key().clone());
+                *slot.insert(id)
+            }
+        }
     })
-}
-
-fn css(size: f32, weight: u16, italic: bool) -> String {
-    format!("{}{weight} {size}px {CSS_FAMILY}", if italic { "italic " } else { "" })
 }
 
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
 /// blank glyphs of their own, so a space a line hangs past its end never moves the image.
+/// Batches every word prefix and uncached space advance in the run into a single JS call while
+/// serving repeated space advances directly from `SPACE_CACHE`.
 #[cfg(feature = "parley-patches")]
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
     let lang = run.language.unwrap_or("");
-    let font = css(run.size, weight, run.italic);
+    let family = FAMILY_SCOPE.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .map_or(DEFAULT_WEB_SANS, |s| s.resolve(run.text))
+            .to_owned()
+    });
+    let current_gen = generation();
+    let font = format_canvas_font(run.size, weight, run.italic, &family);
+    let font_key = SpaceFontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
     let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
-    for (u, &start) in run.units.iter().enumerate() {
-        let (start, end) = (start as usize, end_of(u + 1, run.units));
-        let first = run.graphemes.partition_point(|&g| (g as usize) < start);
-        let last = run.graphemes.partition_point(|&g| (g as usize) < end);
-        let graphemes = &run.graphemes[first..last];
-        // The word without its trailing white space.
-        let mut inked = graphemes.len();
-        while inked > 0 && run.text[graphemes[inked - 1] as usize..end_of(first + inked, run.graphemes)].chars().all(char::is_whitespace) {
-            inked -= 1;
+
+    struct UnitPlan {
+        start: usize,
+        end: usize,
+        word_end: usize,
+        first: usize,
+        last: usize,
+        inked: usize,
+        prefix_base: usize,
+    }
+
+    let mut plans: Vec<UnitPlan> = Vec::with_capacity(run.units.len());
+    let mut spans: Vec<u32> = Vec::with_capacity(run.units.len() * 3);
+    let mut prefix_ends: Vec<u32> = Vec::with_capacity(run.graphemes.len());
+    // Run-local map of every whitespace width needed by this run so clearing the shared
+    // `SPACE_CACHE` at `MAX_SPACE_CACHE_ENTRIES` can never drop widths mid-run.
+    let mut run_spaces: HashMap<&str, f32> = HashMap::new();
+    let mut uncached_spaces: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seen_uncached: Vec<&str> = Vec::new();
+
+    // Track monotonic UTF-16 offset into `run.text` in O(run.text.len()).
+    let mut byte_cursor = 0usize;
+    let mut utf16_cursor = 0u32;
+    let utf16_at = |byte_pos: usize, byte_cursor: &mut usize, utf16_cursor: &mut u32| -> u32 {
+        if byte_pos > *byte_cursor {
+            *utf16_cursor += run.text[*byte_cursor..byte_pos].encode_utf16().count() as u32;
+            *byte_cursor = byte_pos;
         }
-        let word_end = end_of(first + inked, run.graphemes).min(end);
-        let word = &run.text[start..word_end];
-        let mut ends: Vec<u32> = Vec::with_capacity(graphemes.len());
-        let mut utf16 = 0u32;
-        for (i, _) in graphemes.iter().enumerate().take(inked) {
-            let to = end_of(first + i + 1, run.graphemes).min(word_end);
-            utf16 += run.text[end_of(first + i, run.graphemes).min(to).max(start)..to].encode_utf16().count() as u32;
-            ends.push(utf16);
+        *utf16_cursor
+    };
+
+    SPACE_CACHE.with_borrow_mut(|cache| {
+        cache.sync_generation(current_gen);
+        let bucket = cache.by_font.get(&font_key);
+        for (u, &start) in run.units.iter().enumerate() {
+            let (start, end) = (start as usize, end_of(u + 1, run.units));
+            let first = run.graphemes.partition_point(|&g| (g as usize) < start);
+            let last = run.graphemes.partition_point(|&g| (g as usize) < end);
+            let graphemes = &run.graphemes[first..last];
+            let mut inked = graphemes.len();
+            while inked > 0
+                && run.text[graphemes[inked - 1] as usize..end_of(first + inked, run.graphemes)]
+                    .chars()
+                    .all(char::is_whitespace)
+            {
+                inked -= 1;
+            }
+            let word_end = end_of(first + inked, run.graphemes).min(end);
+            let prefix_base = prefix_ends.len();
+            if word_end > start && inked > 0 {
+                let u16_start = utf16_at(start, &mut byte_cursor, &mut utf16_cursor);
+                let mut utf16 = 0u32;
+                for i in 0..inked {
+                    let from = end_of(first + i, run.graphemes).min(word_end).max(start);
+                    let to = end_of(first + i + 1, run.graphemes).min(word_end);
+                    utf16 += run.text[from..to].encode_utf16().count() as u32;
+                    prefix_ends.push(utf16);
+                }
+                let u16_end = utf16_at(word_end, &mut byte_cursor, &mut utf16_cursor);
+                spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
+            }
+            for i in inked..graphemes.len() {
+                let s_from = graphemes[i] as usize;
+                let s_to = end_of(first + i + 1, run.graphemes).min(end);
+                let space = &run.text[s_from..s_to];
+                if run_spaces.contains_key(space) {
+                    continue;
+                }
+                if let Some(&width) = bucket.and_then(|b| b.get(space)) {
+                    run_spaces.insert(space, width);
+                    continue;
+                }
+                if !seen_uncached.contains(&space) {
+                    let u16_start = utf16_at(s_from, &mut byte_cursor, &mut utf16_cursor);
+                    let u16_end = utf16_at(s_to, &mut byte_cursor, &mut utf16_cursor);
+                    let u16_len = u16_end.saturating_sub(u16_start);
+                    seen_uncached.push(space);
+                    let out_idx = prefix_ends.len();
+                    uncached_spaces.push((s_from, s_to, out_idx));
+                    spans.extend_from_slice(&[u16_start, u16_end, 1]);
+                    prefix_ends.push(u16_len);
+                }
+            }
+            plans.push(UnitPlan { start, end, word_end, first, last, inked, prefix_base });
         }
-        let widths = if word.is_empty() { Vec::new() } else { measure_prefixes(&font, word, run.rtl, lang, &ends) };
-        let unit = |text: &str| id_of(Unit { text: text.to_owned(), weight, italic: run.italic, rtl: run.rtl, lang: lang.to_owned() });
-        // A word whose letters join or stack across graphemes is drawn whole, its image on its
-        // first glyph in visual order; any other draws grapheme by grapheme where the word's
-        // prefixes put each, so a selection or a colour can start inside it.
+    });
+
+    let measured = if prefix_ends.is_empty() {
+        Vec::new()
+    } else {
+        measure_run(&font, run.text, run.rtl, lang, &spans, &prefix_ends)
+    };
+
+    if !uncached_spaces.is_empty() {
+        for &(s_from, s_to, out_idx) in &uncached_spaces {
+            let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
+            run_spaces.insert(&run.text[s_from..s_to], width);
+        }
+        SPACE_CACHE.with_borrow_mut(|cache| {
+            cache.sync_generation(current_gen);
+            for &(s_from, s_to, out_idx) in &uncached_spaces {
+                let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
+                cache.insert(&font_key, &run.text[s_from..s_to], width);
+            }
+        });
+    }
+
+    let unit = |text: &str| {
+        id_of(Unit {
+            text: text.to_owned(),
+            family: family.clone(),
+            weight,
+            italic: run.italic,
+            rtl: run.rtl,
+            lang: lang.to_owned(),
+            generation: current_gen,
+        })
+    };
+
+    for plan in plans {
+        let graphemes = &run.graphemes[plan.first..plan.last];
+        let word = &run.text[plan.start..plan.word_end];
         let whole = word.chars().any(joins);
         let id = (whole && !word.is_empty()).then(|| unit(word));
-        let carrier = if run.rtl { inked.saturating_sub(1) } else { 0 };
+        let carrier = if run.rtl { plan.inked.saturating_sub(1) } else { 0 };
         let mut before = 0.0f32;
-        for i in 0..inked {
-            let width = widths.get(i).map_or(before, |&w| w as f32);
+        for i in 0..plan.inked {
+            let width = measured.get(plan.prefix_base + i).map_or(before, |&w| w as f32);
             let id = match id {
                 Some(id) if i == carrier => id,
                 Some(_) => BLANK,
-                None => unit(&run.text[graphemes[i] as usize..end_of(first + i + 1, run.graphemes).min(word_end)]),
+                None => unit(
+                    &run.text[graphemes[i] as usize
+                        ..end_of(plan.first + i + 1, run.graphemes).min(plan.word_end)],
+                ),
             };
             out.push(PlatformGlyph { id, advance: width - before, x_offset: 0.0 });
             before = width;
         }
-        for i in inked..graphemes.len() {
-            let space = &run.text[graphemes[i] as usize..end_of(first + i + 1, run.graphemes).min(end)];
-            let ends = [space.encode_utf16().count() as u32];
-            let width = measure_prefixes(&font, space, run.rtl, lang, &ends).first().copied().unwrap_or(0.0) as f32;
+        for i in plan.inked..graphemes.len() {
+            let space = &run.text
+                [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
+            let width = run_spaces.get(space).copied().unwrap_or(0.0);
             out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
         }
     }
@@ -162,10 +370,95 @@ fn joins(c: char) -> bool {
 /// one that draws nothing. Text is a coverage mask; colour (emoji) premultiplied RGBA.
 pub(crate) fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
     let unit = UNITS.with_borrow(|u| u.units.get((glyph.checked_sub(BLANK + 1)?) as usize).cloned())?;
-    let bytes = rasterize(&css(size, unit.weight, unit.italic), &unit.text, unit.rtl, &unit.lang, f64::from(phase));
+    let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
+    let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase));
     let head = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let (w, h, left, top, color) = (head(0)?, head(1)?, head(2)?, head(3)?, head(4)? == 1);
     Some(Image { w: w as u32, h: h as u32, left, top, color, data: bytes[20..].to_vec() })
+}
+
+/// Batched rasterization of `(glyph, size, phase)` requests onto horizontal 2D canvas strips so
+/// contiguous misses sharing `(font, rtl, lang)` complete in a single `getImageData` readback.
+pub(crate) fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
+    let mut results: Vec<Option<Image>> = (0..reqs.len()).map(|_| None).collect();
+    if reqs.is_empty() {
+        return results;
+    }
+    let resolved: Vec<Option<(String, Unit, f64)>> = UNITS.with_borrow(|u| {
+        reqs.iter()
+            .map(|&(glyph, size, phase)| {
+                let idx = glyph.checked_sub(BLANK + 1)? as usize;
+                let unit = u.units.get(idx)?.clone();
+                let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
+                Some((font, unit, f64::from(phase)))
+            })
+            .collect()
+    });
+    let mut joined = String::new();
+    let mut text_ends: Vec<u32> = Vec::new();
+    let mut phases: Vec<f64> = Vec::new();
+    let mut indices: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    while pos < resolved.len() {
+        let Some((font, first_unit, _)) = &resolved[pos] else {
+            pos += 1;
+            continue;
+        };
+        let rtl = first_unit.rtl;
+        let lang = first_unit.lang.as_str();
+        joined.clear();
+        text_ends.clear();
+        phases.clear();
+        indices.clear();
+        let mut utf16 = 0u32;
+        while pos < resolved.len() {
+            let Some((f, u, phase)) = &resolved[pos] else {
+                break;
+            };
+            if f != font || u.rtl != rtl || u.lang != lang {
+                break;
+            }
+            joined.push_str(&u.text);
+            utf16 += u.text.encode_utf16().count() as u32;
+            text_ends.push(utf16);
+            phases.push(*phase);
+            indices.push(pos);
+            pos += 1;
+        }
+        let packed = rasterize_batch_js(font, rtl, lang, &joined, &text_ends, &phases);
+        let mut off = 0usize;
+        for &slot in &indices {
+            let Some(hdr) = packed.get(off..off + 20) else {
+                break;
+            };
+            let i32_at = |i: usize| {
+                i32::from_le_bytes([hdr[i * 4], hdr[i * 4 + 1], hdr[i * 4 + 2], hdr[i * 4 + 3]])
+            };
+            let (w, h, left, top, color) =
+                (i32_at(0), i32_at(1), i32_at(2), i32_at(3), i32_at(4) == 1);
+            off += 20;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let (wu, hu) = (w as u32, h as u32);
+            let len = (wu as usize)
+                .saturating_mul(hu as usize)
+                .saturating_mul(if color { 4 } else { 1 });
+            let Some(payload) = packed.get(off..off + len) else {
+                break;
+            };
+            off += len;
+            results[slot] = Some(Image {
+                w: wu,
+                h: hu,
+                left,
+                top,
+                color,
+                data: payload.to_vec(),
+            });
+        }
+    }
+    results
 }
 
 pub(crate) struct Image {
@@ -189,7 +482,7 @@ fn font() -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
 
-    let mut os2 = Vec::new();
+    let mut os2 = Vec::with_capacity(96);
     for x in [4u16, UPEM / 2, 400, 5, 0] { be16(&mut os2, x); }
     for x in [UPEM / 2, UPEM / 2, 0, 2048, UPEM / 2, UPEM / 2, 0, 6144, 819, 4096] { be16(&mut os2, x); }
     be16(&mut os2, 0);
@@ -205,7 +498,7 @@ fn font() -> Vec<u8> {
     const COVERED: &[(u32, u32)] = &[(0x20, 0x7E), (0xA0, 0x200A), (0x2010, 0x2027), (0x202F, 0x205F), (0x2070, 0xD7FF),
         (0xF900, 0xFDFF), (0xFE10, 0xFEFE), (0xFF00, 0xFFFD), (0x10000, 0xDFFFF)];
     let groups: Vec<(u32, u32)> = COVERED.iter().flat_map(|&(a, b)| (a..=b).step_by(65534).map(move |s| (s, (s + 65533).min(b)))).collect();
-    let mut cmap = Vec::new();
+    let mut cmap = Vec::with_capacity(36 + 12 * groups.len());
     for x in [0u16, 2, 0, 4] { be16(&mut cmap, x); }
     be32(&mut cmap, 20);
     for x in [3u16, 10] { be16(&mut cmap, x); }
@@ -220,20 +513,20 @@ fn font() -> Vec<u8> {
         be32(&mut cmap, 1);
     }
 
-    let mut fvar = Vec::new();
+    let mut fvar = Vec::with_capacity(36);
     for x in [1u16, 0, 16, 2, 1, 20, 0, 8] { be16(&mut fvar, x); }
     fvar.extend_from_slice(b"wght");
     for x in [100u32, 400, 900] { be32(&mut fvar, x << 16); }
     for x in [0u16, 256] { be16(&mut fvar, x); }
 
-    let mut head = Vec::new();
+    let mut head = Vec::with_capacity(54);
     for x in [0x0001_0000u32, 0x0001_0000, 0, 0x5F0F_3CF5] { be32(&mut head, x); }
     for x in [0x0003u16, UPEM] { be16(&mut head, x); }
     head.extend_from_slice(&[0; 16]);
     for x in [0i16, DESCENT, UPEM as i16, ASCENT] { be16(&mut head, x as u16); }
     for x in [0u16, 8, 2, 0, 0] { be16(&mut head, x); }
 
-    let mut hhea = Vec::new();
+    let mut hhea = Vec::with_capacity(36);
     be32(&mut hhea, 0x0001_0000);
     for x in [ASCENT, DESCENT, 0] { be16(&mut hhea, x as u16); }
     for x in [UPEM, 0, 0, UPEM, 1, 0, 0, 0, 0, 0, 0, 0, 1] { be16(&mut hhea, x); }
@@ -241,13 +534,14 @@ fn font() -> Vec<u8> {
     let mut hmtx = vec![0u8; 4 + 2 * (GLYPHS as usize - 1)];
     hmtx[..2].copy_from_slice(&UPEM.to_be_bytes());
 
-    let mut maxp = Vec::new();
+    let mut maxp = Vec::with_capacity(6);
     be32(&mut maxp, 0x0000_5000);
     be16(&mut maxp, GLYPHS);
 
-    let names: [(u16, &str); 5] = [(1, "Rune Platform"), (2, "Regular"), (4, "Rune Platform"), (6, "RunePlatform"), (256, "Weight")];
-    let mut name = Vec::new();
-    let mut strings = Vec::new();
+    let names: [(u16, &str); 5] = [(1, PLATFORM_FAMILY_NAME), (2, "Regular"), (4, PLATFORM_FAMILY_NAME), (6, "RunePlatform"), (256, "Weight")];
+    let strings_len: usize = names.iter().map(|(_, s)| 2 * s.len()).sum();
+    let mut name = Vec::with_capacity(6 + 12 * names.len() + strings_len);
+    let mut strings = Vec::with_capacity(strings_len);
     for x in [0u16, names.len() as u16, 6 + 12 * names.len() as u16] { be16(&mut name, x); }
     for (id, s) in names {
         let at = strings.len() as u16;
@@ -256,14 +550,15 @@ fn font() -> Vec<u8> {
     }
     name.extend(strings);
 
-    let mut post = Vec::new();
+    let mut post = Vec::with_capacity(32);
     for x in [0x0003_0000u32, 0] { be32(&mut post, x); }
     for x in [-1638i16, 819] { be16(&mut post, x as u16); }
     for _ in 0..5 { be32(&mut post, 0); }
 
     let tables: [(&[u8; 4], Vec<u8>); 9] = [(b"OS/2", os2), (b"cmap", cmap), (b"fvar", fvar), (b"head", head), (b"hhea", hhea),
         (b"hmtx", hmtx), (b"maxp", maxp), (b"name", name), (b"post", post)];
-    let mut out = Vec::new();
+    let padded_len: usize = tables.iter().map(|(_, data)| data.len().div_ceil(4) * 4).sum();
+    let mut out = Vec::with_capacity(12 + 16 * tables.len() + padded_len);
     be32(&mut out, 0x0001_0000);
     for x in [tables.len() as u16, 128, 3, 16 * tables.len() as u16 - 128] { be16(&mut out, x); }
     let mut offset = 12 + 16 * tables.len() as u32;

@@ -104,6 +104,23 @@ impl Data {
         to_val_inner(self, ctx, 0)
     }
 
+    /// Returns `Some(total_bytes)` if this value is or contains at least one [`Data::Bytes`]
+    /// payload (summing byte lengths with saturation across nested lists and maps), or `None` if
+    /// no binary payload is present.
+    ///
+    /// Scalars, strings, and empty containers return `None` immediately with zero heap allocation.
+    pub(crate) fn binary_payload(&self) -> Option<usize> {
+        match self {
+            Data::Nil | Data::Bool(_) | Data::Integer(_) | Data::Number(_) | Data::String(_) => {
+                None
+            }
+            Data::Bytes(b) => Some(b.len()),
+            Data::List(items) if items.is_empty() => None,
+            Data::Map(fields) if fields.is_empty() => None,
+            Data::List(_) | Data::Map(_) => binary_payload_nested(self),
+        }
+    }
+
     /// Decodes into a host record via serde.
     #[cfg(feature = "serde")]
     pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
@@ -150,6 +167,74 @@ impl Data {
                     .collect(),
             ),
         }
+    }
+}
+
+/// Recursion depth before [`Data::binary_payload`] spills to an explicit heap stack.
+const BINARY_SCAN_INLINE_DEPTH: usize = 16;
+
+fn binary_payload_nested(root: &Data) -> Option<usize> {
+    let mut found = false;
+    let mut total = 0usize;
+    let mut spill = Vec::new();
+    scan_binary_inline(root, 0, &mut found, &mut total, &mut spill);
+    while let Some(node) = spill.pop() {
+        match node {
+            Data::Bytes(b) => {
+                found = true;
+                total = total.saturating_add(b.len());
+            }
+            Data::List(items) => {
+                for item in items {
+                    if matches!(item, Data::Bytes(_) | Data::List(_) | Data::Map(_)) {
+                        spill.push(item);
+                    }
+                }
+            }
+            Data::Map(fields) => {
+                for value in fields.values() {
+                    if matches!(value, Data::Bytes(_) | Data::List(_) | Data::Map(_)) {
+                        spill.push(value);
+                    }
+                }
+            }
+            Data::Nil | Data::Bool(_) | Data::Integer(_) | Data::Number(_) | Data::String(_) => {}
+        }
+    }
+    found.then_some(total)
+}
+
+fn scan_binary_inline<'a>(
+    node: &'a Data,
+    depth: usize,
+    found: &mut bool,
+    total: &mut usize,
+    spill: &mut Vec<&'a Data>,
+) {
+    match node {
+        Data::Bytes(b) => {
+            *found = true;
+            *total = total.saturating_add(b.len());
+        }
+        Data::List(items) => {
+            if depth >= BINARY_SCAN_INLINE_DEPTH {
+                spill.push(node);
+                return;
+            }
+            for item in items {
+                scan_binary_inline(item, depth + 1, found, total, spill);
+            }
+        }
+        Data::Map(fields) => {
+            if depth >= BINARY_SCAN_INLINE_DEPTH {
+                spill.push(node);
+                return;
+            }
+            for value in fields.values() {
+                scan_binary_inline(value, depth + 1, found, total, spill);
+            }
+        }
+        Data::Nil | Data::Bool(_) | Data::Integer(_) | Data::Number(_) | Data::String(_) => {}
     }
 }
 
@@ -213,17 +298,22 @@ fn to_val_inner(data: &Data, ctx: &mut HostCtx<'_>, depth: usize) -> Val {
         Data::Bytes(b) => ctx.new_bytes(b),
         Data::List(_) | Data::Map(_) if depth >= MAX_DEPTH => Val::NULL,
         Data::List(items) => {
-            let vals: Vec<Val> = items
-                .iter()
-                .map(|item| to_val_inner(item, ctx, depth + 1))
-                .collect();
-            ctx.new_array_from(&vals)
+            let arr = ctx.new_array(items.len());
+            for item in items {
+                let mark = ctx.slot_mark();
+                let val = to_val_inner(item, ctx, depth + 1);
+                ctx.array_push(arr, val);
+                ctx.truncate_slots(mark);
+            }
+            arr
         }
         Data::Map(fields) => {
             let obj = ctx.new_object(fields.len());
             for (k, v) in fields {
+                let mark = ctx.slot_mark();
                 let val = to_val_inner(v, ctx, depth + 1);
                 ctx.obj_set_str(obj, k, val);
+                ctx.truncate_slots(mark);
             }
             obj
         }
@@ -267,5 +357,6 @@ impl<T: Into<Data>> From<Vec<T>> for Data {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "data_tests.rs"]
 mod tests;

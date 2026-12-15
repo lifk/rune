@@ -2,29 +2,25 @@
 
 #![allow(unsafe_code)]
 
-use std::future::ready;
-use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
 
-#[cfg(debug_assertions)]
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::MTLEvent;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
-use parking_lot::Mutex;
+use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
-use super::cache::PipelineCache;
-use super::encode::{MetalEncoder, Zeros, zero_shared_texture, zero_texture};
-use super::layout::{BindGroup, BindGroupLayout, PipelineLayout};
-use super::resource::{Live, MetalBuffer, MetalSampler, MetalTexture};
-use super::shader::ShaderModule;
-use super::submit::{Callback, MetalQueue, State};
-use super::{Obj, info, send_sync};
+use super::encode::Zeros;
+use super::submit::{Callback, State};
+use super::{Obj, send_sync};
+
+mod create;
+mod interface;
+
+pub(super) use create::new;
 
 /// One-shot fault-injection flags for unit-testing nullable Metal returns without exhausting memory.
 #[cfg(test)]
@@ -44,11 +40,17 @@ pub(super) mod fault {
     pub(crate) const CLEAR_ENCODER: u32 = 1 << 12;
     pub(crate) const RENDER_ENCODER: u32 = 1 << 13;
     pub(crate) const COMPUTE_ENCODER: u32 = 1 << 14;
+    pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
+    pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
+    pub(crate) const ARGUMENT_BUFFER: u32 = 1 << 17;
+    #[cfg(feature = "metal-ray-query")]
+    pub(crate) const ACCELERATION_STRUCTURE: u32 = 1 << 18;
+    #[cfg(feature = "metal-ray-query")]
+    pub(crate) const ACCEL_ENCODER: u32 = 1 << 19;
 }
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
 /// submission state behind it.
-#[derive(Debug)]
 pub(crate) struct Shared {
     pub(super) device: Obj<dyn MTLDevice>,
     pub(super) queue: Obj<dyn MTLCommandQueue>,
@@ -61,7 +63,35 @@ pub(crate) struct Shared {
     builtin_disabled: AtomicBool,
     /// Whether sampled textures on this device use `MTLStorageMode::Shared` (`crate::shared_texture`).
     shared_textures: AtomicBool,
+    /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
+    pub(super) max_color_attachments: usize,
+    /// Active per-device total color attachment bytes-per-sample limit.
+    pub(super) max_color_attachment_bytes_per_sample: u32,
+    /// Supported MSAA texture sample counts probed from `device`.
+    pub(super) sample_counts: crate::features::SampleCounts,
+    /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
+    pub(super) supports_indirect: bool,
+    /// Whether `device` and OS support 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB`
+    /// drawables and render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
+    pub(super) supports_bgr10_xr: bool,
+    /// Features enabled when this device was requested (used by blit mipgen, bundle, binding-array, and query checks).
+    pub(super) device_features: wgpu::Features,
+    /// Active per-device binding-array limits clamped to hardware capabilities.
+    pub(super) binding_array_limits: crate::binding_array::BindingArrayLimits,
+    /// Active per-device ray-query / acceleration-structure limits clamped to hardware capabilities.
+    pub(super) ray_query_limits: crate::ray_query::RayQueryLimits,
+    /// Whether this OS and device support `MTLResidencySet` (macOS 15+ / iOS 18+).
+    #[cfg(feature = "metal-ray-query")]
+    supports_residency_set: bool,
+    #[cfg(all(test, feature = "metal-ray-query"))]
+    force_legacy_residency: AtomicBool,
+    /// Hardware counter-sampling points probed from `device`.
+    pub(super) counter_caps: super::query::CounterCaps,
+    /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
+    pub(super) timestamp_period: f32,
     pub(super) state: Mutex<State>,
+    /// Bounded steady-frame submission recycling pool (strict leaf lock).
+    pub(super) pool: super::pool::SubmitPool,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.
@@ -71,13 +101,28 @@ pub(crate) struct Shared {
     /// Encoders that made a command buffer not yet submitted or dropped. While none has, every
     /// recorded command that reads a buffer's storage was submitted.
     pub(super) recording: AtomicUsize,
+    /// `MTLBlitCommandEncoder` instances created on this device.
+    pub(super) blit_encoders: AtomicU64,
+    /// Per-subresource CPU `zero_shared_subresource` invocations on this device (test hook).
+    pub(super) shared_texture_zeros: AtomicU64,
+    /// Fast path flag indicating `spare_stores` tracks buffer stores with idle spares to trim.
+    pub(super) has_spares: AtomicBool,
+    /// Buffer stores holding spare allocations, trimmed after an idle cooldown.
+    pub(super) spare_stores: Mutex<Vec<Weak<super::store::Store>>>,
     /// What new textures are zeroed from, made with the first.
     pub(super) zeros: OnceLock<Zeros>,
+    /// Tiny scratch buffer touched by stage-boundary blit timestamp passes on Apple Silicon.
+    timestamp_scratch: OnceLock<Arc<super::query::TimestampScratch>>,
+    /// Lazy identity `NagaExternalTextureParams` uniform buffer for direct `TextureView` bindings.
+    default_external_texture_params: OnceLock<Arc<super::store::Store>>,
+    /// Small shared zero buffer used for acceleration-structure size queries and empty TLAS builds.
+    #[cfg(feature = "metal-ray-query")]
+    rt_zero_buffer: OnceLock<Arc<super::resource::BufferRaw>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
-    /// Rune's precompiled pipelines, loaded with the first pipeline that looks one up.
-    pub(super) builtin: OnceLock<Option<Obj<dyn MTLLibrary>>>,
+    /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
+    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Held while one thread runs the callbacks retired work owes, so they run in order: a
@@ -149,7 +194,7 @@ impl Shared {
     pub(super) fn capture_error(&self, filter: wgpu::ErrorFilter, message: String) -> bool {
         let tid = std::thread::current().id();
         let mut scopes = self.scopes.lock();
-        let Some((_, _, _, slot)) = scopes.stack.iter_mut().rev().find(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
+        let Some((_, _, _, slot)) = scopes.stack.iter_mut().rfind(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
             return false;
         };
         if slot.is_none() { *slot = Some(error(filter, message)); }
@@ -163,7 +208,7 @@ impl Shared {
         let tid = std::thread::current().id();
         let mut scopes = self.scopes.lock();
         for filter in [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal] {
-            if let Some((_, _, _, slot)) = scopes.stack.iter_mut().rev().find(|(_, thread, kind, _)| *thread == tid && *kind == filter) {
+            if let Some((_, _, _, slot)) = scopes.stack.iter_mut().rfind(|(_, thread, kind, _)| *thread == tid && *kind == filter) {
                 if slot.is_none() { *slot = Some(error(filter, message)); }
                 return true;
             }
@@ -245,6 +290,51 @@ impl Shared {
         self.zeros.get()
     }
 
+    /// Stable per-logical-device identity (matching `metal::device_identity`).
+    pub(super) fn device_id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// Identity `NagaExternalTextureParams` uniform buffer used when a `TextureView` is bound
+    /// directly to `BindingType::ExternalTexture`. Reports `OutOfMemory` and returns `None` if
+    /// allocation fails, retrying on later calls.
+    pub(super) fn default_external_texture_params(&self) -> Option<Arc<super::store::Store>> {
+        if let Some(store) = self.default_external_texture_params.get() {
+            return Some(Arc::clone(store));
+        }
+        let Some(store) = super::external_texture::new_default_params_store(self) else {
+            self.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                "Metal could not allocate default external texture params buffer".to_owned(),
+            );
+            return None;
+        };
+        if let Err(other) = self.default_external_texture_params.set(store) {
+            drop(other);
+        }
+        self.default_external_texture_params.get().map(Arc::clone)
+    }
+
+    /// Tiny shared scratch buffer written inside stage-boundary blit timestamp passes so Apple
+    /// Silicon does not elide an empty blit encoder. Reports `OutOfMemory` and returns `None` if
+    /// allocation fails, retrying on later calls.
+    pub(super) fn timestamp_scratch(&self) -> Option<Arc<super::query::TimestampScratch>> {
+        if let Some(scratch) = self.timestamp_scratch.get() {
+            return Some(Arc::clone(scratch));
+        }
+        let Some(scratch) = super::query::TimestampScratch::new(self) else {
+            self.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                "Metal could not create timestamp scratch buffer".to_owned(),
+            );
+            return None;
+        };
+        if let Err(other) = self.timestamp_scratch.set(Arc::new(scratch)) {
+            drop(other);
+        }
+        self.timestamp_scratch.get().map(Arc::clone)
+    }
+
     /// Current MSL `(major, minor)` version used for runtime WGSL-to-MSL compilation.
     pub(super) fn msl_lang(&self) -> (u8, u8) {
         crate::msl_version::decode_msl_version(self.msl.load(Ordering::Relaxed))
@@ -252,14 +342,23 @@ impl Shared {
 
     /// Monotonically lowers the cached MSL `(major, minor)` version after the compiler accepts
     /// `lang` following a higher-version rejection.
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
     pub(super) fn lower_msl_lang(&self, lang: (u8, u8)) {
         let encoded = crate::msl_version::encode_msl_version(lang);
         let prev = self.msl.fetch_min(encoded, Ordering::Relaxed);
         if prev > encoded {
             let prev_lang = crate::msl_version::decode_msl_version(prev);
-            eprintln!(
-                "rune-gpu: Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
+            let msg = format!(
+                "Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
                 prev_lang.0, prev_lang.1, lang.0, lang.1,
+            );
+            eprintln!("rune-gpu: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+                None,
+                &msg,
             );
         }
     }
@@ -275,6 +374,21 @@ impl Shared {
     /// pipeline creation so subsequent pipelines compile from WGSL at `msl_lang()`.
     pub(super) fn disable_builtin(&self) {
         self.builtin_disabled.store(true, Ordering::Relaxed);
+        super::builtin::disable_library(self);
+    }
+
+    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
+    pub(super) fn drop_builtin_shader_library(&self) -> bool {
+        super::builtin::drop_library(self)
+    }
+
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
+        let raw: &ProtocolObject<dyn MTLDevice> = &*self.device;
+        (objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize)))
+        .then(|| raw.currentAllocatedSize() as u64)
     }
 
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
@@ -284,9 +398,43 @@ impl Shared {
 
     /// Overrides `shared_textures` in tests so both the Shared (`replaceRegion`) and Private
     /// (staged blit) paths are exercised on every `Apple1`-capable Mac host.
-    #[cfg(test)]
     pub(super) fn set_shared_textures(&self, on: bool) {
         self.shared_textures.store(on, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_shared_texture_zero(&self) {
+        self.shared_texture_zeros.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn shared_texture_zeros(&self) -> u64 {
+        self.shared_texture_zeros.load(Ordering::Relaxed)
+    }
+
+    /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.
+    #[cfg(feature = "metal-ray-query")]
+    pub(super) fn use_residency_set(&self) -> bool {
+        #[cfg(test)]
+        if self.force_legacy_residency.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.supports_residency_set
+    }
+
+    /// Forces the macOS 13–14 `useResource` fallback path in tests on macOS 15+ hosts.
+    #[cfg(all(test, feature = "metal-ray-query"))]
+    pub(super) fn set_force_legacy_residency(&self, force: bool) {
+        self.force_legacy_residency.store(force, Ordering::Relaxed);
+    }
+
+    /// Lazy 64-byte shared zero buffer for acceleration-structure size queries and empty TLAS builds.
+    #[cfg(feature = "metal-ray-query")]
+    pub(super) fn rt_zero_buffer(&self) -> Option<&Arc<super::resource::BufferRaw>> {
+        if let Some(buf) = self.rt_zero_buffer.get() {
+            return Some(buf);
+        }
+        let buf = Arc::new(super::resource::BufferRaw::new(self, 64, Some("rune metal rt zero"))?);
+        Some(self.rt_zero_buffer.get_or_init(|| buf))
     }
 
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
@@ -307,58 +455,159 @@ impl Shared {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalDevice {
     pub(crate) shared: Arc<Shared>,
     features: wgpu::Features,
     limits: wgpu::Limits,
 }
+super::shader::debug_stub!(Shared, MetalDevice);
 
-pub(super) fn new(
-    device: Obj<dyn MTLDevice>,
-    desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
-    let queue = device.newCommandQueue().ok_or_else(|| {
-        wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
-    })?;
-    let event = device.newSharedEvent().ok_or_else(|| {
-        wgpu::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent".into())
-    })?;
-    #[cfg(debug_assertions)]
+fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
+    AnyObject::class(device.as_ref()).responds_to(sel)
+}
+
+/// Queries `-[MTLDevice supports32BitFloatFiltering]` when the OS and device class expose it.
+pub(super) fn probe_float32_filtering(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    (objc2::available!(macos = 11.0, ios = 14.0, tvos = 16.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supports32BitFloatFiltering)))
+        .then(|| raw.supports32BitFloatFiltering())
+}
+
+/// Queries `-[MTLDevice supportsBCTextureCompression]` when the OS and device class expose it.
+pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    (objc2::available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supportsBCTextureCompression)))
+        .then(|| raw.supportsBCTextureCompression())
+}
+
+/// Probes whether `obj` (an `MTLDevice` Objective-C object) exposes `MTLBinaryArchive` and a valid
+/// non-empty `-[MTLDevice architecture].name` (macOS 13+ / iOS 16+ / tvOS 16+ / visionOS 1+).
+///
+/// Fails closed (`Some(false)`) whenever the OS is below macOS 13 / iOS 16 / tvOS 16 / visionOS 1,
+/// `newBinaryArchiveWithDescriptor:error:` is unavailable, `-[MTLDevice architecture]` is absent or
+/// returns `nil`, or `-[MTLArchitecture name]` is absent, `nil`, or empty (some Intel and
+/// paravirtualized macOS devices otherwise abort inside
+/// `+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]`).
+///
+/// # Safety
+///
+/// `obj` must implement `MTLDevice`-compatible Objective-C getter signatures for any selectors it
+/// responds to:
+/// - `-[obj architecture]` must take no arguments and return an autoreleased Objective-C object
+///   pointer (or `nil`).
+/// - If that returned object responds to `name`, `-[arch name]` must take no arguments and return
+///   an autoreleased `NSString *` (or `nil`).
+pub(super) unsafe fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
+    let cls = AnyObject::class(obj);
+    if !(objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0)
+        && cls.responds_to(objc2::sel!(newBinaryArchiveWithDescriptor:error:))
+        && cls.responds_to(objc2::sel!(architecture)))
     {
-        queue.setLabel(Some(&NSString::from_str("rune metal queue")));
-        event.setLabel(Some(&NSString::from_str("rune metal event")));
+        return Some(false);
     }
-    let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
-        device.supportsFamily(MTLGPUFamily::Apple1),
-        &device.name().to_string(),
-    ));
-    let msl = AtomicU16::new(crate::msl_version::encode_msl_version(msl_version(&device).0));
-    let shared = Arc::new(Shared {
-        queue,
-        event,
-        msl,
-        builtin_disabled: AtomicBool::new(false),
-        shared_textures,
-        state: Mutex::new(State::default()),
-        buffers: Arc::default(),
-        bind_groups: Arc::default(),
-        textures: Arc::default(),
-        render_pipelines: Arc::default(),
-        recording: AtomicUsize::new(0),
-        zeros: OnceLock::new(),
-        default_depth_stencil: OnceLock::new(),
-        builtin: OnceLock::new(),
-        lost: Mutex::new(Lost::default()),
-        dispatch: Mutex::new(()),
-        scopes: Mutex::new(ErrorScopes::default()),
-        uncaptured: Mutex::new(None),
-        #[cfg(test)]
-        faults: AtomicU32::new(0),
-        device,
+    let has_valid_architecture = objc2::rc::autoreleasepool(|_| {
+        // SAFETY: Caller guarantees `obj` implements `MTLDevice`-compatible `architecture` when
+        // present, and `cls.responds_to(sel!(architecture))` verified the selector exists on
+        // `obj`'s class. `-[MTLDevice architecture]` takes no arguments and returns an autoreleased
+        // `MTLArchitecture *` that may be `nil` at runtime despite SDK nonnull annotations.
+        let arch: Option<objc2::rc::Retained<AnyObject>> =
+            unsafe { objc2::msg_send![obj, architecture] };
+        let Some(arch) = arch else {
+            return false;
+        };
+        if !AnyObject::class(&arch).responds_to(objc2::sel!(name)) {
+            return false;
+        }
+        // SAFETY: Caller guarantees the returned architecture object implements `MTLArchitecture`-
+        // compatible `name` when present, and `AnyObject::class(&arch).responds_to(sel!(name))`
+        // verified `name` exists on `arch`. `-[MTLArchitecture name]` takes no arguments and
+        // returns an autoreleased `NSString *` that may be `nil` or empty on unsupported devices.
+        let name: Option<objc2::rc::Retained<NSString>> =
+            unsafe { objc2::msg_send![&*arch, name] };
+        name.is_some_and(|n| !n.is_empty())
     });
-    let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits: desc.required_limits.clone() };
-    Ok((device, MetalQueue(shared)))
+    Some(has_valid_architecture)
+}
+
+/// Probes whether `raw` can safely create an `MTLBinaryArchive` (`Features::PIPELINE_CACHE`).
+///
+/// Requires an Apple-family GPU (`MTLGPUFamily::Apple1`, excluding Intel/AMD Macs and Intel macOS
+/// VMs), rejects paravirtualized GPUs (`Apple Paravirtual device` on both Intel and Apple Silicon
+/// VMs), and validates the Objective-C binary-archive and architecture selectors via
+/// [`probe_binary_archive_obj`].
+pub(super) fn probe_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    if !raw.supportsFamily(MTLGPUFamily::Apple1) {
+        return Some(false);
+    }
+    let is_paravirtual = objc2::rc::autoreleasepool(|_| {
+        crate::features::is_paravirtual_metal_device_name(&raw.name().to_string())
+    });
+    if is_paravirtual {
+        return Some(false);
+    }
+    // SAFETY: `raw` is a typed `MTLDevice` protocol object, so `-[MTLDevice architecture]` (when
+    // present) returns an autoreleased `MTLArchitecture *` (or `nil`) whose `-[MTLArchitecture name]`
+    // returns an autoreleased `NSString *` (or `nil`).
+    unsafe { probe_binary_archive_obj(raw.as_ref()) }
+}
+
+/// Whether `raw` can safely back a `PipelineCache` with an `MTLBinaryArchive`.
+pub(super) fn supports_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    raw.supportsFamily(MTLGPUFamily::Apple1) && matches!(probe_binary_archive(raw), Some(true))
+}
+
+/// Queries whether `-[MTLDevice argumentBuffersSupport]` reports Tier 2 or higher.
+pub(super) fn probe_argument_buffers_tier2(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(argumentBuffersSupport))
+        && raw.argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2
+}
+
+/// Queries whether both `supportsRaytracing` and `supportsRaytracingFromRender` are true.
+pub(super) fn probe_raytracing(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    objc2::available!(macos = 12.0, ios = 15.0, tvos = 16.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supportsRaytracing))
+        && raw.supportsRaytracing()
+        && device_class_responds_to(raw, objc2::sel!(supportsRaytracingFromRender))
+        && raw.supportsRaytracingFromRender()
+}
+
+/// Queries whether `MTLResidencySet` is available on this OS and device (macOS 15+ / iOS 18+).
+#[cfg(feature = "metal-ray-query")]
+pub(super) fn probe_residency_set(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0)
+        && device_class_responds_to(raw, objc2::sel!(newResidencySetWithDescriptor:error:))
+}
+
+/// Probes the hardware and MSL capabilities of `device`.
+pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
+    let raw = &**device;
+    let float32_filtering = probe_float32_filtering(raw);
+    let bc_texture_compression = probe_bc_texture_compression(raw);
+    let binary_archive = probe_binary_archive(raw);
+    let argument_buffers_tier2 = probe_argument_buffers_tier2(raw);
+    let supports_raytracing = probe_raytracing(raw);
+    let counter = super::query::probe_counter_caps(raw);
+    crate::features::MetalCapabilities {
+        timestamp_query: counter.timestamp_stage,
+        timestamp_at_blit_boundary: counter.blit_boundary,
+        timestamp_at_draw_boundary: counter.draw_boundary,
+        timestamp_at_dispatch_boundary: counter.dispatch_boundary,
+        statistic_counter_set: counter.statistic_set,
+        apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
+        apple2: raw.supportsFamily(MTLGPUFamily::Apple2),
+        apple3: raw.supportsFamily(MTLGPUFamily::Apple3),
+        apple6: raw.supportsFamily(MTLGPUFamily::Apple6),
+        apple9: raw.supportsFamily(MTLGPUFamily::Apple9),
+        mac2: raw.supportsFamily(MTLGPUFamily::Mac2),
+        metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
+        float32_filtering,
+        bc_texture_compression,
+        binary_archive,
+        argument_buffers_tier2,
+        supports_raytracing,
+        msl_version: msl_version(raw).0,
+    }
 }
 
 /// Maps a supported MSL `(major, minor)` tuple to its `MTLLanguageVersion` constant.
@@ -376,139 +625,64 @@ pub(super) fn metal_language_version(lang: (u8, u8)) -> MTLLanguageVersion {
 /// Initial MSL version for this OS and `device`. Metal 3+ GPUs use the full OS-matching
 /// standard; legacy Metal 2 GPUs cap at MSL 3.1 (`crate::msl_version::select_msl_version`).
 pub(super) fn msl_version(device: &ProtocolObject<dyn MTLDevice>) -> ((u8, u8), MTLLanguageVersion) {
-    let mut buf = [0u8; 32];
-    let mut len = buf.len();
-    // SAFETY: sysctlbyname writes at most `len` bytes into `buf` and the length it wrote into `len`.
-    let ok = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-    let version = if ok { String::from_utf8_lossy(&buf[..len.saturating_sub(1)]).into_owned() } else { String::new() };
-    let major = crate::msl_version::parse_os_major(&version);
+    let major = procwatch::os_version()
+        .and_then(procwatch::OsVersion::major)
+        .unwrap_or(0);
     #[cfg(not(target_os = "macos"))]
     let major = crate::msl_version::normalize_ios_major(major);
     let lang = crate::msl_version::select_msl_version(major, device.supportsFamily(MTLGPUFamily::Metal3));
     (lang, metal_language_version(lang))
 }
 
-impl DeviceInterface for MetalDevice {
-    fn features(&self) -> wgpu::Features { self.features }
-    fn limits(&self) -> wgpu::Limits { self.limits.clone() }
-    fn adapter_info(&self) -> wgpu::AdapterInfo { info(&self.shared.device) }
-    fn create_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>, checks: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
-        DispatchShaderModule::custom(ShaderModule::new(&self.shared, desc, checks))
+impl MetalDevice {
+    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
+    pub(crate) fn drop_builtin_shader_library(&self) -> bool {
+        self.shared.drop_builtin_shader_library()
     }
-    unsafe fn create_shader_module_passthrough(&self, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> DispatchShaderModule {
-        DispatchShaderModule::custom(ShaderModule::passthrough(&self.shared, desc))
+
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
+        self.shared.current_allocated_size()
     }
-    fn create_bind_group_layout(&self, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> DispatchBindGroupLayout {
-        DispatchBindGroupLayout::custom(BindGroupLayout::new(desc))
-    }
-    fn create_bind_group(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> DispatchBindGroup { DispatchBindGroup::custom(BindGroup::new(desc, Live::new(&self.shared.bind_groups))) }
-    fn create_pipeline_layout(&self, desc: &wgpu::PipelineLayoutDescriptor<'_>) -> DispatchPipelineLayout {
-        DispatchPipelineLayout::custom(PipelineLayout::new(desc))
-    }
-    fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
-        DispatchRenderPipeline::custom(super::pipeline::create(&self.shared, desc))
-    }
-    fn create_mesh_pipeline(&self, _: &wgpu::MeshPipelineDescriptor<'_>) -> DispatchRenderPipeline {
-        super::unsupported!("mesh shaders")
-    }
-    fn create_compute_pipeline(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> DispatchComputePipeline {
-        DispatchComputePipeline::custom(super::compute::create(&self.shared, desc))
-    }
-    unsafe fn create_pipeline_cache(&self, desc: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache {
-        let (cache, refused) = PipelineCache::new(&self.shared.device, desc);
-        if refused && !desc.fallback {
-            let label = desc.label.unwrap_or("PipelineCache");
-            self.shared.report(wgpu::ErrorFilter::Validation, format!("{label}: the data isn't a cache for this GPU and macOS build"));
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) struct InvalidBlas {
+    shared: Weak<Shared>,
+    label: Box<str>,
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) struct InvalidTlas;
+
+#[cfg(not(feature = "metal-ray-query"))]
+super::shader::debug_stub!(InvalidBlas, InvalidTlas);
+
+#[cfg(not(feature = "metal-ray-query"))]
+impl wgpu::custom::BlasInterface for InvalidBlas {
+    fn prepare_compact_async(&self, callback: wgpu::custom::BlasCompactCallback) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("{}: cannot prepare invalid BLAS for compaction", self.label),
+            );
         }
-        DispatchPipelineCache::custom(cache)
+        callback(Err(wgpu::BlasAsyncError));
     }
-    fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
-        DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
+
+    fn ready_for_compaction(&self) -> bool {
+        false
     }
-    fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
-        let texture = MetalTexture::new(&self.shared, desc);
-        let raw = texture.raw.clone();
-        if !raw.is_valid() {
-            return DispatchTexture::custom(texture);
-        }
-        if raw.is_shared() {
-            zero_shared_texture(&raw);
-        } else if raw.is_lazy() {
-            // Single-aspect 2D Private RENDER_ATTACHMENT textures clear lazily via render passes.
-        } else if raw.format.is_combined_depth_stencil_format()
-            && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-        {
-            let subs = (0..raw.layers).flat_map(|layer| {
-                (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
-            });
-            self.shared.clear_subresources(&raw, subs);
-        } else if raw.sample_count == 1 {
-            let Some(zeros) = self.shared.zeros() else {
-                drop(raw);
-                return DispatchTexture::custom(MetalTexture::invalid(&self.shared, desc));
-            };
-            self.shared.upload(|blit| zero_texture(blit, zeros, &raw), [raw.clone() as _], None);
-        }
-        DispatchTexture::custom(texture)
-    }
-    fn create_external_texture(&self, _: &wgpu::ExternalTextureDescriptor<'_>, _: &[&wgpu::TextureView]) -> DispatchExternalTexture {
-        super::unsupported!("external textures")
-    }
-    fn create_blas(&self, _: &wgpu::CreateBlasDescriptor<'_>, _: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
-        super::unsupported!("ray tracing")
-    }
-    fn create_tlas(&self, _: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas { super::unsupported!("ray tracing") }
-    fn create_sampler(&self, desc: &wgpu::SamplerDescriptor<'_>) -> DispatchSampler {
-        DispatchSampler::custom(MetalSampler::new(&self.shared, desc))
-    }
-    fn create_query_set(&self, desc: &wgpu::QuerySetDescriptor<'_>) -> DispatchQuerySet {
-        DispatchQuerySet::custom(super::query::QuerySet::new(&self.shared, desc))
-    }
-    fn create_command_encoder(&self, desc: &wgpu::CommandEncoderDescriptor<'_>) -> DispatchCommandEncoder {
-        DispatchCommandEncoder::custom(MetalEncoder::new(self.shared.clone(), desc.label))
-    }
-    fn create_render_bundle_encoder(&self, _: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
-        super::unsupported!("render bundles")
-    }
-    fn set_device_lost_callback(&self, callback: BoxDeviceLostCallback) {
-        let mut lost = self.shared.lost.lock();
-        match lost.message.clone() {
-            Some(message) => {
-                let reason = lost.reason;
-                drop(lost);
-                callback(reason, message);
-            }
-            None => lost.callback = Some(callback),
-        }
-    }
-    fn on_uncaptured_error(&self, handler: Arc<dyn wgpu::UncapturedErrorHandler>) { *self.shared.uncaptured.lock() = Some(Uncaptured(handler)); }
-    fn push_error_scope(&self, filter: wgpu::ErrorFilter) -> u32 {
-        let mut scopes = self.shared.scopes.lock();
-        scopes.next = scopes.next.wrapping_add(1);
-        let id = scopes.next;
-        scopes.stack.push((id, std::thread::current().id(), filter, None));
-        id
-    }
-    fn pop_error_scope(&self, index: u32) -> Pin<Box<dyn PopErrorScopeFuture>> {
-        let error = {
-            let mut scopes = self.shared.scopes.lock();
-            scopes.stack.iter().rposition(|(id, _, _, _)| *id == index).and_then(|pos| scopes.stack.remove(pos).3)
-        };
-        Box::pin(ready(error))
-    }
-    unsafe fn start_graphics_debugger_capture(&self) {}
-    unsafe fn stop_graphics_debugger_capture(&self) {}
-    fn poll(&self, poll: wgpu::wgt::PollType<u64>) -> Result<wgpu::PollStatus, wgpu::PollError> { self.shared.poll(poll) }
-    fn get_internal_counters(&self) -> wgpu::InternalCounters {
-        let counters = wgpu::InternalCounters::default();
-        counters.hal.buffers.set(self.shared.buffers.load(Ordering::Relaxed));
-        counters.hal.bind_groups.set(self.shared.bind_groups.load(Ordering::Relaxed));
-        counters.hal.textures.set(self.shared.textures.load(Ordering::Relaxed));
-        counters.hal.render_pipelines.set(self.shared.render_pipelines.load(Ordering::Relaxed));
-        counters
-    }
-    fn generate_allocator_report(&self) -> Option<wgpu::AllocatorReport> { None }
-    fn destroy(&self) {
-        self.shared.mark_lost(wgpu::DeviceLostReason::Destroyed, "Device was destroyed.".to_owned());
-    }
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+impl wgpu::custom::TlasInterface for InvalidTlas {}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) fn invalid_blas(shared: &Arc<Shared>, label: &str) -> wgpu::custom::DispatchBlas {
+    wgpu::custom::DispatchBlas::custom(InvalidBlas {
+        shared: Arc::downgrade(shared),
+        label: Box::from(label),
+    })
 }

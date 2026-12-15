@@ -1,125 +1,258 @@
-//! Linux notifications over D-Bus on a dedicated connection and worker thread:
+//! Linux notifications over D-Bus on a dedicated connection and background worker thread:
 //! - Inside a Flatpak sandbox (`FLATPAK_ID` or `/.flatpak-info`), uses the XDG Notification
 //!   portal (`org.freedesktop.portal.Notification`), gating v2-only keys such as `sound` on
 //!   `version >= 2`, and falls back to `org.freedesktop.Notifications` if the portal is
-//!   unavailable.
+//!   unavailable (preserving `Permission::Denied` when the portal explicitly denies access).
 //! - Outside a sandbox, talks directly to `org.freedesktop.Notifications`.
 //!
-//! The first call connects and probes the active backend; `available` is whether one answered.
+//! All public entry points are non-blocking: the first call spawns the background worker, which
+//! observes `org.freedesktop.DBus::NameOwnerChanged` to connect when a daemon starts later,
+//! reconnect and re-query `GetCapabilities` when a daemon restarts, retries transient probe
+//! timeouts and session-bus drops with bounded exponential backoff, and preserves explicit
+//! `AccessDenied` without retrying.
 
-use super::linux_format::{
-    Caps, FdoSound, PortalShown, actions_for, body_for, click_for, fdo_sound, in_flatpak,
-    permission_for_available, portal_action_unwire, portal_payload,
+mod backend;
+mod session;
+
+use crate::linux_format::{
+    BackendStatus, DbusErrorKind, FdoSound, apply_status_transition, classify_dbus_error_name,
+    fdo_sound_for, fdo_urgency, portal_payload, resolve_fdo_app_icon,
 };
-use super::{Notification, Permission, deliver};
-use async_channel::{Receiver, Sender, unbounded};
-use futures_lite::{FutureExt, StreamExt};
+use crate::{
+    DeliveredNotification, Identity, Notification, NotificationImage, Permission, caught,
+    deliver_permission,
+};
+use async_channel::{Sender, unbounded};
+use futures_lite::FutureExt;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use zbus::proxy::SignalStream;
-use zbus::zvariant::{OwnedValue, Value};
-use zbus::{Connection, MatchRule, MessageStream, Proxy, message::Type};
+use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
 
-const FDO_NAME: &str = "org.freedesktop.Notifications";
-const FDO_PATH: &str = "/org/freedesktop/Notifications";
-const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const PORTAL_INTERFACE: &str = "org.freedesktop.portal.Notification";
-/// How long the first call waits for the session bus and a notification backend (which the bus
-/// may start on demand) before it decides there is none.
+/// How long a single session-bus connect or backend probe waits before timing out.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Who posts, from `register`: the FDO server shows the name and finds the app's desktop entry
-/// (`<id>.desktop`) for its icon.
-static IDENTITY: Mutex<Option<(String, String)>> = Mutex::new(None);
+#[derive(Clone)]
+struct RegisteredIdentity {
+    id: String,
+    name: String,
+    app_icon: String,
+}
 
-pub(crate) fn register(id: &str, name: &str) {
-    *IDENTITY.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_owned(), name.to_owned()));
+/// Who posts, from `register`: the FDO server shows the name, passes any validated themed icon
+/// name or local icon path/URI as `app_icon`, and reads the desktop entry (`<id>.desktop`) hint.
+static IDENTITY: Mutex<Option<RegisteredIdentity>> = Mutex::new(None);
+
+pub(crate) fn register(identity: &Identity) {
+    let app_icon = resolve_fdo_app_icon(
+        identity.icon_name.as_deref(),
+        identity.icon.as_deref(),
+        Path::exists,
+    );
+    *IDENTITY.lock().unwrap_or_else(|e| e.into_inner()) = Some(RegisteredIdentity {
+        id: identity.id.clone(),
+        name: identity.name.clone(),
+        app_icon,
+    });
 }
 
 struct Post {
     n: Notification,
     app_name: String,
+    app_icon: String,
     desktop_entry: Option<String>,
 }
+
+type DeliveredCallback = Box<dyn FnOnce(Vec<DeliveredNotification>) + Send + 'static>;
 
 enum Command {
     Post(Post),
     Remove(Vec<String>),
+    RemoveGroup(String),
+    Delivered(DeliveredCallback),
 }
 
-static BACKEND: OnceLock<Option<Sender<Command>>> = OnceLock::new();
+type PermissionCallback = Box<dyn FnOnce(Permission) + Send + 'static>;
 
-fn backend() -> Option<&'static Sender<Command>> {
-    BACKEND.get_or_init(start).as_ref()
+#[derive(Default)]
+struct SharedState {
+    commands: Option<Sender<Command>>,
+    status: Option<BackendStatus>,
+    waiters: Vec<PermissionCallback>,
 }
 
-/// Starts the worker and waits for it to reach a backend, or not.
-fn start() -> Option<Sender<Command>> {
-    let (commands, receiver) = unbounded();
-    let (ready, result) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("rune-notify".into())
-        .spawn(move || async_io::block_on(run(receiver, ready)))
-        .ok()?;
-    match result.recv_timeout(PROBE_TIMEOUT + Duration::from_millis(500)) {
-        Ok(true) => Some(commands),
-        _ => {
-            commands.close();
-            None
-        }
+fn state() -> &'static Mutex<SharedState> {
+    static STATE: OnceLock<Mutex<SharedState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SharedState::default()))
+}
+
+fn finish_status_update(
+    next: BackendStatus,
+    changed: Option<Permission>,
+    waiters: Vec<PermissionCallback>,
+) {
+    let perm = next.permission();
+    for cb in waiters {
+        caught("a permission callback", (), || cb(perm));
+    }
+    if let Some(updated) = changed {
+        deliver_permission(updated);
     }
 }
 
-fn backend_available(backend: Option<&Sender<Command>>) -> bool {
-    backend.is_some_and(|commands| !commands.is_closed())
+fn publish_status(next: BackendStatus) {
+    let (changed, waiters) = {
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        let changed = apply_status_transition(&mut s.status, next);
+        let waiters = std::mem::take(&mut s.waiters);
+        (changed, waiters)
+    };
+    finish_status_update(next, changed, waiters);
 }
 
-/// The worker drops its end when the connection is gone, which closes the channel.
+/// Ensures the background worker is cleared out and any pending waiters resolve if the worker
+/// thread exits or unwinds.
+struct WorkerGuard;
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let (changed, waiters, next) = {
+            let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+            s.commands = None;
+            let next = match s.status {
+                Some(BackendStatus::Denied) => BackendStatus::Denied,
+                _ => BackendStatus::Unavailable,
+            };
+            let changed = apply_status_transition(&mut s.status, next);
+            let waiters = std::mem::take(&mut s.waiters);
+            (changed, waiters, next)
+        };
+        finish_status_update(next, changed, waiters);
+    }
+}
+
+/// Returns the active command sender, spawning the background D-Bus worker without blocking if no
+/// worker is currently running.
+fn ensure_started() -> Option<Sender<Command>> {
+    let spawn_failed = {
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = s.commands.as_ref()
+            && !tx.is_closed()
+        {
+            return Some(tx.clone());
+        }
+        let (commands, receiver) = unbounded();
+        match std::thread::Builder::new()
+            .name("rune-notify".into())
+            .spawn(move || async_io::block_on(session::run(receiver)))
+        {
+            Ok(_) => {
+                s.commands = Some(commands.clone());
+                return Some(commands);
+            }
+            Err(_) => {
+                s.commands = None;
+                let changed = apply_status_transition(&mut s.status, BackendStatus::Unavailable);
+                let waiters = std::mem::take(&mut s.waiters);
+                (changed, waiters)
+            }
+        }
+    };
+    finish_status_update(BackendStatus::Unavailable, spawn_failed.0, spawn_failed.1);
+    None
+}
+
+/// Starts the background D-Bus probe and `NameOwnerChanged` observer without blocking.
+pub(crate) fn prepare() {
+    drop(ensure_started());
+}
+
+/// Whether a notification backend is currently ready. Never blocks on D-Bus: kicks off the
+/// background worker on first call and reports `false` until a backend answers.
 pub(crate) fn available() -> bool {
-    backend_available(backend())
+    if ensure_started().is_none() {
+        return false;
+    }
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .status
+        .is_some_and(BackendStatus::is_available)
 }
 
 /// Reports notification permission without blocking the calling thread: if the D-Bus backend has
-/// already been probed, answers immediately; otherwise probes on a background thread.
+/// already been probed, answers immediately; otherwise queues `cb` until the background worker's
+/// initial probe completes.
 pub(crate) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
-    if let Some(cached) = BACKEND.get() {
-        cb(permission_for_available(backend_available(cached.as_ref())));
+    let resolved = {
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(status) = s.status
+            && s.commands.as_ref().is_some_and(|tx| !tx.is_closed())
+        {
+            Some((cb, status.permission()))
+        } else {
+            s.waiters.push(Box::new(cb));
+            None
+        }
+    };
+    if let Some((cb, perm)) = resolved {
+        cb(perm);
         return;
     }
-    let slot = Arc::new(Mutex::new(Some(cb)));
-    let worker = Arc::clone(&slot);
-    if std::thread::Builder::new()
-        .name("rune-notify-perm".into())
-        .spawn(move || {
-            let perm = permission_for_available(available());
-            if let Some(cb) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                cb(perm);
-            }
-        })
-        .is_err()
-        && let Some(cb) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        cb(Permission::Unavailable);
-    }
+    drop(ensure_started());
 }
 
 pub(crate) fn post(n: &Notification) -> bool {
-    let Some(commands) = backend() else { return false };
-    let identity = IDENTITY.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (app_name, desktop_entry) = match identity {
-        Some((id, name)) => (name, Some(id)),
-        None => (program_name(), None),
+    let Some(commands) = ensure_started() else {
+        return false;
     };
-    commands.try_send(Command::Post(Post { n: n.clone(), app_name, desktop_entry })).is_ok()
+    let is_ready = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .status
+        .is_some_and(BackendStatus::is_available);
+    if !is_ready {
+        return false;
+    }
+    let identity = IDENTITY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (app_name, app_icon, desktop_entry) = match identity {
+        Some(id) => (id.name, id.app_icon, Some(id.id)),
+        None => (program_name(), String::new(), None),
+    };
+    commands
+        .try_send(Command::Post(Post { n: n.clone(), app_name, app_icon, desktop_entry }))
+        .is_ok()
 }
 
 pub(crate) fn remove(ids: &[&str]) {
-    if let Some(commands) = backend() {
-        commands.try_send(Command::Remove(ids.iter().map(|id| (*id).to_owned()).collect())).ok();
+    if let Some(commands) = ensure_started() {
+        drop(commands.try_send(Command::Remove(ids.iter().map(|id| (*id).to_owned()).collect())));
+    }
+}
+
+pub(crate) fn remove_group(group: &str) {
+    if group.is_empty() {
+        return;
+    }
+    if let Some(commands) = ensure_started() {
+        drop(commands.try_send(Command::RemoveGroup(group.to_owned())));
+    }
+}
+
+pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+    let Some(commands) = ensure_started() else {
+        caught("a delivered-notifications callback", (), || cb(Vec::new()));
+        return;
+    };
+    if let Err(err) = commands.try_send(Command::Delivered(Box::new(cb))) {
+        let cmd = match err {
+            async_channel::TrySendError::Full(cmd) | async_channel::TrySendError::Closed(cmd) => cmd,
+        };
+        if let Command::Delivered(cb) = cmd {
+            caught("a delivered-notifications callback", (), || cb(Vec::new()));
+        }
     }
 }
 
@@ -140,202 +273,39 @@ async fn timeout<T>(limit: Duration, future: impl Future<Output = T>) -> Option<
         .await
 }
 
-/// One posted FDO notification the server still shows, with the activation token it sent for the
-/// click about to come.
-struct Shown {
-    server: u32,
-    info: Vec<(String, String)>,
-    token: Option<String>,
-}
-
-enum Connected {
-    Portal { proxy: Proxy<'static>, signals: Box<SignalStream<'static>>, version: u32 },
-    Fdo { proxy: Proxy<'static>, signals: Box<MessageStream>, caps: Caps },
-}
-
-async fn connect_portal(conn: &Connection) -> zbus::Result<Connected> {
-    let proxy = Proxy::new(conn, PORTAL_NAME, PORTAL_PATH, PORTAL_INTERFACE).await?;
-    let version: u32 = proxy.get_property("version").await?;
-    if version == 0 {
-        return Err(zbus::Error::Failure("notification portal reported version 0".into()));
-    }
-    let signals = Box::new(proxy.receive_signal("ActionInvoked").await?);
-    Ok(Connected::Portal { proxy, signals, version })
-}
-
-async fn connect_fdo(conn: &Connection) -> zbus::Result<Connected> {
-    let proxy = Proxy::new(conn, FDO_NAME, FDO_PATH, FDO_NAME).await?;
-    // One stream for every signal, so `ActivationToken` stays ahead of its `ActionInvoked`;
-    // only the server's, so no other peer on the bus can fake a click.
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender(FDO_NAME)?
-        .interface(FDO_NAME)?
-        .path(FDO_PATH)?
-        .build();
-    let signals = Box::new(MessageStream::for_match_rule(rule, conn, None).await?);
-    let caps: Vec<String> = proxy.call("GetCapabilities", &()).await?;
-    Ok(Connected::Fdo { proxy, signals, caps: Caps::from_list(&caps) })
-}
-
-async fn run(commands: Receiver<Command>, ready: mpsc::SyncSender<bool>) {
-    let sandboxed = in_flatpak(
-        std::env::var_os("FLATPAK_ID").as_deref(),
-        std::path::Path::new("/.flatpak-info").exists(),
-    );
-    let setup = async {
-        let conn = Connection::session().await?;
-        let connected = if sandboxed {
-            match connect_portal(&conn).await {
-                Ok(portal) => portal,
-                Err(_) => connect_fdo(&conn).await?,
-            }
-        } else {
-            connect_fdo(&conn).await?
-        };
-        Ok::<_, zbus::Error>((conn, connected))
-    };
-    let Some(Ok((_conn, connected))) = timeout(PROBE_TIMEOUT, setup).await else {
-        ready.send(false).ok();
-        return;
-    };
-    ready.send(true).ok();
-    match connected {
-        Connected::Portal { proxy, signals, version } => run_portal(commands, proxy, *signals, version).await,
-        Connected::Fdo { proxy, signals, caps } => run_fdo(commands, proxy, *signals, caps).await,
-    }
-}
-
-async fn run_portal(
-    commands: Receiver<Command>,
-    proxy: Proxy<'static>,
-    mut signals: SignalStream<'static>,
-    version: u32,
-) {
-    enum Event {
-        Command(Option<Command>),
-        Signal(Option<zbus::Message>),
-    }
-
-    let mut shown = PortalShown::new();
-    loop {
-        let event = async { Event::Command(commands.recv().await.ok()) }
-            .or(async { Event::Signal(signals.next().await) })
-            .await;
-        match event {
-            Event::Command(None) | Event::Signal(None) => return,
-            Event::Command(Some(Command::Post(post))) => {
-                let notification = portal_notification(&post.n, version);
-                let args = (post.n.id.as_str(), notification);
-                if let Some(Ok(())) = timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("AddNotification", &args)).await {
-                    shown.record(post.n.id, post.n.info);
-                }
-            }
-            Event::Command(Some(Command::Remove(ids))) => {
-                for id in ids {
-                    shown.remove(&id);
-                    let _ = timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("RemoveNotification", &(id.as_str(),))).await;
-                }
-            }
-            Event::Signal(Some(message)) => {
-                let Ok((id, action, params)) =
-                    message.body().deserialize::<(String, String, Vec<OwnedValue>)>()
-                else {
-                    continue;
-                };
-                let key = portal_action_unwire(&action);
-                let token = portal_activation_token(&params);
-                deliver(click_for(&id, shown.info(&id), key, token));
-            }
-        }
-    }
-}
-
-async fn run_fdo(
-    commands: Receiver<Command>,
-    proxy: Proxy<'static>,
-    mut signals: MessageStream,
-    caps: Caps,
-) {
-    enum Event {
-        Command(Option<Command>),
-        /// One of the server's signals, or the stream's error for a message it couldn't read; None
-        /// when the connection ends.
-        Signal(Option<zbus::Result<zbus::Message>>),
-    }
-
-    let mut shown: HashMap<String, Shown> = HashMap::new();
-    loop {
-        let event = async { Event::Command(commands.recv().await.ok()) }
-            .or(async { Event::Signal(signals.next().await) })
-            .await;
-        match event {
-            Event::Command(None) => return,
-            Event::Command(Some(Command::Post(post))) => {
-                let replaces = shown.get(&post.n.id).map_or(0, |s| s.server);
-                let actions = actions_for(&post.n, caps);
-                let body = body_for(&post.n.body, caps);
-                let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
-                let args = (
-                    post.app_name.as_str(),
-                    replaces,
-                    "",
-                    post.n.title.as_str(),
-                    body.as_str(),
-                    actions,
-                    hints,
-                    -1i32,
-                );
-                if let Some(Ok(server)) = timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await {
-                    shown.insert(post.n.id, Shown { server, info: post.n.info, token: None });
-                }
-            }
-            Event::Command(Some(Command::Remove(ids))) => {
-                for id in ids {
-                    if let Some(s) = shown.remove(&id) {
-                        let _ = timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("CloseNotification", &(s.server,))).await;
-                    }
-                }
-            }
-            // A message the stream couldn't read; the connection carries on.
-            Event::Signal(Some(Err(_))) => {}
-            Event::Signal(Some(Ok(message))) => {
-                let header = message.header();
-                let body = message.body();
-                match header.member().map(|m| m.as_str()) {
-                    // It comes just before the `ActionInvoked` it belongs to; the server sends
-                    // other apps' too, which match none of ours.
-                    Some("ActivationToken") => {
-                        let Ok((server, token)) = body.deserialize::<(u32, String)>() else { continue };
-                        if let Some(s) = shown.values_mut().find(|s| s.server == server) {
-                            s.token = Some(token);
-                        }
-                    }
-                    Some("ActionInvoked") => {
-                        let Ok((server, key)) = body.deserialize::<(u32, String)>() else { continue };
-                        if let Some((id, s)) = shown.iter_mut().find(|(_, s)| s.server == server) {
-                            deliver(click_for(id, &s.info, &key, s.token.take()));
-                        }
-                    }
-                    Some("NotificationClosed") => {
-                        if let Ok((server, _reason)) = body.deserialize::<(u32, u32)>() {
-                            shown.retain(|_, s| s.server != server);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // The stream ends only with the connection; returning drops `commands`, so
-            // `available` turns false.
-            Event::Signal(None) => return,
-        }
+/// Classifies a `zbus::Error` so `AccessDenied` / portal `NotAllowed` map to `Permission::Denied`
+/// instead of `Permission::Unavailable`.
+pub(crate) fn classify_zbus_error(err: &zbus::Error) -> DbusErrorKind {
+    match err {
+        zbus::Error::FDO(fdo) => match **fdo {
+            zbus::fdo::Error::AccessDenied(_)
+            | zbus::fdo::Error::InteractiveAuthorizationRequired(_) => DbusErrorKind::AccessDenied,
+            zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::UnknownInterface(_)
+            | zbus::fdo::Error::UnknownMethod(_)
+            | zbus::fdo::Error::UnknownObject(_)
+            | zbus::fdo::Error::SpawnExecFailed(_)
+            | zbus::fdo::Error::SpawnForkFailed(_)
+            | zbus::fdo::Error::SpawnChildExited(_)
+            | zbus::fdo::Error::SpawnChildSignaled(_)
+            | zbus::fdo::Error::SpawnFailed(_)
+            | zbus::fdo::Error::SpawnServiceNotFound(_) => DbusErrorKind::ServiceUnavailable,
+            _ => DbusErrorKind::Other,
+        },
+        zbus::Error::MethodError(name, _, _) => classify_dbus_error_name(name.as_str()),
+        _ => DbusErrorKind::Other,
     }
 }
 
 /// Builds the FDO `Notify` hints dictionary for `n`.
-pub(crate) fn fdo_hints<'a>(n: &Notification, desktop_entry: Option<&'a str>) -> HashMap<&'static str, Value<'a>> {
+pub(crate) fn fdo_hints<'a>(
+    n: &'a Notification,
+    desktop_entry: Option<&'a str>,
+) -> HashMap<&'static str, Value<'a>> {
     let mut hints: HashMap<&'static str, Value<'a>> = HashMap::new();
-    match fdo_sound(n.sound) {
+    hints.insert("urgency", Value::from(fdo_urgency(n.urgency)));
+    match fdo_sound_for(n.sound, n.urgency) {
         FdoSound::Suppress => {
             hints.insert("suppress-sound", Value::from(true));
         }
@@ -343,21 +313,64 @@ pub(crate) fn fdo_hints<'a>(n: &Notification, desktop_entry: Option<&'a str>) ->
             hints.insert("sound-name", Value::from(name));
         }
     }
+    if let Some(group) = n.group.as_deref().filter(|g| !g.is_empty()) {
+        hints.insert("category", Value::from(group));
+        hints.insert("x-canonical-private-synchronous", Value::from(group));
+    }
     if let Some(entry) = desktop_entry {
         hints.insert("desktop-entry", Value::from(entry));
+    }
+    if let Some(img) = n.image.as_ref().or(n.avatar.as_ref()) {
+        insert_fdo_image_hint(&mut hints, img);
     }
     hints
 }
 
+fn insert_fdo_image_hint(
+    hints: &mut HashMap<&'static str, Value<'_>>,
+    img: &NotificationImage,
+) {
+    match img {
+        NotificationImage::Rgba { width, height, pixels } => {
+            if crate::image::validate_rgba(*width, *height, pixels).is_some()
+                && let (Ok(w), Ok(h)) = (i32::try_from(*width), i32::try_from(*height))
+                && let Some(rowstride) = w.checked_mul(4)
+                && let Ok(structure) = StructureBuilder::new()
+                    .append_field(Value::from(w))
+                    .append_field(Value::from(h))
+                    .append_field(Value::from(rowstride))
+                    .append_field(Value::from(true))
+                    .append_field(Value::from(8i32))
+                    .append_field(Value::from(4i32))
+                    .append_field(Value::from(pixels.clone()))
+                    .build()
+            {
+                hints.insert("image-data", Value::Structure(structure));
+            }
+        }
+        NotificationImage::Path(_) | NotificationImage::Encoded { .. } => {
+            if let Some(path) = crate::image::resolve_local_file_path(img)
+                && let Some(path_str) = path.to_str()
+            {
+                hints.insert("image-path", Value::from(path_str.to_owned()));
+            }
+        }
+    }
+}
+
 /// Builds the `org.freedesktop.portal.Notification.AddNotification` vardict for `n` at
 /// `version`, omitting v2-only keys when `version < 2`.
-pub(crate) fn portal_notification<'a>(n: &'a Notification, version: u32) -> HashMap<&'static str, Value<'a>> {
+pub(crate) fn portal_notification<'a>(
+    n: &'a Notification,
+    version: u32,
+) -> HashMap<&'static str, Value<'a>> {
     let payload = portal_payload(n, version);
     let mut map: HashMap<&'static str, Value<'a>> = HashMap::new();
     map.insert("title", Value::from(payload.title));
     if let Some(body) = payload.body {
         map.insert("body", Value::from(body));
     }
+    map.insert("priority", Value::from(payload.priority));
     map.insert("default-action", Value::from(payload.default_action));
     if !payload.buttons.is_empty() {
         let buttons: Vec<HashMap<&'static str, Value<'a>>> = payload
@@ -378,6 +391,9 @@ pub(crate) fn portal_notification<'a>(n: &'a Notification, version: u32) -> Hash
     }
     if let Some(sound) = payload.sound {
         map.insert("sound", Value::from(sound));
+    }
+    if let Some(category) = payload.category {
+        map.insert("category", Value::from(category));
     }
     map
 }

@@ -10,8 +10,8 @@ pub(super) struct ListPlan {
     pub(super) old_list_idx: usize,
     pub(super) list_subtree_end: usize,
     pub(super) range: Range<usize>,
-    pub(super) pinned_header: Option<usize>,
-    pub(super) pinned_top: f32,
+    pub(super) pinned_headers: crate::el::virtual_list::PinnedHeaders,
+    pub(super) pinned_tops: crate::el::virtual_list::PinnedSlot<f32>,
     pub(super) pad_start: f32,
     pub(super) pad_end: f32,
     pub(super) horizontal: bool,
@@ -22,25 +22,50 @@ pub(super) struct ListPlan {
     pub(super) list_group: Option<String>,
     pub(super) inert: bool,
     pub(super) selection_off: bool,
+    pub(super) freeze_while_selected: bool,
+    pub(super) in_secure: bool,
     pub(super) quiet: Vec<bool>,
     pub(super) built_rows: Vec<(usize, usize, El)>,
     #[allow(clippy::type_complexity)]
-    pub(super) keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<Rc<(Anim, Anim)>>)>,
+    pub(super) keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
+}
+
+/// Whether every node in `range` still owns a live slot in `taffy`, preventing reuse of
+/// Taffy slots freed by an earlier aborted remount pass's `finish_flatten()`.
+#[inline]
+pub(super) fn subtree_taffy_live(nodes: &[Node], taffy: &LayoutEngine, range: Range<usize>) -> bool {
+    nodes[range].iter().all(|n| taffy.mounted_style(n.id.0, n.taffy).is_some())
+}
+
+#[inline]
+pub(super) fn can_reuse_item(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    plan: &virtual_items::ItemsPlan,
+    key: &str,
+) -> bool {
+    plan.mounted_items
+        .get(key)
+        .is_some_and(|&(rs, re)| subtree_taffy_live(nodes, taffy, rs..re))
 }
 
 impl ListPlan {
     pub(super) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_header.into_iter().chain(self.range.clone())
+        self.pinned_headers.into_iter_owned().chain(self.range.clone())
     }
 
     pub(super) fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
-        let Some(&(rs, _)) = self.mounted_rows.get(key) else { return false };
-        if self.pinned_header == Some(row_i) {
-            !nodes[rs].in_flow
+        let Some(&(rs, re)) = self.mounted_rows.get(key) else { return false };
+        if !subtree_taffy_live(nodes, taffy, rs..re) {
+            return false;
+        }
+        if let Some(ppos) = self.pinned_headers.position(row_i) {
+            let pinned_top = self.pinned_tops.as_slice()[ppos];
+            !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top
-                    == taffy::style::LengthPercentageAuto::length(self.pinned_top)
+                    == taffy::style::LengthPercentageAuto::length(pinned_top)
         } else {
-            nodes[rs].in_flow
+            nodes[rs].in_flow()
         }
     }
 }
@@ -58,23 +83,55 @@ impl Plan {
             Plan::Items(p) => p.old_idx,
         }
     }
+
+    #[inline]
+    pub(super) fn path(&self) -> &str {
+        match self {
+            Plan::List(p) => p.path.as_str(),
+            Plan::Items(p) => p.path.as_str(),
+        }
+    }
 }
 
 impl Node {
     pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
+        debug_assert!(
+            !slot.has_table_overflow(),
+            "Node::take_moved must not replace a table-overflow slot with moved_stub"
+        );
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
-        if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
-            n.text_layout = None;
-            n.elided = None;
+        if n.is_secure() {
+            n.set_text_layout(None);
+            n.set_elided(None);
+            n.clear_tabular_layout();
+        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
             n.clear_tabular_layout();
         }
+        n.clear_commit_marks();
+        n.clear_run_layout();
+        n
+    }
+
+    /// Clones a reusable slot carrying a rare table-overflow payload without replacing it with
+    /// `moved_stub`, preserving non-secure `text_layout`, `elided`, and `epoch` for `PaintKeep`.
+    pub(in crate::runtime) fn clone_moved(slot: &Self) -> Self {
+        let mut n = slot.clone();
+        if n.is_secure() {
+            n.set_text_layout(None);
+            n.set_elided(None);
+            n.clear_tabular_layout();
+        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
+            n.clear_tabular_layout();
+        }
+        n.clear_commit_marks();
         n.clear_run_layout();
         n
     }
 }
 
-fn move_slice(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn move_slice(
     old_nodes: &mut [Node],
     range: Range<usize>,
     nodes: &mut Vec<Node>,
@@ -82,6 +139,7 @@ fn move_slice(
     taffy: &mut LayoutEngine,
     reused: &mut Vec<memo_reuse::ReusedSpan>,
     root_virtual_mount: Option<bool>,
+    mut boundary: Option<&mut boundary::EmitBoundary>,
 ) {
     if range.is_empty() {
         return;
@@ -89,20 +147,53 @@ fn move_slice(
     let start = range.start;
     let len = range.len();
     let new_start = nodes.len();
+    let mut has_input = false;
     for (k, old_idx) in range.enumerate() {
         let new_idx = new_start + k;
         old_to_new[old_idx] = new_idx as u32;
         let slot = &mut old_nodes[old_idx];
         taffy.reuse_slot(slot.taffy, new_idx as u32);
-        let old_parent = slot.parent;
-        let mut n = Node::take_moved(slot);
-        n.scale_track = false;
-        n.group_fade = false;
-        n.virtual_mount = if k == 0 { root_virtual_mount.unwrap_or(false) } else { false };
-        n.parent = old_parent.map(|p| old_to_new[p] as usize);
-        n.target = [0.0; 4];
-        n.local = MRect::ZERO;
-        n.inset = [0.0; 4];
+        let old_parent = slot.parent();
+        let virtual_mount = if k == 0 { root_virtual_mount.unwrap_or(false) } else { false };
+        let n = if slot.input.is_some() {
+            has_input = true;
+            let keep_paragraphs = matches!(slot.text_layout(), Some(TextLayout::Paragraphs(_)));
+            let mut copy = slot.clone();
+            if !keep_paragraphs {
+                copy.set_text_layout(None);
+            }
+            copy.set_elided(None);
+            copy.clear_tabular_layout();
+            copy.epoch = crate::runtime::paint_keep::next_epoch();
+            copy.clear_commit_marks();
+            copy.set_scale_track(false);
+            copy.set_group_fade(false);
+            copy.set_virtual_mount(virtual_mount);
+            copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
+            copy.target = [0.0; 4];
+            copy.local = MRect::ZERO;
+            copy.clear_inset();
+            copy.clear_run_layout();
+            copy
+        } else {
+            let mut n = if slot.has_table_overflow() || slot.glide_layout().is_some() {
+                has_input = true;
+                Node::clone_moved(slot)
+            } else {
+                Node::take_moved(slot)
+            };
+            n.set_scale_track(false);
+            n.set_group_fade(false);
+            n.set_virtual_mount(virtual_mount);
+            n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
+            n.target = [0.0; 4];
+            n.local = MRect::ZERO;
+            n.clear_inset();
+            n
+        };
+        if let Some(b) = boundary.as_deref_mut() {
+            b.on_moved_node(old_idx, new_idx, &n);
+        }
         nodes.push(n);
     }
     reused.push(memo_reuse::ReusedSpan {
@@ -110,7 +201,7 @@ fn move_slice(
         old_start: start,
         len,
         same_path: true,
-        moved: true,
+        moved: !has_input,
     });
 }
 
@@ -119,9 +210,11 @@ pub(super) struct EmitCtx<'a> {
     pub(super) node_index: &'a NodeIndex,
     pub(super) committing: bool,
     pub(super) empty_committed: &'a HashMap<u64, memo_reuse::FlattenedMemo>,
-    pub(super) path_ids: &'a mut HashMap<String, NodeId>,
+    pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(super) next_id: &'a mut u64,
+    pub(super) tables: &'a mut types::NodeTables,
     pub(super) foreground: Option<Color>,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) scale: f32,
     pub(super) virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) on_spine: &'a [bool],
@@ -133,6 +226,7 @@ pub(super) struct EmitCtx<'a> {
     pub(super) reused: Vec<memo_reuse::ReusedSpan>,
     pub(super) path_buf: String,
     pub(super) old_to_new: Vec<u32>,
+    pub(super) boundary: Option<boundary::EmitBoundary>,
 }
 
 impl EmitCtx<'_> {
@@ -169,25 +263,29 @@ impl EmitCtx<'_> {
 
     fn move_container(&mut self, old_idx: usize, virtual_mount: bool) -> (usize, NodeId, SlotId, Spring, RowLayout) {
         let new_idx = self.nodes.len();
+        if let Some(b) = self.boundary.as_mut() {
+            b.on_moved_container(old_idx, new_idx);
+        }
         self.old_to_new[old_idx] = new_idx as u32;
         let slot = &mut self.old_nodes[old_idx];
-        let old_parent = slot.parent;
-        let mut n = Node::take_moved(slot);
-        n.scale_track = false;
-        n.group_fade = false;
-        n.virtual_mount = virtual_mount;
-        n.parent = old_parent.map(|p| self.old_to_new[p] as usize);
+        let old_parent = slot.parent();
+        let moved = !slot.has_table_overflow();
+        let mut n = if moved { Node::take_moved(slot) } else { Node::clone_moved(slot) };
+        n.set_scale_track(false);
+        n.set_group_fade(false);
+        n.set_virtual_mount(virtual_mount);
+        n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
-        n.inset = [0.0; 4];
-        let info = (new_idx, n.id, n.taffy, n.motion, n.in_row);
+        n.clear_inset();
+        let info = (new_idx, n.id, n.taffy, self.tables.node_motion(&n), n.in_row());
         self.nodes.push(n);
         self.reused.push(memo_reuse::ReusedSpan {
             new_start: new_idx,
             old_start: old_idx,
             len: 1,
             same_path: true,
-            moved: true,
+            moved,
         });
         info
     }
@@ -211,13 +309,20 @@ impl EmitCtx<'_> {
             committing: self.committing,
             committed: self.empty_committed,
             committed_lists: self.empty_committed,
+            committed_siblings: None,
+            parked: None,
+            retained: None,
             pending: std::mem::take(&mut self.pending),
             reused: std::mem::take(&mut self.reused),
-            taken_paths: Vec::new(),
             path_ids: &mut *self.path_ids,
             next_id: &mut *self.next_id,
+            tables: &mut *self.tables,
             foreground: self.foreground,
+            live_clock: None,
+            lands: false,
             missed_virtual_memo: false,
+            frozen_texts: self.frozen_texts,
+            frozen_applied: 0,
         };
         let res = flatten::flatten_with_buf(
             el,
@@ -245,10 +350,32 @@ impl EmitCtx<'_> {
         let (slot, dirty) = self.taffy.sync_node(id.0, new_idx as u32, style, None, false, child_mark, children_dirty);
         debug_assert_eq!(slot, expected_taffy);
         if dirty {
-            self.taffy.mark_dirty_and_ancestors(
-                expected_taffy,
-                std::iter::successors(self.nodes[new_idx].parent, |&p| self.nodes[p].parent).map(|p| self.nodes[p].taffy),
-            );
+            let stop_at = self
+                .boundary
+                .as_ref()
+                .filter(|b| b.blocker.is_none())
+                .and_then(|b| b.new_scroll_idx);
+            if let Some(boundary_idx) = stop_at {
+                let mut cur = self.nodes[new_idx].parent();
+                self.taffy.mark_dirty_and_ancestors(
+                    expected_taffy,
+                    std::iter::from_fn(|| {
+                        let p = cur?;
+                        if p < boundary_idx {
+                            cur = None;
+                            return None;
+                        }
+                        cur = self.nodes[p].parent();
+                        Some(self.nodes[p].taffy)
+                    }),
+                );
+            } else {
+                self.taffy.mark_dirty_and_ancestors(
+                    expected_taffy,
+                    std::iter::successors(self.nodes[new_idx].parent(), |&p| self.nodes[p].parent())
+                        .map(|p| self.nodes[p].taffy),
+                );
+            }
         }
         dirty
     }
@@ -276,7 +403,7 @@ impl EmitCtx<'_> {
                         }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
-                        let mut row_slots = Vec::with_capacity(plan.range.len() + usize::from(plan.pinned_header.is_some()));
+                        let mut row_slots = Vec::with_capacity(plan.range.len() + plan.pinned_headers.len());
                         let mut any_row_dirty = false;
                         let no_built_rows = plan.built_rows.is_empty();
                         let mounted_iter = plan.mounted_indices();
@@ -290,12 +417,12 @@ impl EmitCtx<'_> {
                                 row_slots.push(kid_slot);
                                 any_row_dirty |= kid_dirty;
                             } else {
-                                let &(rs, re) = &plan.mounted_rows[&keys[row_i]];
+                                let &(rs, re) = &plan.mounted_rows[keys[row_i].as_str()];
                                 let row_taffy = self.old_nodes[rs].taffy;
                                 if self.has_plan_in(rs..re) {
                                     any_row_dirty |= self.emit_range(rs..re, Some(plan.quiet[pos]));
                                 } else {
-                                    move_slice(self.old_nodes, rs..re, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, Some(plan.quiet[pos]));
+                                    move_slice(self.old_nodes, rs..re, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, Some(plan.quiet[pos]), self.boundary.as_mut());
                                 }
                                 row_slots.push(row_taffy);
                             }
@@ -306,8 +433,7 @@ impl EmitCtx<'_> {
                             && let Some((flat_id, inherited, hover_within)) = plan.keep_flat
                         {
                             self.pending.push(memo_reuse::PendingFlat {
-                                built_id: flat_id,
-                                is_list: true,
+                                target: memo_reuse::FlatTarget::List(flat_id),
                                 start: new_list_idx,
                                 len: self.nodes.len() - new_list_idx,
                                 inherited,
@@ -335,7 +461,7 @@ impl EmitCtx<'_> {
                             } else {
                                 let &(rs, re) = &plan.mounted_items[key];
                                 let item_taffy = self.old_nodes[rs].taffy;
-                                move_slice(self.old_nodes, rs..re, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, Some(false));
+                                move_slice(self.old_nodes, rs..re, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, Some(false), self.boundary.as_mut());
                                 item_slots.push(item_taffy);
                             }
                         }
@@ -344,14 +470,14 @@ impl EmitCtx<'_> {
                     }
                 }
             } else if self.on_spine[old_idx] {
-                move_slice(self.old_nodes, old_idx..old_idx + 1, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm);
+                move_slice(self.old_nodes, old_idx..old_idx + 1, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm, self.boundary.as_mut());
                 old_idx += 1;
             } else {
                 let mut sub_end = old_idx + 1;
-                while sub_end < range.end && self.old_nodes[sub_end].parent.is_some_and(|p| p >= old_idx) {
+                while sub_end < range.end && self.old_nodes[sub_end].parent().is_some_and(|p| p >= old_idx) {
                     sub_end += 1;
                 }
-                move_slice(self.old_nodes, old_idx..sub_end, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm);
+                move_slice(self.old_nodes, old_idx..sub_end, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm, self.boundary.as_mut());
                 old_idx = sub_end;
             }
         }

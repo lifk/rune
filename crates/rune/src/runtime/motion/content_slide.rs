@@ -71,6 +71,18 @@ impl ContentSlides {
         self.0.iter().map(|s| (s.node, s.phase.dy()))
     }
 
+    /// Whether row `row` still has any active content slide.
+    #[inline]
+    pub(in crate::runtime) fn has_row(&self, row: NodeId) -> bool {
+        self.0.iter().any(|s| s.row == row)
+    }
+
+    /// Whether any row other than `row` still has an active content slide.
+    #[inline]
+    pub(in crate::runtime) fn has_other_row(&self, row: NodeId) -> bool {
+        self.0.iter().any(|s| s.row != row)
+    }
+
     /// Slides `node`, drawn `dy` points down from its layout plus any slide it still had, with
     /// row `row`'s growth `g`, if that growth opens toward its layout. Otherwise it stops
     /// following and the whole amount is returned, for the caller to slide some other way.
@@ -110,10 +122,10 @@ impl tracks::MotionState {
     /// growth row (drawn less new), takes that slide: with the row's growth where it opens
     /// toward them. How far it still has to slide from where it was drawn.
     pub(in crate::runtime) fn slide_with_row(&mut self, nodes: &[Node], parent: usize, id: NodeId, dy: f32) -> f32 {
-        let Some(row) = std::iter::successors(Some(parent), |&p| nodes[p].parent)
-            .find(|&r| nodes[r].parent.is_some_and(|c| nodes[c].growth.is_some()))
+        let Some(row) = std::iter::successors(Some(parent), |&p| nodes[p].parent())
+            .find(|&r| nodes[r].parent().is_some_and(|c| nodes[c].growth.is_some()))
         else { return dy };
-        let Some(c) = nodes[row].parent else { return dy };
+        let Some(c) = nodes[row].parent() else { return dy };
         let (Some(stack), Some(g)) = (self.stacks.get_mut(&nodes[c].id), self.grows.get(&nodes[row].id)) else { return dy };
         stack.slides.follow(id, nodes[row].id, g, dy)
     }

@@ -54,21 +54,18 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 ```
 
 Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Cargo does not inherit
 `[patch.crates-io]` from a dependency, so put those patches in your workspace root `Cargo.toml` at
-the same `rev`. When pinning or bumping `rev`, check Rune's [`Cargo.toml`](Cargo.toml) for the
-current `[patch.crates-io]` list and see [Depending on Rune](crates/rune/README.md#depending-on-rune)
-for details. To build from an internal mirror or without network, see
+the same `rev`. Rune's other forks (the AccessKit adapters, `tiny-skia-path`) are path dependencies
+inside the Rune checkout, so they need no patch. When pinning or bumping `rev`, check Rune's
+[`Cargo.toml`](Cargo.toml) for the current `[patch.crates-io]` list and see
+[Depending on Rune](crates/rune/README.md#depending-on-rune) for details. To build from an internal
+mirror or without network, see
 [From a mirror or without network](crates/rune/README.md#from-a-mirror-or-without-network); every
 Rune line must use the same URL as well as the same `rev`, and
 [`scripts/check_rune_pins.py`](scripts/check_rune_pins.py) checks that on each bump.
@@ -84,30 +81,37 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 ### Development builds on crates.io
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
-and publish `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"` and
-twelve `rune-ui-*` internal crates) using `scripts/publish-crates.sh --version <ver> --rev <rev>`
-(dry run by default; `--publish --wait` uploads in dependency order without modifying committed
-manifests). Consumers of `rune-ui` still add the same workspace `[patch.crates-io]` block pinned to
-that snapshot's commit.
+and publish 30-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+eighteen `rune-ui-*` internal crates, five vendored forks, and six public companion crates:
+`rune-ui-register` / `rune_register`, `rune-ui-highlights` / `rune_highlights`,
+`rune-ui-headless` / `rune_headless`, `rune-ui-mermaid` / `rune_mermaid`,
+`rune-ui-kit-core` / `rune_kit_core`, and `rune-ui-kit` / `rune_kit`) using
+`scripts/publish-crates.sh --version <ver> --rev <rev>` (dry run by default; `--publish --wait`
+uploads in dependency order without modifying committed manifests). Consumers of `rune-ui` and its
+companion crates still add the same workspace `[patch.crates-io]` block pinned to that snapshot's
+commit.
 
 ### CLI (`rune`)
 
-Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, and run the guarded hot-reload / watch-and-restart dev loop without Bash or Python:
+Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, run the guarded hot-reload / watch-and-restart dev loop, and build signed desktop packages without Bash or Python:
 
 ```sh
 cargo install --git https://github.com/anomalyco/rune --rev <dev rev> rune-cli
 rune new my-app
 cd my-app
 rune dev
+rune bundle
 ```
 
-See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.dev]` options.
+See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
 
-[Docs](crates/rune/README.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
+[Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
 ## Contributing
 
 We don't take pull requests. Have your agent [open an issue](https://github.com/anomalyco/rune/issues)
 describing the bug or idea, and our agents usually turn it around fast.
+
+To report a security vulnerability privately, see [SECURITY.md](SECURITY.md) — please do not open a public issue.
 
 MIT, © Anomaly. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party assets bundled in Rune.

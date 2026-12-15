@@ -591,77 +591,325 @@ fn frame_stats_counts_rebuilds_relayouts_and_remounts_exactly() {
 }
 
 #[test]
-fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let rows = col()
-            .key("rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                1_000,
-                28.0,
-                |_: &(), i| Cow::Owned(format!("r{i}")),
-                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}")).key("lbl")),
-            );
-        col()
-            .key("vp")
-            .w_full()
-            .h_full()
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(rows)
+fn retained_region_in_staying_virtual_row_remounts_and_leaving_or_entering_falls_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::RetainedRegion;
+    use crate::el::el;
+
+    struct State {
+        row8: RetainedRegion,
+        row45: RetainedRegion,
+        tick: u32,
+        views: Arc<AtomicUsize>,
     }
 
-    let mut rt = Runtime::new((), view, (320.0, 224.0), Env::new(true, 1.0));
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.fetch_add(1, Ordering::Relaxed);
+        col().size(300.0, 200.0).child(
+            col()
+                .key("vp")
+                .size(300.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w(300.0).growth(GrowthSpec::default()).virtual_overscan(1.0, 0.5).virtual_rows(
+                    60,
+                    40.0,
+                    |_: &State, i| Cow::Owned(format!("r{i}")),
+                    |s: &State, i| match i {
+                        8 => col().size(300.0, 40.0).child(
+                            s.row8
+                                .view("vr-8", |s: &State, _| {
+                                    text(format!("r8:{}", s.tick)).key("vr8-txt").size(300.0, 40.0)
+                                })
+                                .size(300.0, 40.0),
+                        ),
+                        45 => col().size(300.0, 40.0).child(
+                            s.row45
+                                .view("vr-45", |s: &State, _| {
+                                    text(format!("r45:{}", s.tick)).key("vr45-txt").size(300.0, 40.0)
+                                })
+                                .size(300.0, 40.0),
+                        ),
+                        _ => el().size(300.0, 40.0).child(text(format!("plain-{i}"))),
+                    },
+                )),
+        )
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        State {
+            row8: RetainedRegion::new(),
+            row45: RetainedRegion::new(),
+            tick: 0,
+            views: Arc::clone(&views),
+        },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
+    // Let Frame 0's deferred unpinned overscan fill settle so offscreen overscan row 8 mounts.
     while rt.frame(1.0 / 120.0) {}
+    assert!(rt.state.row8.is_mounted(), "row 8 retained region must mount initially");
+    assert!(!rt.state.row45.is_mounted());
 
-    // Warm up scratch capacity across initial scroll steps so mounted row count stabilizes.
-    for _ in 0..4 {
-        rt.wheel(160.0, 112.0, -84.0);
-        rt.frame(1.0 / 120.0);
+    let r8_unmounts = Arc::new(AtomicUsize::new(0));
+    let unmount_flag = Arc::clone(&r8_unmounts);
+    let _ = rt.state.row8.on_unmount(move || {
+        unmount_flag.fetch_add(1, Ordering::Relaxed);
+    });
+
+    // 1. Scroll to offset 320: rows 0..3 leave above (shifting row 8's child position) while row 8
+    //    stays mounted and only plain rows enter below -> must stay on CommitKind::Remount.
+    let (rb0, rm0, v0) = (rt.stats.rebuilds, rt.stats.remounts, views.load(Ordering::Relaxed));
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 320.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    while rt.frame(1.0 / 60.0) {}
+    assert_eq!(rt.stats.rebuilds, rb0, "staying RetainedRegion row must stay on CommitKind::Remount");
+    assert_eq!(views.load(Ordering::Relaxed), v0, "root view must not re-run when RetainedRegion row stays");
+    assert!(rt.stats.remounts > rm0, "scroll with staying RetainedRegion row must count as remount");
+    assert!(rt.state.row8.is_mounted(), "staying RetainedRegion row must remain mounted");
+    assert_eq!(r8_unmounts.load(Ordering::Relaxed), 0);
+
+    // Subsequent isolated RetainedRegion splice on the staying row must still resolve its path cleanly.
+    rt.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.row8.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.rebuilds, rb0, "isolated splice on staying row must not rebuild");
+    assert_eq!(rt.retained_stats().splices, 1, "staying row RetainedRegion must splice cleanly after Remount");
+    let vr8_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vr8-txt") && !e.exiting)
+        .and_then(|e| e.text);
+    assert_eq!(vr8_text.as_deref(), Some("r8:1"));
+
+    // 2. Scroll to offset 960 so row 8 leaves (and only plain rows enter; row 45 stays unmounted):
+    //    must fall back to full Rebuild so row 8 disconnects and fires `on_unmount`.
+    let rb1 = rt.stats.rebuilds;
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 960.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.rebuilds > rb1, "leaving RetainedRegion row must fall back to full Rebuild");
+    assert!(!rt.state.row8.is_mounted(), "leaving RetainedRegion row must disconnect");
+    assert!(!rt.state.row45.is_mounted(), "row 45 must still be outside the mounted window");
+    assert_eq!(r8_unmounts.load(Ordering::Relaxed), 1, "leaving RetainedRegion must fire on_unmount");
+
+    // 3. Scroll to offset 1760 so row 45 enters (with no mounted RetainedRegion leaving):
+    //    must fall back via `replayed.retained_seen` so row 45 expands and mounts.
+    let rb2 = rt.stats.rebuilds;
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 1760.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.rebuilds > rb2, "entering RetainedRegion row must fall back to full Rebuild");
+    assert!(rt.state.row45.is_mounted(), "entering RetainedRegion row must mount");
+}
+
+#[test]
+fn cloned_entering_retained_region_row_falls_back_from_remount() {
+    use crate::RetainedRegion;
+    use crate::el::el;
+
+    struct State {
+        header: RetainedRegion,
+        row45: RetainedRegion,
+        cached_row45: El,
+        tick: u32,
     }
-    let spine_buf0 = (
-        rt.commit.memo.remount_spine.as_ptr(),
-        rt.commit.memo.remount_spine.capacity(),
-    );
-    let map_buf0 = (
-        rt.commit.memo.remount_old_to_new.as_ptr(),
-        rt.commit.memo.remount_old_to_new.capacity(),
-    );
-    assert!(spine_buf0.1 >= rt.tree.nodes.len());
-    assert!(map_buf0.1 >= rt.tree.nodes.len());
-    assert!(rt.commit.memo.remount_spine.is_empty());
-    assert!(rt.commit.memo.remount_old_to_new.is_empty());
 
-    let remounts_before = rt.stats.remounts;
-    for _ in 0..12 {
-        rt.wheel(160.0, 112.0, -56.0);
-        rt.frame(1.0 / 120.0);
-        assert_eq!(
-            (
-                rt.commit.memo.remount_spine.as_ptr(),
-                rt.commit.memo.remount_spine.capacity(),
-            ),
-            spine_buf0,
-            "remount_spine must reuse its heap buffer without reallocating across scroll frames"
-        );
-        assert_eq!(
-            (
-                rt.commit.memo.remount_old_to_new.as_ptr(),
-                rt.commit.memo.remount_old_to_new.capacity(),
-            ),
-            map_buf0,
-            "remount_old_to_new must reuse its heap buffer without reallocating across scroll frames"
-        );
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(300.0, 240.0)
+            .child(
+                s.header
+                    .view("hdr", |s: &State, _| text(format!("hdr:{}", s.tick)).key("hdr-txt").size(300.0, 40.0))
+                    .size(300.0, 40.0),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .size(300.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(col().key("list").w(300.0).growth(GrowthSpec::default()).virtual_overscan(1.0, 0.5).virtual_rows(
+                        60,
+                        40.0,
+                        |_: &State, i| Cow::Owned(format!("r{i}")),
+                        |s: &State, i| {
+                            if i == 45 {
+                                // Cloned pre-built El bypasses `RetainedRegion::view` during `build_rows`,
+                                // so `replayed.retained_seen` stays false; `may_have_retained_in` must catch it.
+                                s.cached_row45.clone()
+                            } else {
+                                el().size(300.0, 40.0).child(text(format!("plain-{i}")))
+                            }
+                        },
+                    )),
+            )
     }
-    assert!(rt.stats.remounts > remounts_before);
 
-    // Rest shrinks oversized scratch buffers back to their resting floor.
-    rt.commit.memo.remount_spine.reserve(4096);
-    rt.commit.memo.remount_old_to_new.reserve(4096);
-    assert!(rt.commit.memo.remount_spine.capacity() >= 4096);
-    assert!(rt.commit.memo.remount_old_to_new.capacity() >= 4096);
-    rt.core_mut().rest();
-    assert!(rt.commit.memo.remount_spine.capacity() <= 64);
-    assert!(rt.commit.memo.remount_old_to_new.capacity() <= 64);
+    let row45 = RetainedRegion::new();
+    let cached_row45 = col().size(300.0, 40.0).child(
+        row45
+            .view("vr-45", |s: &State, _| text(format!("r45:{}", s.tick)).key("vr45-txt").size(300.0, 40.0))
+            .size(300.0, 40.0),
+    );
+    let mut rt = Runtime::new(
+        State { header: RetainedRegion::new(), row45, cached_row45, tick: 0 },
+        view,
+        (300.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.header.is_mounted());
+    assert!(!rt.state.row45.is_mounted());
+
+    let rb0 = rt.stats.rebuilds;
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 1760.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.rebuilds > rb0, "cloned entering RetainedRegion row must fall back to full Rebuild");
+    assert!(rt.state.row45.is_mounted(), "cloned entering RetainedRegion row must expand and mount");
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting),
+        "cloned entering RetainedRegion child must mount"
+    );
+
+    // Let any deferred overscan fill finish, then verify isolated splice and unmount/remount cycle.
+    while rt.frame(1.0 / 120.0) {}
+    let rb1 = rt.stats.rebuilds;
+    rt.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        let _ = s.row45.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.rebuilds, rb1, "isolated splice on cloned row45 must not rebuild");
+    assert_eq!(rt.retained_stats().splices, 1, "cloned row45 must splice cleanly");
+    let vr45_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting)
+        .and_then(|e| e.text);
+    assert_eq!(vr45_text.as_deref(), Some("r45:1"));
+
+    // Scroll back to top so cloned row 45 unmounts, then return and verify clean remount.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 0.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.row45.is_mounted(), "cloned row45 must unmount when scrolled out");
+
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to_y("vp", 1760.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.row45.is_mounted(), "cloned row45 must remount when scrolled back in");
+    let live_vr45: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("vr45-txt") && !e.exiting)
+        .collect();
+    assert_eq!(live_vr45.len(), 1, "cloned row45 must mount exactly one child");
+    assert_eq!(live_vr45[0].text.as_deref(), Some("r45:1"));
+}
+
+#[test]
+fn eager_virtualize_does_not_mount_offscreen_retained_region_and_unmounts_on_scroll_out() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::RetainedRegion;
+    use crate::el::el;
+
+    struct State {
+        row0: RetainedRegion,
+        row30: RetainedRegion,
+        builds0: Arc<AtomicUsize>,
+        builds30: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows: Vec<El> = (0..40)
+            .map(|i| match i {
+                0 => {
+                    let b = Arc::clone(&s.builds0);
+                    col().key("r0").size(300.0, 40.0).child(
+                        s.row0
+                            .view("ev-0", move |_: &State, _| {
+                                b.fetch_add(1, Ordering::Relaxed);
+                                text("ev0").key("ev0-txt").size(300.0, 40.0)
+                            })
+                            .size(300.0, 40.0),
+                    )
+                }
+                30 => {
+                    let b = Arc::clone(&s.builds30);
+                    col().key("r30").size(300.0, 40.0).child(
+                        s.row30
+                            .view("ev-30", move |_: &State, _| {
+                                b.fetch_add(1, Ordering::Relaxed);
+                                text("ev30").key("ev30-txt").size(300.0, 40.0)
+                            })
+                            .size(300.0, 40.0),
+                    )
+                }
+                _ => el().key(format!("r{i}")).size(300.0, 40.0).child(text(format!("p-{i}"))),
+            })
+            .collect();
+        col().size(300.0, 200.0).child(
+            col().key("vp").size(300.0, 200.0).scroll(ScrollSpec::default()).child(
+                col().key("list").w(300.0).growth(GrowthSpec::default()).virtual_overscan(1.0, 0.5).virtualize(40.0).children(rows),
+            ),
+        )
+    }
+
+    let builds0 = Arc::new(AtomicUsize::new(0));
+    let builds30 = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        State {
+            row0: RetainedRegion::new(),
+            row30: RetainedRegion::new(),
+            builds0: Arc::clone(&builds0),
+            builds30: Arc::clone(&builds30),
+        },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.row0.is_mounted(), "visible eager virtualize row0 must mount");
+    assert_eq!(builds0.load(Ordering::Relaxed), 1);
+    assert!(!rt.state.row30.is_mounted(), "offscreen eager virtualize row30 must stay unmounted");
+    assert_eq!(builds30.load(Ordering::Relaxed), 0, "offscreen eager virtualize builder must not run");
+
+    let unmounts0 = Arc::new(AtomicUsize::new(0));
+    let u0 = Arc::clone(&unmounts0);
+    let _ = rt.state.row0.on_unmount(move || { u0.fetch_add(1, Ordering::Relaxed); });
+
+    rt.update_if(|_, tx| { tx.instant(); tx.scroll_to_y("vp", 1200.0); false });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.row0.is_mounted(), "scrolled-off eager virtualize row0 must unmount");
+    assert_eq!(unmounts0.load(Ordering::Relaxed), 1, "scrolled-off eager virtualize row0 must fire on_unmount");
+    assert!(rt.state.row30.is_mounted(), "scrolled-in eager virtualize row30 must mount");
+    assert_eq!(builds30.load(Ordering::Relaxed), 1);
 }

@@ -126,7 +126,6 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 && !*drawn
             {
                 *drawn = true;
-                return Effects::one(Effect::Placeholder);
             }
         }
         Event::Preload => {
@@ -141,7 +140,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::PosterDone { attempt, result } => {
-            // A failed clip keeps its placeholder.
+            // A failed clip never shows a late poster.
             if c.failed() {
                 return Effects::none();
             }
@@ -212,8 +211,9 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Framed { shown: at } => {
-            if let Stage::Ready { shown, settle, .. } = &mut c.stage {
-                *shown = Some(at);
+            if let Stage::Ready { has_shown, shown_at, settle, .. } = &mut c.stage {
+                *has_shown = true;
+                *shown_at = at;
                 settle.framed();
             }
             if c.kind == Kind::Video && !c.failed() {
@@ -221,7 +221,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Follow { current, stopped, frame_time, now } => return follow(c, current, stopped, frame_time, now),
-        #[cfg(any(test, all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         Event::WebFollow { current, ended, now } => {
             if let Stage::Ready { settle, .. } = &mut c.stage {
                 if c.kind == Kind::Audio || matches!(*settle, Settle::Holding { .. }) {
@@ -246,7 +246,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         }
         Event::Parked => {
             // A video that never showed a frame shows a poster instead.
-            let shown = matches!(c.stage, Stage::Ready { shown: Some(_), .. });
+            let shown = c.stage.shown().is_some();
             if c.stage.has_player() {
                 c.stage = if c.kind == Kind::Video && !shown { Stage::Unasked } else { Stage::Bare };
             }
@@ -414,7 +414,17 @@ fn item_reports(c: &mut Control, item: Item, now: Instant) -> Effects<Effect> {
         return Effects::one(Effect::DropPlayer);
     }
     if item == Item::Ready && !c.stage.ready() {
-        c.stage = Stage::Ready { created, muted, volume, output, rate: 0.0, settle: Settle::Still, shown: None, cursor: FrameCursor::OffBoundary };
+        c.stage = Stage::Ready {
+            created,
+            output,
+            shown_at: 0.0,
+            settle: Settle::Still,
+            volume,
+            rate: 0.0,
+            muted,
+            has_shown: false,
+            cursor: FrameCursor::OffBoundary,
+        };
         let mut effects = Effects::one(Effect::Orient);
         if !c.opened() {
             effects.push(Effect::ReadFacts);
@@ -447,13 +457,14 @@ fn reconcile(c: &mut Control, now: Instant) -> Effects<Effect> {
         effects.push(Effect::SetOutputDevice);
     }
     let playing = c.playing();
-    if let Stage::Ready { rate, settle, shown, cursor, .. } = &mut c.stage {
+    if let Stage::Ready { rate, settle, has_shown, shown_at, cursor, .. } = &mut c.stage {
+        let shown = (*has_shown).then_some(*shown_at);
         match c.pending.take() {
             Some(Pending::Seek(seek)) => {
                 *cursor = FrameCursor::OffBoundary;
                 effects.push(Effect::SeekTo { at: seek.at, exact: seek.exact });
                 // A paused seek within the frame on screen brings no new frame to wait for.
-                let same_frame = !playing && c.meta.zip(*shown).is_some_and(|(m, shown)| m.frame_index(shown) == m.frame_index(seek.at));
+                let same_frame = !playing && c.meta.zip(shown).is_some_and(|(m, shown)| m.frame_index(shown) == m.frame_index(seek.at));
                 settle.seek(seek.at, same_frame, now);
             }
             Some(Pending::Step(frames)) => {
@@ -463,7 +474,7 @@ fn reconcile(c: &mut Control, now: Instant) -> Effects<Effect> {
                     effects.push(Effect::SetRate(0.0));
                 }
                 let was_waiting = settle.waiting();
-                let base = if was_waiting { c.time } else { (*shown).or(c.presented).unwrap_or(c.time) };
+                let base = if was_waiting { c.time } else { shown.or(c.presented).unwrap_or(c.time) };
                 if let Some(meta) = c.meta {
                     if let Some((next, delta)) = meta.step_from(base, frames) {
                         let target = meta.frame_time(next);

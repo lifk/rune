@@ -1,6 +1,6 @@
 use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, bgra_ramp, draw, pixel, render};
 use super::super::*;
-use super::frame::{UNIFORM_BYTES, UniformCache};
+use super::frame::{UNIFORM_BYTES, UniformCache, color_uniform};
 use super::TIMING_SLOTS;
 
 fn solid_bgra(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
@@ -35,12 +35,12 @@ fn render_with_staging(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     staging.flush(&mut encoder);
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             timestamp_writes: renderer.timestamp_writes(),
             ..Default::default()
@@ -91,7 +91,7 @@ fn uniform_cache_target_viewport_coherence_and_staging_lost_recovery() {
     assert!(!cache.update_full(full, 0));
 
     // Staging::lost() increments: target() must upload its 16 bytes, AND the next prepare()
-    // must still re-upload all 144 bytes (not treat staging_lost as synced by a partial write).
+    // must still re-upload all UNIFORM_BYTES (160) bytes (not treat staging_lost as synced by a partial write).
     assert!(cache.update_viewport(win_vp, 1), "target() must re-upload after staging.lost() grew");
     assert!(cache.update_full(full, 1), "prepare() must still resend full uniforms after staging.lost()");
     assert!(!cache.update_full(full, 1), "steady after full resend at new staging_lost");
@@ -204,20 +204,32 @@ fn unchanged_frames_skip_redundant_uniform_writes_on(gpu: Gpu) {
     renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
     assert_eq!(renderer.uniform_writes(), 3);
 
-    // Staging path: set_staging invalidates cached uniforms so the next prepare stages once,
-    // then steady-state frames stage zero additional uniform writes.
+    // Staging path: set_staging invalidates cached uniforms so the next prepare stages uniforms
+    // once, then steady-state frames stage zero additional uniform writes while texture bytes stage
+    // via ByteRingPool.
     let staging = rune_staging::Staging::new(&gpu.device, &gpu.queue);
     renderer.set_staging(staging.clone());
+    let uniforms_before_staging = renderer.uniform_writes();
     let _ = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
-    let staged_after_first = staging.stats().writes;
-    assert_eq!(staged_after_first, 1, "first frame after set_staging uploads once");
+    let uniforms_after_first = renderer.uniform_writes();
+    assert_eq!(
+        uniforms_after_first,
+        uniforms_before_staging + 1,
+        "first frame after set_staging uploads uniforms once"
+    );
 
     for id in 9..=15u64 {
-        surface.push_bytes(solid_bgra(8, 4, [(id * 10) as u8, 128, 64, 255]), id).unwrap();
+        surface
+            .push_bytes(solid_bgra(8, 4, [(id * 10) as u8, 128, 64, 255]), id)
+            .unwrap();
         let p = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
         assert!(pixel(&p, 16, 0, 0)[3].abs_diff(191) <= 2);
     }
-    assert_eq!(staging.stats().writes, staged_after_first, "steady frames must stage zero uniform writes");
+    assert_eq!(
+        renderer.uniform_writes(),
+        uniforms_after_first,
+        "steady frames must stage zero uniform writes"
+    );
 }
 
 #[test]
@@ -244,12 +256,12 @@ fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
         renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 timestamp_writes: renderer.timestamp_writes(),
                 ..Default::default()
@@ -265,7 +277,7 @@ fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
     // 2. Unsubmitted prepare() followed by 12 synchronous observed timed frames reuses a single
     //    (resolve, readback) buffer pair across all 12 frames.
     renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
-    let has_ts = gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+    let has_ts = gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY);
     for frame in 0..12u64 {
         let p = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
         assert_eq!(pixel(&p, 8, 0, 0), [0, 255, 0, 255]);
@@ -298,12 +310,12 @@ fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
         renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 timestamp_writes: renderer.timestamp_writes(),
                 ..Default::default()
@@ -418,10 +430,12 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
         assert!(levels.len() > 2, "{label}: Linear must blend into intermediate levels, got {levels:?}");
     };
 
-    // Literal SurfaceDraw defaults to Linear; with_image_filter opts into Nearest.
+    // Explicit per-draw place/filter on SurfaceDraw; with_image_filter updates `filter`.
     let linear_draw = SurfaceDraw {
         surface: surface.clone(),
         fit: SurfaceFit::Fill,
+        place: SurfacePlace::CENTRED,
+        filter: ImageFilter::Linear,
         before_instance: 0,
         rect: [0.0, 0.0, 16.0, 16.0],
         radii: [0.0; 4],
@@ -429,8 +443,10 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
         fade: [0; 4],
         opacity: 1.0,
     };
+    assert_eq!(linear_draw.filter, ImageFilter::Linear);
     assert_eq!(linear_draw.image_filter(), ImageFilter::Linear);
     let nearest_draw = linear_draw.clone().with_image_filter(ImageFilter::Nearest);
+    assert_eq!(nearest_draw.filter, ImageFilter::Nearest);
     assert_eq!(nearest_draw.image_filter(), ImageFilter::Nearest);
 
     // Dynamic filter toggle on the same renderer & unchanged frame: Linear -> Nearest -> Linear.
@@ -443,12 +459,30 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
     let p_lin2 = render(&gpu, &mut renderer, &[linear_draw], (16, 16));
     assert_blurred_8x(&p_lin2, 16, 0, "toggled back to Linear");
 
-    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right.
-    let left = SurfaceDraw { rect: [0.0, 0.0, 16.0, 16.0], ..draw(&surface, [0.0, 0.0, 16.0, 16.0]) };
+    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right,
+    // sharing one cached GPU import without duplicating textures.
+    let left = draw(&surface, [0.0, 0.0, 16.0, 16.0]);
     let right = draw(&surface, [16.0, 0.0, 16.0, 16.0]).with_image_filter(ImageFilter::Nearest);
-    let p_both = render(&gpu, &mut renderer, &[left, right], (32, 16));
+    let p_both = render(&gpu, &mut renderer, &[left.clone(), right.clone()], (32, 16));
+    assert_eq!(renderer.draws.len(), 2);
+    assert!(
+        Arc::ptr_eq(&renderer.draws[0].imported, &renderer.draws[1].imported),
+        "two draws of one NativeSurface must share one imported GPU frame"
+    );
+    assert_eq!(renderer.draws[0].filter, ImageFilter::Linear);
+    assert_eq!(renderer.draws[1].filter, ImageFilter::Nearest);
     assert_blurred_8x(&p_both, 32, 0, "same frame Linear");
     assert_crisp_8x(&p_both, 32, 16, "same frame Nearest");
+
+    // Swapping filters across reused Prepared slots updates each slot independently.
+    let left_near = left.with_image_filter(ImageFilter::Nearest);
+    let right_lin = right.with_image_filter(ImageFilter::Linear);
+    let p_swapped = render(&gpu, &mut renderer, &[left_near, right_lin], (32, 16));
+    assert!(Arc::ptr_eq(&renderer.draws[0].imported, &renderer.draws[1].imported));
+    assert_eq!(renderer.draws[0].filter, ImageFilter::Nearest);
+    assert_eq!(renderer.draws[1].filter, ImageFilter::Linear);
+    assert_crisp_8x(&p_swapped, 32, 0, "swapped slot 0 Nearest");
+    assert_blurred_8x(&p_swapped, 32, 16, "swapped slot 1 Linear");
 
     // Downscaling (8x8 checkerboard -> 4x4): Nearest point-samples without multi-tap averaging,
     // whereas Linear averages taps into intermediate grey values.
@@ -489,4 +523,78 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle() {
 fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on_metal() {
     let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
     image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu);
+}
+
+#[test]
+fn rgba16float_and_linear_color_uniform_mapping() {
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt709_p3 = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+    let linear_srgb = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb };
+
+    // Existing SDR format/transfer codes remain bit-identical.
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, true, 0.5), [0.0, 0.0, 2.0, 0.5]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt709_p3, false, 1.0), [1.0, 3.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Full, bt709_p3, true, 0.75), [2.0, 3.0, 3.0, 0.75]);
+
+    // Rgba16Float uses single-plane RGB format code 0.0; Transfer::Linear uses 4.0 (linear) / 5.0 (srgb_blend).
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, false, 1.0), [0.0, 1.0, 4.0, 1.0]);
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, true, 0.25), [0.0, 1.0, 5.0, 0.25]);
+    assert_eq!(color_uniform(Format::Rgba16Float, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn p010_bt2020_pq_and_hlg_color_uniform_mapping() {
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt2020_p3 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+    let pq_2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+    let hlg_2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
+
+    // P010Video/P010Full map to 3.0/4.0; Matrix::Bt2020 sets bit 2 (4.0); ColorGamut::Bt2020 sets bit 3 (8.0).
+    assert_eq!(color_uniform(Format::P010Video, bt2020, false, 1.0), [3.0, 12.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Full, bt2020, true, 0.5), [4.0, 12.0, 3.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Video, bt601_srgb, false, 1.0), [3.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt2020_p3, false, 1.0), [1.0, 6.0, 1.0, 1.0]);
+
+    // PQ uses transfer codes 6.0 (linear) / 7.0 (srgb_blend); HLG uses 8.0 (linear) / 9.0 (srgb_blend).
+    assert_eq!(color_uniform(Format::P010Video, pq_2020, false, 1.0), [3.0, 12.0, 6.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Video, pq_2020, true, 1.0), [3.0, 12.0, 7.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Video, hlg_2020, false, 0.5), [3.0, 12.0, 8.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Full, hlg_2020, true, 0.5), [4.0, 12.0, 9.0, 0.5]);
+}
+
+#[test]
+fn smart_invert_flag_in_color_uniform_and_video_shader() {
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt709_p3 = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+
+    assert_eq!(SURFACE_FLAG_INVERT, 64);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, false, -1.0), [0.0, 64.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, true, -0.5), [0.0, 64.0, 2.0, 0.5]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt709_p3, true, -0.75), [1.0, 67.0, 3.0, 0.75]);
+
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let surface = NativeSurface::new();
+    // BGRA [102, 51, 204, 255] = RGB (204, 51, 102) -> Smart Invert pre-inversion yields (51, 204, 153).
+    surface.push_bytes(solid_bgra(8, 8, [102, 51, 204, 255]), 1).unwrap();
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let plain = draw(&surface, [0.0, 0.0, 8.0, 8.0]);
+    let inverted = plain.clone().with_invert_colors(true);
+    assert!(!plain.invert_colors());
+    assert!(inverted.invert_colors());
+
+    let p_plain = render(&gpu, &mut renderer, &[plain], (8, 8));
+    let px_plain = pixel(&p_plain, 8, 4, 4);
+    assert!(
+        px_plain[0].abs_diff(204) <= 1 && px_plain[1].abs_diff(51) <= 1 && px_plain[2].abs_diff(102) <= 1 && px_plain[3] == 255,
+        "plain video pixel: {px_plain:?}",
+    );
+
+    let p_inv = render(&gpu, &mut renderer, &[inverted], (8, 8));
+    let px_inv = pixel(&p_inv, 8, 4, 4);
+    assert!(
+        px_inv[0].abs_diff(51) <= 1 && px_inv[1].abs_diff(204) <= 1 && px_inv[2].abs_diff(153) <= 1 && px_inv[3] == 255,
+        "pre-inverted video pixel: {px_inv:?}",
+    );
 }

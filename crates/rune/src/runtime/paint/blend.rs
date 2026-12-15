@@ -3,7 +3,21 @@
 
 use super::*;
 use crate::text::FontSmoothing;
-use crate::window::Hdr;
+
+impl state::PaintState {
+    /// Requested wide-color drawable depth (`App::wide_color_depth` / `Tx::set_wide_color_depth`).
+    #[inline]
+    pub(in crate::runtime) fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.wide_color_depth
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) -> bool {
+        let changed = self.wide_color_depth != depth;
+        self.wide_color_depth = depth;
+        changed
+    }
+}
 
 impl RuntimeCore {
     /// Enable or disable gamma-space (sRGB) blending for translucent fills, shadows, blurs,
@@ -16,7 +30,7 @@ impl RuntimeCore {
         self.blend_preference = enabled;
         // An HDR surface always blends in linear light: the preference is remembered for the
         // switch back to SDR, not applied while the window presents scRGB.
-        if self.hdr == Hdr::Off {
+        if self.hdr == crate::window::Hdr::Off {
             self.set_effective_blend(enabled);
         }
     }
@@ -39,19 +53,16 @@ impl RuntimeCore {
 
     /// Whether this window may present extended-range (scRGB) output, as `App::hdr` set it and
     /// `Tx::set_hdr` can change it.
-    pub fn hdr(&self) -> Hdr { self.hdr }
+    pub fn hdr(&self) -> crate::window::Hdr { self.hdr }
 
     /// Asks for HDR output from the next frame. A window reconfigures its surface on the frame
     /// that changes; an unsupported surface stays SDR and `crate::hdr_status` says so. Turning
     /// HDR off returns the window to the blend mode the app asked for.
-    pub fn set_hdr(&mut self, hdr: Hdr) {
+    pub fn set_hdr(&mut self, hdr: crate::window::Hdr) {
         if self.hdr != hdr {
             self.hdr = hdr;
             self.commit.dirty = true;
-            // The window renegotiates on the next frame (`needs_reblend` compares
-            // `Renderer::hdr_request`); a headless runtime has no surface, so its blend mode is
-            // left exactly as the app set it. Turning HDR off restores the app's own mode now.
-            if hdr == Hdr::Off {
+            if hdr == crate::window::Hdr::Off {
                 let preference = self.blend_preference;
                 self.set_effective_blend(preference);
             }
@@ -67,6 +78,49 @@ impl RuntimeCore {
             self.output_scale = scale;
             self.commit.dirty = true;
         }
+    }
+
+    /// Sets the requested wide-color drawable depth (`App::wide_color_depth` /
+    /// `Tx::set_wide_color_depth`).
+    pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
+        if self.paint.set_wide_color_depth(depth) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Currently requested wide-color drawable depth (defaults to [`crate::WideColorDepth::Float16`]).
+    pub fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.paint.wide_color_depth()
+    }
+
+    /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
+    /// drawn in this window without rebuilding the view.
+    ///
+    /// Unpaused (`false`) by default. Repeated calls with the same state are no-ops. Pausing
+    /// immediately clears any pending animated-image timer wake (preserving unrelated caret-blink,
+    /// ambient-loop, animated-icon, and poll wakes). Resuming schedules a paint pass so every
+    /// animated image continues smoothly from its held frame without fast-forwarding across the
+    /// paused interval. Per-view [`AnimationControl`](crate::AnimationControl) pause flags stay
+    /// independent, so resuming never unpauses an individually paused image.
+    pub fn set_animated_images_paused(&mut self, paused: bool) {
+        if !self.images.set_animated_images_paused(paused) {
+            return;
+        }
+        self.paint.fast.invalidate_idle();
+        self.paint.keep.off_once = true;
+        if paused {
+            self.paint.fast.image_resume_pending = false;
+            self.motion.clear_image_wake();
+        } else {
+            self.paint.fast.image_resume_pending = true;
+        }
+    }
+
+    /// Whether animated raster images drawn in this window are currently paused (`false` by
+    /// default).
+    #[inline]
+    pub fn animated_images_paused(&self) -> bool {
+        self.images.animated_images_paused()
     }
 
     /// Sets whether this runtime uses a transparent alpha background (`false` by default).
@@ -112,7 +166,11 @@ impl RuntimeCore {
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
-        self.tree.fade_stops
+        if self.tree.has_fade_stops {
+            self.tree.fade_stops
+        } else {
+            self.motion.flight_clips().fade_stops().unwrap_or([0.0; 2])
+        }
     }
 
     /// Rasterise and place glyphs in `mode` from the next frame, as `App::font_smoothing` does
@@ -129,6 +187,46 @@ impl RuntimeCore {
         self.text.font_smoothing()
     }
 
+    /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
+    /// per-pixel outlines (`Emit::Outline`). Defaults to `true`; low-fill-rate GPU hosts set this
+    /// to `false` so fixed-scale glides stay on cached atlas quads (`Emit::Atlas` / `TextQuads`)
+    /// while actual scale animations still use outlines.
+    pub fn set_outline_gliding(&mut self, enabled: bool) {
+        if self.text.set_outline_gliding(enabled) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether fixed-scale translation/scroll glides may use per-pixel Windfoil outlines.
+    pub fn outline_gliding(&self) -> bool {
+        self.text.outline_gliding()
+    }
+
+    /// Overrides the horizontal LCD subpixel order used by subpixel text smoothing modes
+    /// (`FontSmoothing::WindfoilRgb`, `FontSmoothing::ClearType`).
+    pub fn set_subpixel_order(&mut self, order: crate::text::SubpixelOrder) {
+        if self.text.set_subpixel_order(order) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Effective horizontal LCD subpixel order.
+    pub fn subpixel_order(&self) -> crate::text::SubpixelOrder {
+        self.text.subpixel_order()
+    }
+
+    /// Updates the host- or monitor-detected horizontal LCD subpixel order without overriding an
+    /// explicit `set_subpixel_order` choice. Returns whether the effective state changed.
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn set_detected_subpixel_order(&mut self, order: crate::text::SubpixelOrder) -> bool {
+        if self.text.set_detected_subpixel_order(order) {
+            self.commit.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn set_respect_user_font_smoothing(&mut self, respect: bool) {
         if self.text.set_respect_user_font_smoothing(respect) {
             self.commit.dirty = true;
@@ -141,6 +239,13 @@ impl RuntimeCore {
     }
 
     pub fn clear_color(&self) -> [f32; 4] {
+        self.clear_color_for([self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale])
+    }
+
+    /// Like [`Self::clear_color`], but validates any ground-rect derivation against an explicit
+    /// render target size `[width, height]` in device pixels so drawing into a target larger than
+    /// `self.instances[0]` keeps uncovered pixels at the root clear colour.
+    pub(crate) fn clear_color_for(&self, target: [f32; 2]) -> [f32; 4] {
         if self.transparent {
             if !self.host.backdrop_opaque_fallback {
                 return [0.0; 4];
@@ -153,20 +258,55 @@ impl RuntimeCore {
                 crate::system_material::fallback_fill(Color::TRANSPARENT, self.env.system_dark)
             };
             return if self.paint.srgb_blend {
-                [srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0]
+                [
+                    crate::color::extended_srgb_encode(c.r),
+                    crate::color::extended_srgb_encode(c.g),
+                    crate::color::extended_srgb_encode(c.b),
+                    1.0,
+                ]
             } else {
-                [c.r, c.g, c.b, 1.0]
+                let k = self.output_scale;
+                [c.r * k, c.g * k, c.b * k, 1.0]
             };
         }
         self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
-            if self.paint.srgb_blend {
-                [srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0]
+            if c.a <= 0.0
+                && let Some(fill) = self.first_opaque_ground_fill(target)
+            {
+                fill
+            } else if self.paint.srgb_blend {
+                [
+                    crate::color::extended_srgb_encode(c.r),
+                    crate::color::extended_srgb_encode(c.g),
+                    crate::color::extended_srgb_encode(c.b),
+                    1.0,
+                ]
             } else {
                 let k = self.output_scale;
                 [c.r * k, c.g * k, c.b * k, 1.0]
             }
         })
+    }
+
+    /// Derives the pass clear colour from `self.instances[0]` when it is a plain, opaque,
+    /// unclipped `KIND_RECT` covering all of `target` (device pixels) per
+    /// [`rune_render::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
+    /// whose first child paints the window background) match `cleared_ground_range` and skip
+    /// shading `instances[0]`.
+    #[inline]
+    fn first_opaque_ground_fill(&self, target: [f32; 2]) -> Option<[f32; 4]> {
+        if self.paint.keep.built_srgb_blend != Some(self.paint.srgb_blend) {
+            return None;
+        }
+        let w = target[0].round();
+        let h = target[1].round();
+        if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && w <= 1e6 && h <= 1e6) {
+            return None;
+        }
+        let viewport = (w as u32, h as u32);
+        rune_render::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
+            .map(|g| g.fill)
     }
 }
 
@@ -277,6 +417,27 @@ pub(crate) fn premul(c: Color, opacity: f32, srgb: bool) -> [f32; 4] {
     if srgb { c.premul_srgb(opacity) } else { c.premul(opacity) }
 }
 
+/// Converts a premultiplied `[r, g, b, a]` quad colour back to straight-alpha linear sRGB.
+#[inline]
+pub(in crate::runtime) fn unpremul_to_color(p: [f32; 4], srgb: bool) -> Color {
+    let a = p[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let inv = 1.0 / a;
+    let (r, g, b) = (p[0] * inv, p[1] * inv, p[2] * inv);
+    if srgb {
+        Color {
+            r: crate::color::srgb_decode(r),
+            g: crate::color::srgb_decode(g),
+            b: crate::color::srgb_decode(b),
+            a,
+        }
+    } else {
+        Color { r, g, b, a }
+    }
+}
+
 /// The transfer curve maps linear 1 to encoded 1 exactly. The f32 power formula at that
 /// endpoint yields 0.99999994: half white would round to RGB 127 but alpha 128, darkening
 /// even white over white. Preserve the authored endpoint before the two painters take their
@@ -308,38 +469,77 @@ fn scale_premul_brightness(c: &mut [f32; 4], brightness: f32, srgb: bool) {
     }
 }
 
-/// Applies `El::brightness` to every colour-bearing instance in `instances` (fills, borders,
-/// gradients, shadows, text, monochrome icons, shapes, outlines and tinted images). Layer scopes,
-/// effect slots, backdrop blurs and untinted raster images are left untouched.
-pub(in crate::runtime) fn apply_instances_brightness(instances: &mut [Instance], brightness: f32, srgb: bool) {
+#[inline]
+fn map_instance_colors(instances: &mut [Instance], mut f: impl FnMut(&mut [f32; 4])) {
     use crate::render::Kind;
     for inst in instances {
         let Some(kind) = inst.kind() else { continue };
         match kind {
             Kind::Rect => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
-                scale_premul_brightness(&mut inst.border, brightness, srgb);
+                f(&mut inst.fill);
+                f(&mut inst.border);
             }
             Kind::Gradient => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
-                scale_premul_brightness(&mut inst.border, brightness, srgb);
-                scale_premul_brightness(&mut inst.uv, brightness, srgb);
+                f(&mut inst.fill);
+                f(&mut inst.border);
+                f(&mut inst.uv);
             }
             Kind::Dashed | Kind::Radial => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
-                scale_premul_brightness(&mut inst.border, brightness, srgb);
+                f(&mut inst.fill);
+                f(&mut inst.border);
             }
             Kind::Shadow | Kind::Inset | Kind::Segment | Kind::Triangle => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                f(&mut inst.fill);
             }
             Kind::Glyph if inst.params[3] >= 0.0 => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                f(&mut inst.fill);
             }
             Kind::Image if (((inst.params[2].max(0.0) + 0.5) as u32) & 2) != 0 => {
-                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                f(&mut inst.fill);
             }
             Kind::Glyph | Kind::Image | Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur => {}
         }
+    }
+}
+
+/// Applies `El::brightness` to every colour-bearing instance in `instances` (fills, borders,
+/// gradients, shadows, text, monochrome icons, shapes, outlines and tinted images). Layer scopes,
+/// effect slots, backdrop blurs and untinted raster images are left untouched.
+pub(in crate::runtime) fn apply_instances_brightness(instances: &mut [Instance], brightness: f32, srgb: bool) {
+    map_instance_colors(instances, |c| scale_premul_brightness(c, brightness, srgb));
+}
+
+/// Applies a 5×4 sRGB [`ColorMatrix`](crate::color_matrix::ColorMatrix) to every non-empty
+/// colour-bearing slot in `instances` (same coverage as [`apply_instances_brightness`]).
+/// Transparent unused slots (`c[3] <= 1e-6`, such as `border` on a borderless rect) are skipped.
+pub(in crate::runtime) fn apply_instances_color_matrix(
+    instances: &mut [Instance],
+    matrix: crate::color_matrix::ColorMatrix,
+    srgb: bool,
+) {
+    map_instance_colors(instances, |c| {
+        if c[3] > 1e-6 {
+            *c = matrix.apply_premul(*c, srgb);
+        }
+    });
+}
+
+/// Applies `brightness` and an optional 5×4 sRGB [`ColorMatrix`](crate::color_matrix::ColorMatrix)
+/// to a single premultiplied colour in active blend space, matching `finish_node_paint`.
+#[inline]
+pub(in crate::runtime) fn apply_color_filters_premul(
+    c: &mut [f32; 4],
+    brightness: f32,
+    matrix: Option<crate::color_matrix::ColorMatrix>,
+    srgb: bool,
+) {
+    if (brightness - 1.0).abs() > 1e-6 {
+        scale_premul_brightness(c, brightness, srgb);
+    }
+    if let Some(m) = matrix
+        && c[3] > 1e-6
+    {
+        *c = m.apply_premul(*c, srgb);
     }
 }
 
@@ -352,3 +552,10 @@ pub(in crate::runtime) fn flat_base(c: Color, srgb: bool, translucent: bool) -> 
     }
     rgba
 }
+
+#[cfg(test)]
+#[path = "blend_mode_tests.rs"]
+mod blend_mode_tests;
+#[cfg(test)]
+#[path = "color_matrix_tests.rs"]
+mod color_matrix_tests;

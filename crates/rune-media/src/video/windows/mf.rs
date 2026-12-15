@@ -5,16 +5,26 @@
 
 #![allow(unsafe_code)]
 
-use super::super::{Kind, MediaSource};
-use crate::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Orient, Transfer};
-use std::path::{Component, Path, PathBuf, Prefix};
+use super::super::Kind;
+pub(super) use super::target::Target;
+use crate::native_surface::ByteFrame;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Variant::VT_I8;
-use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR};
+
+mod error;
+mod format;
+mod reader_state;
+
+pub(super) use error::no_decoder;
+use error::{mf_message, open_error};
+use format::rotation;
+pub(super) use format::{Picture, Sound};
+pub(super) use reader_state::{ReaderEvent, ReaderState, SeekAction, step_reader};
 
 /// `MF_VERSION`: `MF_SDK_VERSION << 16 | MF_API_VERSION`.
 const MF_VERSION: u32 = 0x0002_0070;
@@ -33,6 +43,11 @@ type CreateDeviceManager = unsafe extern "system" fn(*mut u32, *mut *mut core::f
 type CreateFile = unsafe extern "system" fn(MF_FILE_ACCESSMODE, MF_FILE_OPENMODE, MF_FILE_FLAGS, PCWSTR, *mut *mut core::ffi::c_void) -> HRESULT;
 type CreateResolver = unsafe extern "system" fn(*mut *mut core::ffi::c_void) -> HRESULT;
 type CreateReaderFromSource = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
+type CreateAsyncResult = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
+type InvokeCallback = unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT;
+
+/// The attribute key an async byte-stream read stores its byte count under.
+pub(super) const ASYNC_BYTES: GUID = GUID::from_u128(0x6d3b_29a4_57c1_4f0e_8c2a_9c6e_5f0a_1d43);
 
 /// The few flat Media Foundation entry points; everything else is COM.
 pub(super) struct Library {
@@ -42,9 +57,26 @@ pub(super) struct Library {
     create_file: CreateFile,
     create_resolver: CreateResolver,
     create_reader: CreateReaderFromSource,
+    create_async_result: CreateAsyncResult,
+    invoke_callback: InvokeCallback,
 }
 
 static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
+
+/// The byte count stored in an `IMFAsyncResult` by `async_read_result`.
+pub(super) fn async_read_bytes(result: &IMFAsyncResult) -> u32 {
+    // SAFETY: `result` is live and, for a stream read, its object is the attribute store made by
+    // `async_read_result`. Its state is Media Foundation's own object, handed to `BeginRead`,
+    // which belongs to the caller ending the read: never ours to touch.
+    unsafe {
+        result
+            .GetObject()
+            .ok()
+            .and_then(|object| object.cast::<IMFAttributes>().ok())
+            .and_then(|attributes| attributes.GetUINT32(&ASYNC_BYTES).ok())
+            .unwrap_or(0)
+    }
+}
 
 /// Loads Media Foundation and starts it, once per process.
 pub(super) fn library() -> Result<&'static Library, String> {
@@ -65,6 +97,8 @@ fn load() -> Result<Library, String> {
             create_file: symbol(plat, c"MFCreateFile").ok_or_else(missing)?,
             create_resolver: symbol(plat, c"MFCreateSourceResolver").ok_or_else(missing)?,
             create_reader: symbol(rw, c"MFCreateSourceReaderFromMediaSource").ok_or_else(missing)?,
+            create_async_result: symbol(plat, c"MFCreateAsyncResult").ok_or_else(missing)?,
+            invoke_callback: symbol(plat, c"MFInvokeCallback").ok_or_else(missing)?,
         };
         // MFSTARTUP_FULL: the network source needs sockets.
         startup(MF_VERSION, 0).ok().map_err(|e| format!("Media Foundation didn't start: {}", e.message()))?;
@@ -93,19 +127,46 @@ impl Library {
     pub(super) fn attributes(&self, count: u32) -> Result<IMFAttributes, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: MFCreateAttributes fills `raw` with an owned reference on success.
-        unsafe { (self.create_attributes)(&mut raw, count).ok().map_err(|e| e.message())?; Ok(IMFAttributes::from_raw(raw)) }
+        unsafe { (self.create_attributes)(&mut raw, count).ok().map_err(mf_message)?; Ok(IMFAttributes::from_raw(raw)) }
     }
 
     pub(super) fn media_type(&self) -> Result<IMFMediaType, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`.
-        unsafe { (self.create_media_type)(&mut raw).ok().map_err(|e| e.message())?; Ok(IMFMediaType::from_raw(raw)) }
+        unsafe { (self.create_media_type)(&mut raw).ok().map_err(mf_message)?; Ok(IMFMediaType::from_raw(raw)) }
     }
 
     pub(super) fn device_manager(&self) -> Result<(IMFDXGIDeviceManager, u32), String> {
         let (mut token, mut raw) = (0, std::ptr::null_mut());
         // SAFETY: as `attributes`.
-        unsafe { (self.create_device_manager)(&mut token, &mut raw).ok().map_err(|e| e.message())?; Ok((IMFDXGIDeviceManager::from_raw(raw), token)) }
+        unsafe { (self.create_device_manager)(&mut token, &mut raw).ok().map_err(mf_message)?; Ok((IMFDXGIDeviceManager::from_raw(raw), token)) }
+    }
+
+    /// An async result for a synchronous `BeginRead`: the attribute store carrying the byte count
+    /// is the result's *object* (`GetObject`), and `caller_state` is its *state* (`GetState`).
+    ///
+    /// The split matters: Media Foundation's byte-stream callers end a read with
+    /// `GetState()` and expect the very state object they passed to `BeginRead` back, so ours
+    /// can only be found through `GetObject`.
+    pub(super) fn async_read_result(&self, callback: &IMFAsyncCallback, caller_state: Option<&IUnknown>, bytes: u32) -> Result<IMFAsyncResult, String> {
+        let attrs = self.attributes(1)?;
+        // SAFETY: a plain attribute write on an object this thread owns.
+        unsafe { attrs.SetUINT32(&ASYNC_BYTES, bytes).map_err(mf_message)? };
+        let state = caller_state.map_or(std::ptr::null_mut(), |state| state.as_raw());
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `attrs` and `callback` are live, `state` is the caller's own state object for
+        // the result's whole life, and the callee writes one owned `IMFAsyncResult` into `raw`.
+        unsafe { (self.create_async_result)(attrs.as_raw(), callback.as_raw(), state, &mut raw) }
+            .ok()
+            .map_err(mf_message)?;
+        // SAFETY: `raw` is an owned `IMFAsyncResult` from the call above.
+        Ok(unsafe { IMFAsyncResult::from_raw(raw) })
+    }
+
+    /// Invokes the callback an async result was made with.
+    pub(super) fn invoke(&self, result: &IMFAsyncResult) -> Result<(), String> {
+        // SAFETY: `result` is live; the call only runs the callback it was made with.
+        unsafe { (self.invoke_callback)(result.as_raw()) }.ok().map_err(mf_message)
     }
 
     /// Opens `target` as a media source: a strict local byte stream (bypassing scheme handlers
@@ -115,7 +176,7 @@ impl Library {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`; then a blocking resolve into an owned `IMFMediaSource`.
         unsafe {
-            (self.create_resolver)(&mut raw).ok().map_err(|e| e.message())?;
+            (self.create_resolver)(&mut raw).ok().map_err(mf_message)?;
             let resolver = IMFSourceResolver::from_raw(raw);
             let (mut kind, mut object) = (MF_OBJECT_INVALID, None);
             match target {
@@ -131,12 +192,20 @@ impl Library {
                     let hint = HSTRING::from(format!("local.{ext}"));
                     resolver.CreateObjectFromByteStream(&stream, &hint, flags, None, &mut kind, &mut object).map_err(open_error)?;
                 }
+                Target::Stream { stream, ext } => {
+                    let byte_stream: IMFByteStream = super::stream::ByteStreamCom::new(stream.clone()).into();
+                    // The same extension-matched, read-only, plugin-free resolution as a local
+                    // file, but from the in-memory byte stream instead of the filesystem.
+                    let flags = (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_READ | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS).0 as u32;
+                    let hint = HSTRING::from(format!("stream.{ext}"));
+                    resolver.CreateObjectFromByteStream(&byte_stream, &hint, flags, None, &mut kind, &mut object).map_err(open_error)?;
+                }
                 Target::Remote(url) => {
                     let flags = (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_CONTENT_DOES_NOT_HAVE_TO_MATCH_EXTENSION_OR_MIME_TYPE).0 as u32;
                     resolver.CreateObjectFromURL(url, flags, None, &mut kind, &mut object).map_err(open_error)?;
                 }
             }
-            object.ok_or("no media source")?.cast::<IMFMediaSource>().map_err(|e| e.message())
+            object.ok_or("no media source")?.cast::<IMFMediaSource>().map_err(mf_message)
         }
     }
 
@@ -145,97 +214,6 @@ impl Library {
         // SAFETY: as `attributes`; the reader takes its own references to the source and the
         // attributes, and shuts the source down when it goes.
         unsafe { (self.create_reader)(source.as_raw(), attributes.as_raw(), &mut raw).ok().map_err(open_error)?; Ok(IMFSourceReader::from_raw(raw)) }
-    }
-}
-
-/// What a failed open means to someone looking at a clip that won't play.
-fn open_error(e: windows::core::Error) -> String {
-    match e.code().0 as u32 {
-        0xC00D_36C4 => "Media Foundation can't read this format".into(),
-        0x8007_0002 | 0x8007_0003 | 0xC00D_001A => "the clip wasn't found".into(),
-        0x8007_0005 => "access to the clip was denied".into(),
-        // NS_E_SERVER_NOT_FOUND is what the network source answers for a refused connection.
-        0x8007_2EE7 | 0x8007_2EFD | 0x8007_2EFE | 0xC00D_2EE7 | 0xC00D_0035 => "the clip's server couldn't be reached".into(),
-        // MF_E_INVALIDREQUEST from the byte stream: an mp4 cut short, its index never reached.
-        0xC00D_36E5 => "the clip is incomplete or damaged".into(),
-        _ => format!("Media Foundation couldn't open the clip: {} ({:#010x})", e.message(), e.code().0),
-    }
-}
-
-/// The first video stream's picture, as it comes out of the reader.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Picture {
-    /// The decoder's surface, which may be taller than the picture (1920 x 1088 for 1080p).
-    pub coded: (u32, u32),
-    /// The picture inside it: x, y, width, height, all even.
-    pub crop: (u32, u32, u32, u32),
-    /// Display size in pixels (pixel aspect and rotation applied).
-    pub natural: (u32, u32),
-    pub format: Format,
-    pub color: ColorInfo,
-    pub orient: Orient,
-    /// Nominal seconds per frame from `MF_MT_FRAME_RATE`, when the stream reports a positive rate.
-    pub frame_duration: Option<f64>,
-}
-
-impl Picture {
-    /// Nominal seconds per frame, falling back to 30 fps for internal scheduling when unknown.
-    pub(super) fn frame(&self) -> f64 {
-        self.frame_duration.unwrap_or(super::super::DEFAULT_FRAME)
-    }
-}
-
-/// The first audio stream's samples: 32-bit float, interleaved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Sound {
-    pub channels: u16,
-    pub rate: u32,
-}
-
-/// Streaming lifecycle of one `IMFSourceReader` for seek-time reset decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReaderState {
-    /// Fresh `IMFSourceReader` before any `ReadSample`; seeking repositions in place.
-    Fresh,
-    /// `ReadSample` has started the decoder MFT's streaming pipeline.
-    Streaming { hardware_video: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReaderEvent {
-    Read,
-    HardwareConfirmed,
-    Seek { has_video: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SeekAction {
-    /// Call `IMFSourceReader::SetCurrentPosition` on the current reader.
-    InPlace,
-    /// Release and recreate `IMFSourceReader` on the same `IMFMediaSource` before seeking so
-    /// `msmpeg2vdec.dll`'s `ThreadedDecode` worker never races flush/drain in
-    /// `CMFSampleList::WaitForMoreData`.
-    RebuildThenSeek,
-}
-
-pub(super) fn step_reader(state: &mut ReaderState, event: ReaderEvent) -> Option<SeekAction> {
-    match (*state, event) {
-        (ReaderState::Fresh, ReaderEvent::Read) => {
-            *state = ReaderState::Streaming { hardware_video: false };
-            None
-        }
-        (ReaderState::Streaming { .. }, ReaderEvent::Read) => None,
-        (ReaderState::Fresh | ReaderState::Streaming { .. }, ReaderEvent::HardwareConfirmed) => {
-            *state = ReaderState::Streaming { hardware_video: true };
-            None
-        }
-        (ReaderState::Fresh, ReaderEvent::Seek { .. })
-        | (ReaderState::Streaming { hardware_video: true }, ReaderEvent::Seek { .. })
-        | (ReaderState::Streaming { hardware_video: false }, ReaderEvent::Seek { has_video: false }) => Some(SeekAction::InPlace),
-        (ReaderState::Streaming { hardware_video: false }, ReaderEvent::Seek { has_video: true }) => {
-            *state = ReaderState::Fresh;
-            Some(SeekAction::RebuildThenSeek)
-        }
     }
 }
 
@@ -310,14 +288,14 @@ pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: 
     // SAFETY: plain attribute writes on an object this thread owns.
     unsafe {
         if let Decode::Gpu(manager) = decode {
-            attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager).map_err(|e| e.message())?;
-            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(|e| e.message())?;
+            attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager).map_err(mf_message)?;
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(mf_message)?;
         }
         // Converts a decoder's other output (P010, YUY2, interlaced) to progressive NV12.
-        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(|e| e.message())?;
+        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(mf_message)?;
         // Keep `source` alive when the reader is released so software seeks can swap in a fresh
         // reader; `Reader::drop` shuts `source` down once done.
-        attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1).map_err(|e| e.message())?;
+        attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1).map_err(mf_message)?;
     }
     lib.reader(source, &attributes)
 }
@@ -334,10 +312,10 @@ fn build_reader(
     unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
         if let Some(index) = video {
-            reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+            reader.SetStreamSelection(index, true).map_err(mf_message)?;
             let wanted = lib.media_type()?;
-            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
-            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
             reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
             cap_decoder_threads(&reader, index);
         }
@@ -373,13 +351,13 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
             let (video, audio_index) = streams(&reader);
             let (video, picture) = match video.filter(|_| kind == Kind::Video) {
                 Some(index) => {
-                    reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+                    reader.SetStreamSelection(index, true).map_err(mf_message)?;
                     let wanted = lib.media_type()?;
-                    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
-                    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+                    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
+                    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
                     reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
                     cap_decoder_threads(&reader, index);
-                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(|e| e.message())?)?))
+                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(mf_message)?)?))
                 }
                 None if kind == Kind::Video => return Err("no playable video track".into()),
                 None => (None, None),
@@ -457,26 +435,18 @@ pub(super) unsafe fn streams(reader: &IMFSourceReader) -> (Option<u32>, Option<u
 unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<Sound, String> {
     // SAFETY: as in `open`.
     unsafe {
-        reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+        reader.SetStreamSelection(index, true).map_err(mf_message)?;
         let wanted = lib.media_type()?;
-        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.message())?;
-        wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(|e| e.message())?;
+        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(mf_message)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(mf_message)?;
         if let Err(e) = reader.SetCurrentMediaType(index, None, &wanted) {
             reader.SetStreamSelection(index, false).ok();
             return Err(no_decoder(e, "audio"));
         }
-        let current = reader.GetCurrentMediaType(index).map_err(|e| e.message())?;
+        let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
         let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).clamp(1, 8) as u16;
         let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000);
         Ok(Sound { channels, rate })
-    }
-}
-
-pub(super) fn no_decoder(e: windows::core::Error, what: &str) -> String {
-    match e.code().0 as u32 {
-        // MF_E_TOPO_CODEC_NOT_FOUND, MF_E_INVALIDMEDIATYPE
-        0xC00D_5212 | 0xC00D_36B4 => format!("no {what} decoder for this codec (Media Foundation has none installed)"),
-        _ => format!("can't decode the {what}: {}", e.message()),
     }
 }
 
@@ -495,14 +465,16 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             Ok(()) => super::machine::clamp_aperture(coded, area.OffsetX.value, area.OffsetY.value, area.Area.cx, area.Area.cy),
             Err(_) => (0, 0, coded.0 & !1, coded.1 & !1),
         };
-        let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
-        // Unknown matrices follow the picture's size, as browsers do: SD is BT.601.
-        let matrix = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| m as i32) {
-            Ok(m) if m == MFVideoTransferMatrix_BT601.0 => Matrix::Bt601,
-            Ok(m) if m == MFVideoTransferMatrix_BT709.0 => Matrix::Bt709,
-            _ if crop.3 < 720 => Matrix::Bt601,
-            _ => Matrix::Bt709,
+        const _: () = {
+            assert!(MFNominalRange_0_255.0 == 1);
+            assert!(MFVideoTransferMatrix_BT709.0 == 1);
+            assert!(MFVideoTransferMatrix_BT601.0 == 2);
         };
+        let (format, color) = super::machine::mf_picture_color(
+            t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok(),
+            t.GetUINT32(&MF_MT_YUV_MATRIX).ok().map(|m| m as i32),
+            crop.3,
+        );
         let par = t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok().map(|p| ((p >> 32) as f64, (p as u32) as f64)).filter(|(n, d)| *n > 0.0 && *d > 0.0);
         let width = par.map_or(crop.2 as f64, |(n, d)| crop.2 as f64 * n / d).round() as u32;
         let orient = rotation(t.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0));
@@ -512,22 +484,11 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             coded,
             crop,
             natural: (natural[0], natural[1]),
-            format: if full { Format::Nv12Full } else { Format::Nv12Video },
-            color: ColorInfo { matrix, transfer: Transfer::Bt709, gamut: rune_image::ColorGamut::Srgb },
+            format,
+            color,
             orient,
             frame_duration: rate.map(|(n, d)| d / n),
         })
-    }
-}
-
-/// `MF_MT_VIDEO_ROTATION`: the picture must turn this many degrees counter-clockwise to stand
-/// upright. As `Orient`, which maps upright coordinates (y down) to buffer coordinates.
-fn rotation(degrees: u32) -> Orient {
-    match degrees {
-        90 => Orient([0, 1, -1, 0]),
-        180 => Orient([-1, 0, 0, -1]),
-        270 => Orient([0, -1, 1, 0]),
-        _ => Orient::UP,
     }
 }
 
@@ -557,178 +518,6 @@ pub(super) fn seek(reader: &mut Reader, seconds: f64) -> Result<(), String> {
     }
 }
 
-/// Validated media target before Media Foundation loads or touches the network/filesystem.
-pub(super) enum Target {
-    Local { path: HSTRING, ext: String },
-    Remote(HSTRING),
-}
-
-impl Target {
-    pub(super) fn from_source(source: &MediaSource) -> Result<Self, String> {
-        match source {
-            MediaSource::File(path) => {
-                let (path, ext) = validate_local_file(path)?;
-                Ok(Self::Local { path, ext })
-            }
-            MediaSource::Url(url) if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) => {
-                let path = parse_file_url(url)?;
-                let (path, ext) = validate_local_file(&path)?;
-                Ok(Self::Local { path, ext })
-            }
-            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(HSTRING::from(url.as_str()))),
-            MediaSource::Url(url) => Err(format!("unsupported URL: {url}")),
-        }
-    }
-}
-
-/// Validates that `path` is a plain local disk file with a direct media container extension
-/// before touching disk or Media Foundation. Refuses UNC shares, Win32/NT device namespaces,
-/// embedded URL schemes, NTFS alternate data streams, reserved DOS device names, trailing
-/// dots/spaces, and shortcut/playlist redirectors (`.url`, `.lnk`, `.asx`, `.m3u8`, etc.).
-fn validate_local_file(path: &Path) -> Result<(HSTRING, String), String> {
-    let raw = path.to_str().ok_or_else(|| format!("unsupported local path: {}", path.display()))?;
-    if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains(['?', '*']) {
-        return Err(format!("unsupported local path: {}", path.display()));
-    }
-    if has_unc_or_device_prefix(raw) || has_unc_or_device_prefix(raw.trim_start()) {
-        return Err(format!("local media must be a plain local file path: {}", path.display()));
-    }
-    if !has_valid_local_colons(raw) {
-        return Err(format!("local media must be a plain local file path: {}", path.display()));
-    }
-    for component in Path::new(raw).components() {
-        match component {
-            Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
-            Component::Prefix(_) => return Err(format!("local media must be a plain local file path: {}", path.display())),
-            Component::Normal(seg) => {
-                let Some(seg) = seg.to_str() else {
-                    return Err(format!("unsupported local path: {}", path.display()));
-                };
-                if seg.ends_with(['.', ' ']) || is_dos_device_name(seg) {
-                    return Err(format!("unsupported local path: {}", path.display()));
-                }
-            }
-            Component::RootDir | Component::CurDir | Component::ParentDir => {}
-        }
-    }
-    let ext = local_media_extension(Path::new(raw))
-        .ok_or_else(|| format!("unsupported local media file type: {}", path.display()))?;
-    let abs = std::path::absolute(path).map_err(|e| format!("invalid local path: {e}"))?;
-    let abs_str = abs.to_str().ok_or_else(|| format!("unsupported local path: {}", path.display()))?;
-    let mut abs_components = abs.components();
-    let is_plain_disk = matches!(abs_components.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
-        && matches!(abs_components.next(), Some(Component::RootDir));
-    if !is_plain_disk || has_unc_or_device_prefix(abs_str) || !has_valid_local_colons(abs_str) {
-        return Err(format!("local media must be a plain local file path: {}", path.display()));
-    }
-    let meta = std::fs::metadata(&abs).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("no such file: {}", path.display()),
-        _ => format!("can't open {}: {e}", path.display()),
-    })?;
-    if !meta.is_file() {
-        return Err(format!("not a file: {}", path.display()));
-    }
-    Ok((HSTRING::from(abs.as_os_str()), ext))
-}
-
-fn has_unc_or_device_prefix(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let two_seps = bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/');
-    let nt_prefix = bytes.len() >= 3
-        && matches!(bytes[0], b'\\' | b'/')
-        && bytes[1] == b'?'
-        && bytes[2] == b'?'
-        && (bytes.len() == 3 || matches!(bytes[3], b'\\' | b'/'));
-    two_seps || nt_prefix
-}
-
-/// Only a single leading drive letter (`X:\` or `X:/`) may contain `:`; any other `:` indicates
-/// a URL scheme (`http:`, `file:`, `mms:`, `rtsp:`), a drive-relative path, or an NTFS ADS.
-fn has_valid_local_colons(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut colons = bytes.iter().enumerate().filter_map(|(i, &b)| (b == b':').then_some(i));
-    let Some(first) = colons.next() else { return true };
-    if colons.next().is_some() {
-        return false;
-    }
-    first == 1 && bytes[0].is_ascii_alphabetic() && matches!(bytes.get(2), Some(b'\\' | b'/'))
-}
-
-fn is_dos_device_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment).trim_end_matches(' ');
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    ) || matches!(
-        stem,
-        "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
-            | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³"
-    )
-}
-
-/// Direct self-contained media container extensions accepted for local files on Windows.
-/// Redirectors, shortcuts, and playlists (`.url`, `.lnk`, `.asx`, `.wax`, `.wvx`, `.wmx`, `.wpl`,
-/// `.m3u`, `.m3u8`, `.pls`, `.qtl`, `.ram`, `.smil`, `.smi`, `.sami`, `.nsc`, `.xspf`, `.mpd`,
-/// `.ism`, `.isml`, `.f4m`, `.sdp`) are refused before touching Media Foundation.
-fn local_media_extension(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "mp4" | "m4v" | "mp4v" | "mov" | "webm" | "mkv" | "mk3d" | "avi" | "wmv"
-            | "mpg" | "mpeg" | "mp2v" | "m2t" | "m2ts" | "mts" | "ts" | "tts" | "vob" | "mod" | "tod"
-            | "3gp" | "3g2" | "3gp2" | "3gpp" | "uvu" | "ogv"
-            | "mp3" | "mpa" | "m4a" | "aac" | "adt" | "adts" | "ac3" | "ec3" | "amr"
-            | "wav" | "aif" | "aiff" | "flac" | "ogg" | "oga" | "opus" | "mka" | "weba" | "wma"
-    )
-    .then_some(ext)
-}
-
-/// Converts a local `file:///X:/...` or `file://localhost/X:/...` URL to a local Windows path,
-/// refusing remote hosts, UNC escapes, queries, fragments, and malformed percent escapes.
-fn parse_file_url(url: &str) -> Result<PathBuf, String> {
-    let rest = url
-        .get(..7)
-        .filter(|p| p.eq_ignore_ascii_case("file://"))
-        .map(|_| &url[7..])
-        .ok_or_else(|| format!("unsupported file URL: {url}"))?;
-    let after_host = if let Some(s) = rest.strip_prefix('/') {
-        s
-    } else if rest.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
-        &rest[10..]
-    } else {
-        return Err(format!("remote file URL isn't supported: {url}"));
-    };
-    if after_host.starts_with(['/', '\\']) || after_host.contains(['?', '#']) {
-        return Err(format!("unsupported file URL: {url}"));
-    }
-    let decoded = percent_decode(after_host).ok_or_else(|| format!("invalid file URL encoding: {url}"))?;
-    if decoded.starts_with(['/', '\\']) {
-        return Err(format!("remote file URL isn't supported: {url}"));
-    }
-    Ok(PathBuf::from(decoded.replace('/', "\\")))
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = (*bytes.get(i + 1)? as char).to_digit(16)? as u8;
-            let lo = (*bytes.get(i + 2)? as char).to_digit(16)? as u8;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 /// One read: the stream it came from, its flags, its time in seconds and the sample, if any.
 pub(super) struct Read {
     pub stream: u32,
@@ -751,14 +540,14 @@ pub(super) fn read(reader: &mut Reader, stream: u32) -> Result<Read, String> {
 pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFrame, String> {
     // SAFETY: the buffer is locked for the copy, bounds-checked against `avail`, and unlocked after.
     unsafe {
-        let buffer = sample.ConvertToContiguousBuffer().map_err(|e| e.message())?;
+        let buffer = sample.ConvertToContiguousBuffer().map_err(mf_message)?;
         let (mut base, mut start, mut pitch, mut len) = (std::ptr::null_mut(), std::ptr::null_mut(), 0i32, 0u32);
         let two_d = buffer.cast::<IMF2DBuffer2>().ok();
         let locked = two_d.as_ref().is_some_and(|b| {
             b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut base, &mut pitch, &mut start, &mut len).is_ok()
         });
         if !locked {
-            buffer.Lock(&mut base, None, Some(&mut len)).map_err(|e| e.message())?;
+            buffer.Lock(&mut base, None, Some(&mut len)).map_err(mf_message)?;
             pitch = i32::try_from(picture.coded.0).unwrap_or(0);
         }
         let avail = if locked && !start.is_null() {

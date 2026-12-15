@@ -1,30 +1,52 @@
 package dev.rune
 
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.LocaleManager
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.ClipDescription
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.InputType
+import android.text.format.DateFormat
+import android.util.Log
 import android.util.SparseArray
 import android.view.Choreographer
+import android.view.Display
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.view.ViewStructure
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
@@ -32,60 +54,130 @@ import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.Locale
+import java.util.function.Consumer
+import org.json.JSONObject
 
 /**
  * Native Android [SurfaceView] hosting one Rune [LayerHost], driven on demand by [Choreographer].
  *
  * Loads [libName] via [System.loadLibrary] (which triggers `JNI_OnLoad` from `rune::android_main!`),
  * forwards surface lifecycle, touch pointers (including batched historical samples), the system
- * long-press timeout, display density, system-bar/cutout insets, separate IME keyboard inset,
- * dark mode, and back navigation to Rust, and tears down the GPU swapchain synchronously inside
+ * long-press timeout, display density, system font scale (`Configuration.fontScale`),
+ * system-bar/cutout insets, separate IME keyboard inset, dark mode, and back navigation to Rust,
+ * and tears down the GPU swapchain synchronously inside
  * [surfaceDestroyed].
  */
-open class RuneView(
+open class RuneView @JvmOverloads constructor(
     context: Context,
     libName: String,
-) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
+    retainedHostToken: Long = 0L,
+) : SurfaceView(context), SurfaceHolder.Callback2, Choreographer.FrameCallback {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var detached = false
+    private var parkedHostToken: Long = retainedHostToken
     private var frameScheduled = false
     private var surfaceTranslucent = false
+    private var excludeFromCapture = false
+    private var excludeFromCaptureRequested = false
+    private var runeAppliedFlagSecure = false
+    private var surfaceSecure = false
+    private var surfaceAttached = false
+    private var backGestureInterceptEnabled = false
+    private var currentPointerIconType: Int = POINTER_ICON_ARROW
+    private var mousePrimaryPressed = false
+    private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
     private var imeAutofillHint: String? = null
     private var imeAutofillOff: Boolean = false
+    private var imeAcceptsContent: Boolean = false
     private var autofillVirtualId: Int = 0
     private var nextAutofillVirtualId: Int = 1
     private val autofillFieldBounds = Rect()
     private val autofillManager: AutofillManager? =
         context.getSystemService(AutofillManager::class.java)
-    private val wakeRunnable = Runnable { nativeWake() }
-    private val timerWakeRunnable = Runnable { nativeWake() }
+    private val wakeRunnable = Runnable { if (!detached) nativeWake() }
+    private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
+    private val showSoftInputRunnable = Runnable {
+        if (!detached && imeEnabled && windowToken != null) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                ?: return@Runnable
+            if (!hasFocus()) {
+                requestFocus()
+            }
+            imm.restartInput(this)
+            imm.showSoftInput(this, 0)
+            if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                autofillManager?.notifyViewEntered(
+                    this,
+                    autofillVirtualId,
+                    resolveAutofillScreenBounds(),
+                )
+            }
+        }
+    }
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
+    private val credentials: RuneCredentials
+    private val spellChecker: RuneSpellChecker
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    @Volatile
+    private var destroyed = false
+    private var componentCallbacks: ComponentCallbacks2? = null
+    private var clockReceiver: BroadcastReceiver? = null
+    private var crossWindowBlurListener: Consumer<Boolean>? = null
+    private var accessibilitySettingsObserver: ContentObserver? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var contrastChangeListener: Any? = null
+    private val activeImeAnimations: MutableSet<Any> =
+        Collections.newSetFromMap(IdentityHashMap())
+    private var imeAnimationPrepared = false
+    private val reconcilePreparedImeRunnable = Runnable {
+        if (detached || !imeAnimationPrepared) return@Runnable
+        imeAnimationPrepared = false
+        nativeImeAnimationCancelPrepare()
+        if (activeImeAnimations.isEmpty()) {
+            requestApplyInsets()
+        }
+    }
+    private val armReconcilePreparedImeRunnable = Runnable {
+        if (!detached && imeAnimationPrepared) {
+            post(reconcilePreparedImeRunnable)
+        }
+    }
+    private var timeFormatReceiver: BroadcastReceiver? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
     private val a11yProvider = object : AccessibilityNodeProvider() {
         override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+            if (detached) return null
             val info = nativeA11yCreateNodeInfo(virtualViewId) ?: return null
             if (virtualViewId == HOST_VIEW_ID) {
                 makeRootPassive(info)
             } else {
-                applyNodeFlags(info)
+                applyNodeSemantics(info, virtualViewId, A11Y_FOCUS_NONE)
             }
             return info
         }
 
         override fun findFocus(focus: Int): AccessibilityNodeInfo? {
+            if (detached) return null
             val info = nativeA11yFindFocus(focus) ?: return null
-            applyNodeFlags(info)
+            applyNodeSemantics(info, A11Y_UNKNOWN_VIRTUAL_VIEW_ID, focus)
             return info
         }
 
@@ -94,6 +186,7 @@ open class RuneView(
             action: Int,
             arguments: Bundle?,
         ): Boolean {
+            if (detached) return false
             if (virtualViewId == HOST_VIEW_ID &&
                 (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS ||
                     action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
@@ -103,6 +196,27 @@ open class RuneView(
             return nativeA11yPerformAction(virtualViewId, action, arguments)
         }
     }
+
+    /**
+     * Whether [RuneView] automatically registers a [ComponentCallbacks2] listener on
+     * `context.applicationContext` while attached to a window.
+     *
+     * Enabled by default so embedded hosts receive OS `onTrimMemory` / `onLowMemory` signals
+     * automatically. [RuneActivity] sets this to `false` because it forwards its own
+     * [Activity.onTrimMemory] / [Activity.onLowMemory] callbacks directly to [onTrimMemory] /
+     * [onLowMemory] without duplicating delivery. Hosts that forward manually from their own
+     * [android.app.Application.onTrimMemory] can likewise set this to `false`.
+     */
+    var autoRegisterMemoryCallbacks: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                unregisterComponentCallbacks()
+            } else if (isAttachedToWindow && !detached && !destroyed) {
+                registerComponentCallbacks()
+            }
+        }
 
     /**
      * Optional launcher for Android Storage Access Framework document pickers
@@ -134,16 +248,54 @@ open class RuneView(
         allowDeviceCredential: Boolean,
     ) -> Unit)? = null
 
+    /**
+     * Optional observer invoked on the UI thread whenever Rune's back-gesture interception state
+     * changes (`true` when an `on_back_gesture` handler, poppable overlay/modal, focused text
+     * input, or stacked page is active; `false` when Android should run its native predictive
+     * back-to-home animation).
+     *
+     * [RuneActivity] wires this automatically. Assigning a non-null observer delivers the current
+     * [isBackGestureInterceptEnabled] state immediately so startup transitions during `nativeInit`
+     * or `nativeReattach` are never missed.
+     */
+    var onBackGestureInterceptChanged: ((enabled: Boolean) -> Unit)? = null
+        set(value) {
+            field = value
+            if (!detached) {
+                value?.invoke(backGestureInterceptEnabled)
+            }
+        }
+
+    /** Whether Rune currently wants Android 13+/14+ to intercept system Back gestures. */
+    val isBackGestureInterceptEnabled: Boolean
+        get() = backGestureInterceptEnabled
+
     init {
         System.loadLibrary(libName)
+        RuneMediaPlayer.init(context)
         clipboard = RuneClipboard.getOrCreate(context)
+        credentials = RuneCredentials.getOrCreate(context)
+        spellChecker = RuneSpellChecker(
+            context = context,
+            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
+                if (!detached) {
+                    nativeSpellCheckResult(
+                        requestId,
+                        offsetsUtf16,
+                        lengthsUtf16,
+                        suggestionCounts,
+                        flatSuggestions,
+                    )
+                }
+            },
+        )
         selectionOverlay = RuneSelectionOverlay(
             hostView = this,
-            onHandleGrab = { kind, xPx, yPx -> nativeSelectionHandleGrab(kind, xPx, yPx) },
-            onHandleMove = { xPx, yPx -> nativeSelectionHandleMove(xPx, yPx) },
-            onHandleRelease = { nativeSelectionHandleRelease() },
-            onCaretTap = { nativeSelectionCaretTap() },
-            onToolbarAction = { action -> nativeSelectionToolbarAction(action) },
+            onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
+            onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
+            onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
+            onCaretTap = { if (!detached) nativeSelectionCaretTap() },
+            onToolbarAction = { action -> if (!detached) nativeSelectionToolbarAction(action) },
         )
         holder.addCallback(this)
         isFocusable = true
@@ -152,19 +304,84 @@ open class RuneView(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
-        nativeInit()
+        installWindowInsetsAnimationCallback()
+        syncSystemAccessibility()
+        syncHourCycle()
+        val initialLocales = localeTags()
+        val pendingSavedState = takeStagedSavedState()
+        spellChecker.updateLocale(initialLocales)
+        if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
+            cancelParkedHostWatchdog(retainedHostToken)
+            nativeSetLocales(initialLocales)
+        } else {
+            clearParkedHostWatchdog()
+            parkedHostToken = 0L
+            if (pendingSavedState != null && pendingSavedState.size <= MAX_SAVED_STATE_BYTES) {
+                nativeRestoreState(pendingSavedState)
+            } else {
+                if (pendingSavedState != null) {
+                    Log.w(
+                        TAG,
+                        "Dropping oversized saved state (${pendingSavedState.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+                    )
+                }
+                nativeRestoreState(null)
+            }
+            nativeInit(initialLocales)
+        }
+        syncTouchControls()
         syncLongPressTimeout()
+        syncSystemAppearance()
+        syncSystemAccessibility()
+        syncHourCycle()
+        syncTextScale()
+        syncDarkMode()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        if (detached) return
+        if (excludeFromCaptureRequested) {
+            applyExcludeFromCapture()
+        }
+        registerCrossWindowBlurListener()
+        registerAccessibilityObservers()
+        registerNetworkCallback()
+        registerTimeFormatReceiver()
+        registerComponentCallbacks()
+        registerClockReceiver()
+        syncSystemAppearance()
+        syncSystemAccessibility()
+        syncHourCycle()
+        syncTextScale()
+        syncDarkMode()
+        syncLocales()
         requestApplyInsets()
     }
 
     override fun onDetachedFromWindow() {
+        cancelActiveImeAnimations()
+        unregisterClockReceiver()
+        unregisterComponentCallbacks()
+        unregisterNetworkCallback()
+        unregisterTimeFormatReceiver()
+        unregisterAccessibilityObservers()
+        unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
+        spellChecker.releaseSession()
         super.onDetachedFromWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (detached) return
+        syncTouchControls(newConfig)
+        syncSystemAppearance()
+        syncSystemAccessibility()
+        syncHourCycle()
+        syncTextScale(newConfig)
+        syncLocales(newConfig)
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = a11yProvider
@@ -175,7 +392,7 @@ open class RuneView(
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
-        if (accessibilityManager?.isTouchExplorationEnabled == true &&
+        if (!detached && accessibilityManager?.isTouchExplorationEnabled == true &&
             nativeA11yHover(event.actionMasked, event.x, event.y)
         ) {
             return true
@@ -202,15 +419,12 @@ open class RuneView(
         info.contentDescription = null
     }
 
-    private fun applyNodeFlags(info: AccessibilityNodeInfo) {
-        if (Build.VERSION.SDK_INT < 28) return
+    private fun applyNodeSemantics(
+        info: AccessibilityNodeInfo,
+        virtualViewId: Int,
+        focusType: Int,
+    ) {
         val cls = info.className?.toString() ?: return
-        if (cls != "android.widget.TextView" &&
-            cls != "android.view.View" &&
-            cls != "android.widget.ImageView"
-        ) {
-            return
-        }
         tmpRect.setEmpty()
         info.getBoundsInScreen(tmpRect)
         val hasBounds =
@@ -218,7 +432,9 @@ open class RuneView(
         getLocationOnScreen(tmpLocation)
         val clickable =
             info.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
-        val flags = nativeA11yNodeFlags(
+        val payload = nativeA11yNodeSemantics(
+            virtualViewId,
+            focusType,
             cls,
             tmpRect.left - tmpLocation[0],
             tmpRect.top - tmpLocation[1],
@@ -230,23 +446,76 @@ open class RuneView(
             info.childCount,
             info.isFocusable,
             clickable,
-        )
-        if ((flags and FLAG_SCREEN_READER_FOCUSABLE) != 0) {
-            info.isScreenReaderFocusable = true
+        ) ?: return
+        val obj = try {
+            JSONObject(payload)
+        } catch (_: Exception) {
+            return
         }
-        if ((flags and FLAG_HEADING) != 0) {
-            info.isHeading = true
+        if (Build.VERSION.SDK_INT >= 28) {
+            val flags = obj.optInt("f", 0)
+            if ((flags and FLAG_SCREEN_READER_FOCUSABLE) != 0) {
+                info.isScreenReaderFocusable = true
+            }
+            if ((flags and FLAG_HEADING) != 0) {
+                info.isHeading = true
+            }
+            val paneTitle = obj.optString("p", "")
+            if (paneTitle.isNotEmpty()) {
+                info.paneTitle = paneTitle
+            }
+        }
+        val collection = obj.optJSONArray("c")
+        if (collection != null && collection.length() >= 4) {
+            @Suppress("DEPRECATION")
+            info.collectionInfo = AccessibilityNodeInfo.CollectionInfo.obtain(
+                collection.optInt(0, 0),
+                collection.optInt(1, 0),
+                collection.optBoolean(2, false),
+                collection.optInt(3, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE),
+            )
+        }
+        val item = obj.optJSONArray("i")
+        if (item != null && item.length() >= 6) {
+            @Suppress("DEPRECATION")
+            info.collectionItemInfo = AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                item.optInt(0, 0),
+                item.optInt(1, 1),
+                item.optInt(2, 0),
+                item.optInt(3, 1),
+                item.optBoolean(4, false),
+                item.optBoolean(5, false),
+            )
+        }
+        val customActions = obj.optJSONArray("a")
+        if (customActions != null) {
+            for (idx in 0 until customActions.length()) {
+                val pair = customActions.optJSONArray(idx) ?: continue
+                if (pair.length() < 2) continue
+                val actionId = pair.optInt(0, 0)
+                val label = pair.optString(1, "")
+                if (actionId != 0 && label.isNotEmpty()) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(actionId, label))
+                }
+            }
         }
     }
 
-    override fun onCheckIsTextEditor(): Boolean = imeEnabled
+    override fun onCheckIsTextEditor(): Boolean = !detached && imeEnabled
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-        if (!imeEnabled) {
+        if (detached || !imeEnabled) {
             return null
         }
         outAttrs.inputType = imeInputType
         outAttrs.imeOptions = imeOptions
+        if (Build.VERSION.SDK_INT >= 25) {
+            outAttrs.contentMimeTypes = if (imeAcceptsContent && !isSensitiveInputType(imeInputType)) {
+                SUPPORTED_CONTENT_MIME_TYPES.copyOf()
+            } else {
+                emptyArray()
+            }
+        }
         val sel = nativeGetSelection()
         if (sel != null && sel.size >= 2) {
             outAttrs.initialSelStart = sel[0]
@@ -267,7 +536,7 @@ open class RuneView(
         super.onProvideAutofillVirtualStructure(structure, flags)
         val hint = imeAutofillHint ?: return
         val vid = autofillVirtualId
-        if (!imeEnabled || imeAutofillOff || vid == 0) return
+        if (detached || !imeEnabled || imeAutofillOff || vid == 0) return
 
         // Use ViewStructure.getAutofillId() (API 26) rather than View.getAutofillId() (API 28).
         val hostId = structure.autofillId ?: return
@@ -299,7 +568,7 @@ open class RuneView(
     }
 
     override fun autofill(values: SparseArray<AutofillValue>) {
-        if (!imeEnabled) return
+        if (detached || !imeEnabled) return
         val vid = autofillVirtualId
         if (vid == 0) return
         val value = values.get(vid) ?: return
@@ -307,7 +576,7 @@ open class RuneView(
     }
 
     override fun autofill(value: AutofillValue?) {
-        if (!imeEnabled || value == null) return
+        if (detached || !imeEnabled || value == null) return
         applyAutofillValue(value)
     }
 
@@ -407,7 +676,9 @@ open class RuneView(
         fieldTop: Int,
         fieldRight: Int,
         fieldBottom: Int,
+        acceptsContent: Boolean,
     ) {
+        if (detached) return
         val wasEnabled = imeEnabled
         val prevHint = imeAutofillHint
         imeEnabled = enabled
@@ -416,13 +687,16 @@ open class RuneView(
             this.imeOptions = imeOptions
             imeAutofillHint = autofillHint
             imeAutofillOff = autofillOff
+            imeAcceptsContent = acceptsContent && !isSensitiveInputType(inputType)
             autofillFieldBounds.set(fieldLeft, fieldTop, fieldRight, fieldBottom)
         } else {
             imeAutofillHint = null
             imeAutofillOff = false
+            imeAcceptsContent = false
             autofillFieldBounds.setEmpty()
         }
         syncAutofillState(wasEnabled, enabled, restart, prevHint, imeAutofillHint, imeAutofillOff)
+        removeCallbacks(showSoftInputRunnable)
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         if (enabled) {
@@ -433,22 +707,7 @@ open class RuneView(
                 imm.restartInput(this)
             }
             if (!imm.showSoftInput(this, 0)) {
-                post {
-                    if (imeEnabled && windowToken != null) {
-                        if (!hasFocus()) {
-                            requestFocus()
-                        }
-                        imm.restartInput(this)
-                        imm.showSoftInput(this, 0)
-                        if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
-                            autofillManager?.notifyViewEntered(
-                                this,
-                                autofillVirtualId,
-                                resolveAutofillScreenBounds(),
-                            )
-                        }
-                    }
-                }
+                post(showSoftInputRunnable)
             }
         } else if (wasEnabled) {
             windowToken?.let { token ->
@@ -465,7 +724,7 @@ open class RuneView(
      * or composing span changes without requiring `restartInput`.
      */
     fun updateImeSelection(selStart: Int, selEnd: Int, composingStart: Int, composingEnd: Int) {
-        if (!imeEnabled) return
+        if (detached || !imeEnabled) return
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         imm.updateSelection(this, selStart, selEnd, composingStart, composingEnd)
@@ -487,7 +746,7 @@ open class RuneView(
 
     @Suppress("DEPRECATION")
     override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+        if (!detached && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
             val chars = event.characters
             if (!chars.isNullOrEmpty()) {
                 nativeCommitText(chars)
@@ -498,59 +757,113 @@ open class RuneView(
     }
 
     internal fun onImeCommitText(text: String) {
-        nativeCommitText(text)
+        if (!detached) nativeCommitText(text)
+    }
+
+    internal fun onImeCommitContent(inputContentInfo: InputContentInfo, flags: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 25) return false
+        if (detached || !imeEnabled || !imeAcceptsContent || isSensitiveInputType(imeInputType)) {
+            return false
+        }
+        val needPermission = (flags and InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0
+        var permissionGranted = false
+        if (needPermission) {
+            try {
+                inputContentInfo.requestPermission()
+                permissionGranted = true
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        return try {
+            val uri = inputContentInfo.contentUri
+            val mime = resolveCommitContentMime(inputContentInfo.description, uri) ?: return false
+            val bytes = try {
+                context.applicationContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    readBoundedContent(stream, MAX_COMMIT_CONTENT_BYTES)
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+            if (bytes.isEmpty()) return false
+            val linkUri = inputContentInfo.linkUri?.toString()?.takeIf { it.isNotEmpty() }
+            nativeCommitContent(mime, bytes, linkUri)
+        } finally {
+            if (permissionGranted) {
+                try {
+                    inputContentInfo.releasePermission()
+                } catch (_: Throwable) {
+                    // Ignore provider/IPC teardown errors when releasing temporary read grants.
+                }
+            }
+        }
+    }
+
+    private fun resolveCommitContentMime(description: ClipDescription?, uri: Uri): String? {
+        if (description != null) {
+            for (i in 0 until description.mimeTypeCount) {
+                canonicalContentMime(description.getMimeType(i))?.let { return it }
+            }
+        }
+        val resolved = try {
+            context.applicationContext.contentResolver.getType(uri)
+        } catch (_: Throwable) {
+            null
+        }
+        return resolved?.let { canonicalContentMime(it) }
     }
 
     internal fun onImeSetComposingText(text: String, newCursorPosition: Int) {
-        nativeSetComposingText(text, newCursorPosition)
+        if (!detached) nativeSetComposingText(text, newCursorPosition)
     }
 
     internal fun onImeSetComposingRegion(start: Int, end: Int) {
-        nativeSetComposingRegion(start, end)
+        if (!detached) nativeSetComposingRegion(start, end)
     }
 
     internal fun onImeFinishComposingText() {
-        nativeFinishComposingText()
+        if (!detached) nativeFinishComposingText()
     }
 
     internal fun onImeSetSelection(start: Int, end: Int) {
-        nativeSetSelection(start, end)
+        if (!detached) nativeSetSelection(start, end)
     }
 
     internal fun onImeDeleteSurroundingText(beforeLength: Int, afterLength: Int) {
-        nativeDeleteSurroundingText(beforeLength, afterLength)
+        if (!detached) nativeDeleteSurroundingText(beforeLength, afterLength)
     }
 
     internal fun onImeDeleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int) {
-        nativeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
+        if (!detached) nativeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
     }
 
     internal fun onImeGetTextBeforeCursor(n: Int): String? {
-        return nativeGetTextBeforeCursor(n)
+        return if (detached) null else nativeGetTextBeforeCursor(n)
     }
 
     internal fun onImeGetTextAfterCursor(n: Int): String? {
-        return nativeGetTextAfterCursor(n)
+        return if (detached) null else nativeGetTextAfterCursor(n)
     }
 
     internal fun onImeGetSelectedText(): String? {
-        return nativeGetSelectedText()
+        return if (detached) null else nativeGetSelectedText()
     }
 
     internal fun onImeGetWindowText(): String? {
-        return nativeGetWindowText()
+        return if (detached) null else nativeGetWindowText()
     }
 
     internal fun onImeGetSelection(): IntArray? {
-        return nativeGetSelection()
+        return if (detached) null else nativeGetSelection()
     }
 
     internal fun onImeEditorAction(editorAction: Int): Boolean {
-        return nativeEditorAction(editorAction)
+        return !detached && nativeEditorAction(editorAction)
     }
 
     @Suppress("DEPRECATION")
     internal fun onImeKeyEvent(event: KeyEvent): Boolean {
+        if (detached) return false
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> dispatchKeyDown(event)
             KeyEvent.ACTION_UP -> dispatchKeyUp(event)
@@ -569,6 +882,7 @@ open class RuneView(
     }
 
     private fun dispatchKeyDown(event: KeyEvent): Boolean {
+        if (detached) return false
         return nativeKeyDown(
             event.keyCode,
             event.metaState,
@@ -579,6 +893,7 @@ open class RuneView(
     }
 
     private fun dispatchKeyUp(event: KeyEvent): Boolean {
+        if (detached) return false
         return nativeKeyUp(
             event.keyCode,
             event.metaState,
@@ -597,11 +912,530 @@ open class RuneView(
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun hasTouchControls(config: Configuration = resources.configuration): Boolean {
+        val isTv = (config.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+        if (isTv) return false
+        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+            || config.touchscreen != Configuration.TOUCHSCREEN_NOTOUCH
+    }
+
+    private fun syncTouchControls(config: Configuration = resources.configuration) {
+        if (!detached) nativeTouchControls(hasTouchControls(config))
+    }
+
     private fun syncLongPressTimeout() {
-        nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
+        if (!detached) nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
+    }
+
+    private fun syncTextScale(config: Configuration = resources.configuration) {
+        if (!detached) nativeTextScale(config.fontScale)
+    }
+
+    private fun syncDarkMode() {
+        if (!detached) nativeDarkMode(isDarkMode())
+    }
+
+    private fun localeTags(config: Configuration = resources.configuration): String {
+        return resolveLocaleTags(context, config)
+    }
+
+    private fun syncLocales(config: Configuration = resources.configuration) {
+        if (!detached) {
+            val tags = localeTags(config)
+            spellChecker.updateLocale(tags)
+            nativeSetLocales(tags)
+        }
+    }
+
+    private fun is24HourFormat(): Boolean = try {
+        DateFormat.is24HourFormat(context)
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun syncHourCycle() {
+        if (!detached) nativeSetHourCycle(is24HourFormat())
+    }
+
+    private fun resolveThemeColor(attr: Int): Int? {
+        val ta = context.obtainStyledAttributes(intArrayOf(attr))
+        return try {
+            if (ta.hasValue(0)) ta.getColor(0, 0) else null
+        } finally {
+            ta.recycle()
+        }
+    }
+
+    private fun readCrossWindowBlurEnabled(): Boolean? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        val wm = context.getSystemService(WindowManager::class.java) ?: return null
+        return try {
+            wm.isCrossWindowBlurEnabled
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncSystemAppearance(blurEnabledOverride: Boolean? = null) {
+        if (detached) return
+        val accent = resolveThemeColor(android.R.attr.colorAccent)
+        val selection = resolveThemeColor(android.R.attr.textColorHighlight)
+        val blur = blurEnabledOverride ?: readCrossWindowBlurEnabled()
+        nativeSystemAppearance(
+            accent != null,
+            accent ?: 0,
+            selection != null,
+            selection ?: 0,
+            blur != null,
+            blur ?: true,
+        )
+    }
+
+    private fun registerCrossWindowBlurListener() {
+        if (Build.VERSION.SDK_INT < 31 || crossWindowBlurListener != null) return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        val listener = Consumer<Boolean> { enabled ->
+            syncSystemAppearance(blurEnabledOverride = enabled)
+        }
+        try {
+            wm.addCrossWindowBlurEnabledListener(listener)
+            crossWindowBlurListener = listener
+        } catch (_: Throwable) {
+            // Ignore WindowManager environments that refuse blur listeners.
+        }
+    }
+
+    private fun unregisterCrossWindowBlurListener() {
+        val listener = crossWindowBlurListener ?: return
+        crossWindowBlurListener = null
+        if (Build.VERSION.SDK_INT < 31) return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        try {
+            wm.removeCrossWindowBlurEnabledListener(listener)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+    }
+
+    private fun readAnimatorDurationScale(): Float? {
+        val resolver = context.contentResolver ?: return null
+        return try {
+            Settings.Global.getFloat(
+                resolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1.0f,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readAnimatorsEnabled(): Boolean? {
+        if (Build.VERSION.SDK_INT < 33) return null
+        return try {
+            ValueAnimator.areAnimatorsEnabled()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readHighTextContrastEnabled(): Boolean {
+        val resolver = context.contentResolver ?: return false
+        return try {
+            Settings.Secure.getInt(
+                resolver,
+                SETTING_HIGH_TEXT_CONTRAST_ENABLED,
+                0,
+            ) != 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readUiModeContrast(): Float? {
+        if (Build.VERSION.SDK_INT < 34) return null
+        val um = context.getSystemService(UiModeManager::class.java) ?: return null
+        return try {
+            um.contrast
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncSystemAccessibility(uiContrastOverride: Float? = null) {
+        if (detached) return
+        val animatorScale = readAnimatorDurationScale()
+        val animatorsEnabled = readAnimatorsEnabled()
+        val highTextContrast = readHighTextContrastEnabled()
+        val uiContrast = uiContrastOverride ?: readUiModeContrast()
+        nativeSystemAccessibility(
+            animatorScale != null,
+            animatorScale ?: 1.0f,
+            animatorsEnabled != null,
+            animatorsEnabled ?: true,
+            highTextContrast,
+            uiContrast != null,
+            uiContrast ?: 0.0f,
+        )
+    }
+
+    private fun registerNetworkCallback() {
+        if (detached || destroyed || networkCallback != null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        syncNetworkStatus(cm)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                postNetworkStatus(cm)
+            }
+
+            override fun onLost(network: Network) {
+                postNetworkStatus(cm)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                postNetworkStatus(cm, capabilities)
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Throwable) {
+            // Ignore apps without ACCESS_NETWORK_STATE or restricted environments.
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(callback)
+        } catch (_: Throwable) {
+            // Ignore already-unregistered callbacks during teardown.
+        }
+    }
+
+    private fun postNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+        mainHandler.post {
+            if (!detached && !destroyed) {
+                syncNetworkStatus(cm, capabilitiesOverride)
+            }
+        }
+    }
+
+    private fun syncNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+        if (detached || destroyed) return
+        try {
+            val caps = capabilitiesOverride ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (!online) {
+                nativeNetworkStatus(false, false, false, NETWORK_KIND_OFFLINE)
+                return
+            }
+            val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val constrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+            val kind = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NETWORK_KIND_WIRED
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NETWORK_KIND_WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NETWORK_KIND_CELLULAR
+                else -> NETWORK_KIND_OTHER
+            }
+            nativeNetworkStatus(true, expensive, constrained, kind)
+        } catch (_: Throwable) {
+            // Ignore missing ACCESS_NETWORK_STATE permission.
+        }
+    }
+
+    private fun registerAccessibilityObservers() {
+        if (detached || destroyed) return
+        if (accessibilitySettingsObserver == null) {
+            val resolver = context.contentResolver
+            if (resolver != null) {
+                val observer = object : ContentObserver(mainHandler) {
+                    override fun onChange(selfChange: Boolean) {
+                        syncSystemAccessibility()
+                        syncHourCycle()
+                    }
+                }
+                var registered = false
+                for (uri in listOfNotNull(
+                    Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+                    Settings.Secure.getUriFor(SETTING_HIGH_TEXT_CONTRAST_ENABLED),
+                    Settings.System.getUriFor(Settings.System.TIME_12_24),
+                )) {
+                    try {
+                        resolver.registerContentObserver(uri, false, observer)
+                        registered = true
+                    } catch (_: Throwable) {
+                        // Ignore restricted environments that refuse settings observers.
+                    }
+                }
+                if (registered) {
+                    accessibilitySettingsObserver = observer
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 34 && contrastChangeListener == null) {
+            val um = context.getSystemService(UiModeManager::class.java)
+            if (um != null) {
+                val listener = UiModeManager.ContrastChangeListener { contrast ->
+                    syncSystemAccessibility(uiContrastOverride = contrast)
+                }
+                try {
+                    um.addContrastChangeListener(context.mainExecutor, listener)
+                    contrastChangeListener = listener
+                } catch (_: Throwable) {
+                    // Ignore UiModeManager environments that refuse contrast listeners.
+                }
+            }
+        }
+    }
+
+    private fun unregisterAccessibilityObservers() {
+        val observer = accessibilitySettingsObserver
+        accessibilitySettingsObserver = null
+        if (observer != null) {
+            try {
+                context.contentResolver?.unregisterContentObserver(observer)
+            } catch (_: Throwable) {
+                // Ignore teardown races.
+            }
+        }
+        val contrastListener = contrastChangeListener
+        contrastChangeListener = null
+        if (contrastListener != null && Build.VERSION.SDK_INT >= 34) {
+            val um = context.getSystemService(UiModeManager::class.java)
+            if (um != null) {
+                (contrastListener as? UiModeManager.ContrastChangeListener)?.let { listener ->
+                    try {
+                        um.removeContrastChangeListener(listener)
+                    } catch (_: Throwable) {
+                        // Ignore teardown races.
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerTimeFormatReceiver() {
+        if (detached || destroyed || timeFormatReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                syncHourCycle()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_LOCALE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(receiver, filter)
+            }
+            timeFormatReceiver = receiver
+        } catch (_: Throwable) {
+            // Ignore restricted environments that refuse broadcast receivers.
+        }
+    }
+
+    private fun unregisterTimeFormatReceiver() {
+        val receiver = timeFormatReceiver ?: return
+        timeFormatReceiver = null
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+    }
+
+    private fun registerComponentCallbacks() {
+        if (!autoRegisterMemoryCallbacks || detached || destroyed || componentCallbacks != null) return
+        val appCtx = context.applicationContext ?: return
+        val cb = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                this@RuneView.onTrimMemory(level)
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Suppress("DEPRECATION")
+            @Deprecated("Deprecated in Android 14; kept as fallback for older APIs.")
+            override fun onLowMemory() {
+                this@RuneView.onLowMemory()
+            }
+        }
+        try {
+            appCtx.registerComponentCallbacks(cb)
+            componentCallbacks = cb
+        } catch (_: Throwable) {
+            // Ignore host environments whose application context rejects component callbacks.
+        }
+    }
+
+    private fun unregisterComponentCallbacks() {
+        val cb = componentCallbacks ?: return
+        componentCallbacks = null
+        val appCtx = context.applicationContext ?: return
+        try {
+            appCtx.unregisterComponentCallbacks(cb)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+    }
+
+    private fun clearPreparedImeAnimation() {
+        imeAnimationPrepared = false
+        removeCallbacks(armReconcilePreparedImeRunnable)
+        removeCallbacks(reconcilePreparedImeRunnable)
+    }
+
+    private fun installWindowInsetsAnimationCallback() {
+        if (Build.VERSION.SDK_INT < 30) return
+        setWindowInsetsAnimationCallback(
+            object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onPrepare(animation: WindowInsetsAnimation) {
+                    if (detached) return
+                    if ((animation.typeMask and WindowInsets.Type.ime()) != 0) {
+                        imeAnimationPrepared = true
+                        removeCallbacks(armReconcilePreparedImeRunnable)
+                        removeCallbacks(reconcilePreparedImeRunnable)
+                        nativeImeAnimationPrepare()
+                        postOnAnimation(armReconcilePreparedImeRunnable)
+                    }
+                }
+
+                override fun onStart(
+                    animation: WindowInsetsAnimation,
+                    bounds: WindowInsetsAnimation.Bounds,
+                ): WindowInsetsAnimation.Bounds {
+                    if (!detached && (animation.typeMask and WindowInsets.Type.ime()) != 0) {
+                        clearPreparedImeAnimation()
+                        if (activeImeAnimations.add(animation)) {
+                            nativeImeAnimationStart()
+                        }
+                    }
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsets,
+                    runningAnimations: List<WindowInsetsAnimation>,
+                ): WindowInsets {
+                    if (detached) return insets
+                    var imeRunning = false
+                    for (anim in runningAnimations) {
+                        if ((anim.typeMask and WindowInsets.Type.ime()) != 0) {
+                            imeRunning = true
+                            break
+                        }
+                    }
+                    if (!imeRunning) return insets
+                    val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
+                    nativeImeAnimationProgress(imeBottom, density())
+                    return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimation) {
+                    if (activeImeAnimations.remove(animation)) {
+                        if (detached) return
+                        nativeImeAnimationEnd(-1, density())
+                        if (activeImeAnimations.isEmpty() && !imeAnimationPrepared) {
+                            requestApplyInsets()
+                        }
+                        return
+                    }
+                    if (!detached &&
+                        imeAnimationPrepared &&
+                        (animation.typeMask and WindowInsets.Type.ime()) != 0
+                    ) {
+                        clearPreparedImeAnimation()
+                        nativeImeAnimationCancelPrepare()
+                        if (activeImeAnimations.isEmpty()) {
+                            requestApplyInsets()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun cancelActiveImeAnimations() {
+        val hadPrepared = imeAnimationPrepared
+        clearPreparedImeAnimation()
+        val count = activeImeAnimations.size
+        activeImeAnimations.clear()
+        if (detached) return
+        if (hadPrepared) {
+            nativeImeAnimationCancelPrepare()
+        }
+        if (count == 0) return
+        val scale = density()
+        repeat(count) {
+            nativeImeAnimationEnd(-1, scale)
+        }
+    }
+
+    private fun registerClockReceiver() {
+        if (detached || destroyed || clockReceiver != null) return
+        val appCtx = context.applicationContext ?: return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val code = when (action) {
+                    Intent.ACTION_TIMEZONE_CHANGED -> CLOCK_CHANGE_TIME_ZONE
+                    Intent.ACTION_TIME_CHANGED -> CLOCK_CHANGE_SYSTEM_CLOCK
+                    Intent.ACTION_DATE_CHANGED -> CLOCK_CHANGE_SIGNIFICANT_TIME
+                    else -> return
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    if (!detached && !destroyed && isAttachedToWindow) {
+                        nativeClockChanged(code)
+                    }
+                } else {
+                    mainHandler.post {
+                        if (!detached && !destroyed && isAttachedToWindow) {
+                            nativeClockChanged(code)
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appCtx.registerReceiver(receiver, filter)
+            }
+            clockReceiver = receiver
+        } catch (_: Throwable) {
+            // Ignore host environments whose application context rejects dynamic broadcast receivers.
+        }
+    }
+
+    private fun unregisterClockReceiver() {
+        val receiver = clockReceiver ?: return
+        clockReceiver = null
+        val appCtx = context.applicationContext ?: return
+        try {
+            appCtx.unregisterReceiver(receiver)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
     }
 
     private fun dispatchInsets(insets: WindowInsets): WindowInsets {
+        if (detached) return insets
         val scale = density()
         if (Build.VERSION.SDK_INT >= 30) {
             val bars = insets.getInsets(
@@ -629,34 +1463,75 @@ open class RuneView(
         return true
     }
 
+    private fun emitPointerSample(
+        action: Int,
+        flags: Int,
+        event: MotionEvent,
+        pointerIndex: Int,
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        historyIndex: Int = -1,
+    ) {
+        val pressure = if (historyIndex >= 0) {
+            event.getHistoricalPressure(pointerIndex, historyIndex)
+        } else {
+            event.getPressure(pointerIndex)
+        }
+        val tilt = if (historyIndex >= 0) {
+            event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, historyIndex)
+        } else {
+            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex)
+        }
+        val orientation = if (historyIndex >= 0) {
+            event.getHistoricalOrientation(pointerIndex, historyIndex)
+        } else {
+            event.getOrientation(pointerIndex)
+        }
+        val major = if (historyIndex >= 0) {
+            event.getHistoricalTouchMajor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMajor(pointerIndex)
+        }
+        val minor = if (historyIndex >= 0) {
+            event.getHistoricalTouchMinor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMinor(pointerIndex)
+        }
+        nativeTouch(
+            action,
+            flags,
+            event.getPointerId(pointerIndex),
+            event.getToolType(pointerIndex),
+            event.buttonState,
+            x,
+            y,
+            pressure,
+            tilt,
+            orientation,
+            major,
+            minor,
+            timeMs,
+        )
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (detached) return super.onTouchEvent(event)
         val action = event.actionMasked
         val flags = event.flags
         val count = event.pointerCount
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                mousePrimaryPressed = event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE &&
+                    (event.buttonState and MotionEvent.BUTTON_PRIMARY) != 0
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -664,68 +1539,47 @@ open class RuneView(
                 for (h in 0 until history) {
                     val t = event.getHistoricalEventTime(h)
                     for (p in 0 until count) {
-                        nativeTouch(
+                        emitPointerSample(
                             MotionEvent.ACTION_MOVE,
                             flags,
-                            event.getPointerId(p),
+                            event,
+                            p,
                             event.getHistoricalX(p, h),
                             event.getHistoricalY(p, h),
                             t,
+                            h,
                         )
                     }
                 }
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_MOVE,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_MOVE, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
-                if ((flags and FLAG_CANCELED) == 0) {
+                val isPrimaryMouseRelease = mousePrimaryPressed
+                mousePrimaryPressed = false
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
+                if ((flags and FLAG_CANCELED) == 0 &&
+                    (event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE || isPrimaryMouseRelease)
+                ) {
                     performClick()
                 }
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                mousePrimaryPressed = false
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_CANCEL,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_CANCEL, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
@@ -733,30 +1587,221 @@ open class RuneView(
         }
     }
 
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (detached) return super.onHoverEvent(event)
+        val action = event.actionMasked
+        if (event.pointerCount <= 0) return super.onHoverEvent(event)
+        val tool = event.getToolType(0)
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS &&
+            tool != MotionEvent.TOOL_TYPE_ERASER &&
+            tool != MotionEvent.TOOL_TYPE_MOUSE
+        ) {
+            return super.onHoverEvent(event)
+        }
+        return when (action) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                emitPointerSample(action, event.flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
+                true
+            }
+            else -> super.onHoverEvent(event)
+        }
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (detached) return super.onGenericMotionEvent(event)
+        if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            return super.onGenericMotionEvent(event)
+        }
+        if (event.pointerCount <= 0) return super.onGenericMotionEvent(event)
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> {
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (hScroll == 0f && vScroll == 0f) {
+                    return super.onGenericMotionEvent(event)
+                }
+                val vc = ViewConfiguration.get(context)
+                val hFactorPx = if (Build.VERSION.SDK_INT >= 26) vc.scaledHorizontalScrollFactor else 0f
+                val vFactorPx = if (Build.VERSION.SDK_INT >= 26) vc.scaledVerticalScrollFactor else 0f
+                nativeScroll(
+                    event.getX(0),
+                    event.getY(0),
+                    hScroll,
+                    vScroll,
+                    hFactorPx,
+                    vFactorPx,
+                    event.metaState,
+                )
+                true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                if (Build.VERSION.SDK_INT < 23 || event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) {
+                    return super.onGenericMotionEvent(event)
+                }
+                val button = event.actionButton
+                if (button == 0) return super.onGenericMotionEvent(event)
+                val pressed = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                if (pressed) {
+                    if (button == MotionEvent.BUTTON_PRIMARY) {
+                        mousePrimaryPressed = true
+                    }
+                } else if (button == MotionEvent.BUTTON_PRIMARY) {
+                    mousePrimaryPressed = event.buttonState == 0
+                } else if (event.buttonState == 0) {
+                    mousePrimaryPressed = false
+                }
+                nativeMouseButton(
+                    pressed,
+                    event.getPointerId(0),
+                    button,
+                    event.getX(0),
+                    event.getY(0),
+                )
+                true
+            }
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> onHoverEvent(event)
+            else -> super.onGenericMotionEvent(event)
+        }
+    }
+
+    private fun activeDisplay(): Display? {
+        val viewDisplay = display
+        if (viewDisplay != null) return viewDisplay
+        if (Build.VERSION.SDK_INT >= 30) {
+            return try {
+                context.display
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return null
+    }
+
+    /** Called by Rust (UI thread) to align ADPF target work duration with the active display refresh rate. */
+    fun targetRefreshHz(): Float = maxDisplayRefreshHz()
+
+    private fun maxDisplayRefreshHz(): Float {
+        val d = activeDisplay() ?: return 0f
+        val fallback = d.refreshRate
+        var best = if (fallback.isFinite() && fallback > 0f) fallback else 0f
+        try {
+            val current = d.mode
+            val w = current.physicalWidth
+            val h = current.physicalHeight
+            for (mode in d.supportedModes) {
+                if (mode.physicalWidth == w && mode.physicalHeight == h) {
+                    val hz = mode.refreshRate
+                    if (hz.isFinite() && hz > best) {
+                        best = hz
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to Display.getRefreshRate() when a virtual display omits mode lists.
+        }
+        return best
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface?, hz: Float) {
+        if (Build.VERSION.SDK_INT < 30) return
+        if (surface == null || !surface.isValid) {
+            if (hz == 0f) votedRefreshHz = 0f
+            return
+        }
+        if (votedRefreshHz == hz) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(
+                    hz,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else {
+                surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+            votedRefreshHz = hz
+        } catch (_: Throwable) {
+            // Ignore environments or mock surfaces that refuse frame-rate votes.
+        }
+    }
+
+    private fun voteHighRefreshRate(surface: Surface?) {
+        if (Build.VERSION.SDK_INT < 30) return
+        val targetHz = maxDisplayRefreshHz()
+        if (targetHz > BASE_REFRESH_HZ) {
+            applySurfaceFrameRate(surface, targetHz)
+        } else {
+            clearRefreshRateVote(surface)
+        }
+    }
+
+    private fun clearRefreshRateVote(surface: Surface?) {
+        if (votedRefreshHz <= 0f) return
+        applySurfaceFrameRate(surface, 0f)
+    }
+
+    private fun attachSurface(holder: SurfaceHolder, widthPx: Int, heightPx: Int): Boolean {
+        if (detached) return false
+        votedRefreshHz = 0f
+        voteHighRefreshRate(holder.surface)
+        val attached = nativeSurfaceCreated(holder.surface, widthPx, heightPx, density(), isDarkMode())
+        surfaceAttached = attached
+        return attached
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (detached) return
         val frame = holder.surfaceFrame
         val w = if (frame.width() > 0) frame.width() else width
         val h = if (frame.height() > 0) frame.height() else height
-        nativeSurfaceCreated(holder.surface, w, h, density(), isDarkMode())
+        attachSurface(holder, w, h)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            attachSurface(holder, width, height)
+            return
+        }
+        voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
     }
 
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        } else {
+            nativeWake()
+        }
+    }
+
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceAttached = false
+        mousePrimaryPressed = false
+        votedRefreshHz = 0f
         selectionOverlay.dismissAll()
         cancelFrame()
-        nativeSurfaceDestroyed()
+        if (!detached) {
+            nativeSurfaceDestroyed()
+        }
     }
 
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
-        nativeFrame()
+        if (detached) return
+        val lagNanos = if (frameTimeNanos > 0L) System.nanoTime() - frameTimeNanos else 0L
+        nativeFrame(lagNanos)
     }
 
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
     fun scheduleFrame() {
+        if (detached) return
         if (!frameScheduled) {
             frameScheduled = true
             Choreographer.getInstance().postFrameCallback(this)
@@ -776,16 +1821,18 @@ open class RuneView(
 
     /** Called by Rust (UI thread) when a runtime timer needs a wake after [delayMs] ms. */
     fun scheduleWakeAfter(delayMs: Long) {
+        if (detached) return
         mainHandler.removeCallbacks(timerWakeRunnable)
         mainHandler.postDelayed(timerWakeRunnable, delayMs.coerceAtLeast(1L))
     }
 
     /** Called by Rust (UI thread) when scroll-paced accessibility sync needs a delayed wake. */
     fun scheduleA11yWakeAfter(attempt: Long, delayMs: Long) {
+        if (detached) return
         cancelA11yWake()
         val runnable = Runnable {
             a11yWakeRunnable = null
-            nativeA11yWake(attempt)
+            if (!detached) nativeA11yWake(attempt)
         }
         a11yWakeRunnable = runnable
         mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(1L))
@@ -797,9 +1844,35 @@ open class RuneView(
         a11yWakeRunnable = null
     }
 
+    /** Called by Rust (UI thread) when a titled pane (dialog, sheet, or page) changes on API 28+. */
+    fun sendA11yPaneEvent(
+        virtualViewId: Int,
+        changeType: Int,
+        title: String?,
+        className: String?,
+    ) {
+        if (detached || Build.VERSION.SDK_INT < 28) return
+        if (accessibilityManager?.isEnabled != true) return
+        val viewParent = parent ?: return
+        @Suppress("DEPRECATION")
+        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+        event.packageName = context.packageName
+        if (!className.isNullOrEmpty()) {
+            event.className = className
+        }
+        event.setSource(this, virtualViewId)
+        event.contentChangeTypes = changeType
+        if (!title.isNullOrEmpty()) {
+            event.text.add(title)
+        }
+        viewParent.requestSendAccessibilityEvent(this, event)
+    }
+
     /** Called by Rust from any thread (via JNI) when a [Waker] or [AppHandle] wakes the app. */
     fun postWake() {
-        mainHandler.post(wakeRunnable)
+        if (!detached) {
+            mainHandler.post(wakeRunnable)
+        }
     }
 
     /**
@@ -814,9 +1887,22 @@ open class RuneView(
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
     fun getClipboard(): RuneClipboard = clipboard
 
+    /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
+    fun getCredentials(): RuneCredentials = credentials
+
+    /**
+     * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
+     * `SpellCheckerSession.getSentenceSuggestions` check. Returns `false` when detached or when
+     * no system spell checker is installed or enabled.
+     */
+    fun requestSpellCheck(requestId: Long, text: String, maxSuggestions: Int): Boolean {
+        if (detached) return false
+        return spellChecker.check(requestId, text, maxSuggestions)
+    }
+
     /**
      * Called by Rust (UI thread) when the active window requests a translucent surface
-     * (`WindowOptions { transparent: true, .. }`) or returns to an opaque one.
+     * (`WindowOptions::default().transparent(true)`) or returns to an opaque one.
      *
      * Sets the [SurfaceHolder] buffer format to [PixelFormat.TRANSLUCENT] (or back to
      * [PixelFormat.OPAQUE]) so SurfaceFlinger composites per-pixel alpha from the GPU swapchain.
@@ -825,6 +1911,73 @@ open class RuneView(
         if (surfaceTranslucent == translucent) return
         surfaceTranslucent = translucent
         holder.setFormat(if (translucent) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE)
+    }
+
+    /**
+     * Called by Rust (UI thread) when the visible page stack's capture-exclusion state changes
+     * (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+     * `WindowHandle::set_exclude_from_capture`).
+     *
+     * Updates both the hosting [Activity] window's [WindowManager.LayoutParams.FLAG_SECURE] and
+     * this [SurfaceView]'s [setSecure] flag so screenshots, screen recordings, casting, and the
+     * Recents thumbnail stay aligned with Rune's state without recreating the Activity.
+     */
+    fun setExcludeFromCapture(exclude: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setExcludeFromCapture(exclude) }
+            return
+        }
+        if (detached) return
+        if (excludeFromCapture == exclude) {
+            applyWindowSecureFlag(exclude)
+            excludeFromCaptureRequested = true
+            return
+        }
+        applyExcludeFromCapture(exclude)
+        excludeFromCapture = exclude
+        excludeFromCaptureRequested = true
+    }
+
+    private fun hostActivity(): Activity? =
+        findActivity(context) ?: rootView?.context?.let { findActivity(it) }
+
+    private fun applyWindowSecureFlag(exclude: Boolean) {
+        val window = hostActivity()?.window ?: return
+        if (exclude) {
+            if ((window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) == 0) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                runeAppliedFlagSecure = true
+            }
+        } else if (runeAppliedFlagSecure) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            runeAppliedFlagSecure = false
+        }
+    }
+
+    private fun applyExcludeFromCapture(exclude: Boolean = excludeFromCapture) {
+        applyWindowSecureFlag(exclude)
+        if (surfaceSecure != exclude) {
+            setSecure(exclude)
+            surfaceSecure = exclude
+            if (surfaceAttached && isAttachedToWindow && visibility == VISIBLE) {
+                val hadFocus = hasFocus()
+                visibility = INVISIBLE
+                visibility = VISIBLE
+                if (hadFocus && !hasFocus()) {
+                    requestFocus()
+                }
+            }
+        }
+    }
+
+    /**
+     * Called by Rust (UI thread) when Rune's active hover/drag cursor changes, updating the
+     * system mouse [PointerIcon] on Android API 24+ (tablets, ChromeOS, Samsung DeX).
+     */
+    fun setPointerIconType(iconType: Int) {
+        if (detached || Build.VERSION.SDK_INT < 24 || currentPointerIconType == iconType) return
+        currentPointerIconType = iconType
+        setPointerIcon(PointerIcon.getSystemIcon(context, iconType))
     }
 
     /**
@@ -855,7 +2008,7 @@ open class RuneView(
      * before startup settled.
      */
     fun handleOpenUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
+        if (detached || url.isNullOrBlank()) return false
         return nativeOpenUrl(url)
     }
 
@@ -870,6 +2023,192 @@ open class RuneView(
         if (intent.action != Intent.ACTION_VIEW) return false
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
         return handleOpenUrl(intent.dataString)
+    }
+
+    /**
+     * Extracts shared plain text, subject, HTML, MIME type, and `content://` stream URIs from an
+     * [Intent.ACTION_SEND] or [Intent.ACTION_SEND_MULTIPLE] intent and forwards them to
+     * `App::on_share`.
+     *
+     * Returns `false` for non-share intents, intents replayed from Android Recents
+     * ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]), detached views, and empty shares.
+     */
+    fun handleShareIntent(intent: Intent?): Boolean {
+        if (detached || intent == null) return false
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return false
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+
+        val text = extractSharedText(intent, action)
+        val subject = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        val html = try {
+            intent.getStringExtra(Intent.EXTRA_HTML_TEXT)?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        val mime = intent.type?.ifEmpty { null }
+        val uris = extractSharedContentUris(intent, action)
+
+        if (text == null && subject == null && html == null && uris.isEmpty()) {
+            return false
+        }
+
+        val uriStrings = Array(uris.size) { i -> uris[i].toString() }
+        val names = Array(uris.size) { "" }
+        val mimes = Array(uris.size) { "" }
+        val sizes = LongArray(uris.size) { -1L }
+        for (i in uris.indices) {
+            val meta = querySharedDocumentMeta(uris[i])
+            names[i] = meta.name
+            mimes[i] = meta.mime
+            sizes[i] = meta.size
+        }
+        return nativeReceiveShare(text, subject, html, mime, uriStrings, names, mimes, sizes)
+    }
+
+    private fun extractSharedText(intent: Intent, action: String): String? {
+        val single = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        if (single != null) return single
+        if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = try {
+                intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+            } catch (_: Throwable) {
+                null
+            }
+            if (list != null && list.isNotEmpty()) {
+                val joined = list.mapNotNull { it?.toString()?.ifEmpty { null } }.joinToString("\n")
+                if (joined.isNotEmpty()) return joined
+            }
+        }
+        return null
+    }
+
+    private fun extractSharedContentUris(intent: Intent, action: String): List<Uri> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<Uri>()
+        fun addUri(uri: Uri?): Boolean {
+            if (result.size >= MAX_SHARED_FILES) return false
+            if (uri == null) return true
+            val scheme = uri.scheme ?: return true
+            if (!scheme.equals("content", ignoreCase = true)) return true
+            val key = uri.toString()
+            if (key.isNotEmpty() && seen.add(key)) {
+                result.add(uri)
+            }
+            return result.size < MAX_SHARED_FILES
+        }
+
+        if (action == Intent.ACTION_SEND) {
+            val single = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            addUri(single)
+        } else {
+            val multiple = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            if (multiple != null && multiple.isNotEmpty()) {
+                for (uri in multiple) {
+                    if (!addUri(uri)) break
+                }
+            } else {
+                val fallbackSingle = try {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+                addUri(fallbackSingle)
+            }
+        }
+
+        if (result.size < MAX_SHARED_FILES) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    if (!addUri(clip.getItemAt(i)?.uri)) break
+                }
+            }
+        }
+        return result
+    }
+
+    private class SharedDocumentMeta(
+        val name: String,
+        val mime: String,
+        val size: Long,
+    )
+
+    private fun querySharedDocumentMeta(uri: Uri): SharedDocumentMeta {
+        var displayName: String? = null
+        var size = -1L
+        val resolver = context.applicationContext.contentResolver
+        try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        val candidate = cursor.getString(nameIdx)
+                        if (!candidate.isNullOrEmpty()) {
+                            displayName = candidate
+                        }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val candidate = cursor.getLong(sizeIdx)
+                        if (candidate >= 0L) {
+                            size = candidate
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to URI segment / unknown size when a provider refuses metadata queries.
+        }
+        val mime = try {
+            resolver.getType(uri).orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val finalName = displayName
+            ?: uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.ifEmpty { null }
+            ?: "document"
+        return SharedDocumentMeta(name = finalName, mime = mime, size = size)
     }
 
     private fun findActivity(ctx: Context): Activity? {
@@ -1069,26 +2408,103 @@ open class RuneView(
     }
 
     fun onStart() {
-        nativeStart()
+        if (!detached) nativeStart()
     }
 
     fun onResume() {
+        if (detached) return
+        spellChecker.onResume()
+        voteHighRefreshRate(holder.surface)
+        registerAccessibilityObservers()
+        registerTimeFormatReceiver()
         syncLongPressTimeout()
+        syncSystemAppearance()
+        syncSystemAccessibility()
+        syncHourCycle()
+        syncTextScale()
+        syncLocales()
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        }
         nativeResume()
     }
 
     fun onPause() {
+        mousePrimaryPressed = false
+        clearRefreshRateVote(holder.surface)
         selectionOverlay.dismissAll()
         cancelFrame()
-        nativePause()
+        if (!detached) nativePause()
     }
 
     fun onStop() {
-        nativeStop()
+        if (!detached) nativeStop()
+    }
+
+    /**
+     * Forwards an Android [ComponentCallbacks2.onTrimMemory] level into Rune so it trims unused
+     * or unseen image, glyph/text, and GPU caches and invokes `App::on_rest` /
+     * `App::on_memory_warning` as appropriate.
+     *
+     * Safe to call from an embedding [Activity], a custom [android.app.Application.onTrimMemory],
+     * or while stopped; ignored while detached from a window or once [detachForConfigChange] /
+     * [onDestroy] has run.
+     */
+    fun onTrimMemory(level: Int) {
+        if (detached || destroyed || !isAttachedToWindow) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            nativeTrimMemory(level)
+        } else {
+            mainHandler.post {
+                if (detached || destroyed || !isAttachedToWindow) return@post
+                nativeTrimMemory(level)
+            }
+        }
+    }
+
+    /**
+     * Legacy [ComponentCallbacks2.onLowMemory] fallback for pre-Android 14 devices; forwards as
+     * `TRIM_MEMORY_COMPLETE` (80).
+     */
+    fun onLowMemory() {
+        onTrimMemory(TRIM_MEMORY_COMPLETE_LEVEL)
     }
 
     fun onDarkModeChanged(dark: Boolean) {
+        if (detached) return
         nativeDarkMode(dark)
+        syncSystemAppearance()
+        syncSystemAccessibility()
+    }
+
+    /**
+     * Forwards the Android system font scale (`Configuration.fontScale`) into
+     * `Cx::system_text_scale()`. Non-finite or non-positive values fall back to `1.0`.
+     */
+    fun onTextScaleChanged(fontScale: Float) {
+        if (!detached) nativeTextScale(fontScale)
+    }
+
+    /**
+     * Forwards the ordered BCP-47 locale tags (API 33+ `LocaleManager.getApplicationLocales()`
+     * merged ahead of `Configuration.locales`) into `rune::system_languages()`,
+     * `rune_i18n::system_languages()`, and `Cx::system_languages()`.
+     */
+    fun onLocalesChanged(languageTags: String) {
+        if (!detached) {
+            val merged = mergeLocaleTags(applicationLocaleTags(context), languageTags)
+            spellChecker.updateLocale(merged)
+            nativeSetLocales(merged)
+            syncHourCycle()
+        }
+    }
+
+    /**
+     * Forwards Android's 12/24-hour preference (`DateFormat.is24HourFormat(context)`) into
+     * `rune::system_hour_cycle()` and `Cx::system_hour_cycle()`.
+     */
+    fun onHourCycleChanged(is24Hour: Boolean) {
+        if (!detached) nativeSetHourCycle(is24Hour)
     }
 
     /**
@@ -1096,11 +2512,89 @@ open class RuneView(
      * in window physical pixels into `Cx::display_features()`.
      */
     fun onDisplayFeaturesChanged(packed: IntArray, density: Float = density()) {
-        nativeDisplayFeatures(packed, density)
+        if (!detached) nativeDisplayFeatures(packed, density)
     }
 
-    /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
-    fun handleBack(): Boolean = nativeBack()
+    /**
+     * Called by Rust (UI thread) whenever Rune's back-gesture interception state transitions
+     * between `false` (no active `on_back_gesture` handler, poppable overlay, or stacked page —
+     * letting Android play its native predictive back-to-home animation) and `true`.
+     */
+    fun setBackGestureInterceptEnabled(enabled: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setBackGestureInterceptEnabled(enabled) }
+            return
+        }
+        if (detached || backGestureInterceptEnabled == enabled) return
+        backGestureInterceptEnabled = enabled
+        onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */
+    fun handleBack(): Boolean = !detached && nativeBack()
+
+    /** Forwards Android 14+ predictive back `onBackStarted` to Rune. */
+    fun handleBackStarted(touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackStarted(touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackProgressed` to Rune. */
+    fun handleBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackProgressed(progress, touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackCancelled` to Rune. */
+    fun handleBackCancelled() {
+        if (!detached) nativeBackCancelled()
+    }
+
+    /**
+     * Forwards Android 14+ predictive back `onBackInvoked` (commit) to Rune.
+     *
+     * Returns `true` if Rune consumed the commit; `false` lets the Activity run its unhandled-back
+     * fallback.
+     */
+    fun handleBackCommitted(): Boolean = !detached && nativeBackCommitted()
+
+    /**
+     * Serializes Rune app state (`App::on_save_state`) and the in-activity page stack for
+     * [Activity.onSaveInstanceState].
+     *
+     * Returns `null` when detached/destroyed, when no app state or stacked pages need saving, or
+     * when the payload exceeds [MAX_SAVED_STATE_BYTES] (`256 KiB`), preventing Android Binder
+     * `TransactionTooLargeException`.
+     */
+    fun saveInstanceState(): ByteArray? {
+        if (detached || destroyed) return null
+        val bytes = nativeSaveState() ?: return null
+        if (bytes.isEmpty()) return null
+        if (bytes.size > MAX_SAVED_STATE_BYTES) {
+            Log.w(
+                TAG,
+                "Dropping saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+            )
+            return null
+        }
+        return bytes
+    }
+
+    /**
+     * Delivers saved state bytes into Rune (for custom hosts embedding [RuneView] directly).
+     *
+     * Payloads larger than [MAX_SAVED_STATE_BYTES] are rejected with a warning without throwing.
+     */
+    fun restoreSavedState(bytes: ByteArray?) {
+        if (detached || destroyed) return
+        if (bytes == null || bytes.isEmpty()) return
+        if (bytes.size > MAX_SAVED_STATE_BYTES) {
+            Log.w(
+                TAG,
+                "Dropping oversized saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+            )
+            return
+        }
+        nativeRestoreState(bytes)
+    }
 
     /**
      * Called by Rust (UI thread) to position or hide native selection handles, the drag magnifier,
@@ -1113,6 +2607,8 @@ open class RuneView(
         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
         hasMagnifier: Boolean, magX: Float, magY: Float,
         toolbarActions: Int,
+        spellSuggestions: Array<String>,
+        learnSpellingLabel: String?,
         rectLeft: Float, rectTop: Float, rectRight: Float, rectBottom: Float,
     ) {
         selectionOverlay.update(
@@ -1121,27 +2617,101 @@ open class RuneView(
             hasCaret, caretX, caretTop, caretBottom,
             hasMagnifier, magX, magY,
             toolbarActions,
+            spellSuggestions,
+            learnSpellingLabel,
             rectLeft, rectTop, rectRight, rectBottom,
         )
     }
 
-    fun onDestroy() {
+    private fun teardownViewCallbacks() {
+        detached = true
+        unregisterClockReceiver()
+        unregisterComponentCallbacks()
+        mousePrimaryPressed = false
+        imeEnabled = false
+        imeAutofillHint = null
+        imeAutofillOff = false
+        imeAcceptsContent = false
+        autofillFieldBounds.setEmpty()
+        onDocumentPick = null
+        onUserPresence = null
+        onBackGestureInterceptChanged = null
+        backGestureInterceptEnabled = false
+        holder.removeCallback(this)
+        setOnApplyWindowInsetsListener(null)
+        clearPreparedImeAnimation()
+        activeImeAnimations.clear()
+        if (Build.VERSION.SDK_INT >= 30) {
+            setWindowInsetsAnimationCallback(null)
+        }
+        unregisterNetworkCallback()
+        unregisterTimeFormatReceiver()
+        unregisterAccessibilityObservers()
+        unregisterCrossWindowBlurListener()
+        exitAutofillSession()
         selectionOverlay.dismissAll()
+        spellChecker.close()
+        clearRefreshRateVote(holder.surface)
+        votedRefreshHz = 0f
         cancelFrame()
+        removeCallbacks(showSoftInputRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    /**
+     * Detaches this view from the live Rust runtime without shutting it down so a recreated
+     * [Activity] can reclaim preserved pages, scroll offsets, focus, and text input by passing
+     * the returned token to `RuneView(context, libName, retainedHostToken)`.
+     *
+     * Releases all surface, window-inset, blur, autofill, overlay, IME, and Choreographer
+     * callbacks so the destroyed [Activity] and [RuneView] can be garbage-collected cleanly, and
+     * arms a bounded main-thread watchdog that calls `nativeDestroyParked(token)` if recreation
+     * is abandoned before a replacement [RuneView] claims the token. Safe to call more than once;
+     * subsequent calls return `0L`.
+     */
+    fun detachForConfigChange(): Long {
+        if (detached) return 0L
+        teardownViewCallbacks()
+        val token = nativeDetachForConfigChange()
+        parkedHostToken = token
+        if (token != 0L) {
+            scheduleParkedHostWatchdog(token)
+        }
+        return token
+    }
+
+    /**
+     * Opts into Rune's loopback-only live inspector socket (`127.0.0.1:<port>`, `[::1]:<port>`,
+     * or `localabstract:<name>`) in debuggable builds. Ignored in non-debuggable release APKs.
+     */
+    fun configureInspectSocket(endpoint: String?) {
+        if (detached || destroyed) return
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
+        nativeConfigureInspectSocket(endpoint)
+    }
+
+    fun onDestroy() {
+        destroyed = true
+        if (detached) return
+        teardownViewCallbacks()
+        val token = parkedHostToken
+        parkedHostToken = 0L
+        cancelParkedHostWatchdog(token)
         nativeDestroy()
     }
 
-    private external fun nativeInit()
+    private external fun nativeInit(languageTags: String)
     private external fun nativeSurfaceCreated(
         surface: Surface,
         width: Int,
         height: Int,
         density: Float,
         dark: Boolean,
-    )
+    ): Boolean
     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     private external fun nativeSurfaceDestroyed()
-    private external fun nativeFrame()
+    private external fun nativeFrame(lagNanos: Long)
     private external fun nativeInsets(
         top: Int,
         right: Int,
@@ -1150,24 +2720,82 @@ open class RuneView(
         imeBottom: Int,
         density: Float,
     )
+    private external fun nativeImeAnimationPrepare()
+    private external fun nativeImeAnimationCancelPrepare()
+    private external fun nativeImeAnimationStart()
+    private external fun nativeImeAnimationProgress(imeBottom: Int, density: Float)
+    private external fun nativeImeAnimationEnd(settledImeBottom: Int, density: Float)
     private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
+    private external fun nativeSystemAppearance(
+        hasAccent: Boolean,
+        accentArgb: Int,
+        hasSelection: Boolean,
+        selectionArgb: Int,
+        hasBlurState: Boolean,
+        blurEnabled: Boolean,
+    )
+    private external fun nativeSystemAccessibility(
+        hasAnimatorScale: Boolean,
+        animatorScale: Float,
+        hasAnimatorsEnabled: Boolean,
+        animatorsEnabled: Boolean,
+        highTextContrast: Boolean,
+        hasUiContrast: Boolean,
+        uiContrast: Float,
+    )
+    private external fun nativeTextScale(fontScale: Float)
+    private external fun nativeSetLocales(languageTags: String)
+    private external fun nativeSetHourCycle(is24Hour: Boolean)
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()
     private external fun nativeStop()
     private external fun nativeBack(): Boolean
+    private external fun nativeBackStarted(touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackCancelled()
+    private external fun nativeBackCommitted(): Boolean
     private external fun nativeTouch(
         action: Int,
         flags: Int,
         pointerId: Int,
+        toolType: Int,
+        buttonState: Int,
         xPx: Float,
         yPx: Float,
+        pressure: Float,
+        tiltRad: Float,
+        orientationRad: Float,
+        touchMajorPx: Float,
+        touchMinorPx: Float,
         timeMs: Long,
     )
+    private external fun nativeScroll(
+        xPx: Float,
+        yPx: Float,
+        hScroll: Float,
+        vScroll: Float,
+        hFactorPx: Float,
+        vFactorPx: Float,
+        metaState: Int,
+    )
+    private external fun nativeMouseButton(
+        pressed: Boolean,
+        pointerId: Int,
+        buttonBit: Int,
+        xPx: Float,
+        yPx: Float,
+    )
+    private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()
+    private external fun nativeDetachForConfigChange(): Long
+    private external fun nativeReattach(token: Long): Boolean
+    private external fun nativeTrimMemory(level: Int)
+    private external fun nativeClockChanged(kind: Int)
     private external fun nativeDestroy()
+    private external fun nativeConfigureInspectSocket(endpoint: String?)
     private external fun nativeFilePickResult(
         requestId: Long,
         uris: Array<String>,
@@ -1177,7 +2805,24 @@ open class RuneView(
     private external fun nativeFilePickError(requestId: Long, message: String)
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeOpenUrl(url: String): Boolean
+    private external fun nativeReceiveShare(
+        text: String?,
+        subject: String?,
+        html: String?,
+        mime: String?,
+        fileUris: Array<String>,
+        fileNames: Array<String>,
+        fileMimes: Array<String>,
+        fileSizes: LongArray,
+    ): Boolean
+    private external fun nativeSaveState(): ByteArray?
+    private external fun nativeRestoreState(bytes: ByteArray?)
     private external fun nativeCommitText(text: String)
+    private external fun nativeCommitContent(
+        mimeType: String,
+        bytes: ByteArray,
+        linkUri: String?,
+    ): Boolean
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
     private external fun nativeFinishComposingText()
@@ -1212,7 +2857,9 @@ open class RuneView(
     ): Boolean
     private external fun nativeA11yHover(action: Int, x: Float, y: Float): Boolean
     private external fun nativeA11yWake(attempt: Long)
-    private external fun nativeA11yNodeFlags(
+    private external fun nativeA11yNodeSemantics(
+        virtualViewId: Int,
+        focusType: Int,
         className: String,
         left: Int,
         top: Int,
@@ -1224,23 +2871,192 @@ open class RuneView(
         childCount: Int,
         focusable: Boolean,
         clickable: Boolean,
-    ): Int
+    ): String?
     private external fun nativeSelectionHandleGrab(kind: Int, xPx: Float, yPx: Float)
     private external fun nativeSelectionHandleMove(xPx: Float, yPx: Float)
     private external fun nativeSelectionHandleRelease()
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
+    private external fun nativeNetworkStatus(online: Boolean, expensive: Boolean, constrained: Boolean, kind: Int)
+    private external fun nativeSpellCheckResult(
+        requestId: Long,
+        offsetsUtf16: IntArray,
+        lengthsUtf16: IntArray,
+        suggestionCounts: IntArray,
+        flatSuggestions: Array<String>,
+    )
 
-    private companion object {
+    companion object {
+        /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
+        const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024
+        private const val TAG: String = "RuneView"
+        @Volatile
+        private var stagedSavedState: ByteArray? = null
+
+        /**
+         * Stages saved-state bytes read from `Activity.onCreate(savedInstanceState)` so
+         * [RuneView]'s `init` block attempts `nativeReattach` first, discards the staged bytes
+         * only when reattach succeeds, and otherwise forwards them to `nativeRestoreState` right
+         * before `nativeInit` (covering both cold restarts and failed reattach).
+         */
+        @JvmStatic
+        fun stageSavedState(bytes: ByteArray?) {
+            if (bytes == null || bytes.isEmpty()) {
+                stagedSavedState = null
+                return
+            }
+            if (bytes.size > MAX_SAVED_STATE_BYTES) {
+                Log.w(
+                    TAG,
+                    "Dropping oversized saved state (${bytes.size} bytes exceeds $MAX_SAVED_STATE_BYTES-byte limit)",
+                )
+                stagedSavedState = null
+                return
+            }
+            stagedSavedState = bytes
+        }
+
+        private fun takeStagedSavedState(): ByteArray? {
+            val bytes = stagedSavedState
+            stagedSavedState = null
+            return bytes
+        }
+
+        private const val CLOCK_CHANGE_TIME_ZONE = 0
+        private const val CLOCK_CHANGE_SYSTEM_CLOCK = 1
+        private const val CLOCK_CHANGE_SIGNIFICANT_TIME = 2
+        /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
+        private const val BASE_REFRESH_HZ: Float = 60.5f
+        /** Bounded timeout before an unclaimed config-change parked host is torn down. */
+        private const val PARKED_HOST_TIMEOUT_MS: Long = 15_000L
+        private val parkedWatchdogHandler = Handler(Looper.getMainLooper())
+        private var parkedWatchdogToken: Long = 0L
+        private var parkedWatchdogRunnable: Runnable? = null
+
+        private fun clearParkedHostWatchdog() {
+            parkedWatchdogRunnable?.let { parkedWatchdogHandler.removeCallbacks(it) }
+            parkedWatchdogRunnable = null
+            parkedWatchdogToken = 0L
+        }
+
+        private fun scheduleParkedHostWatchdog(token: Long) {
+            if (token == 0L) return
+            clearParkedHostWatchdog()
+            val runnable = Runnable {
+                if (parkedWatchdogToken == token) {
+                    parkedWatchdogToken = 0L
+                    parkedWatchdogRunnable = null
+                    nativeDestroyParked(token)
+                }
+            }
+            parkedWatchdogToken = token
+            parkedWatchdogRunnable = runnable
+            parkedWatchdogHandler.postDelayed(runnable, PARKED_HOST_TIMEOUT_MS)
+        }
+
+        private fun cancelParkedHostWatchdog(token: Long) {
+            if (token == 0L || parkedWatchdogToken != token) return
+            clearParkedHostWatchdog()
+        }
+
+        /**
+         * Destroys a parked native host if its [token] has not yet been reclaimed by a recreated
+         * [RuneView]. Safe no-op when [token] is `0L` or was already claimed.
+         */
+        @JvmStatic
+        fun destroyParkedHost(token: Long) {
+            if (token == 0L) return
+            cancelParkedHostWatchdog(token)
+            nativeDestroyParked(token)
+        }
+
+        internal fun mergeLocaleTags(appTags: String?, systemTags: String?): String {
+            val seenKeys = HashSet<String>()
+            val ordered = ArrayList<String>()
+            for (raw in arrayOf(appTags, systemTags)) {
+                if (raw.isNullOrEmpty()) continue
+                for (part in raw.split(',')) {
+                    val tag = part.trim()
+                    if (tag.isNotEmpty() && seenKeys.add(tag.lowercase(Locale.ROOT))) {
+                        ordered.add(tag)
+                    }
+                }
+            }
+            return ordered.joinToString(",")
+        }
+
+        private fun applicationLocaleTags(context: Context): String {
+            if (Build.VERSION.SDK_INT < 33) return ""
+            return try {
+                val lm = context.getSystemService(LocaleManager::class.java) ?: return ""
+                lm.applicationLocales.toLanguageTags()
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        internal fun resolveLocaleTags(context: Context, config: Configuration): String {
+            return mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())
+        }
+
+        @JvmStatic
+        private external fun nativeDestroyParked(token: Long): Boolean
+        private const val MAX_COMMIT_CONTENT_BYTES: Int = 25 * 1024 * 1024
+        private val SUPPORTED_CONTENT_MIME_TYPES: Array<String> = arrayOf(
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+        )
+
+        internal fun canonicalContentMime(raw: String?): String? {
+            val base = raw?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return null
+            return when (base) {
+                "image/png" -> "image/png"
+                "image/jpeg", "image/jpg" -> "image/jpeg"
+                "image/gif" -> "image/gif"
+                "image/webp" -> "image/webp"
+                else -> null
+            }
+        }
+
+        private fun readBoundedContent(stream: InputStream, maxBytes: Int): ByteArray? {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+
+        private const val SETTING_HIGH_TEXT_CONTRAST_ENABLED = "high_text_contrast_enabled"
+        /** `ComponentCallbacks2.TRIM_MEMORY_COMPLETE`, kept literal for API 34+ warning cleanliness. */
+        private const val TRIM_MEMORY_COMPLETE_LEVEL: Int = 80
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */
         private const val FLAG_CANCELED: Int = 0x20
+        /** API 24+ PointerIcon.TYPE_ARROW constant (avoids loading PointerIcon below API 24). */
+        private const val POINTER_ICON_ARROW: Int = 1000
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0
         private const val FLAG_HEADING = 1 shl 1
+        private const val A11Y_UNKNOWN_VIRTUAL_VIEW_ID = -2
+        private const val A11Y_FOCUS_NONE = 0
         private const val USER_PRESENCE_OK = 0
         private const val USER_PRESENCE_UNAVAILABLE = 1
         private const val USER_PRESENCE_NOT_ENROLLED = 2
         private const val USER_PRESENCE_CANCELLED = 3
         private const val USER_PRESENCE_LOCKED_OUT = 4
         private const val USER_PRESENCE_FAILED = 5
+        /** Upper bound on stream URIs accepted from a single share intent (matches Rust `MAX_SHARED_FILES`). */
+        private const val MAX_SHARED_FILES: Int = 256
+        private const val NETWORK_KIND_OFFLINE = 1
+        private const val NETWORK_KIND_WIFI = 2
+        private const val NETWORK_KIND_CELLULAR = 3
+        private const val NETWORK_KIND_WIRED = 4
+        private const val NETWORK_KIND_OTHER = 5
     }
 }

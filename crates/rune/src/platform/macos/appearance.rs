@@ -7,14 +7,23 @@
 
 #![allow(unsafe_code)]
 
+use crate::window::{MacSystemDarkCache, resolve_macos_system_dark};
+use objc2::{
+    ClassType, MainThreadMarker, Message, msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject, ClassBuilder, Sel},
+    sel,
+};
+use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSApplication, NSWindow};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSUserDefaults, ns_string};
 use std::{
     cell::Cell,
     ffi::c_void,
-    sync::{Arc, Mutex, Weak, atomic::{AtomicUsize, Ordering}},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
-use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::{AnyClass, AnyObject, Sel}, sel};
-use objc2_foundation::{NSString, NSUserDefaults, ns_string};
-use crate::window::{MacSystemDarkCache, parse_macos_interface_style};
 
 type Observe = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut c_void);
 
@@ -30,6 +39,10 @@ unsafe extern "C" {
     static NSKeyValueChangeOldKey: *mut AnyObject;
     static NSKeyValueChangeNewKey: *mut AnyObject;
 }
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSApp: *mut AnyObject;
+}
 
 const RETAIN_NONATOMIC: usize = 1;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -39,7 +52,7 @@ static LAST_APPEARANCE: u8 = 0;
 #[doc(hidden)]
 pub fn install() {
     if ORIGINAL.load(Ordering::Relaxed) != 0 { return; }
-    let (Some(delegate), Some(object)) = (AnyClass::get(c"WinitWindowDelegate"), AnyClass::get(c"NSObject")) else { return };
+    let (Some(delegate), Some(object)) = (AnyClass::get(c"RuneWindowDelegate"), AnyClass::get(c"NSObject")) else { return };
     let selector = sel!(observeValueForKeyPath:ofObject:change:context:);
     // SAFETY: called on the main thread after winit registers `WinitWindowDelegate`; `delegate` and `object`
     // are valid classes, `ORIGINAL` is stored before swapping the IMP, and `observe` matches the KVO selector ABI.
@@ -92,68 +105,169 @@ unsafe extern "C" fn observe(this: *mut AnyObject, cmd: Sel, key_path: *mut AnyO
     }
 }
 
+/// Returns the existing `NSApplication` singleton on the main thread, or `None` if AppKit's
+/// global `NSApp` has not been initialized yet.
+///
+/// Checking `NSApp` before calling `NSApplication::sharedApplication` ensures queries before
+/// winit initializes its `WinitApplication` subclass never prematurely create a plain
+/// `NSApplication` (which would cause winit 0.30 to panic).
+pub(crate) fn existing_shared_app(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
+    // SAFETY: main thread (`mtm`); `NSApp` is AppKit's global `NSApplication *`, NULL until
+    // `+[NSApplication sharedApplication]` (or winit's `WinitApplication`) initializes it.
+    let raw: *mut AnyObject = unsafe { (&raw const NSApp).read() };
+    if raw.is_null() {
+        return None;
+    }
+    Some(NSApplication::sharedApplication(mtm))
+}
+
 /// Applies `scheme` to `NSApplication.sharedApplication.appearance` on the main thread:
 /// `nil` for `System`, `NSAppearanceNameAqua` for `Light`, and `NSAppearanceNameDarkAqua`
 /// for `Dark`. Native menus, open/save panels, traffic lights, system materials, and
 /// windows without a per-window override follow it.
 pub(crate) fn set_app_appearance(scheme: crate::ColorScheme) {
-    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-    set_object_appearance(&app, scheme);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(app) = existing_shared_app(mtm) else {
+        return;
+    };
+    // Snapshot the live OS appearance before an app-wide override masks `NSApp.effectiveAppearance`,
+    // so under Appearance -> Auto `Cx::system_dark()` preserves the true OS state instead of
+    // falling back to a stale `AppleInterfaceStyle` entry.
+    if scheme != crate::ColorScheme::System
+        && let Some(dark) = live_app_effective_dark(&app)
+        && SYSTEM_DARK.refresh(dark).1
+    {
+        redraw_theme_windows();
+    }
+    set_object_appearance(&*app, scheme);
 }
 
 /// Applies `scheme` to an `NSWindow` (or `NSPanel`) on the main thread.
-pub(crate) fn set_window_appearance(window: &objc2_app_kit::NSWindow, scheme: crate::ColorScheme) {
+pub(crate) fn set_window_appearance(window: &NSWindow, scheme: crate::ColorScheme) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
     set_object_appearance(window, scheme);
 }
 
-fn set_object_appearance(target: &AnyObject, scheme: crate::ColorScheme) {
+fn set_object_appearance(
+    target: &(impl NSAppearanceCustomization + Message),
+    scheme: crate::ColorScheme,
+) {
+    if !target.respondsToSelector(sel!(setAppearance:)) {
+        return;
+    }
     objc2::rc::autoreleasepool(|_| {
         let appearance = resolve_appearance(scheme);
-        // SAFETY: called on the main thread; `target` conforms to `NSAppearanceCustomization`
-        // (`NSApplication` or `NSWindow`) and `setAppearance:` accepts an `NSAppearance` or `nil`.
-        unsafe { let _: () = msg_send![target, setAppearance: appearance]; }
+        target.setAppearance(appearance.as_deref());
     });
 }
 
-fn resolve_appearance(scheme: crate::ColorScheme) -> *mut AnyObject {
-    let name = match scheme.macos_appearance_name() {
-        None => return std::ptr::null_mut(),
-        Some("NSAppearanceNameAqua") => ns_string!("NSAppearanceNameAqua"),
-        Some("NSAppearanceNameDarkAqua") => ns_string!("NSAppearanceNameDarkAqua"),
-        Some(_) => return std::ptr::null_mut(),
+fn resolve_appearance(scheme: crate::ColorScheme) -> Option<Retained<NSAppearance>> {
+    resolve_appearance_named(scheme.macos_appearance_name())
+}
+
+fn resolve_appearance_named(name: Option<&str>) -> Option<Retained<NSAppearance>> {
+    let name = match name? {
+        "NSAppearanceNameAqua" => ns_string!("NSAppearanceNameAqua"),
+        "NSAppearanceNameDarkAqua" => ns_string!("NSAppearanceNameDarkAqua"),
+        _ => return None,
     };
-    let Some(class) = AnyClass::get(c"NSAppearance") else { return std::ptr::null_mut() };
-    // SAFETY: `class` is `NSAppearance`, `name` is a static `NSString`, and
-    // `+appearanceNamed:` returns an autoreleased `NSAppearance` or `nil`.
-    unsafe { msg_send![class, appearanceNamed: name] }
+    AnyClass::get(c"NSAppearance")?;
+    NSAppearance::appearanceNamed(name)
 }
 
 static SYSTEM_DARK: MacSystemDarkCache = MacSystemDarkCache::new();
 static THEME_WINDOWS: Mutex<Vec<Weak<winit::window::Window>>> = Mutex::new(Vec::new());
 
-/// Reads the macOS OS dark-mode preference from `defaults` (`AppleInterfaceStyle`),
-/// independent of any per-window (`NSWindow.appearance`) or app-wide (`NSApplication.appearance`)
-/// `ColorScheme` override.
-fn read_system_dark_from(defaults: &AnyObject) -> bool {
+/// Resolves whether an AppKit `NSAppearance` matches dark mode (`NSAppearanceNameDarkAqua`) or
+/// light mode (`NSAppearanceNameAqua`) via `bestMatchFromAppearancesWithNames:`.
+fn appearance_is_dark(appearance: &NSAppearance) -> Option<bool> {
     objc2::rc::autoreleasepool(|_| {
-        // SAFETY: `defaults` is a live `NSUserDefaults` instance (`NSUserDefaults` is thread-safe)
-        // and `stringForKey:` returns a retained/autoreleased `NSString` or `nil`.
-        let style: Option<Retained<NSString>> =
-            unsafe { msg_send![defaults, stringForKey: ns_string!("AppleInterfaceStyle")] };
-        parse_macos_interface_style(style.map(|s| s.to_string()).as_deref())
+        let aqua = ns_string!("NSAppearanceNameAqua");
+        let dark = ns_string!("NSAppearanceNameDarkAqua");
+        let names = NSArray::from_slice(&[aqua, dark]);
+        let best = appearance.bestMatchFromAppearancesWithNames(&names)?;
+        if best.isEqualToString(dark) {
+            Some(true)
+        } else if best.isEqualToString(aqua) {
+            Some(false)
+        } else {
+            None
+        }
     })
 }
 
-/// Returns the cached macOS OS dark-mode preference, sampling `NSUserDefaults` on first read.
-pub(crate) fn system_dark() -> bool {
-    SYSTEM_DARK.get_or_init(|| read_system_dark_from(&NSUserDefaults::standardUserDefaults()))
+/// Returns whether `NSApplication.effectiveAppearance` is dark when no app-wide
+/// `NSApplication.appearance` override is active (`NSApp.appearance == nil`).
+///
+/// Per-window `NSWindow.appearance` overrides do not affect `NSApp.effectiveAppearance`, so this
+/// reflects the live OS appearance even under System Settings -> Appearance -> Auto where
+/// `NSUserDefaults`'s `AppleInterfaceStyle` can stay stale.
+fn live_app_effective_dark(app: &NSApplication) -> Option<bool> {
+    objc2::rc::autoreleasepool(|_| {
+        if !app.respondsToSelector(sel!(effectiveAppearance)) || app.appearance().is_some() {
+            return None;
+        }
+        appearance_is_dark(&app.effectiveAppearance())
+    })
 }
 
-/// Re-samples `AppleInterfaceStyle` from `NSUserDefaults`, updates the cache, and returns the
-/// current OS dark-mode preference.
+fn live_app_effective_dark_on_main() -> Option<bool> {
+    let mtm = MainThreadMarker::new()?;
+    let app = existing_shared_app(mtm)?;
+    live_app_effective_dark(&app)
+}
+
+/// Reads the macOS OS dark-mode preference from `live_app_dark` (when `NSApp.appearance == nil`)
+/// and `defaults` (`AppleInterfaceStyle` / `AppleInterfaceStyleSwitchesAutomatically`), preserving
+/// `cached_dark` when Auto mode is active and an app-wide override masks `NSApp.effectiveAppearance`.
+fn read_system_dark_with(
+    defaults: &NSUserDefaults,
+    live_app_dark: Option<bool>,
+    cached_dark: Option<bool>,
+) -> bool {
+    if let Some(dark) = live_app_dark {
+        return dark;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let switches_automatically =
+            defaults.boolForKey(ns_string!("AppleInterfaceStyleSwitchesAutomatically"));
+        let style = defaults.stringForKey(ns_string!("AppleInterfaceStyle"));
+        resolve_macos_system_dark(
+            None,
+            style.map(|s| s.to_string()).as_deref(),
+            switches_automatically,
+            cached_dark,
+        )
+    })
+}
+
+fn sample_system_dark() -> bool {
+    if let Some(dark) = live_app_effective_dark_on_main() {
+        return dark;
+    }
+    read_system_dark_with(
+        &NSUserDefaults::standardUserDefaults(),
+        None,
+        SYSTEM_DARK.get(),
+    )
+}
+
+/// Returns the cached macOS OS dark-mode preference, sampling live `NSApp.effectiveAppearance`
+/// (with `NSUserDefaults` fallback) on first read.
+/// Under Appearance -> Auto with an app-wide `ColorScheme` override, holds the last cached OS dark state until the override is removed.
+pub(crate) fn system_dark() -> bool {
+    SYSTEM_DARK.get_or_init(sample_system_dark)
+}
+
+/// Re-samples the macOS OS dark-mode preference from live `NSApp.effectiveAppearance` (when no
+/// app-wide `NSApplication.appearance` override is active) or `NSUserDefaults`, updates the
+/// cache, and returns the current OS dark-mode preference.
 pub(crate) fn reread_system_dark() -> bool {
-    let dark = read_system_dark_from(&NSUserDefaults::standardUserDefaults());
+    let dark = sample_system_dark();
     SYSTEM_DARK.refresh(dark).0
 }
 
@@ -169,7 +283,7 @@ fn redraw_theme_windows() {
 }
 
 fn refresh_system_dark_and_redraw() {
-    let dark = read_system_dark_from(&NSUserDefaults::standardUserDefaults());
+    let dark = sample_system_dark();
     if SYSTEM_DARK.refresh(dark).1 {
         redraw_theme_windows();
     }
@@ -218,15 +332,105 @@ impl Drop for ThemeObserver {
     }
 }
 
-/// Observes `AppleInterfaceThemeChangedNotification` via
-/// `NSDistributedNotificationCenter.defaultCenter` once per process on the main thread,
-/// dispatching onto `NSOperationQueue.mainQueue` so `Window::request_redraw` always runs on the
-/// main thread.
+fn app_appearance_observer() -> Option<*mut AnyObject> {
+    static OBSERVER: OnceLock<usize> = OnceLock::new();
+    let made = *OBSERVER.get_or_init(|| {
+        const NAME: &std::ffi::CStr = c"RuneSystemAppearanceObserver";
+        let class = AnyClass::get(NAME).or_else(|| {
+            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
+            // SAFETY: `on_app_effective_appearance_changed` matches
+            // `observeValueForKeyPath:ofObject:change:context:` (three objects and a pointer, void).
+            unsafe {
+                builder.add_method(
+                    sel!(observeValueForKeyPath:ofObject:change:context:),
+                    on_app_effective_appearance_changed as extern "C" fn(_, _, _, _, _, _),
+                );
+            }
+            Some(builder.register())
+        });
+        let Some(class) = class else { return 0 };
+        // SAFETY: `+new` on an `NSObject` subclass returns a retained instance kept for the process.
+        let made: *mut AnyObject = unsafe { msg_send![class, new] };
+        made as usize
+    });
+    (made != 0).then_some(made as *mut AnyObject)
+}
+
+static EFFECTIVE_APPEARANCE_KVO_CTX: u8 = 0;
+
+fn effective_appearance_kvo_context() -> *mut c_void {
+    (&raw const EFFECTIVE_APPEARANCE_KVO_CTX).cast_mut().cast()
+}
+
+extern "C" fn on_app_effective_appearance_changed(
+    _: &AnyObject,
+    _: Sel,
+    _key: *mut AnyObject,
+    _object: *mut AnyObject,
+    _change: *mut AnyObject,
+    context: *mut c_void,
+) {
+    if context != effective_appearance_kvo_context() {
+        return;
+    }
+    if std::panic::catch_unwind(|| {
+        if MainThreadMarker::new().is_some() {
+            refresh_system_dark_and_redraw();
+        } else {
+            crate::platform::main_queue::on_main(refresh_system_dark_and_redraw);
+        }
+    })
+    .is_err()
+    {
+        eprintln!("rune: macOS effectiveAppearance KVO callback panicked");
+    }
+}
+
+fn watch_app_effective_appearance(mtm: MainThreadMarker) {
+    thread_local! {
+        static WATCHING_APP_APPEARANCE: Cell<bool> = const { Cell::new(false) };
+    }
+    if WATCHING_APP_APPEARANCE.get() {
+        return;
+    }
+    let Some(app) = existing_shared_app(mtm) else {
+        return;
+    };
+    if !app.respondsToSelector(sel!(effectiveAppearance)) {
+        WATCHING_APP_APPEARANCE.set(true);
+        return;
+    }
+    let Some(observer) = app_appearance_observer() else {
+        return;
+    };
+    WATCHING_APP_APPEARANCE.set(true);
+    let context = effective_appearance_kvo_context();
+    // SAFETY: main thread; `NSApplication` is KVO-compliant for `effectiveAppearance`, `context`
+    // is a unique process-lifetime static address, and `observer` is a process-lifetime singleton
+    // (`OnceLock`) so it is never removed or freed.
+    unsafe {
+        let _: () = msg_send![
+            &*app,
+            addObserver: observer,
+            forKeyPath: ns_string!("effectiveAppearance"),
+            options: 0usize,
+            context: context
+        ];
+    }
+}
+
+/// Observes both `NSApplication.effectiveAppearance` (KVO, catching Appearance -> Auto flips even
+/// when `AppleInterfaceStyle` stays stale) and `AppleInterfaceThemeChangedNotification` via
+/// `NSDistributedNotificationCenter.defaultCenter` once per process on the main thread.
 fn watch_system_dark() {
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
-    if MainThreadMarker::new().is_none() || WATCHING.replace(true) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    watch_app_effective_appearance(mtm);
+    if WATCHING.replace(true) {
         return;
     }
     let distributed_center: Option<Retained<AnyObject>> =
@@ -249,12 +453,12 @@ fn watch_system_dark() {
             std::mem::forget(observer);
         }
     }
-    // Sample after installing the observer so an OS theme flip racing startup is never missed.
+    // Sample after installing observers so an OS theme flip racing startup is never missed.
     refresh_system_dark_and_redraw();
 }
 
-/// Registers `window` to redraw whenever macOS broadcasts `AppleInterfaceThemeChangedNotification`
-/// with a changed `AppleInterfaceStyle`.
+/// Registers `window` to redraw whenever macOS changes its OS appearance (via
+/// `NSApp.effectiveAppearance` KVO or `AppleInterfaceThemeChangedNotification`).
 pub(crate) fn follow_system_dark(window: &Arc<winit::window::Window>) {
     let weak = Arc::downgrade(window);
     {
@@ -268,140 +472,5 @@ pub(crate) fn follow_system_dark(window: &Arc<winit::window::Window>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use objc2::rc::Allocated;
-
-    struct TestDefaultsSuite {
-        name: Retained<NSString>,
-        defaults: Retained<AnyObject>,
-    }
-
-    impl TestDefaultsSuite {
-        fn new(suffix: &str) -> Self {
-            let name = NSString::from_str(&format!(
-                "co.anomaly.rune.appearance-test.{}.{suffix}",
-                std::process::id(),
-            ));
-            let cls = AnyClass::get(c"NSUserDefaults").expect("NSUserDefaults class");
-            // SAFETY: `alloc` + `initWithSuiteName:` returns a retained `NSUserDefaults` for the
-            // isolated test suite; `Drop` removes its persistent domain.
-            let defaults = unsafe {
-                let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
-                let init: Option<Retained<AnyObject>> =
-                    msg_send![alloc, initWithSuiteName: &*name];
-                init.expect("initWithSuiteName:")
-            };
-            Self { name, defaults }
-        }
-
-        fn set_interface_style(&self, value: Option<&str>) {
-            let key = ns_string!("AppleInterfaceStyle");
-            // SAFETY: `self.defaults` is a live `NSUserDefaults` owned by this test.
-            unsafe {
-                match value {
-                    Some(v) => {
-                        let ns = NSString::from_str(v);
-                        let _: () = msg_send![&*self.defaults, setObject: &*ns, forKey: key];
-                    }
-                    None => {
-                        let _: () = msg_send![&*self.defaults, removeObjectForKey: key];
-                    }
-                }
-            }
-        }
-    }
-
-    impl Drop for TestDefaultsSuite {
-        fn drop(&mut self) {
-            // SAFETY: `self.defaults` is a live `NSUserDefaults` owned by this test.
-            unsafe {
-                let _: () =
-                    msg_send![&*self.defaults, removePersistentDomainForName: &*self.name];
-            }
-        }
-    }
-
-    #[test]
-    fn reads_apple_interface_style_independently_of_baseline() {
-        let baseline = read_system_dark_from(&NSUserDefaults::standardUserDefaults());
-        assert_eq!(reread_system_dark(), baseline);
-        assert_eq!(system_dark(), baseline);
-
-        let suite = TestDefaultsSuite::new("read");
-        assert_eq!(read_system_dark_from(&suite.defaults), baseline);
-
-        suite.set_interface_style(Some("Dark"));
-        assert!(read_system_dark_from(&suite.defaults));
-
-        suite.set_interface_style(Some("dark"));
-        assert!(read_system_dark_from(&suite.defaults));
-
-        suite.set_interface_style(Some("Light"));
-        assert!(!read_system_dark_from(&suite.defaults));
-
-        suite.set_interface_style(None);
-        assert_eq!(read_system_dark_from(&suite.defaults), baseline);
-    }
-
-    #[test]
-    fn theme_observer_refreshes_cache_dedupes_and_removes_on_drop() {
-        let center_cls =
-            AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-        // SAFETY: `NSNotificationCenter`'s `+new` returns a fresh retained instance.
-        let center: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
-        let suite = Arc::new(TestDefaultsSuite::new("observer"));
-        suite.set_interface_style(Some("Light"));
-
-        let cache = Arc::new(MacSystemDarkCache::new());
-        assert!(!cache.get_or_init(|| read_system_dark_from(&suite.defaults)));
-
-        let redraws = Arc::new(AtomicUsize::new(0));
-        let suite_cb = suite.clone();
-        let cache_cb = cache.clone();
-        let redraws_cb = redraws.clone();
-
-        let observer = ThemeObserver::register(center.clone(), std::ptr::null(), move || {
-            let dark = read_system_dark_from(&suite_cb.defaults);
-            if cache_cb.refresh(dark).1 {
-                redraws_cb.fetch_add(1, Ordering::SeqCst);
-            }
-        })
-        .expect("register ThemeObserver");
-
-        let post = || {
-            // SAFETY: `center` is a live `NSNotificationCenter` owned by this test; null queue
-            // delivers synchronously on the posting thread.
-            unsafe {
-                let _: () = msg_send![
-                    &*center,
-                    postNotificationName: ns_string!("AppleInterfaceThemeChangedNotification"),
-                    object: std::ptr::null::<AnyObject>()
-                ];
-            }
-        };
-
-        // Light -> Dark triggers one redraw and updates the cache.
-        suite.set_interface_style(Some("Dark"));
-        post();
-        assert!(cache.get_or_init(|| unreachable!()));
-        assert_eq!(redraws.load(Ordering::SeqCst), 1);
-
-        // Duplicate notification with unchanged Dark triggers no redraw.
-        post();
-        assert_eq!(redraws.load(Ordering::SeqCst), 1);
-
-        // Dark -> Light triggers a second redraw.
-        suite.set_interface_style(Some("Light"));
-        post();
-        assert!(!cache.get_or_init(|| unreachable!()));
-        assert_eq!(redraws.load(Ordering::SeqCst), 2);
-
-        // Dropping the observer detaches it cleanly.
-        drop(observer);
-        suite.set_interface_style(Some("Dark"));
-        post();
-        assert!(!cache.get_or_init(|| unreachable!()));
-        assert_eq!(redraws.load(Ordering::SeqCst), 2);
-    }
-}
+#[path = "appearance_tests.rs"]
+mod tests;

@@ -33,12 +33,18 @@ fn reach_covers_softness_bleed_and_turned_glyphs_and_never_shrinks() {
 #[test]
 fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
     use crate::render::{KIND_GLYPH, KIND_IMAGE, KIND_RECT, KIND_SEGMENT};
-    let plan = |flags: u8| ShiftPlan {
-        mode: ShiftMode::Visible, ddx: 0.0, ddy: -24.0, ddx_px: 0.0, ddy_px: -24.0, shift_x: 0.0, shift_y: -24.0,
-        outer_clip: [0.0, 0.0, 400.0, 600.0], outer_paint_clip: [0.0, 0.0, 400.0, 600.0], outer_group_rect: [0.0; 4],
-        group_rect_moved: false, inh_base: 0, inh_full: 0, flags,
+    let plan = |flags: u16| ShiftPlan {
+        mode: ShiftMode::Visible, ddx: 0.0, ddy: -24.0, ddy64: -24.0, ddx_px: 0.0, ddy_px: -24.0, shift_x: 0.0, shift_y: -24.0,
+        old_dy: 0.0, new_dy: -24.0, old_rigid_y: 0.0, new_rigid_y: -24.0,
+        old_scroll_dy_err: 0.0, new_scroll_dy_err: 0.0, old_scroll_rigid_err: 0.0, new_scroll_rigid_err: 0.0,
+        has_scroll_err: false, recompute_drawn_y: false,
+        old_outer_clip: [0.0, 0.0, 400.0, 600.0], old_outer_paint_clip: [0.0, 0.0, 400.0, 600.0],
+        outer_clip: [0.0, 0.0, 400.0, 600.0], outer_paint_clip: [0.0, 0.0, 400.0, 600.0], clip_changed: false, outer_group_rect: [0.0; 4],
+        group_rect_moved: false, outer_fade_origin: crate::render::NO_CLIP, outer_paint_fade_origin: crate::render::NO_CLIP, fade_origin_changed: false,
+        inh_base: 0, inh_full: 0, flags, contain: 0, contain_x_shifted: false,
+        outer_snap_steady_x: 0.0, outer_snap_contain_x: 0.0, snap_layer: 0, edge_clipped: false,
     };
-    let shifted = |q: Instance, flags: u8| { let mut q = q; shift_instance(&mut q, &plan(flags)); q };
+    let shifted = |q: Instance, flags: u16| { let mut q = q; layers::shift_instance_at_depth(&mut q, &plan(flags), &mut 0); q };
     let wrapped = Instance { border: [12.0, 34.0, 50.0, 60.0], params: [0.0, KIND_IMAGE, 1.0, 3.0], ..quad(KIND_IMAGE, 0.0, 1.0) };
     assert_eq!(shifted(wrapped, 0).border, [12.0, 10.0, 50.0, 60.0], "a wrapped image's placement moves with it");
     let outline = Instance { radii: [101.5, 116.0, 0.75, 1.5], ..quad(KIND_GLYPH, 0.0, 0.0) };
@@ -114,11 +120,11 @@ fn near_rect_ulp_accepts_rounding_and_rejects_real_shifts() {
     // Jump scroll from a large pre-shift coordinate carries its ULP magnitude via ref_r without
     // hiding a real layout shift.
     let old = [0.0, 1358.4017_f32, 400.0, 1403.2017_f32];
-    let shifted = [0.0, 58.401733_f32, 400.0, 103.201733_f32];
-    let fresh = [0.0, 58.401855_f32, 400.0, 103.201855_f32];
+    let shifted = [0.0, 58.401733_f32, 400.0, 103.20174_f32];
+    let fresh = [0.0, 58.401855_f32, 400.0, 103.20186_f32];
     assert!(near_rect(fresh, shifted, old, false));
-    assert!(!near_rect([0.0, 58.411733, 400.0, 103.201733], shifted, old, false));
-    assert!(!near_rect([0.0, 58.401733 + 1.0 / 64.0, 400.0, 103.201733], shifted, old, false));
+    assert!(!near_rect([0.0, 58.41173, 400.0, 103.20174], shifted, old, false));
+    assert!(!near_rect([0.0, 58.401733 + 1.0 / 64.0, 400.0, 103.20174], shifted, old, false));
 
     // Non-finite ref_r cannot inflate tolerance; f32::MAX does not overflow ULP computation.
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

@@ -1,6 +1,6 @@
 //! [`ScriptError`] and [`JsError`]: structured errors reported instead of panicking.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use psychoscript::{Diagnostic, DiagnosticKind};
 
@@ -63,7 +63,7 @@ impl From<Diagnostic> for ScriptError {
         if let Some((line, col)) = diag.location
             && !message.contains(&format!(":{line}:{col}"))
         {
-            message.push_str(&format!(" ({line}:{col})"));
+            write!(message, " ({line}:{col})").ok();
         }
         ScriptError { kind, message }
     }
@@ -91,9 +91,10 @@ impl JsError {
     }
 
     pub fn type_error(message: impl Into<String>) -> Self {
+        let message: String = message.into();
         JsError {
             kind: ErrorKind::Runtime,
-            message: format!("TypeError: {}", message.into()),
+            message: ["TypeError: ", message.as_str()].concat(),
         }
     }
 

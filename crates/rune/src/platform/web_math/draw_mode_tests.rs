@@ -31,12 +31,14 @@ const ALL_MODES: [WebDrawMode; 13] = [
     WebDrawMode::Moving,
 ];
 
-const ALL_EVENTS: [WebDrawEvent; 19] = [
+const ALL_EVENTS: [WebDrawEvent; 22] = [
     WebDrawEvent::WebGlLostPause,
     WebDrawEvent::WebGlLostFallback { has_cpu_canvas: true },
     WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false },
     WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: true },
     WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: false },
+    WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: true },
+    WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false },
     WebDrawEvent::TerminalLatch,
     WebDrawEvent::PendingGpuFailed { restoring: false },
     WebDrawEvent::PendingGpuFailed { restoring: true },
@@ -44,6 +46,7 @@ const ALL_EVENTS: [WebDrawEvent; 19] = [
     WebDrawEvent::PendingGpuReady { restoring: true },
     WebDrawEvent::HandoverCompleted,
     WebDrawEvent::HandoverTimedOut,
+    WebDrawEvent::HandoverFailed,
     WebDrawEvent::WebGpuLostPause,
     WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: true },
     WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: false },
@@ -126,7 +129,7 @@ impl DevDraw {
         webgl_restoring: bool,
     ) -> bool {
         // handover.rs + cpu_canvas.rs literal boolean expression
-        let is_cpu_first = start == WebStart::CpuFirst;
+        let is_cpu_first = start.is_cpu_first();
         let cpu_not_failed = matches!(self, Self::Cpu { failed: false });
         let is_cpu_or_context_lost = matches!(self, Self::Cpu { .. } | Self::ContextLost);
         (presented || cpu_blocked_on_gpu)
@@ -157,8 +160,9 @@ impl DevDraw {
                 }
                 _ => Vec::new(),
             },
-            // handover.rs failed_shader
-            WebDrawEvent::ShaderFailedFallback { has_cpu_canvas } => match *self {
+            // handover/loss.rs failed_shader & handle_swapchain_error
+            WebDrawEvent::ShaderFailedFallback { has_cpu_canvas }
+            | WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas } => match *self {
                 Self::HandingOver => {
                     *self = Self::Cpu { failed: true };
                     vec![DevEffect::EnterCpuFailed { clear_last_presented: true }]
@@ -214,8 +218,8 @@ impl DevDraw {
                 }
                 _ => Vec::new(),
             },
-            // handover.rs fail_handover_timeout
-            WebDrawEvent::HandoverTimedOut => match *self {
+            // handover.rs fail_handover_timeout / fail_handover_gpu_error
+            WebDrawEvent::HandoverTimedOut | WebDrawEvent::HandoverFailed => match *self {
                 Self::HandingOver => {
                     *self = Self::Cpu { failed: true };
                     vec![DevEffect::EnterCpuFailed { clear_last_presented: false }]
@@ -290,7 +294,7 @@ fn assert_queries_match(mode: WebDrawMode, dev: DevDraw, ctx: &str) {
     assert_eq!(mode.can_recover_webgpu(), dev.can_recover_webgpu(), "can_recover_webgpu mismatch: {ctx}");
     for presented in [false, true] {
         for cpu_blocked in [false, true] {
-            for start in [WebStart::CpuFirst, WebStart::CpuOnly, WebStart::GpuFirst] {
+            for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu, WebStart::CpuOnly, WebStart::GpuFirst] {
                 for restoring in [false, true] {
                     let expected = dev.can_take_pending_gpu(presented, cpu_blocked, start, restoring);
                     assert_eq!(
@@ -469,6 +473,7 @@ fn apply_dev_host(draw: &mut DevDraw, webgl_restoring: &mut bool, start: WebStar
 fn exhaustive_host_lifecycle_walk_matches_dev_across_all_starts() {
     let starts = [
         (WebStart::CpuFirst, WebDrawMode::start_cpu(WebStart::CpuFirst), DevDraw::start_cpu(WebStart::CpuFirst)),
+        (WebStart::CpuFirstGpu, WebDrawMode::start_cpu(WebStart::CpuFirstGpu), DevDraw::start_cpu(WebStart::CpuFirstGpu)),
         (WebStart::CpuOnly, WebDrawMode::start_cpu(WebStart::CpuOnly), DevDraw::start_cpu(WebStart::CpuOnly)),
         (WebStart::GpuFirst, WebDrawMode::Gpu, DevDraw::Gpu),
     ];
@@ -505,8 +510,9 @@ fn exhaustive_host_lifecycle_walk_matches_dev_across_all_starts() {
 
 #[test]
 fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
-    // Initial start modes: CpuFirst awaits GPU; CpuOnly stays on CPU without marking a failure.
+    // Initial start modes: CpuFirst/CpuFirstGpu await GPU; CpuOnly stays on CPU without failure.
     assert_eq!(CpuReason::for_start(WebStart::CpuFirst), CpuReason::PendingGpu);
+    assert_eq!(CpuReason::for_start(WebStart::CpuFirstGpu), CpuReason::PendingGpu);
     assert_eq!(CpuReason::for_start(WebStart::CpuOnly), CpuReason::CpuOnly);
     assert_eq!(CpuReason::for_start(WebStart::GpuFirst), CpuReason::PendingGpu);
     for reason in ALL_CPU_REASONS {
@@ -514,14 +520,17 @@ fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
         assert_eq!(reason.allows_webgl_restore(), reason != CpuReason::PendingGpu);
     }
 
-    // Initial GPU acquisition failure: PendingGpu -> InitFailed with GpuFallbackStage::Init.
-    let mut mode = WebDrawMode::start_cpu(WebStart::CpuFirst);
-    let eff: Vec<_> = mode.step(WebDrawEvent::PendingGpuFailed { restoring: false }).into_iter().collect();
-    assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
-    assert_eq!(eff, [
-        WebDrawEffect::SetCpuReason(CpuReason::InitFailed),
-        WebDrawEffect::NotifyFallback(GpuFallbackStage::Init),
-    ]);
+    // Initial GPU acquisition failure: PendingGpu -> InitFailed with GpuFallbackStage::Init
+    // for both CpuFirst (Auto) and CpuFirstGpu (Gpu), staying alive gracefully on CPU canvas.
+    for start in [WebStart::CpuFirst, WebStart::CpuFirstGpu] {
+        let mut mode = WebDrawMode::start_cpu(start);
+        let eff: Vec<_> = mode.step(WebDrawEvent::PendingGpuFailed { restoring: false }).into_iter().collect();
+        assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
+        assert_eq!(eff, [
+            WebDrawEffect::SetCpuReason(CpuReason::InitFailed),
+            WebDrawEffect::NotifyFallback(GpuFallbackStage::Init),
+        ]);
+    }
 
     // Normal CPU-first startup -> HandingOver -> Gpu -> WebGL2 loss -> WebGlLost.
     let mut mode = WebDrawMode::start_cpu(WebStart::CpuFirst);
@@ -568,6 +577,22 @@ fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
         assert_eq!(m, WebDrawMode::Cpu(CpuReason::ShaderFailed));
     }
 
+    // Post-configure WebGPU swapchain failure enters InitFailed from both Gpu and HandingOver.
+    for start in [WebDrawMode::Gpu, WebDrawMode::HandingOver] {
+        let mut m = start;
+        assert_eq!(
+            m.step(WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: true }).into_iter().collect::<Vec<_>>(),
+            [WebDrawEffect::EnterCpu { reason: CpuReason::InitFailed, clear_last_presented: true }],
+        );
+        assert_eq!(m, WebDrawMode::Cpu(CpuReason::InitFailed));
+    }
+    let mut mode = WebDrawMode::HandingOver;
+    assert_eq!(
+        mode.step(WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false }).into_iter().collect::<Vec<_>>(),
+        [WebDrawEffect::EnterCpu { reason: CpuReason::InitFailed, clear_last_presented: true }],
+    );
+    assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
+
     // Hand-over timeout enters HandoverTimedOut (and ignores non-HandingOver states).
     let mut mode = WebDrawMode::HandingOver;
     assert_eq!(
@@ -575,6 +600,15 @@ fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
         [WebDrawEffect::EnterCpu { reason: CpuReason::HandoverTimedOut, clear_last_presented: false }],
     );
     assert_eq!(mode, WebDrawMode::Cpu(CpuReason::HandoverTimedOut));
+
+    // Hand-over GPU error enters InitFailed without clearing last_presented (and ignores non-HandingOver states).
+    let mut mode = WebDrawMode::HandingOver;
+    assert_eq!(
+        mode.step(WebDrawEvent::HandoverFailed).into_iter().collect::<Vec<_>>(),
+        [WebDrawEffect::EnterCpu { reason: CpuReason::InitFailed, clear_last_presented: false }],
+    );
+    assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
+    assert!(mode.step(WebDrawEvent::HandoverFailed).is_empty());
 
     // WebGPU loss under Recover enters WebGpuRecovering, then exhaustion upgrades it to WebGpuExhausted.
     let mut mode = WebDrawMode::Gpu;
@@ -615,6 +649,7 @@ fn pause_terminal_and_missing_cpu_canvas_preserve_invariants() {
     for event in [
         WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false },
         WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: false },
+        WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false },
         WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: false },
         WebDrawEvent::WebGpuExhaustedFallback { has_cpu_canvas: false },
     ] {

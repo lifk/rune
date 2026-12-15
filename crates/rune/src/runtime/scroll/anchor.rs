@@ -36,19 +36,39 @@ impl RuntimeCore {
     /// element stays put when content above it changes. Explicit `Tx::keep_on_screen` entries
     /// arrive right after in `capture_keeps` and replace these on the same viewport.
     pub(in crate::runtime) fn capture_anchor_keeps(&mut self) {
-        if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() { return; }
+        if !self.tree.built
+            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.scroll.scrolls.is_empty()
+        {
+            return;
+        }
+        let lists = self.node_lists();
+        if lists.scrolls.is_empty() {
+            return;
+        }
         let mut keeps = Vec::new();
-        for s in 0..self.tree.nodes.len() {
+        for &s in &lists.scrolls {
             let n = &self.tree.nodes[s];
-            if !n.scroll_edges.anchor || n.scroll_edges.no_anchor || !n.scroll_axes.y() { continue; }
-            if !self.scroll.anchor_holds(&self.tree.nodes, s) { continue; }
+            if !n.scroll_edges.anchor || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
+                continue;
+            }
+            if !self.scroll.anchor_holds(&self.tree.nodes, s) {
+                continue;
+            }
             let candidates = self.anchor_candidates(s);
-            let Some((&first, rest)) = candidates.split_first() else { continue };
-            let fallbacks = rest.iter().map(|&i| self.build_keep_candidate(i, s)).collect();
+            let Some((&first, rest)) = candidates.split_first() else {
+                continue;
+            };
+            let fallbacks = rest
+                .iter()
+                .map(|&i| self.build_keep_candidate(i, s))
+                .collect();
             keeps.push(self.build_keep(first, s, fallbacks));
         }
         for keep in keeps {
-            self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
+            self.scroll
+                .requests
+                .step(requests::Event::Arrive(requests::Request::Capture(keep)));
         }
     }
 
@@ -68,7 +88,7 @@ impl RuntimeCore {
     /// whose top lies above the viewport top, while leaving whole-row virtual lists to
     /// `VirtualList`'s own anchor path.
     fn anchor_candidates(&self, s: usize) -> Vec<usize> {
-        if self.commit.virtuals.contains_key(&self.tree.nodes[s].path) {
+        if self.commit.virtuals.contains_key(self.tree.nodes[s].path.as_str()) {
             return Vec::new();
         }
         let top = self.paint.drawn[s][1];
@@ -91,16 +111,16 @@ impl RuntimeCore {
         out: &mut Vec<usize>,
     ) -> bool {
         let mut j = parent + 1;
-        while j < self.tree.nodes.len() && self.tree.nodes[j].parent.is_some_and(|p| p >= parent) {
+        while j < self.tree.nodes.len() && self.tree.nodes[j].parent().is_some_and(|p| p >= parent) {
             let child = j;
             j += 1;
-            while j < self.tree.nodes.len() && self.tree.nodes[j].parent.is_some_and(|p| p >= child) {
+            while j < self.tree.nodes.len() && self.tree.nodes[j].parent().is_some_and(|p| p >= child) {
                 j += 1;
             }
-            if self.tree.nodes[child].parent != Some(parent) { continue; }
+            if self.tree.nodes[child].parent() != Some(parent) { continue; }
             if !self.anchor_candidate_ok(child, top, bottom) { continue; }
 
-            let is_virtual = self.commit.virtuals.contains_key(&self.tree.nodes[child].path);
+            let is_virtual = self.commit.virtuals.contains_key(self.tree.nodes[child].path.as_str());
             let inner_scroller = self.tree.nodes[child].scroll.is_some() && self.tree.nodes[child].scroll_axes.y();
             let has_children = depth_left > 0 && !inner_scroller && child + 1 < j;
             let starts_above = self.paint.drawn[child][1] < top - 0.5;

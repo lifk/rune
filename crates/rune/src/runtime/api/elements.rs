@@ -5,10 +5,18 @@ use super::*;
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
     #[inline(always)]
-    pub fn element_is_secure(&self, path: &str) -> bool { self.core().tree.element_is_secure(path) }
+    pub fn element_is_secure(&self, path: &str) -> bool { self.core().element_is_secure(path) }
 
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
+
+    /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
+    /// rectangles redrawn by the last presented window frame (in logical window points).
+    ///
+    /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn));
+    /// from handlers and `poll`, use [`Tx::read_frame_damage`](crate::Tx::read_frame_damage).
+    #[inline(always)]
+    pub fn frame_damage(&self) -> FrameDamage { self.core().frame_damage() }
 
     #[inline(always)]
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> { self.core().matched_handovers() }
@@ -28,15 +36,26 @@ impl<S: 'static> Runtime<S> {
     /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when `key` matches
     /// no live (mounted, non-exiting) target, has zero or non-finite drawn size, or is completely
     /// clipped outside its ancestors' clips and the viewport.
-    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
-        const DT: f64 = 1.0 / 60.0;
+    const SYNTHETIC_ACTION_DT: f64 = 1.0 / 60.0;
+
+    #[inline]
+    fn settle_and_frame(&mut self) {
         self.settle_all();
-        self.frame(DT);
-        let (x, y) = self.core().find_click_point(key)?;
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    #[inline]
+    fn click_point(&mut self, x: f32, y: f32) {
         self.pointer_move(x, y);
         self.pointer_down(x, y);
         self.pointer_up(x, y);
-        self.frame(DT);
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
+        self.settle_and_frame();
+        let (x, y) = self.core().find_click_point(key)?;
+        self.click_point(x, y);
         Ok(())
     }
 
@@ -62,8 +81,161 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// All live accessible elements matching `role` and computed accessible `name`, in tree order.
+    ///
+    /// Matches canonical WAI-ARIA role names (such as `"button"`, `"link"`, `"textbox"`), explicit
+    /// Rune roles, and AccessKit role names against computed accessible names (`El::label`,
+    /// `El::labelled_by`, child text content, and non-truncation `El::help`). Works on unkeyed
+    /// controls and inline [`Link`](crate::Link) spans alike.
+    #[inline(always)]
+    pub fn find_all_by_role(&self, role: &str, name: &str) -> Vec<ElementInfo> {
+        self.core().find_all_by_role(role, name)
+    }
+
+    /// [`Self::find_all_by_role`] restricted to `within` (a live key or `/`-separated key path)
+    /// and its descendants. Returns an empty `Vec` when `within` matches no live element.
+    #[inline(always)]
+    pub fn find_all_by_role_in(&self, within: &str, role: &str, name: &str) -> Vec<ElementInfo> {
+        self.core().find_all_by_role_in(within, role, name)
+    }
+
+    /// The single live accessible element matching `role` and computed accessible `name`, failing
+    /// with [`RoleQueryError::NotFound`] or [`RoleQueryError::Ambiguous`] (listing every matched
+    /// candidate) otherwise.
+    #[inline(always)]
+    pub fn find_by_role(&self, role: &str, name: &str) -> Result<ElementInfo, RoleQueryError> {
+        self.core().find_by_role(role, name)
+    }
+
+    /// [`Self::find_by_role`] restricted to `within` (a live key or `/`-separated key path) and
+    /// its descendants.
+    #[inline(always)]
+    pub fn find_by_role_in(
+        &self,
+        within: &str,
+        role: &str,
+        name: &str,
+    ) -> Result<ElementInfo, RoleQueryError> {
+        self.core().find_by_role_in(within, role, name)
+    }
+
+    fn try_click_by_role_within(
+        &mut self,
+        within: Option<&str>,
+        role: &str,
+        name: &str,
+    ) -> Result<(), ClickError> {
+        self.settle_and_frame();
+        let (x, y) = self.core().find_click_point_by_role(within, role, name)?;
+        self.click_point(x, y);
+        Ok(())
+    }
+
+    /// Finishes active animations, renders a frame, and clicks the visible centre of the single
+    /// live accessible element matching `role` and computed accessible `name`.
+    ///
+    /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when zero or
+    /// multiple elements match, or when the matched element has zero size or is clipped outside
+    /// visible bounds.
+    pub fn try_click_by_role(&mut self, role: &str, name: &str) -> Result<(), ClickError> {
+        self.try_click_by_role_within(None, role, name)
+    }
+
+    /// [`Self::try_click_by_role`] restricted to `within` (a live key or `/`-separated key path)
+    /// and its descendants.
+    pub fn try_click_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+    ) -> Result<(), ClickError> {
+        self.try_click_by_role_within(Some(within), role, name)
+    }
+
+    /// Calls [`Self::try_click_by_role`] and panics with its error message if the target cannot be
+    /// clicked.
+    #[track_caller]
+    pub fn click_by_role(&mut self, role: &str, name: &str) {
+        if let Err(err) = self.try_click_by_role(role, name) {
+            panic!("{err}");
+        }
+    }
+
+    /// Calls [`Self::try_click_by_role_in`] and panics with its error message if the target cannot
+    /// be clicked.
+    #[track_caller]
+    pub fn click_by_role_in(&mut self, within: &str, role: &str, name: &str) {
+        if let Err(err) = self.try_click_by_role_in(within, role, name) {
+            panic!("{err}");
+        }
+    }
+
+    fn try_focus_by_role_within(
+        &mut self,
+        within: Option<&str>,
+        role: &str,
+        name: &str,
+    ) -> Result<(), RoleQueryError> {
+        self.settle_and_frame();
+        self.core_mut().queue_focus_by_role(within, role, name)?;
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+        Ok(())
+    }
+
+    /// Finishes active animations, renders a frame, and moves keyboard focus to the single live
+    /// accessible element matching `role` and computed accessible `name`.
+    pub fn try_focus_by_role(&mut self, role: &str, name: &str) -> Result<(), RoleQueryError> {
+        self.try_focus_by_role_within(None, role, name)
+    }
+
+    /// [`Self::try_focus_by_role`] restricted to `within` (a live key or `/`-separated key path)
+    /// and its descendants.
+    pub fn try_focus_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+    ) -> Result<(), RoleQueryError> {
+        self.try_focus_by_role_within(Some(within), role, name)
+    }
+
+    /// Calls [`Self::try_focus_by_role`] and panics with its error message if the target cannot be
+    /// focused.
+    #[track_caller]
+    pub fn focus_by_role(&mut self, role: &str, name: &str) {
+        if let Err(err) = self.try_focus_by_role(role, name) {
+            panic!("{err}");
+        }
+    }
+
+    /// Calls [`Self::try_focus_by_role_in`] and panics with its error message if the target cannot
+    /// be focused.
+    #[track_caller]
+    pub fn focus_by_role_in(&mut self, within: &str, role: &str, name: &str) {
+        if let Err(err) = self.try_focus_by_role_in(within, role, name) {
+            panic!("{err}");
+        }
+    }
+
     #[inline(always)]
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
+
+    /// Visible surfaces drawn strictly on top of `key`'s subtree on the last built frame, in
+    /// paint order (back-to-front) and view points (convertible with [`Self::to_window`]).
+    ///
+    /// Follows Rune's true paint order ([`El::raise`](crate::El::raise),
+    /// [`El::paint_order`](crate::El::paint_order), sticky headers, anchored overlays, and
+    /// matched flights), followed by any painted [`El::help`](crate::El::help) tooltips and any
+    /// active in-app drag preview. Reports filled surfaces (fills, gradients, images,
+    /// video/native surfaces, `backdrop_blur`, `system_material`, `effect`, custom shaders, and
+    /// terminal grids) while skipping transparent containers, glyphs, icons, borders, outlines,
+    /// and shadows, and omits surfaces wholly contained inside an earlier opaque occluder.
+    ///
+    /// Intended for cutting out opaque overlays and tinting under translucent scrims on host
+    /// views placed above the canvas (such as a web DOM `<iframe>` from
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn) or a native web view).
+    #[inline(always)]
+    pub fn drawn_above(&self, key: &str) -> Vec<Occluder> { self.core().drawn_above(key) }
 
     #[inline(always)]
     pub fn element_at(&self, x: f32, y: f32) -> Option<Picked> { self.core().element_at(x, y) }
@@ -138,6 +310,17 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> { self.core().text_offset_at(key, x, y) }
 
+    /// The trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme that
+    /// has started to appear inside the mounted, non-exiting, non-secure text element or
+    /// container subtree named `key` (key or key path).
+    ///
+    /// Advances frame-by-frame while streaming reveal plays (even when no new text chunk arrives)
+    /// and settles at the end of the text once reveal completes or under reduced motion. Running
+    /// handlers can use [`Tx::read_reveal_caret`](crate::Tx::read_reveal_caret), and views can
+    /// bind a zero-commit live rect with [`El::reveal_caret_into`](crate::El::reveal_caret_into).
+    #[inline(always)]
+    pub fn reveal_caret(&self, key: &str) -> Option<[f32; 4]> { self.core().reveal_caret(key) }
+
     /// The visual line holding byte `byte` of the text field named `key`, focused or not, from
     /// the last layout: its box in window points and the first bytes of it and the lines
     /// beside it. `None` when `key` is missing, exiting, not a text field, or secure. Running
@@ -165,7 +348,7 @@ impl<S: 'static> Runtime<S> {
 
     /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
     /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
-    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// [`Affinity`](crate::text::Affinity). Returns `None` when `key` is empty, missing,
     /// exiting, unmounted, not a text field, secure, or not yet laid out. Inside key handlers,
     /// call [`Tx::input_visual_line`](crate::Tx::input_visual_line) synchronously.
     #[inline(always)]
@@ -214,10 +397,36 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn presented_focus_key(&self) -> Option<&str> { self.core().presented_focus_key() }
 
+    /// On-demand horizontal layout overflow inspection over the live committed element tree.
+    ///
+    /// Reports [`OverflowKind::Escape`] (outermost element extending more than `1.0` pt past its
+    /// parent, skipping scroll/clip/overlay/portal/zero-width/mark exemptions),
+    /// [`OverflowKind::UnwrappedText`] (unwrapped, untruncated, unclamped text wider than its
+    /// content box), and [`OverflowKind::UnbreakableWord`] (wrapped text or multi-line input with
+    /// a line wider than its box; single-line inputs are exempt). The same warning messages are
+    /// appended to headless `--tree` `"warnings"`.
+    #[inline(always)]
+    pub fn overflow_warnings(&self) -> Vec<OverflowWarning> { self.core().overflow_warnings() }
+
+    /// Opt-in check for editable text fields left at the 280 pt default width inside an explicit
+    /// `role="group"` field container (such as `Field`) whose content width differs from 280 pt,
+    /// or inside a vertical flex column at least 560 pt wide. Kept separate from
+    /// [`Self::overflow_warnings`] and default `--tree` `"warnings"`.
+    #[inline(always)]
+    pub fn default_width_warnings(&self) -> Vec<String> { self.core().default_width_warnings() }
+
     #[inline(always)]
     pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }
 
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn surface_dark(&self) -> bool { self.core().surface_dark() }
+
+    /// Returns `(text_ptr_addr, text_capacity)` for the first live mounted input node matching
+    /// `key_or_path`, reading `NodeCold` immutably without cloning CoW-shared `InputSpec` buffers.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn input_snapshot_buffer(&self, key_or_path: &str) -> Option<(usize, usize)> {
+        self.core().input_snapshot_buffer(key_or_path)
+    }
 }

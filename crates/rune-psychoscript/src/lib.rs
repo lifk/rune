@@ -41,6 +41,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "runtime")]
+mod absent;
+#[cfg(feature = "runtime")]
 pub mod bridge;
 #[cfg(feature = "runtime")]
 mod card;
@@ -52,6 +54,8 @@ mod functions;
 #[cfg(feature = "runtime")]
 mod handle;
 #[cfg(feature = "runtime")]
+mod lifecycle;
+#[cfg(feature = "runtime")]
 mod options;
 #[cfg(feature = "runtime")]
 mod require;
@@ -62,6 +66,7 @@ mod scroll;
 mod sources;
 #[cfg(feature = "runtime")]
 mod task;
+#[cfg(feature = "compiler")]
 mod transform;
 #[cfg(feature = "runtime")]
 mod ui;
@@ -86,6 +91,8 @@ pub use bridge::Session;
 pub use bridge::Val;
 #[cfg(feature = "runtime")]
 pub use bridge::ValHandle;
+#[cfg(feature = "runtime")]
+pub use bridge::key_pool_retained_bytes;
 #[cfg(feature = "runtime")]
 pub use data::Data;
 pub use error::ErrorKind;
@@ -112,6 +119,8 @@ pub use options::ScriptOptions;
 pub use options::Shadows;
 pub use psychoscript;
 #[cfg(feature = "runtime")]
+pub use psychoscript::AllocatedBytes;
+#[cfg(feature = "runtime")]
 pub use script::LogLevel;
 #[cfg(feature = "runtime")]
 pub use script::LogLine;
@@ -127,7 +136,10 @@ pub use sources::ENTRY_JSX;
 pub use sources::ENTRY_TS;
 pub use sources::ENTRY_TSX;
 pub use sources::Sources;
+#[cfg(feature = "compiler")]
 pub use sources::precompile_module;
+#[cfg(feature = "compiler")]
+pub use sources::precompile_module_stripped;
 #[cfg(feature = "runtime")]
 pub use ui::Palette;
 #[cfg(feature = "runtime")]
@@ -147,6 +159,18 @@ pub use ui::props::prop_names;
 #[cfg(feature = "runtime")]
 pub use vm::Host;
 #[cfg(feature = "runtime")]
+pub use vm::boot_image_retained_bytes;
+#[cfg(feature = "runtime")]
+pub use vm::boot_image_retained_bytes_dedup;
+#[cfg(feature = "runtime")]
+pub use workers::BudgetExceeded;
+#[cfg(feature = "runtime")]
+pub use workers::CompleteError;
+#[cfg(feature = "runtime")]
 pub use workers::Completer;
+#[cfg(feature = "runtime")]
+pub use workers::CompletionLimits;
+#[cfg(feature = "runtime")]
+pub use workers::CompletionUsage;
 #[cfg(feature = "runtime")]
 pub use workers::spawn_blocking;

@@ -17,11 +17,17 @@ mod binds;
 mod catalog;
 mod cpu;
 mod fill;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 mod pack;
 mod params;
 mod pipes;
 mod renderer;
 mod sim;
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 mod support;
 #[cfg(test)]
 mod tests;
@@ -179,8 +185,9 @@ impl Heat {
     pub fn at(&self, t: f32) -> f32 {
         match self.switch {
             Switch::On { since, from } => {
-                let k = ((t - since).max(0.0) / self.attack()).min(1.0);
-                let e = 1.0 - (1.0 - k).powi(3);
+                let k = ((t - since) / self.attack()).clamp(0.0, 1.0);
+                let inv = 1.0 - k;
+                let e = 1.0 - inv * inv * inv;
                 from + (1.0 - from) * e
             }
             Switch::Off { since, from } => from * (-(t - since).max(0.0) / self.cool.max(1e-3)).exp(),
@@ -335,7 +342,7 @@ const _: () = assert!(std::mem::size_of::<FxLayer>() <= 256);
 /// separable formulas in the frame's working colour space: linear light by default, or sRGB
 /// when `FxRenderer::set_srgb_blend(true)` matches `rune::Tx::set_srgb_blend`.
 ///
-/// `Screen` uses fixed-function `wgpu::BlendState` with zero backdrop reads.
+/// `Screen` uses fixed-function `rune_gpu::BlendState` with zero backdrop reads.
 /// `Multiply`, `Overlay` and `SoftLight` sample the backdrop (`FxFrame::backdrop` or `EffectSite::backdrop`
 /// via `set_layer_backdrop` / `blur_backdrop`) and fall back to `Normal` when no backdrop is
 /// available (for example, on a target without `COPY_SRC`).

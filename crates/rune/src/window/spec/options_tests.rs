@@ -28,10 +28,10 @@ fn assert_valid_appkit_groups(bits: usize, label: &str) {
 #[test]
 fn launcher_panel_defaults_to_move_to_active_space_without_can_join_all_spaces() {
     let launcher = WindowOptions::launcher_panel();
-    assert!(launcher.native.launcher && launcher.native.nonactivating_panel);
-    assert_eq!(launcher.native.collection_behavior, None);
+    assert!(launcher.macos_options().launcher && launcher.macos_options().nonactivating_panel);
+    assert_eq!(launcher.macos_options().collection_behavior, None);
 
-    let bits = launcher.native.panel_collection_behavior();
+    let bits = launcher.macos_options().panel_collection_behavior();
     assert_eq!(bits, LAUNCHER_PANEL_COLLECTION_BEHAVIOR);
     assert_ne!(bits & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, 0, "launcher must move to active Space");
     assert_eq!(bits & MAC_COLLECTION_CAN_JOIN_ALL_SPACES, 0, "launcher must not combine CanJoinAllSpaces");
@@ -44,7 +44,7 @@ fn launcher_panel_defaults_to_move_to_active_space_without_can_join_all_spaces()
     // Amending unrelated options or runtime overlays keeps the launcher default mask.
     let amended = WindowOptions::launcher_panel()
         .macos(|m| m.corner_radius(16.0).shadow(true))
-        .native
+        .macos_options()
         .with_portable_exclude(Some(true))
         .with_runtime_document(None, Some(&false));
     assert_eq!(amended.panel_collection_behavior(), LAUNCHER_PANEL_COLLECTION_BEHAVIOR);
@@ -62,8 +62,8 @@ fn overlay_and_non_launcher_panel_keep_can_join_all_spaces() {
 
     // Turning off nonactivating_panel clears launcher mode and leaves ordinary window defaults untouched.
     let ordinary = WindowOptions::launcher_panel().macos(|m| m.nonactivating_panel(false));
-    assert!(!ordinary.native.nonactivating_panel && !ordinary.native.launcher);
-    assert_eq!(ordinary.native.window_collection_behavior(), None);
+    assert!(!ordinary.macos_options().nonactivating_panel && !ordinary.macos_options().launcher);
+    assert_eq!(ordinary.macos_options().window_collection_behavior(), None);
 }
 
 #[test]
@@ -74,18 +74,18 @@ fn explicit_collection_behavior_overrides_launcher_and_panel_defaults() {
         | MAC_COLLECTION_IGNORES_CYCLE
         | MAC_COLLECTION_FULL_SCREEN_AUXILIARY;
     let launcher_all = WindowOptions::launcher_panel().macos(|m| m.collection_behavior(explicit_all));
-    assert_eq!(launcher_all.native.panel_collection_behavior(), explicit_all);
-    assert_ne!(launcher_all.native.panel_collection_behavior() & MAC_COLLECTION_CAN_JOIN_ALL_SPACES, 0);
-    assert_eq!(launcher_all.native.panel_collection_behavior() & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, 0);
+    assert_eq!(launcher_all.macos_options().panel_collection_behavior(), explicit_all);
+    assert_ne!(launcher_all.macos_options().panel_collection_behavior() & MAC_COLLECTION_CAN_JOIN_ALL_SPACES, 0);
+    assert_eq!(launcher_all.macos_options().panel_collection_behavior() & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, 0);
 
     let launcher_default = WindowOptions::launcher_panel().macos(|m| m.collection_behavior(0));
-    assert_eq!(launcher_default.native.panel_collection_behavior(), 0);
+    assert_eq!(launcher_default.macos_options().panel_collection_behavior(), 0);
 
     // Unknown/future macOS bits pass through unchanged.
     let future_bit = 1usize << 20;
     let custom = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE | MAC_COLLECTION_FULL_SCREEN_AUXILIARY | future_bit;
     let launcher_custom = WindowOptions::launcher_panel().macos(|m| m.collection_behavior(custom));
-    assert_eq!(launcher_custom.native.panel_collection_behavior(), custom);
+    assert_eq!(launcher_custom.macos_options().panel_collection_behavior(), custom);
 
     let ordinary = MacWindowOptions::default().collection_behavior(explicit_all);
     assert_eq!(ordinary.window_collection_behavior(), Some(explicit_all));
@@ -122,7 +122,7 @@ fn sanitize_collection_behavior_prevents_mutually_exclusive_space_bits() {
 
     // Both panel and ordinary-window accessors apply the guard.
     let panel = WindowOptions::launcher_panel().macos(|m| m.collection_behavior(combined));
-    assert_eq!(panel.native.panel_collection_behavior(), LAUNCHER_PANEL_COLLECTION_BEHAVIOR);
+    assert_eq!(panel.macos_options().panel_collection_behavior(), LAUNCHER_PANEL_COLLECTION_BEHAVIOR);
     let ordinary = MacWindowOptions::default().collection_behavior(bare_conflict);
     assert_eq!(ordinary.window_collection_behavior(), Some(MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE));
 }
@@ -185,17 +185,17 @@ fn app_and_window_spec_app_id_default_override_and_clear() {
     assert_eq!(crate::App::new(spec()).app_id, None);
     assert_eq!(crate::WindowSpec::new("chooser", spec()).app.app_id, None);
 
-    // Per-window app_id on App survives WindowSpec::from_app, .options(), and .configured_options().
+    // Per-window app_id on App survives WindowSpec::from_app and .options().
     let app = crate::App::new(spec()).app_id("  io.example.Main.FileChooser  ");
     assert_eq!(app.app_id.as_deref(), Some("io.example.Main.FileChooser"));
     let from_app = crate::WindowSpec::from_app("chooser", app)
-        .options(WindowOptions { resizable: false, ..Default::default() });
+        .options(WindowOptions::default().resizable(false));
     assert_eq!(from_app.app.app_id.as_deref(), Some("io.example.Main.FileChooser"));
 
-    // WindowSpec::app_id accepts owned Strings and overrides an App's value; configured_options keeps it.
+    // WindowSpec::app_id accepts owned Strings and overrides an App's value; options() keeps it.
     let overridden = from_app
         .app_id(String::from("io.example.Main.Dialog"))
-        .configured_options(WindowOptions::default().into());
+        .options(WindowOptions::default());
     assert_eq!(overridden.app.app_id.as_deref(), Some("io.example.Main.Dialog"));
 
     // Blank strings clear the override back to None (inheriting process-global set_app_id).
@@ -280,36 +280,42 @@ fn mac_window_options_restorable_state_normalizes_and_survives_overlays() {
 
     let payload = vec![0x62, 0x70, 0x6c, 0x69, 0x73, 0x74];
     let configured = WindowOptions::default()
-        .macos(MacWindowOptions::default().restorable_state(payload.clone()));
-    assert_eq!(configured.native.restorable_state.as_deref(), Some(payload.as_slice()));
-    assert!(configured.native.has_restorable_state());
+        .macos(|m| m.restorable_state(payload.clone()));
+    assert_eq!(configured.macos_options().restorable_state.as_deref(), Some(payload.as_slice()));
+    assert!(configured.macos_options().has_restorable_state());
 
     let overlaid = configured
-        .native
+        .macos_options()
         .with_portable_exclude(Some(true))
         .with_runtime_document(None, Some(&true));
     assert_eq!(overlaid.restorable_state.as_deref(), Some(payload.as_slice()));
 
     let cleared = configured.macos(|m| m.restorable_state(Vec::new()));
-    assert_eq!(cleared.native.restorable_state, None);
-    assert!(!cleared.native.has_restorable_state());
+    assert_eq!(cleared.macos_options().restorable_state, None);
+    assert!(!cleared.macos_options().has_restorable_state());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn macos_defers_initial_show_only_for_ordinary_windows_with_restorable_state() {
+fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbing() {
     use crate::window::host::create::macos_defers_initial_show;
     use crate::window::state::{ReopenState, apply_create_plan};
     use crate::windows::OpenAs;
     use winit::dpi::{LogicalPosition, Position};
 
-    assert!(!macos_defers_initial_show(false, false));
-    assert!(macos_defers_initial_show(false, true));
-    assert!(!macos_defers_initial_show(true, false));
-    assert!(!macos_defers_initial_show(true, true));
+    // Ordinary windows defer when either restorable_state or explicit tabbing config is present.
+    assert!(!macos_defers_initial_show(false, false, false));
+    assert!(macos_defers_initial_show(false, true, false));
+    assert!(macos_defers_initial_show(false, false, true));
+    assert!(macos_defers_initial_show(false, true, true));
+    // Non-activating panels always keep their own hidden-creation path.
+    assert!(!macos_defers_initial_show(true, false, false));
+    assert!(!macos_defers_initial_show(true, true, false));
+    assert!(!macos_defers_initial_show(true, false, true));
+    assert!(!macos_defers_initial_show(true, true, true));
 
     // Deferring open_as preserves explicit position and size while withholding maximized and
-    // fullscreen until after `restoreStateWithCoder:` runs on the hidden NSWindow.
+    // fullscreen until after `restoreStateWithCoder:` and tabbing setup run on the hidden NSWindow.
     let mut reopen = ReopenState::new(OpenAs::FullScreen { maximized: true });
     reopen.seed_initial(
         Some(Position::Logical(LogicalPosition::new(120.0, 80.0))),
@@ -323,15 +329,140 @@ fn macos_defers_initial_show_only_for_ordinary_windows_with_restorable_state() {
     assert!(deferred.fullscreen.is_none());
 }
 
+#[test]
+fn mac_tabbing_mode_defaults_and_raw_round_trip() {
+    assert_eq!(MacTabbingMode::default(), MacTabbingMode::Automatic);
+    assert_eq!(MacTabbingMode::Automatic.to_raw(), 0);
+    assert_eq!(MacTabbingMode::Preferred.to_raw(), 1);
+    assert_eq!(MacTabbingMode::Disallowed.to_raw(), 2);
+
+    assert_eq!(MacTabbingMode::from_raw(0), Some(MacTabbingMode::Automatic));
+    assert_eq!(MacTabbingMode::from_raw(1), Some(MacTabbingMode::Preferred));
+    assert_eq!(MacTabbingMode::from_raw(2), Some(MacTabbingMode::Disallowed));
+    assert_eq!(MacTabbingMode::from_raw(-1), None);
+    assert_eq!(MacTabbingMode::from_raw(3), None);
+    assert_eq!(MacTabbingMode::from_raw(isize::MAX), None);
+}
+
+#[test]
+fn mac_window_options_tabbing_normalizes_and_propagates_across_builders() {
+    let default = MacWindowOptions::default();
+    assert_eq!(default.tabbing_identifier, None);
+    assert_eq!(default.tabbing_mode, None);
+    assert!(!default.has_tabbing_config());
+
+    // Blank and whitespace-only identifiers clear to None.
+    let blank = MacWindowOptions::default().tabbing_identifier("");
+    assert_eq!(blank.tabbing_identifier, None);
+    assert!(!blank.has_tabbing_config());
+    let spaces = MacWindowOptions::default().tabbing_identifier("   \t\n ");
+    assert_eq!(spaces.tabbing_identifier, None);
+    assert!(!spaces.has_tabbing_config());
+
+    // Identifier trims surrounding whitespace without forcing tabbing_mode to Preferred.
+    let id_only = MacWindowOptions::default().tabbing_identifier("  com.example.docs  ");
+    assert_eq!(id_only.tabbing_identifier.as_deref(), Some("com.example.docs"));
+    assert_eq!(id_only.tabbing_mode, None);
+    assert!(id_only.has_tabbing_config());
+
+    // Mode alone flags has_tabbing_config so NSWindow.setTabbingMode runs before order-in.
+    let mode_only = MacWindowOptions::default().tabbing_mode(MacTabbingMode::Disallowed);
+    assert_eq!(mode_only.tabbing_identifier, None);
+    assert_eq!(mode_only.tabbing_mode, Some(MacTabbingMode::Disallowed));
+    assert!(mode_only.has_tabbing_config());
+
+    // Clearing a previously set identifier restores None.
+    let cleared = id_only.clone().tabbing_identifier("   ");
+    assert_eq!(cleared.tabbing_identifier, None);
+    assert!(!cleared.has_tabbing_config());
+
+    // Both together survive overlays and WindowOptions amendments.
+    let opts = MacWindowOptions::default()
+        .tabbing_identifier("com.example.workspace")
+        .tabbing_mode(MacTabbingMode::Preferred);
+    let overlaid = opts
+        .with_portable_exclude(Some(true))
+        .with_runtime_document(None, Some(&true));
+    assert_eq!(overlaid.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(overlaid.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let amended = WindowOptions::default()
+        .macos(|_| opts.clone())
+        .macos(|m| m.tabbing_mode(MacTabbingMode::Automatic));
+    assert_eq!(amended.macos_options().tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(amended.macos_options().tabbing_mode, Some(MacTabbingMode::Automatic));
+
+    // Propagates cleanly through App, WindowSpec, and SharedWindowSpec.
+    let make_spec = || crate::AppSpec::new("Doc", (640.0, 480.0), || (), |_, _| crate::el());
+    let app = crate::App::new(make_spec()).macos_window(opts.clone());
+    assert_eq!(app.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(app.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let from_app = crate::WindowSpec::from_app("doc-1", app);
+    assert_eq!(from_app.app.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(from_app.app.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let via_spec = crate::WindowSpec::new("doc-2", make_spec()).macos_window(opts.clone());
+    assert_eq!(via_spec.app.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(via_spec.app.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+    let reset_spec = via_spec.options(WindowOptions::default());
+    assert_eq!(reset_spec.app.macos_window.tabbing_identifier, None);
+    assert_eq!(reset_spec.app.macos_window.tabbing_mode, None);
+
+    let shared = crate::SharedWindowSpec::<()>::new("shared-1", "Shared", (640.0, 480.0), |_, _| crate::el())
+        .macos_window(opts.clone());
+    assert_eq!(shared.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(shared.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let shared_cfg = crate::SharedWindowSpec::<()>::new("shared-2", "Shared 2", (640.0, 480.0), |_, _| crate::el())
+        .options(WindowOptions::default().macos(|_| opts));
+    assert_eq!(shared_cfg.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(shared_cfg.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+    let shared_reset = shared_cfg.options(WindowOptions::default());
+    assert_eq!(shared_reset.macos_window.tabbing_identifier, None);
+    assert_eq!(shared_reset.macos_window.tabbing_mode, None);
+}
+
+#[test]
+fn tabbing_eligibility_rejects_panels_borderless_disallowed_and_self() {
+    let auto = TabbingEligibility { is_panel: false, is_titled: true, mode: Some(MacTabbingMode::Automatic) };
+    let pref = TabbingEligibility { is_panel: false, is_titled: true, mode: Some(MacTabbingMode::Preferred) };
+    let unknown = TabbingEligibility { is_panel: false, is_titled: true, mode: None };
+    let disallowed = TabbingEligibility { is_panel: false, is_titled: true, mode: Some(MacTabbingMode::Disallowed) };
+    let borderless = TabbingEligibility { is_panel: false, is_titled: false, mode: Some(MacTabbingMode::Preferred) };
+    let panel = TabbingEligibility { is_panel: true, is_titled: true, mode: Some(MacTabbingMode::Preferred) };
+
+    assert!(auto.allows_action());
+    assert!(pref.allows_action());
+    assert!(unknown.allows_action());
+    assert!(!disallowed.allows_action());
+    assert!(!borderless.allows_action());
+    assert!(!panel.allows_action());
+
+    assert!(can_add_tabbed_window(false, auto, pref));
+    assert!(can_add_tabbed_window(false, pref, unknown));
+    assert!(!can_add_tabbed_window(true, pref, pref));
+    assert!(!can_add_tabbed_window(false, disallowed, pref));
+    assert!(!can_add_tabbed_window(false, pref, disallowed));
+    assert!(!can_add_tabbed_window(false, borderless, pref));
+    assert!(!can_add_tabbed_window(false, pref, borderless));
+    assert!(!can_add_tabbed_window(false, panel, pref));
+    assert!(!can_add_tabbed_window(false, pref, panel));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn x11_defers_initial_show_only_off_wayland_with_transient_parent() {
+fn x11_defers_initial_show_only_off_wayland_with_transient_or_skip_taskbar() {
     use crate::window::host::create::x11_defers_initial_show;
 
-    assert!(!x11_defers_initial_show(false, false));
-    assert!(x11_defers_initial_show(false, true));
-    assert!(!x11_defers_initial_show(true, false));
-    assert!(!x11_defers_initial_show(true, true));
+    assert!(!x11_defers_initial_show(false, false, false));
+    assert!(x11_defers_initial_show(false, true, false));
+    assert!(x11_defers_initial_show(false, false, true));
+    assert!(x11_defers_initial_show(false, true, true));
+    assert!(!x11_defers_initial_show(true, false, false));
+    assert!(!x11_defers_initial_show(true, true, false));
+    assert!(!x11_defers_initial_show(true, false, true));
+    assert!(!x11_defers_initial_show(true, true, true));
 }
 
 #[test]
@@ -350,4 +481,165 @@ fn window_placement_remains_copy_and_exhaustive_literal_safe() {
         work_area: None,
     };
     assert_eq!(assert_copy(p), p);
+}
+
+#[test]
+fn window_spec_from_app_unpacked_options_respect_later_overrides_and_direct_literals() {
+    let make_spec = || crate::AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| crate::el());
+    let app = crate::App::new(make_spec())
+        .window_options(WindowOptions::launcher_panel().resize_edges(crate::ResizeEdges::Never));
+    assert!(app.window_options.extra.is_none());
+    assert!(app.macos_window.launcher);
+    assert_eq!(app.resize_edges, crate::ResizeEdges::Never);
+
+    // WindowSpec::from_app clones the unpacked portable options, so later overrides on WindowSpec
+    // are never clobbered by a stale cloned platform block.
+    let mut from_app = crate::WindowSpec::from_app("panel", app)
+        .macos_window(MacWindowOptions::default().shadow(false))
+        .resize_edges(crate::ResizeEdges::Always);
+    assert!(from_app.options.extra.is_none());
+    from_app.options.apply_pending_extra(
+        &mut from_app.app.macos_window,
+        &mut from_app.app.windows_window,
+        &mut from_app.app.linux_window,
+        &mut from_app.app.resize_edges,
+        &mut from_app.app.transient,
+    );
+    assert!(!from_app.app.macos_window.launcher);
+    assert_eq!(from_app.app.macos_window.shadow, Some(false));
+    assert_eq!(from_app.app.resize_edges, crate::ResizeEdges::Always);
+
+    // Direct WindowSpec { options, .. } assignment carrying extra still applies on host init.
+    let mut literal = crate::WindowSpec {
+        key: "literal".into(),
+        app: crate::App::new(make_spec()),
+        options: WindowOptions::launcher_panel().windows(|w| w.tool_window(true)),
+        on_created: None,
+    };
+    literal.options.apply_pending_extra(
+        &mut literal.app.macos_window,
+        &mut literal.app.windows_window,
+        &mut literal.app.linux_window,
+        &mut literal.app.resize_edges,
+        &mut literal.app.transient,
+    );
+    assert!(literal.options.extra.is_none());
+    assert!(literal.app.macos_window.launcher);
+    assert!(literal.app.windows_window.tool_window);
+
+    // Chaining .macos_window(...) (or .windows_window/.resize_edges/.transient_for/.modal/.map_app)
+    // after a WindowSpec literal flushes pending extra first so the later builder wins.
+    let mut overridden = crate::WindowSpec {
+        key: "override".into(),
+        app: crate::App::new(make_spec()),
+        options: WindowOptions::launcher_panel()
+            .windows(|w| w.tool_window(true))
+            .resize_edges(crate::ResizeEdges::Never),
+        on_created: None,
+    }
+    .macos_window(MacWindowOptions::default().shadow(false));
+    assert!(overridden.options.extra.is_none());
+    overridden.options.apply_pending_extra(
+        &mut overridden.app.macos_window,
+        &mut overridden.app.windows_window,
+        &mut overridden.app.linux_window,
+        &mut overridden.app.resize_edges,
+        &mut overridden.app.transient,
+    );
+    assert!(!overridden.app.macos_window.launcher);
+    assert_eq!(overridden.app.macos_window.shadow, Some(false));
+    assert!(overridden.app.windows_window.tool_window);
+    assert_eq!(overridden.app.resize_edges, crate::ResizeEdges::Never);
+
+    // apply_pending_extra with only modal(true) leaves app's prior macos_window / windows_window intact.
+    let mut modal_only = crate::WindowSpec {
+        key: "modal".into(),
+        app: crate::App::new(make_spec())
+            .macos_window(MacWindowOptions::default().shadow(false))
+            .windows_window(WindowsWindowOptions::default().no_activate(true)),
+        options: WindowOptions::default().modal(true),
+        on_created: None,
+    };
+    modal_only.options.apply_pending_extra(
+        &mut modal_only.app.macos_window,
+        &mut modal_only.app.windows_window,
+        &mut modal_only.app.linux_window,
+        &mut modal_only.app.resize_edges,
+        &mut modal_only.app.transient,
+    );
+    assert_eq!(modal_only.app.macos_window.shadow, Some(false));
+    assert!(modal_only.app.windows_window.no_activate);
+    assert!(modal_only.app.transient.is_modal());
+}
+
+#[test]
+fn linux_window_options_defaults_builders_and_forwarding() {
+    fn assert_copy<T: Copy>(v: T) -> T { v }
+
+    let defaults = LinuxWindowOptions::default();
+    assert!(!defaults.skip_taskbar);
+    assert_eq!(assert_copy(defaults), defaults);
+
+    const _: () = assert!(LinuxWindowOptions { skip_taskbar: false }.skip_taskbar(true).skip_taskbar);
+
+    let enabled = LinuxWindowOptions::default().skip_taskbar(true);
+    assert!(enabled.skip_taskbar);
+    let cleared = enabled.skip_taskbar(false);
+    assert!(!cleared.skip_taskbar);
+
+    let via_opts = WindowOptions::default().linux(|l| l.skip_taskbar(true));
+    assert!(via_opts.linux_options().skip_taskbar);
+    let amended = via_opts.clone().linux(|l| l.skip_taskbar(false));
+    assert!(!amended.linux_options().skip_taskbar);
+    assert_eq!(WindowOptions::default().linux_options(), LinuxWindowOptions::default());
+
+    let make_spec = || crate::AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| crate::el());
+    let app = crate::App::new(make_spec()).linux_window(enabled);
+    assert_eq!(app.linux_window, enabled);
+
+    let from_app = crate::WindowSpec::from_app("panel", app);
+    assert_eq!(from_app.app.linux_window, enabled);
+
+    let via_window_opts = crate::App::new(make_spec()).window_options(via_opts.clone());
+    assert!(via_window_opts.window_options.extra.is_none());
+    assert_eq!(via_window_opts.linux_window, enabled);
+
+    let reset_app = via_window_opts.window_options(WindowOptions::default());
+    assert_eq!(reset_app.linux_window, LinuxWindowOptions::default());
+
+    let via_spec = crate::WindowSpec::new("panel", make_spec()).linux_window(enabled);
+    assert_eq!(via_spec.app.linux_window, enabled);
+    let reset_spec = via_spec.options(WindowOptions::default());
+    assert_eq!(reset_spec.app.linux_window, LinuxWindowOptions::default());
+    let spec_via_opts = crate::WindowSpec::new("panel", make_spec()).options(via_opts.clone());
+    assert_eq!(spec_via_opts.app.linux_window, enabled);
+
+    let mut literal = crate::WindowSpec {
+        key: "literal-linux".into(),
+        app: crate::App::new(make_spec()),
+        options: via_opts.clone(),
+        on_created: None,
+    }
+    .linux_window(cleared);
+    assert!(literal.options.extra.is_none());
+    literal.options.apply_pending_extra(
+        &mut literal.app.macos_window,
+        &mut literal.app.windows_window,
+        &mut literal.app.linux_window,
+        &mut literal.app.resize_edges,
+        &mut literal.app.transient,
+    );
+    assert_eq!(literal.app.linux_window, cleared);
+
+    let shared = crate::SharedWindowSpec::new("panel", "Panel", (320.0, 200.0), |_: &(), _| crate::el())
+        .linux_window(enabled);
+    assert_eq!(shared.linux_window, enabled);
+    let shared_via_opts = crate::SharedWindowSpec::new("panel", "Panel", (320.0, 200.0), |_: &(), _| crate::el())
+        .options(via_opts);
+    assert_eq!(shared_via_opts.linux_window, enabled);
+    let shared_reset = shared_via_opts.options(WindowOptions::default());
+    assert_eq!(shared_reset.linux_window, LinuxWindowOptions::default());
+
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<WindowOptions>() <= 64);
 }

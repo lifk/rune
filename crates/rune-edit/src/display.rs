@@ -54,7 +54,8 @@ impl TextEdit {
         } else if s >= b {
             vec![((s - del_len + ins_len) as u32, (e - del_len + ins_len) as u32)]
         } else {
-            let mut out = Vec::new();
+            // At most the part before the preedit and the part after it.
+            let mut out = Vec::with_capacity(2);
             if s < a {
                 out.push((s as u32, a as u32));
             }
@@ -232,6 +233,23 @@ impl TextEdit {
         (spans, strikes, links, display_blocks)
     }
 
+    /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges
+    /// using a pre-fetched `map` from [`Self::display_map_cow`], emitting each merged segment
+    /// without rebuilding the map or allocating a temporary `Vec`.
+    #[doc(hidden)]
+    pub fn for_each_display_range_in(
+        &self,
+        map: &DisplayMap,
+        start: usize,
+        end: usize,
+        emit: impl FnMut(u32, u32),
+    ) {
+        if self.is_masked() {
+            return;
+        }
+        Self::for_each_display_range(&self.text, map, start, end, emit);
+    }
+
     fn for_each_display_range(
         text: &str,
         map: &DisplayMap,
@@ -250,9 +268,7 @@ impl TextEdit {
         if map.is_identity() {
             emit(s as u32, e as u32);
         } else {
-            for (ds, de) in map.map_range(s, e) {
-                emit(ds, de);
-            }
+            map.for_each_mapped_range(s, e, emit);
         }
     }
 
@@ -306,23 +322,22 @@ impl TextEdit {
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
                     let ml = cursor.line_of_byte(map.display_to_model(line_start));
-                    out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+                    out.push(self.blocks.get(ml));
                     line_start = i + 1;
                 }
             }
             let ml = cursor.line_of_byte(map.display_to_model(line_start));
-            out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+            out.push(self.blocks.get(ml));
             return out;
         }
         if self.preedit().is_none() {
-            let mut out = self.blocks.clone();
-            out.resize(line_count, Block::Paragraph);
-            return out;
+            return self.blocks.to_dense(line_count);
         }
         let (a, b) = self.range();
         let line_a = self.line_of_byte(a);
         let line_b = self.line_of_byte(b);
-        let mut out = self.blocks.clone();
+        let model_lines = 1 + count_newlines(self.text.as_bytes());
+        let mut out = self.blocks.to_dense(model_lines);
         if line_b > line_a && line_b < out.len() {
             out.drain(line_a + 1..=line_b);
         }
@@ -384,11 +399,11 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {
         if self.soft_breaks.is_empty() || !self.has_display_transforms() {
-            return self.soft_breaks.clone();
+            return self.soft_breaks.to_vec();
         }
         let (disp_text, _) = self.display();
         let map = self.display_map_cow();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.soft_breaks.len());
         let mut line_idx = 0u32;
         let mut cursor = LineCursor::new(&self.text);
         for (i, b) in disp_text.bytes().enumerate() {
@@ -435,6 +450,16 @@ impl TextEdit {
         }
     }
 
+    /// Whether [`Self::display`] returns a verbatim copy of `self.text` (non-secure, no active
+    /// display transforms, and no active IME preedit).
+    ///
+    /// Always `false` for secure fields (including revealed ones) so secrets stay on the
+    /// separately audited owned display path.
+    #[inline]
+    pub fn is_direct_display(&self) -> bool {
+        !self.secure && !self.has_display_transforms() && self.preedit().is_none()
+    }
+
     /// The text to lay out: committed text with any concealed ranges omitted, replacement ranges
     /// substituted, and any preedit spliced in at the caret, plus the byte range of the preedit
     /// within it.
@@ -446,7 +471,7 @@ impl TextEdit {
             return match self.preedit() {
                 Some((p, _)) => {
                     let (a, b) = self.range();
-                    let mut s = String::with_capacity(self.text.len() + p.len());
+                    let mut s = String::with_capacity((self.text.len() - (b - a)) + p.len());
                     s.push_str(&self.text[..a]);
                     s.push_str(p);
                     s.push_str(&self.text[b..]);
@@ -458,7 +483,7 @@ impl TextEdit {
         match self.preedit() {
             Some((p, _)) => {
                 let (a, b) = self.range();
-                let mut s = String::with_capacity(self.text.len() + p.len());
+                let mut s = String::with_capacity(self.text.len().saturating_sub(b - a) + p.len());
                 self.push_visible_slice(&mut s, 0, a);
                 let pre_start = s.len();
                 s.push_str(p);
@@ -468,5 +493,71 @@ impl TextEdit {
             }
             None => (self.display_plain(), None),
         }
+    }
+}
+
+/// Spliced display string and certified base/display FxHashes for a non-secure, untransformed
+/// [`TextEdit`] with an active IME preedit.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreeditDisplay {
+    pub text: Box<str>,
+    pub base_hash: u64,
+    pub display_hash: u64,
+    pub at: u32,
+    pub removed: u32,
+    pub inserted: u32,
+}
+
+impl TextEdit {
+    /// Builds an exact-capacity spliced display string for a non-secure, untransformed field with
+    /// an active IME preedit, computing both committed-base and spliced-display FxHashes in one
+    /// pass over the shared 8-byte-aligned prefix and certifying the committed-base hash on `self`.
+    #[doc(hidden)]
+    pub fn certified_preedit_display(&mut self) -> Option<PreeditDisplay> {
+        if self.secure || self.has_display_transforms() {
+            return None;
+        }
+        let (base_len, base_hash, display_hash, at, removed, inserted, text) = {
+            let (p, _) = self.preedit()?;
+            let (a, b) = self.range();
+            let removed_len = b - a;
+            let inserted_len = p.len();
+            let (Ok(at), Ok(removed), Ok(inserted)) = (
+                u32::try_from(a),
+                u32::try_from(removed_len),
+                u32::try_from(inserted_len),
+            ) else {
+                return None;
+            };
+            let base_len = self.text.len();
+            let display_len = (base_len - removed_len).checked_add(inserted_len)?;
+            let mut s = String::with_capacity(display_len);
+            s.push_str(&self.text[..a]);
+            s.push_str(p);
+            s.push_str(&self.text[b..]);
+            debug_assert_eq!(s.len(), display_len);
+            debug_assert_eq!(s.capacity(), display_len);
+            let prefix_end = a & !7;
+            let base_bytes = self.text.as_bytes();
+            let prefix_hash = secure::fx_hash_aligned_prefix(&base_bytes[..prefix_end]);
+            let (base_hash, display_hash) = secure::fx_hash_pair_from_prefix(
+                prefix_hash,
+                &base_bytes[prefix_end..],
+                base_len,
+                &s.as_bytes()[prefix_end..],
+                display_len,
+            );
+            (base_len, base_hash, display_hash, at, removed, inserted, s.into_boxed_str())
+        };
+        self.content_rev.set_certified_hash(base_len, base_hash);
+        Some(PreeditDisplay {
+            text,
+            base_hash,
+            display_hash,
+            at,
+            removed,
+            inserted,
+        })
     }
 }
