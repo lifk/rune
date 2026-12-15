@@ -108,15 +108,18 @@ impl DmabufBuffer {
             let dev_ino = if unsafe { libc::fstat(raw_fd, stat.as_mut_ptr()) } == 0 {
                 // SAFETY: `fstat` succeeded and initialized `stat`.
                 let st = unsafe { stat.assume_init() };
-                Some((st.st_dev, st.st_ino))
+                let dev: u64 = st.st_dev.try_into().unwrap_or(0);
+                let ino: u64 = st.st_ino.try_into().unwrap_or(0);
+                Some((dev, ino))
             } else {
                 None
             };
+            let fd_len = i64::try_from(len).unwrap_or(0);
             metas.push(PlaneMeta {
                 offset: plane.offset,
                 stride: plane.stride,
                 modifier: plane.modifier,
-                fd_len: len,
+                fd_len,
                 dev_ino,
             });
             fd_lens.push(u64::try_from(len).unwrap_or(0));
