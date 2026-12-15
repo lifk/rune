@@ -124,6 +124,37 @@ fn choose_config(
         let name = tiers[tier_max].0;
         log::debug!("\tTrying {name}");
 
+        if tier_max == 0 && matches!(wsi_kind, WindowKind::Wayland) {
+            // Wayland window configs do not always advertise PBUFFER_BIT or
+            // EGL_NATIVE_RENDERABLE (Tizen's do not); prefer a window-only config over the
+            // off-screen fallback so the surface stays presentable.
+            for require_es2 in [true, false] {
+                attributes.clear();
+                attributes.extend_from_slice(&[
+                    khronos_egl::SURFACE_TYPE,
+                    khronos_egl::WINDOW_BIT,
+                ]);
+                if require_es2 {
+                    attributes.extend_from_slice(&[
+                        khronos_egl::RENDERABLE_TYPE,
+                        khronos_egl::OPENGL_ES2_BIT,
+                    ]);
+                }
+                if !matches!(srgb_kind, SrgbFrameBufferKind::None) {
+                    attributes.extend_from_slice(&[khronos_egl::ALPHA_SIZE, 8]);
+                }
+                attributes.push(khronos_egl::NONE);
+                match egl.choose_first_config(display, &attributes) {
+                    Ok(Some(config)) => {
+                        log::debug!("\tUsing wayland window config (es2={require_es2})");
+                        return Ok((config, true));
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::error!("error in choose_first_config: {e:?}"),
+                }
+            }
+        }
+
         attributes.clear();
         for &(_, tier_attr) in tiers[..=tier_max].iter() {
             attributes.extend_from_slice(tier_attr);
@@ -787,6 +818,16 @@ impl crate::Instance for Instance {
                     )
                 }
                 .map_err(instance_err("failed to get Wayland display"))?;
+                (display, WindowKind::Wayland)
+            }
+            (Some(Rdh::Wayland(_)), _) => {
+                log::debug!(
+                    "No EGL_EXT_platform_wayland with EGL 1.5; using default EGL display as Wayland"
+                );
+                let display = unsafe { egl.get_display(khronos_egl::DEFAULT_DISPLAY) }
+                    .ok_or_else(|| {
+                        crate::InstanceError::new("Failed to get default display".into())
+                    })?;
                 (display, WindowKind::Wayland)
             }
             (Some(Rdh::Xlib(xlib_display_handle)), Some(egl))
