@@ -95,6 +95,7 @@ fn choose_config(
     egl: &EglInstance,
     display: khronos_egl::Display,
     srgb_kind: SrgbFrameBufferKind,
+    wsi_kind: WindowKind,
 ) -> Result<(khronos_egl::Config, bool), crate::InstanceError> {
     //TODO: EGL_SLOW_CONFIG
     let tiers = [
@@ -144,13 +145,18 @@ fn choose_config(
                     // but also on Angle.
                     log::info!("EGL says it can present to the window but not natively",);
                 }
-                // Android emulator can't natively present either.
-                let tier_threshold =
-                    if cfg!(target_os = "android") || cfg!(windows) || cfg!(target_env = "ohos") {
-                        1
-                    } else {
-                        2
-                    };
+                // Android emulator can't natively present either, and Wayland WSI only needs a
+                // window-capable config (EGL_NATIVE_RENDERABLE is an X11/native-rendering hint that
+                // some Wayland EGL stacks such as Tizen's never advertise).
+                let tier_threshold = if cfg!(target_os = "android")
+                    || cfg!(windows)
+                    || cfg!(target_env = "ohos")
+                    || matches!(wsi_kind, WindowKind::Wayland)
+                {
+                    1
+                } else {
+                    2
+                };
                 return Ok((config, tier_max >= tier_threshold));
             }
             Ok(None) => {
@@ -403,6 +409,7 @@ impl Inner {
         egl: Arc<EglInstance>,
         display: khronos_egl::Display,
         force_gles_minor_version: wgt::Gles3MinorVersion,
+        wsi_kind: WindowKind,
     ) -> Result<Self, crate::InstanceError> {
         let version = initialize_display(&egl, display)
             .map_err(instance_err("failed to initialize EGL display connection"))?;
@@ -449,7 +456,7 @@ impl Inner {
             }
         }
 
-        let (config, supports_native_window) = choose_config(&egl, display, srgb_kind)?;
+        let (config, supports_native_window) = choose_config(&egl, display, srgb_kind, wsi_kind)?;
 
         let supports_opengl = if version >= (1, 4) {
             let client_apis = egl
@@ -908,6 +915,7 @@ impl crate::Instance for Instance {
             egl,
             display,
             desc.backend_options.gl.gles_minor_version,
+            wsi_kind,
         )?;
 
         Ok(Instance {
