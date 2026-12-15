@@ -820,14 +820,14 @@ impl crate::Instance for Instance {
                 .map_err(instance_err("failed to get Wayland display"))?;
                 (display, WindowKind::Wayland)
             }
-            (Some(Rdh::Wayland(_)), _) => {
-                log::debug!(
-                    "No EGL_EXT_platform_wayland with EGL 1.5; using default EGL display as Wayland"
-                );
-                let display = unsafe { egl.get_display(khronos_egl::DEFAULT_DISPLAY) }
-                    .ok_or_else(|| {
-                        crate::InstanceError::new("Failed to get default display".into())
-                    })?;
+            (Some(Rdh::Wayland(wayland_display_handle)), _) => {
+                // Tizen's Bifrost EGL exposes window-capable configs only on the display created
+                // from the application's wl_display; EGL_DEFAULT_DISPLAY has pbuffer configs only.
+                log::debug!("Using the Wayland wl_display as the EGL display");
+                let display =
+                    unsafe { egl.get_display(wayland_display_handle.display.as_ptr()) }.ok_or_else(
+                        || crate::InstanceError::new("Failed to get Wayland EGL display".into()),
+                    )?;
                 (display, WindowKind::Wayland)
             }
             (Some(Rdh::Xlib(xlib_display_handle)), Some(egl))
