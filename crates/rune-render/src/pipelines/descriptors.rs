@@ -271,6 +271,14 @@ pub(crate) fn supports_plain_image_view(device: &rune_gpu::Device) -> bool {
     device.adapter_info().backend != rune_gpu::Backend::Gl
 }
 
+/// Opt-in GLES sRGB image fast path. The host sets `RUNE_GL_SRGB_IMAGE_FAST=1` when its GLES
+/// stack lacks view-format aliasing but can draw the single-tap path faster than the exact
+/// four-tap sRGB fallback.
+pub(crate) fn gl_srgb_image_fast(device: &rune_gpu::Device) -> bool {
+    rune_core::env::var_os("RUNE_GL_SRGB_IMAGE_FAST").is_some()
+        && device.adapter_info().backend == rune_gpu::Backend::Gl
+}
+
 /// Extra view formats for a sampled image-atlas texture: `Rgba8Unorm` beside `Rgba8UnormSrgb`
 /// when the backend supports view-format aliasing so `images_plain` reads encoded sRGB bytes
 /// without hardware sRGB decode + `srgb_encode`.

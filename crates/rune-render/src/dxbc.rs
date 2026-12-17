@@ -242,6 +242,34 @@ pub struct TrackedShader {
     precompiled: bool,
 }
 
+/// GLES has no view-format aliasing for the sRGB image atlas, so the exact path decodes and
+/// re-encodes four sRGB taps per pixel. When the host opts in with `RUNE_GL_SRGB_IMAGE_FAST=1`,
+/// compile the same checked-in WGSL with a single-tap opaque fast path; keeping the transform
+/// here leaves the source hashes (and precompiled DXBC/SPIR-V/Vulkan/Metal caches) untouched.
+fn gl_srgb_image_fast_wgsl<'a>(
+    device: &rune_gpu::Device,
+    wgsl: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    if rune_core::env::var_os("RUNE_GL_SRGB_IMAGE_FAST").is_none()
+        || device.adapter_info().backend != rune_gpu::Backend::Gl
+    {
+        return Cow::Borrowed(wgsl);
+    }
+    const UBER_OLD: &str = "if (wrap < 3u && srgb_blend && gamut == 0u && !linear && g.pad.x > 0.5 && (opaque || !premultiplied)) {";
+    const UBER_NEW: &str = "if (wrap < 3u && srgb_blend && gamut == 0u && !linear && opaque && !tinted && g.pad.y > 0.5) {\n                        let lin_c = image_sample_clamped(uv_pos, lo, hi, false);\n                        c = vec4<f32>(srgb_encode(lin_c.rgb), 1.0);\n                        tapped = true;\n                    } else if (wrap < 3u && srgb_blend && gamut == 0u && !linear && g.pad.x > 0.5 && (opaque || !premultiplied)) {";
+    const FAST_OLD: &str = "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);\n        } else {";
+    const FAST_NEW: &str = "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);\n        } else if (i.img_meta.z > 0.5 && g.pad.y > 0.5) {\n            let tex_dim = vec2<f32>(textureDimensions(images, 0));\n            let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;\n            let lin_c = textureSampleLevel(images, image_sampler, sample_uv, 0.0);\n            col = vec4<f32>(srgb_encode(lin_c.rgb), 1.0);\n        } else {";
+    let mut text = Cow::Borrowed(wgsl);
+    if text.contains(UBER_OLD) {
+        text = Cow::Owned(text.replace(UBER_OLD, UBER_NEW));
+    }
+    if text.contains(FAST_OLD) {
+        text = Cow::Owned(text.replace(FAST_OLD, FAST_NEW));
+    }
+    text
+}
+
 impl TrackedShader {
     /// Wraps an already-built `wgpu::ShaderModule` (such as precompiled bytecode or test shaders)
     /// without a Vulkan Naga IR guard.
@@ -252,10 +280,11 @@ impl TrackedShader {
     /// Creates a WGSL `wgpu::ShaderModule` and binds any captured Vulkan Naga IR to the lifetime
     /// of this [`TrackedShader`] and its clones.
     pub fn from_wgsl(device: &rune_gpu::Device, label: Option<&str>, wgsl: &str) -> Self {
+        let wgsl = gl_srgb_image_fast_wgsl(device, wgsl);
         let (module, releaser) = vulkan_ir::capture(|| {
             device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label,
-                source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
+                source: rune_gpu::ShaderSource::Wgsl(wgsl.as_ref().into()),
             })
         });
         Self { module, ir_guard: ShaderIrGuard::new(releaser), precompiled: false }

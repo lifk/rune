@@ -243,12 +243,13 @@ impl Renderer {
                 && crate::pipelines::descriptors::supports_plain_image_view(device);
             #[cfg(not(any(test, feature = "test-hooks")))]
             let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            let gl_fast = crate::pipelines::descriptors::gl_srgb_image_fast(device);
             for index in 0..self.layers.plan.len() {
                 let Some(stops) = self.layers.plan[index].fade_stops else { continue };
                 let Some(t) = self.layers.targets[index].as_mut() else { continue };
                 let globals = Globals {
                     viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
-                    pad: [plain_enabled as u8 as f32, 0.0],
+                    pad: [plain_enabled as u8 as f32, gl_fast as u8 as f32],
                     flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
                 };
                 let words: [u32; 8] = bytemuck::cast(globals);

@@ -660,9 +660,10 @@ impl Renderer {
                 #[cfg(not(any(test, feature = "test-hooks")))]
                 let plain_enabled =
                     crate::pipelines::descriptors::supports_plain_image_view(device);
+                let gl_fast = crate::pipelines::descriptors::gl_srgb_image_fast(device);
                 [
                     plain_enabled as u8 as f32,
-                    0.0,
+                    gl_fast as u8 as f32,
                     self.srgb_blend as u8 as f32,
                     byte_source as u8 as f32,
                     self.fade_stops[0],
