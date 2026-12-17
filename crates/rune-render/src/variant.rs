@@ -160,11 +160,19 @@ pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn rect_fast_wgsl() -> &'static str { super::uber_wgsl::RECT_FAST }
 
-/// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
-/// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
+/// Whether pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
+/// Android/Linux backed by `wgpu::PipelineCache`; on GLES only when the host opts into the hot
+/// rect/image pipelines with `RUNE_GL_HOT_PIPELINES`; skipped on CPU rasterizers).
 #[cfg_attr(not(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks"))), allow(dead_code))]
-pub const fn should_build_vulkan_pinned(backend: rune_gpu::Backend, device_type: rune_gpu::DeviceType) -> bool {
-    matches!(backend, rune_gpu::Backend::Vulkan) && !matches!(device_type, rune_gpu::DeviceType::Cpu)
+pub fn should_build_vulkan_pinned(backend: rune_gpu::Backend, device_type: rune_gpu::DeviceType) -> bool {
+    if matches!(device_type, rune_gpu::DeviceType::Cpu) {
+        return false;
+    }
+    match backend {
+        rune_gpu::Backend::Vulkan => true,
+        rune_gpu::Backend::Gl => rune_core::env::var_os("RUNE_GL_HOT_PIPELINES").is_some(),
+        _ => false,
+    }
 }
 
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.

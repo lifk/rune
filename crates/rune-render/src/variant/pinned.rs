@@ -703,21 +703,32 @@ fn make_pinned_vulkan(
         .ok()
         .map(|(_, p)| p)
     };
-    let pinned = compile_slots(PINNED_SLOTS, cancel, |index| match index {
-        PINNED_SLOT_RECT => pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
-        PINNED_SLOT_SHADOW => pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
-        PINNED_SLOT_GLYPH => pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
-        PINNED_SLOT_IMAGE => pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
-        PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
-        PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
-        PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
-        PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
-            Renderer::pipeline_with_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
-        })
-        .ok()
-        .map(|(_, p)| p),
-        PINNED_SLOT_RECT_FAST => slot(rect_fast_wgsl(), "uber pinned rect fast"),
-        _ => None,
+    let hot_only = device.adapter_info().backend == rune_gpu::Backend::Gl;
+    let pinned = compile_slots(PINNED_SLOTS, cancel, |index| {
+        if hot_only
+            && !matches!(
+                index,
+                PINNED_SLOT_IMAGE_FAST | PINNED_SLOT_RECT_OPAQUE | PINNED_SLOT_RECT_FAST
+            )
+        {
+            return None;
+        }
+        match index {
+            PINNED_SLOT_RECT => pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
+            PINNED_SLOT_SHADOW => pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
+            PINNED_SLOT_GLYPH => pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
+            PINNED_SLOT_IMAGE => pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
+            PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
+            PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
+            PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
+            PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
+                Renderer::pipeline_with_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+            })
+            .ok()
+            .map(|(_, p)| p),
+            PINNED_SLOT_RECT_FAST => slot(rect_fast_wgsl(), "uber pinned rect fast"),
+            _ => None,
+        }
     })?;
     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })
 }
