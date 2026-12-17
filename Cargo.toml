@@ -5,6 +5,7 @@ members = [
     "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
+    "crates/rune-dbus",
     "crates/rune-edit",
     "crates/rune-embed",
     "crates/rune-gpu",
@@ -100,6 +101,7 @@ default-members = [
     "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
+    "crates/rune-dbus",
     "crates/rune-edit",
     "crates/rune-gpu",
     "crates/rune-image",
@@ -131,7 +133,7 @@ default-members = [
     "crates/rune-window",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/naga", "vendor/wgpu", "vendor/wgpu-hal"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -166,23 +168,6 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # (`ExpressionAlreadyInScope`) nor inverts it (`NotInScope`; gfx-rs/wgpu#7793). Re-made by
 # `scripts/vendor-naga.sh <version>` when wgpu/naga is bumped; apps that build Rune patch it too.
 naga = { path = "vendor/naga" }
-# winit as published plus `vendor/winit.patch`: on Windows a new window isn't added again to the
-# taskbar it's already on (that took CoInitializeEx and a TaskbarList COM object, about 7,800 µs
-# and nine shell DLLs, before every window's first frame), a window given a position is made there, so it is
-# born at that display's scale instead of crossing to it and being resized, and Windows system DLLs
-# (`uxtheme.dll`, `user32.dll`, `shcore.dll`, `ntdll.dll`) load via `LoadLibraryExA` with
-# `LOAD_LIBRARY_SEARCH_SYSTEM32`; plus Wayland `xdg-toplevel-icon-v1`, `wayland_wm_state`,
-# `xdg_surface` / `wayland_window_geometry`, pointer gestures/warp, X11 XSync/IME/DND, and macOS
-# IME/swipe/fullscreen fixes. Re-made by `scripts/vendor-winit.sh <version>` when winit is bumped;
-# apps that build Rune patch it too.
-winit = { path = "vendor/winit" }
-# parley_engine as published plus `vendor/parley_engine.patch`: UAX #9 rule L1 for a paragraph's
-# trailing whitespace and isolates (BidiTest.txt 770,241 of 770,241; 644,283 without it), and
-# shaping that stops redoing work from the same inputs: an analyzer keeps the ICU segmenters it
-# made, and a run's or a style's font metrics are made once per font instance and size (14% off
-# a text's shaping, layouts identical). Re-made by `scripts/vendor-parley-engine.sh <version>` when parley is bumped; apps that build
-# Rune patch it too.
-parley_engine = { path = "vendor/parley_engine" }
 
 [workspace.package]
 edition = "2024"
@@ -194,10 +179,11 @@ procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-a11y = { path = "crates/rune-a11y" }
 rune-core = { path = "crates/rune-core", default-features = false }
+rune-dbus = { path = "crates/rune-dbus" }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
-rune-gpu = { path = "crates/rune-gpu", default-features = false, features = ["wgpu-webgpu"] }
+rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
@@ -238,12 +224,10 @@ bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
-image = { version = "0.25", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
-libc = "0.2.190"
+libc = "0.2.191"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
-moxcms = "0.8"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-core-foundation = { version = "0.3", default-features = false }
@@ -251,17 +235,13 @@ objc2-core-graphics = { version = "0.3", default-features = false }
 objc2-core-video = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-metal = { version = "0.3", default-features = false }
-parley = { version = "0.12", default-features = false }
-parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 raw-window-handle = "0.6"
-resvg = { package = "rune-resvg", path = "vendor/resvg", default-features = false }
 serde = "1"
 serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 taffy = { version = "0.15", default-features = false }
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -272,7 +252,6 @@ wgpu-naga-bridge = "~30.0.1"
 windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
-winit = { version = "0.30.13", default-features = false }
 zeno = "0.3.3"
 zeroize = "1.8"
 
@@ -300,6 +279,36 @@ codegen-units = 16
 
 [profile.test.package."*"]
 opt-level = 2
+
+# Compile large test-harness crates unoptimised so test builds stay fast and within CI runner RAM,
+# while dependencies and leaf compute crates (rune-motion, rune-paint, rune-taffy, rune-svg,
+# rune-text, rune-image, rune-render, rune-core) remain at opt-level = 2.
+[profile.test.package.rune]
+opt-level = 0
+
+[profile.test.package.rune-kit-core]
+opt-level = 0
+
+[profile.test.package.rune-kit]
+opt-level = 0
+
+[profile.test.package.rune-headless]
+opt-level = 0
+
+[profile.test.package.rune-cli]
+opt-level = 0
+
+[profile.test.package.rune-psychoscript]
+opt-level = 0
+
+[profile.test.package.psychoscript-panel]
+opt-level = 0
+
+[profile.test.package.rune-www]
+opt-level = 0
+
+[profile.test.package.kit-gallery]
+opt-level = 0
 
 # Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
 # remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
@@ -342,7 +351,7 @@ codegen-units = 8
 [profile.release.package.rune-gpu]
 codegen-units = 8
 
-[profile.release.package.winit]
+[profile.release.package.rune-window]
 codegen-units = 8
 
 [profile.release.package.wgpu]

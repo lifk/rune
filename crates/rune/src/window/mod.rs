@@ -182,7 +182,7 @@ pub(crate) use event_loop::run_windows;
 pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
 pub use handle::{Attention, WindowHandle};
 pub use keyboard_dispatch::KeyboardDispatch;
-#[cfg(target_os = "macos")]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use keyboard_dispatch::should_redraw_after_polled_keys;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use keyboard_dispatch::step_immediate_input_core;
@@ -210,7 +210,16 @@ pub(crate) use keys::typed_text;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use keys::web_key_base_str;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) use keys::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
+pub(crate) use keys::{
+    consumed_mods_for_key, key_base_from, key_without_modifiers_ref, map_key_event_with_mods,
+    map_mods, platform_text,
+};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(unused_imports)]
+pub(crate) use keys::map_key_event;
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+#[allow(unused_imports)]
+pub(crate) use keys::key_base;
 pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(target_os = "windows")]

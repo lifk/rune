@@ -122,7 +122,8 @@ mod warm_tests;
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 
 pub use device::{
-    Gpu, prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    Gpu, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
+    set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -161,6 +162,9 @@ pub use rune_render::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
+pub use cpu_boot::{
+    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
+};
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
 pub use rune_render::EffectPhase;

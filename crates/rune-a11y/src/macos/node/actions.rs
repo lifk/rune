@@ -49,8 +49,8 @@ define_class!(
                     let Some(context) = ivars.context.upgrade() else {
                         return false;
                     };
-                    super::super::subclass::note_ax_query(&context.last_ax_query_ms);
-                    let tree = context.tree.borrow();
+                    super::super::adapter::note_ax_query(&context.last_ax_query_ms);
+                    let tree = context.read_tree();
                     let Some(node) = tree.node_by_id(ivars.node_id) else {
                         return false;
                     };
@@ -176,10 +176,7 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
         return node.is_dialog();
     }
     if selector == sel!(accessibilityAttributeValue:) {
-        return node.has_braille_label()
-            || node.has_braille_role_description()
-            || node.has_html_id()
-            || aria_current_str(node).is_some();
+        return aria_current_str(node).is_some();
     }
     if selector == sel!(accessibilityURL) {
         return node.supports_url();
@@ -291,28 +288,29 @@ impl super::PlatformNode {
     }
 
     pub(super) fn actions_perform(&self, action: &NSString) {
-        self.resolve_with_context(|node, tree, context| {
+        let _ = self.resolve_action(|node, tree| {
             if action == ns_string!(SCROLL_TO_VISIBLE_ACTION) {
-                if let Some((target_node, target_tree)) = tree.locate_node(node.id()) {
-                    context.do_action(ActionRequest {
-                        action: Action::ScrollIntoView,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    });
-                }
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
+                    action: Action::ScrollIntoView,
+                    target_tree,
+                    target_node,
+                    data: None,
+                })
             } else if let Some((_, ak_action)) = scroll_page_actions()
                 .into_iter()
                 .find(|(name, _)| action == *name)
                 && supports_scroll_page_action(node, ak_action)
-                && let Some((target_node, target_tree)) = tree.locate_node(node.id())
             {
-                context.do_action(ActionRequest {
+                let (target_node, target_tree) = tree.locate_node(node.id())?;
+                Some(ActionRequest {
                     action: ak_action,
                     target_tree,
                     target_node,
                     data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
-                });
+                })
+            } else {
+                None
             }
         });
     }

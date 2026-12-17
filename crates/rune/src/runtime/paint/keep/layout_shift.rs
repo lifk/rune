@@ -266,7 +266,7 @@ fn plan_layout_shift(
         && cur_drawn0[0].to_bits() == old_drawn0[0].to_bits()
         && cur_drawn0[2].to_bits() != old_drawn0[2].to_bits()
     {
-        let patch = check_slack_text_leaf(rt, i, r, sr, &p0, rect_pt0, old_drawn0, cur_drawn0, sr0, pinh, pcold, old_ent.snap_parent, s)?;
+        let patch = check_slack_text_leaf(rt, i, r, sr, &p0, rect_pt0, old_drawn0, cur_drawn0, sr0, pinh, pcold, old_ent.snap_parent, vis_clip, s)?;
         (0.0f32, 0.0f32, Some(patch))
     } else {
         let ddx = if pow2 { cur_drawn0[0] - old_drawn0[0] } else { grid(cur_drawn0[0] - old_drawn0[0], s) };
@@ -305,7 +305,7 @@ fn plan_layout_shift(
                     || exp_sticky_band.is_some_and(|band| {
                         k.sticky_frame[old_j].map(f32::to_bits) != band.map(f32::to_bits)
                     })))
-            || n.vis.cold.get().is_some_and(|vc| vc.paint_contain.is_some()) || pose::interaction_scale(&rt.scene, n) != 1.0
+            || n.vis.cold.get().is_some_and(|vc| vc.paint_contain.is_some()) || pose::interaction_scale(&rt.scene, n) != 1.0 || presented_press_scale_xy(&rt.scene, n).is_some()
             || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
             || (non_pow2_hits && n.text().and_then(|t| t.cold.get()).is_some_and(|tc| !tc.links.is_empty() || !tc.helps.is_empty() || !tc.line_layouts.is_empty() || tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))))
             || (has_tracks && (store.get(n.id, P_BRIGHTNESS).is_some_and(|b| (b - n.vis.brightness).abs() > 1e-6)
@@ -413,6 +413,7 @@ fn plan_layout_shift(
         old_outer_clip, old_outer_paint_clip, outer_clip: pinh_clip, outer_paint_clip: vis_clip, clip_changed, outer_group_rect: pcold.group_rect, group_rect_moved,
         outer_fade_origin: pcold.fade_origin, outer_paint_fade_origin: pcold.paint_fade_origin, fade_origin_changed: fade_changed, inh_base, inh_full, flags: sr.flags,
         contain: 0, contain_x_shifted: false, outer_snap_steady_x: 0.0, outer_snap_contain_x: 0.0, snap_layer: 0, edge_clipped: false,
+        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0,
     };
     Some(LayoutShiftPlan { sp, entering_snap_parent: pcold.snap_parent, entering_steps: pinh.snap_steps(), entering_dx: pinh.dx, entering_rigid_x: pinh.rigid[0], entering_in_scroll: pcold.in_scroll, slack_text, outline_x_rebase: common_outline_rebase })
 }
@@ -556,6 +557,7 @@ impl RuntimeCore {
         }
         self.paint.copy_kept_drawn_scale(i, o, len);
         self.paint.copy_kept_seen(i, o, len);
+        self.paint.keep.invalidate_scene_stamps(i, len);
         let (has_clip, has_layer, has_hover, has_sticky) = ((sp.flags & shift::INNER_CLIP) != 0, (sp.flags & shift::HAS_LAYER) != 0, (sp.flags & shift::INNER_HOVER) != 0, self.tree.has_sticky);
         let (shift_round, rigid_x) = ((sp.flags & shift::INNER_ROUND) != 0 && sp.mode == shift::ShiftMode::Visible, pixel_snap::quantize_px(plan.entering_rigid_x * s));
         let has_mods = !self.paint.keep.inh_mods.is_empty();
@@ -659,7 +661,7 @@ impl RuntimeCore {
                 let cp_cold = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &self.paint.inh_cold[cpinh.cold as usize - 1] };
                 let cp_clips = inh::resolve_inh_clips(&cpinh, &self.paint.inh_clips, &self.paint.inh_cold);
                 if !has_sticky && !shift_round && cp_cold.snap_parent.is_none() {
-                    inh_key_from_base(ps.inh_base, [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]], [cp_cold.scroll_dy_err, cp_cold.scroll_rigid_err], [cp_cold.snap_steady[0], cp_cold.snap_contain[0], 0.0, 0.0], cp_cold.group_rect, cp_clips.0, cp_clips.1, cp_cold.fade_origin, cp_cold.paint_fade_origin)
+                    inh_key_from_base(ps.inh_base, [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]], [cp_cold.scroll_dy_err, cp_cold.scroll_rigid_err], cp_cold.snap_shift_int, [cp_cold.snap_steady[0], cp_cold.snap_contain[0], 0.0, 0.0], cp_cold.group_rect, cp_clips.0, cp_clips.1, cp_cold.fade_origin, cp_cold.paint_fade_origin)
                 } else {
                     let mut cold = *cp_cold; cold.first_fade = 1.0;
                     let cp_mod = inh::resolve_inh_mod(&cpinh, &self.paint.inh_mods);
@@ -697,6 +699,9 @@ pub(super) fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, pla
         let act_sr = k.shift[r];
         if act_sr.bounds.map(f32::to_bits) != sw.new_bounds.map(f32::to_bits)
             || act_sr.cull.map(f32::to_bits) != sw.new_cull.map(f32::to_bits)
+            || act_sr.flags != sp.flags
+            || act_sr.contain != sp.contain
+            || !now.layout_vis()
         {
             differ.push("shift bounds");
         }

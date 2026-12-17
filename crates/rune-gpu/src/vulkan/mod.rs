@@ -14,11 +14,17 @@ pub mod command;
 pub mod descriptors;
 pub mod device;
 pub mod instance;
+pub mod exports;
+pub(crate) mod pass_state;
+#[cfg(test)]
+mod pass_state_tests;
 pub mod pipeline;
+pub mod query;
 pub mod readback;
 pub mod surface;
 pub mod swapchain;
 pub mod sync;
+pub mod texture;
 
 /// Standalone `rune-gpu` API types (bit-for-bit `wgpu-types` compatible, zero `wgpu` dependency).
 pub mod types {
@@ -52,6 +58,7 @@ pub use pipeline::{
     RenderPipelineDesc, ShaderError, VertexBufferDesc, VulkanComputePipeline,
     VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
+pub use query::{VulkanExternalTexture, VulkanQuerySet};
 pub use readback::{
     BufferMapState, MapGeneration, MappedLease, MappedLeaseMut, UploadRef, UploadRing,
     UploadSliceGuard, VulkanBuffer,

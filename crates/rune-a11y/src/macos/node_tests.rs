@@ -47,7 +47,7 @@ fn make_context(update: TreeUpdate) -> (Rc<Context>, Rc<RefCell<Vec<ActionReques
 
 fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Retained<PlatformNode> {
     let id = {
-        let tree = ctx.tree.borrow();
+        let tree = ctx.read_tree();
         tree.node_by_id(target).map(|n| n.id())
             .unwrap_or_else(|| panic!("missing node {target:?}"))
     };
@@ -120,12 +120,12 @@ fn ax_header(node: &PlatformNode) -> Option<Retained<PlatformNode>> {
 }
 
 fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
     tree.locate_node(node.ivars().node_id).unwrap().0
 }
 
 fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
 
     (0..rows.len())
         .map(|i| {
@@ -506,11 +506,11 @@ fn table_cells_expose_column_and_row_headers_and_table_ax_header() {
     hl_row.set_children(vec![NodeId(22)]);
     let hl_cell = Node::new(Role::Cell);
 
-    let mut layout_table = Node::new(Role::LayoutTable);
+    let mut layout_table = Node::new(Role::GenericContainer);
     layout_table.set_children(vec![NodeId(31)]);
-    let mut lt_row = Node::new(Role::LayoutTableRow);
+    let mut lt_row = Node::new(Role::GenericContainer);
     lt_row.set_children(vec![NodeId(32)]);
-    let lt_cell = Node::new(Role::LayoutTableCell);
+    let lt_cell = Node::new(Role::GenericContainer);
 
     let orphan_cell = Node::new(Role::Cell);
     let plain_btn = Node::new(Role::Button);

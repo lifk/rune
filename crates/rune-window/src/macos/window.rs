@@ -2,7 +2,10 @@
 
 #![allow(unsafe_code)]
 
+use std::ops::Range;
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
@@ -23,13 +26,15 @@ use super::{MainThreadBound, ffi};
 use super::app::RuneApplicationDelegate;
 use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
 use super::view::RuneView;
-use super::window_delegate::RuneWindowDelegate;
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use super::window_delegate::{AdoptedPanel, RuneWindowDelegate};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::monitor::{MonitorHandle, MonitorNativeId};
-use crate::platform::macos::OptionAsAlt;
+use crate::platform::macos::{
+    MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
+};
 use crate::window::{
     CursorGrabMode, Fullscreen, ImePurpose, ResizeDirection, Theme, UserAttentionType,
     WindowAttributes, WindowButtons, WindowId, WindowLevel,
@@ -274,9 +279,114 @@ impl MacOsWindow {
     fn on_main<R: Send>(&self, f: impl FnOnce(&RuneWindowDelegate) -> R + Send) -> R {
         self.delegate.get_on_main(|d| f(d))
     }
+
+    pub(crate) fn ns_view(&self, mtm: MainThreadMarker) -> Retained<objc2_app_kit::NSView> {
+        self.delegate.get(mtm).view().into_super()
+    }
+
+    pub(crate) fn ns_window(&self, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+        self.delegate.get(mtm).view().window_opt()
+    }
+
+    pub(crate) fn source_ns_window(&self, mtm: MainThreadMarker) -> Retained<NSWindow> {
+        self.delegate.get(mtm).window().retain().into_super()
+    }
+
+    pub(crate) fn mouse_down_can_move_window(&self) -> bool {
+        self.on_main(|d| d.view().mouse_down_can_move_window())
+    }
+
+    pub(crate) fn set_mouse_down_can_move_window(&self, can_move: bool) {
+        self.on_main(move |d| d.view().set_mouse_down_can_move_window(can_move));
+    }
+
+    pub(crate) fn set_content_aspect_ratio(&self, ratio: Option<(f64, f64)>) {
+        self.on_main(move |d| d.set_content_aspect_ratio(ratio));
+    }
+
+    pub(crate) fn adopt_into_panel(
+        &self,
+        panel: &NSWindow,
+        ordinary: bool,
+        hit_test: Option<Rc<dyn Fn(f32, f32) -> bool>>,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        self.delegate.get(mtm).adopt_into_panel(panel, ordinary, hit_test)
+    }
+
+    pub(crate) fn detach_from_panel(&self) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            self.delegate.get(mtm).detach_from_panel();
+        }
+    }
+
+    pub(crate) fn set_drag_destination(
+        &self,
+        dragged_types: &[&str],
+        handler: Option<Rc<dyn MacosDragDestination>>,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        self.delegate.get(mtm).view().set_drag_destination(dragged_types, handler)
+    }
+
+    pub(crate) fn set_a11y_view_handler(
+        &self,
+        handler: Option<Rc<dyn MacosA11yViewHandler>>,
+    ) -> Option<u64> {
+        let mtm = MainThreadMarker::new()?;
+        self.delegate.get(mtm).view().set_a11y_handler(handler)
+    }
+
+    pub(crate) fn set_ime_document(&self, doc: Option<MacosImeDocument>) {
+        self.on_main(move |d| d.view().set_ime_document(doc));
+    }
+
+    pub(crate) fn take_ime_clauses(&self, preedit: &str) -> Vec<(Range<usize>, bool)> {
+        let preedit = preedit.to_owned();
+        self.on_main(move |d| d.view().take_ime_clauses(&preedit))
+    }
+
+    pub(crate) fn take_ime_replacement(&self) -> Option<Range<usize>> {
+        self.on_main(|d| d.view().take_ime_replacement())
+    }
+
+    pub(crate) fn take_direct_commit(&self) -> Option<String> {
+        self.on_main(|d| d.view().take_direct_commit())
+    }
+
+    pub(crate) fn take_key_commands(&self) -> Vec<String> {
+        self.on_main(|d| d.view().take_key_commands())
+    }
+
+    pub(crate) fn take_quick_look(&self) -> Option<(f64, f64)> {
+        self.on_main(|d| d.view().take_quick_look())
+    }
+
+    pub(crate) fn discard_marked_text(&self) -> bool {
+        self.on_main(|d| d.view().discard_marked_text())
+    }
+
+    pub(crate) fn set_fn_key_tracking(&self, enabled: bool) {
+        self.on_main(move |d| d.view().set_fn_key_tracking(enabled));
+    }
+
+    pub(crate) fn take_fn_key_transitions(&self) -> Vec<bool> {
+        self.on_main(|d| d.view().take_fn_key_transitions())
+    }
+
+    pub(crate) fn set_media_key_tracking(
+        &self,
+        filter_and_wake: Option<Arc<dyn Fn(i16, isize, usize) -> bool + Send + Sync>>,
+    ) {
+        self.on_main(move |d| d.view().set_media_key_tracking(filter_and_wake));
+    }
 }
 
-impl PlatformWindowHandle for MacOsWindow {
+impl WindowBackend for MacOsWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Err(HandleError::Unavailable);
@@ -294,9 +404,6 @@ impl PlatformWindowHandle for MacOsWindow {
         // SAFETY: `AppKitDisplayHandle` holds no borrowed pointer and is valid process-wide.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
-}
-
-impl PlatformWindow for MacOsWindow {
     fn id(&self) -> WindowId {
         self.id
     }
@@ -499,79 +606,89 @@ impl PlatformWindow for MacOsWindow {
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         self.on_main(RuneWindowDelegate::primary_monitor)
     }
+}
 
-    fn macos_simple_fullscreen(&self) -> bool {
+impl MacOsWindow {
+    pub(crate) fn simple_fullscreen(&self) -> bool {
         self.on_main(RuneWindowDelegate::simple_fullscreen)
     }
 
-    fn macos_set_simple_fullscreen(&self, fullscreen: bool) -> bool {
+    pub(crate) fn set_simple_fullscreen(&self, fullscreen: bool) -> bool {
         self.on_main(move |d| d.set_simple_fullscreen(fullscreen))
     }
 
-    fn macos_has_shadow(&self) -> bool {
+    pub(crate) fn has_shadow(&self) -> bool {
         self.on_main(RuneWindowDelegate::has_shadow)
     }
 
-    fn macos_set_has_shadow(&self, has_shadow: bool) {
+    pub(crate) fn set_has_shadow(&self, has_shadow: bool) {
         self.on_main(move |d| d.set_has_shadow(has_shadow));
     }
 
-    fn macos_set_tabbing_identifier(&self, identifier: &str) {
+    pub(crate) fn set_tabbing_identifier(&self, identifier: &str) {
         let id = identifier.to_owned();
         self.on_main(move |d| d.set_tabbing_identifier(&id));
     }
 
-    fn macos_tabbing_identifier(&self) -> String {
+    pub(crate) fn tabbing_identifier(&self) -> String {
         self.on_main(RuneWindowDelegate::tabbing_identifier)
     }
 
-    fn macos_select_next_tab(&self) {
+    pub(crate) fn select_next_tab(&self) {
         self.on_main(RuneWindowDelegate::select_next_tab);
     }
 
-    fn macos_select_previous_tab(&self) {
+    pub(crate) fn select_previous_tab(&self) {
         self.on_main(RuneWindowDelegate::select_previous_tab);
     }
 
-    fn macos_select_tab_at_index(&self, index: usize) {
+    pub(crate) fn select_tab_at_index(&self, index: usize) {
         self.on_main(move |d| d.select_tab_at_index(index));
     }
 
-    fn macos_num_tabs(&self) -> usize {
+    pub(crate) fn num_tabs(&self) -> usize {
         self.on_main(RuneWindowDelegate::num_tabs)
     }
 
-    fn macos_is_document_edited(&self) -> bool {
+    pub(crate) fn is_document_edited(&self) -> bool {
         self.on_main(RuneWindowDelegate::is_document_edited)
     }
 
-    fn macos_set_document_edited(&self, edited: bool) {
+    pub(crate) fn set_document_edited(&self, edited: bool) {
         self.on_main(move |d| d.set_document_edited(edited));
     }
 
-    fn macos_set_option_as_alt(&self, option_as_alt: OptionAsAlt) {
+    pub(crate) fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) {
         self.on_main(move |d| d.set_option_as_alt(option_as_alt));
     }
 
-    fn macos_option_as_alt(&self) -> OptionAsAlt {
+    pub(crate) fn option_as_alt(&self) -> OptionAsAlt {
         self.on_main(RuneWindowDelegate::option_as_alt)
     }
 
-    fn macos_set_borderless_game(&self, borderless_game: bool) {
+    pub(crate) fn set_borderless_game(&self, borderless_game: bool) {
         self.on_main(move |d| d.set_borderless_game(borderless_game));
     }
 
-    fn macos_is_borderless_game(&self) -> bool {
+    pub(crate) fn is_borderless_game(&self) -> bool {
         self.on_main(RuneWindowDelegate::is_borderless_game)
     }
 
-    fn macos_cancel_pending_hide(&self) {
+    pub(crate) fn cancel_pending_hide(&self) {
         self.on_main(RuneWindowDelegate::cancel_pending_hide);
     }
 }
 impl RuneWindowDelegate {
     pub(crate) fn set_title(&self, title: &str) {
-        self.window().setTitle(&NSString::from_str(title));
+        let ns_title = NSString::from_str(title);
+        let ordinary_panel = {
+            let adopted = self.state().adopted_panel.borrow();
+            adopted.as_ref().filter(|a| a.ordinary).map(|a| a.panel.clone())
+        };
+        if let Some(panel) = ordinary_panel {
+            panel.setTitle(&ns_title);
+        }
+        self.window().setTitle(&ns_title);
     }
 
     pub(crate) fn title(&self) -> String {
@@ -598,7 +715,33 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn is_visible(&self) -> Option<bool> {
-        Some(self.window().isVisible())
+        Some(self.effective_window().isVisible())
     }
 
+    pub(crate) fn set_content_aspect_ratio(&self, ratio: Option<(f64, f64)>) {
+        let size = ratio.map(|(w, h)| NSSize::new(w, h));
+        self.state().content_aspect_ratio.set(size);
+        let target = self.geometry_window();
+        match size {
+            Some(sz) => target.setContentAspectRatio(sz),
+            None => target.setContentResizeIncrements(NSSize::new(1.0, 1.0)),
+        }
+    }
+
+    pub(crate) fn adopt_into_panel(
+        &self,
+        panel: &NSWindow,
+        ordinary: bool,
+        hit_test: Option<Rc<dyn Fn(f32, f32) -> bool>>,
+    ) -> bool {
+        *self.state().adopted_panel.borrow_mut() =
+            Some(AdoptedPanel { panel: panel.retain(), ordinary });
+        self.view().set_hit_test_filter(hit_test);
+        true
+    }
+
+    pub(crate) fn detach_from_panel(&self) {
+        self.state().adopted_panel.borrow_mut().take();
+        self.view().set_hit_test_filter(None);
+    }
 }

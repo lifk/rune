@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Cursor, El, KeyEvent, StateRef, Tx, col, icon, row, text};
+use rune::{Cursor, El, KeyEvent, StateRef, Tx, col, row};
 use rune_headless::table::{
     Table as HeadlessTable, TableRole, aria_cell_selected, format_tsv_range,
 };
@@ -15,7 +15,8 @@ use super::{
     CellCoord, EditableGridStyle, GridColumn, GridCommitKind, GridCommitOutcome, GridEditKeyAction,
     GridEditState, GridEditorKeyOutcome, GridMove,
 };
-use crate::containers::table::{Cell, CellContent, SortDir};
+use crate::containers::table::render::{HeaderSortTokens, justify_cell, render_cell_content, render_header_title};
+use crate::containers::table::Cell;
 use crate::{Kit, TextInput};
 
 struct EditorHooks<S> {
@@ -44,29 +45,17 @@ impl<S> Clone for EditorHooks<S> {
     }
 }
 
-fn justify(e: El, align: Align) -> El {
-    match align {
-        Align::Start => e,
-        Align::Center => e.justify_center(),
-        Align::End => e.justify_end(),
-    }
-}
-
 fn cell_display_el(col: &GridColumn, cell: Cell, style: &EditableGridStyle) -> El {
-    match cell.content {
-        CellContent::Text(t) => {
-            let color = cell.color.unwrap_or(if cell.muted { style.muted } else { style.text });
-            text(t.clone())
-                .font(if cell.mono { style.mono } else { style.font })
-                .color(color)
-                .align(col.alignment())
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .help_when_truncated(t)
-        }
-        CellContent::El(e) => e,
-    }
+    render_cell_content(
+        col.alignment(),
+        cell,
+        style.font,
+        style.mono,
+        style.text,
+        style.muted,
+        false,
+        rune::Color::TRANSPARENT,
+    )
 }
 
 fn is_cell_editable<S>(
@@ -220,6 +209,34 @@ fn commit_before_cell_switch<S>(
     }
 }
 
+/// Validates and commits any active edit against pre-sort row indices before sorting.
+/// Returns `true` when sorting may proceed (no active edit or valid draft committed cleanly), or
+/// `false` when validation rejected the commit (re-selecting and re-focusing the invalid editor).
+fn commit_before_sort<S>(s: &mut S, hooks: &EditorHooks<S>, tx: &mut Tx) -> bool {
+    let mut st = std::mem::take((hooks.get_mut)(s));
+    let Some(editing_coord) = st.editing_cell() else {
+        *(hooks.get_mut)(s) = st;
+        return true;
+    };
+    let committed = {
+        let s_ref: &S = s;
+        commit_active_edit(s_ref, &mut st, GridMove::Stay, false, hooks, None)
+    };
+    if let Some(out) = committed {
+        *(hooks.get_mut)(s) = st;
+        if let Some(edit) = out.edit {
+            dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
+        }
+        true
+    } else {
+        st.table_mut().cells_mut().select(editing_coord);
+        st.table_mut().set_focused_row(Some(editing_coord.row));
+        st.focus_editor(tx);
+        *(hooks.get_mut)(s) = st;
+        false
+    }
+}
+
 fn build_inline_editor<S: 'static>(
     st: &GridEditState,
     coord: CellCoord,
@@ -299,8 +316,12 @@ fn wrap_custom_editor<S: 'static>(
 
 pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, k: &Kit) -> El {
     let style = grid.style.unwrap_or_else(|| EditableGridStyle::from_kit(k));
-    let kit = Rc::new(k.clone());
     let snapshot = (grid.get)(state);
+    let sort_tokens = HeaderSortTokens::from_kit(k);
+    // Only clone `Kit` when an inline editor is actively mounted (needed by `TextInput::build`
+    // and caller-supplied `cell_editor` callbacks); idle/scrolling frames pay 0 `Kit` clones.
+    let edit_kit: Option<Rc<Kit>> = snapshot.editing_cell().map(|_| Rc::new(k.clone()));
+    let fallback_dark = k.dark;
     let grid_key = snapshot.grid_key().to_owned();
     let row_count = (grid.len)(state);
 
@@ -309,7 +330,7 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
     let vis_cols: Rc<[GridColumn]> = Rc::from(
         vis_indices.iter().map(|&idx| grid.columns[idx].clone()).collect::<Vec<_>>(),
     );
-    let col_specs: Vec<_> = grid.columns.iter().map(GridColumn::to_spec).collect();
+    let col_specs: Vec<_> = grid.columns.iter().map(|c| c.to_spec().sortable(false)).collect();
     let vis_col_count = vis_cols.len();
 
     let hooks = EditorHooks {
@@ -366,10 +387,6 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
         headless = headless.label(name);
     }
 
-    if let Some(on_sort) = grid.on_sort {
-        headless = headless.on_sort(move |s: &mut S, col_id, dir, tx| on_sort(s, col_id, dir, tx));
-    }
-
     // Clicking another cell commits any active edit first (or blocks if invalid).
     {
         let sel_hooks = hooks.clone();
@@ -383,29 +400,25 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
         });
     }
 
-    // Header cell visuals.
+    // Header cell visuals and guarded sort triggers.
     {
         let vis = Rc::clone(&vis_cols);
-        let kit_h = Rc::clone(&kit);
+        let header_hooks = hooks.clone();
+        let on_sort = grid.on_sort;
         headless = headless.render_header(move |h| {
             let col = &vis[h.visible_index];
             let last = h.visible_index + 1 == vis_col_count;
-            let title = text(col.title().to_owned())
-                .font(style.header_font)
-                .color(if h.sort.is_some() { style.text } else { style.header_text })
-                .truncate()
-                .shrink()
-                .min_w(0.0);
-            let mut inner = row().gap(2.0).center_y().min_w(0.0).shrink().child(title).a11y_hidden();
-            if let Some(dir) = h.sort {
-                let glyph = if dir == SortDir::Ascending {
-                    kit_h.glyph.chevron_up
-                } else {
-                    kit_h.glyph.chevron_down
-                };
-                inner = inner.child(icon(glyph, kit_h.text_size(14.0)).color(style.text));
-            }
-            let mut cell = justify(
+            let inner = render_header_title(
+                col.title(),
+                style.header_font,
+                h.sort,
+                style.text,
+                style.header_text,
+                sort_tokens,
+                false,
+                false,
+            );
+            let mut cell = justify_cell(
                 col.size_el(row().h_full().px(style.cell_pad).center_y(), h.width),
                 col.alignment(),
             )
@@ -414,7 +427,22 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                 cell = cell.border_sides([0.0, 1.0, 0.0, 0.0], style.rule);
             }
             if col.is_sortable() {
-                cell = cell.cursor(Cursor::Pointer).hover(kit_h.c.hover);
+                let col_idx = h.visible_index;
+                let sort_hooks = header_hooks.clone();
+                let on_sort = on_sort.clone();
+                cell = cell
+                    .cursor(Cursor::Pointer)
+                    .hover(sort_tokens.hover)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        if !commit_before_sort(s, &sort_hooks, tx) {
+                            return;
+                        }
+                        let col_id = sort_hooks.vis_cols[col_idx].id();
+                        let next = (sort_hooks.get_mut)(s).table_mut().toggle_sort(col_id);
+                        if let Some(cb) = &on_sort {
+                            cb(s, col_id, Some(next), tx);
+                        }
+                    });
             }
             cell
         });
@@ -423,7 +451,6 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
     // Body row and cell visuals (single inline editor mounted only on `editing_cell`).
     {
         let vis = Rc::clone(&vis_cols);
-        let kit_r = Rc::clone(&kit);
         let get = Rc::clone(&grid.get);
         let row_hooks = hooks.clone();
         let cell_text = grid.cell_text.clone();
@@ -448,9 +475,17 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
 
                 if editing == Some(coord) {
                     let is_invalid = st.validation_error().is_some();
+                    let fallback;
+                    let kit_ref: &Kit = match edit_kit.as_deref() {
+                        Some(k) => k,
+                        None => {
+                            fallback = Kit::neutral(fallback_dark);
+                            &fallback
+                        }
+                    };
                     let editor_el = match cell_editor
                         .as_ref()
-                        .and_then(|f| f(s, coord, col.id(), st.editor(), &kit_r))
+                        .and_then(|f| f(s, coord, col.id(), st.editor(), kit_ref))
                     {
                         Some(custom) => {
                             wrap_custom_editor(st.editor_key(), coord, custom, row_hooks.clone())
@@ -461,10 +496,11 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                             col,
                             r.index + 1,
                             style,
-                            &kit_r,
+                            kit_ref,
                             row_hooks.clone(),
                         ),
                     };
+                    let cell_get_mut = Rc::clone(&row_hooks.get_mut);
                     let mut cell_box = col
                         .size_el(row().h_full().center_y().clip_soft(0.0), col_w)
                         .fill(style.editing_bg)
@@ -473,6 +509,16 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                             -2.0,
                             if is_invalid { style.invalid_ring } else { style.active_ring },
                         )
+                        .focusable(false)
+                        .preserve_focus_on_press(true)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let st = cell_get_mut(s);
+                            if st.editing_cell() == Some(coord) && !st.editor().focused {
+                                st.focus_editor(tx);
+                            } else {
+                                tx.live_only();
+                            }
+                        })
                         .child(editor_el);
                     if !last {
                         cell_box = cell_box.border_sides([0.0, 1.0, 0.0, 0.0], style.rule);
@@ -497,7 +543,7 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                         ),
                     };
                     let inner = cell_display_el(col, display, &style);
-                    let mut cell_box = justify(
+                    let mut cell_box = justify_cell(
                         col.size_el(
                             row().h_full().px(style.cell_pad).center_y().clip_soft(0.0),
                             col_w,

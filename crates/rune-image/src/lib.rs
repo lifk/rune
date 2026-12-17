@@ -40,9 +40,9 @@ mod gpu_only_tests;
 mod gpu_upload;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod gpu_upload_tests;
-#[cfg(any(test, feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 mod gzip;
-#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "native-svg")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
 mod header;
 mod heif;
 #[cfg(feature = "icc")]
@@ -50,8 +50,13 @@ mod icc;
 #[cfg(not(feature = "icc"))]
 #[allow(unused_imports)]
 pub(crate) use codec_stubs::icc;
+#[cfg(test)]
+#[path = "fixtures_tests.rs"]
+pub(crate) mod test_fixtures;
 #[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
+#[cfg(all(test, feature = "icc"))]
+mod icc_engine_tests;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
 mod ico;
 #[cfg(test)]
@@ -73,6 +78,7 @@ pub(crate) use codec_stubs::pdf;
 pub mod pixels;
 #[doc(hidden)]
 pub mod place;
+mod png_encode;
 mod probe;
 mod readback;
 mod residency;
@@ -85,9 +91,9 @@ mod scaled;
 mod scaled_tests;
 mod shelf;
 mod slots;
-#[cfg(any(feature = "svg", feature = "native-svg"))]
+#[cfg(feature = "svg")]
 mod svg;
-#[cfg(not(any(feature = "svg", feature = "native-svg")))]
+#[cfg(not(feature = "svg"))]
 mod svg {
     use std::sync::Arc;
 
@@ -194,6 +200,17 @@ mod svg {
     ) -> Result<(u32, u32, Vec<u8>), ImageError> {
         Err(svg_disabled_error())
     }
+
+    pub(crate) fn clear_compiled_svg_cache() {}
+
+    pub(crate) fn svg_mip_chain_alive(
+        _: &[u8],
+        _: u32,
+        _: ImageLimits,
+        _: &dyn Fn() -> bool,
+    ) -> Option<Result<crate::Decoded, ImageError>> {
+        Some(Err(svg_disabled_error()))
+    }
 }
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
@@ -261,6 +278,7 @@ pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
 pub use mips::downsample_rgba;
+pub use mips::mip_chain_bytes;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -272,6 +290,7 @@ pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
+pub use png_encode::encode_png_rgba8;
 pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;
@@ -300,12 +319,20 @@ pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
 pub use svg::{SvgRasterOptions, svg_rgba_with_options};
+#[cfg(feature = "svg")]
+#[doc(hidden)]
+pub mod native_svg {
+    pub use crate::svg::{
+        svg_preflight_dimensions, svg_rgba, svg_rgba_cover, svg_rgba_with_options,
+        svg_rgba_with_size, svg_rgba_with_size_and_limits,
+    };
+}
+#[cfg(feature = "svg")]
+#[doc(hidden)]
+pub use svg::svg_icon_compile_options;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
-#[cfg(feature = "native-svg")]
-#[doc(hidden)]
-pub use svg::native as native_svg;
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.

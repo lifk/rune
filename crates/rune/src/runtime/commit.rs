@@ -24,7 +24,7 @@ macro_rules! measurement {
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
             shader_statuses: $core.host.shader_statuses.clone(),
-            network_status: $core.host.network_status.clone(),
+            network_status: $core.host.network_status.clone(), shortcuts_inhibit_status: $core.host.shortcuts_inhibit_status.clone(),
             clock_generation: {
                 $core.host.wall_now_ns.set($core.frame.wall_now_ns($core.clock));
                 $core.host.clock_generation.clone()
@@ -34,12 +34,14 @@ macro_rules! measurement {
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
             has_native_menubar: $core.host.has_native_menubar,
+            app_menu_title: $core.host.app_menu_title.clone(),
             keep_awake: $core.host.keep_awake,
             system_chrome: $core.host.system_chrome_cell.clone(),
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
             render_tier: $core.host.render_tier,
+            gpu_adapter_info: $core.host.gpu_adapter_info.clone(),
             caption: $core.host.titlebar.caption,
             caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,
@@ -562,7 +564,7 @@ impl CommitState {
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
-        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused);
+        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides);
         measured.nodes.clear();
         *spare_nodes = measured.nodes;
         if let Some(mut pending) = measured.memo_flattened {
@@ -623,8 +625,8 @@ impl RuntimeCore {
             }
         }
         self.note_drawn_rows();
-        self.capture_resize_proportions(tx);
-        self.commit.apply_scratch.released_layouts.clear();
+        self.capture_resize_proportions(tx); self.capture_reflow_caret(tx);
+        self.commit.apply_scratch.released_layouts.clear(); self.commit.apply_scratch.departing_glides.clear();
         self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);

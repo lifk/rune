@@ -400,7 +400,8 @@ impl RuntimeCore {
             || self.host.window_frame.is_some()
             || self.host.window_opacity.is_some()
             || steps
-            || self.commit.virtual_fill.resuming(self.clock)
+            || (self.commit.virtual_fill.resuming(self.clock)
+                && !self.armed_scrollport_sole_virtual_fill())
             || self.commit.virtual_items.fill_resuming(self.clock);
         if !needs_full {
             // Schedule pending wakes immediately while arming `TimerWake::Asked` so any late
@@ -576,6 +577,8 @@ impl RuntimeCore {
     /// Synchronizes scroll threshold and visible-row observers ahead of `build()` when scroll
     /// moved in `step_motion`, so `VirtualWindowCertificate` certifies on the very first frame and
     /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn sync_scroll_observers_before_build(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,

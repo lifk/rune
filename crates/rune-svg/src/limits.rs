@@ -49,11 +49,11 @@ pub const MAX_SVG_SIDE: u32 = 4096;
 /// Maximum instantiated resource subtrees (`<mask>`, `<marker>`, `<clipPath>`, `<pattern>`, `<filter>`, `<feImage>`).
 pub const MAX_SVG_RESOURCE_REFS: usize = 4_096;
 /// Maximum nesting depth of resource references.
-pub const MAX_SVG_RESOURCE_DEPTH: usize = 16;
+pub const MAX_SVG_RESOURCE_DEPTH: usize = 32;
 /// Maximum `href` / `xlink:href` template chain length.
-pub const MAX_SVG_HREF_CHAIN: usize = 32;
+pub const MAX_SVG_HREF_CHAIN: usize = 64;
 /// Maximum expanded `<tref>` element resolutions.
-pub const MAX_SVG_TREF_COUNT: usize = 1_024;
+pub const MAX_SVG_TREF_COUNT: usize = 256;
 /// Maximum expanded text bytes (root 1 MiB, sub-SVG 256 KiB).
 pub const MAX_SVG_TEXT_BYTES: usize = 1 << 20;
 /// Maximum expanded `<tref>` text bytes (256 KiB).
@@ -117,7 +117,10 @@ pub struct CompileBudget {
     pub tref_count_used: usize,
     pub tref_bytes_used: usize,
     pub text_bytes_used: usize,
+    pub sub_text_bytes_used: usize,
     pub css_match_work_used: usize,
+    pub inline_style_bytes_used: usize,
+    pub inline_style_decls_used: usize,
     pub sub_svg_count_used: usize,
     /// Currently live allocated pixel/scratch bytes (decremented when temporary buffers drop).
     pub live_alloc_bytes: u64,
@@ -157,7 +160,10 @@ impl CompileBudget {
             tref_count_used: 0,
             tref_bytes_used: 0,
             text_bytes_used: 0,
+            sub_text_bytes_used: 0,
             css_match_work_used: 0,
+            inline_style_bytes_used: 0,
+            inline_style_decls_used: 0,
             sub_svg_count_used: 0,
             live_alloc_bytes: 0,
             peak_alloc_bytes: 0,
@@ -190,7 +196,10 @@ impl CompileBudget {
             tref_count_used: 0,
             tref_bytes_used: 0,
             text_bytes_used: 0,
+            sub_text_bytes_used: 0,
             css_match_work_used: 0,
+            inline_style_bytes_used: 0,
+            inline_style_decls_used: 0,
             sub_svg_count_used: self.sub_svg_count_used,
             live_alloc_bytes: self.live_alloc_bytes,
             peak_alloc_bytes: self.peak_alloc_bytes,
@@ -237,6 +246,24 @@ impl CompileBudget {
         Ok(())
     }
 
+    /// Charges expanded inline `style="..."` bytes and declarations (including `<use>` copies).
+    #[inline]
+    pub fn charge_inline_style(&mut self, bytes: usize, decls: usize) -> Result<(), SvgError> {
+        self.inline_style_bytes_used = self.inline_style_bytes_used.saturating_add(bytes);
+        if self.inline_style_bytes_used > MAX_TOTAL_INLINE_STYLE_BYTES {
+            return Err(SvgError::new(format!(
+                "SVG inline styles exceed maximum combined size of {MAX_TOTAL_INLINE_STYLE_BYTES} bytes"
+            )));
+        }
+        self.inline_style_decls_used = self.inline_style_decls_used.saturating_add(decls);
+        if self.inline_style_decls_used > MAX_TOTAL_INLINE_STYLE_DECLARATIONS {
+            return Err(SvgError::new(format!(
+                "SVG inline styles exceed maximum combined count of {MAX_TOTAL_INLINE_STYLE_DECLARATIONS} declarations"
+            )));
+        }
+        Ok(())
+    }
+
     /// Charges `<tref>` expansion count & bytes.
     #[inline]
     pub fn charge_tref(&mut self, bytes: usize) -> Result<(), SvgError> {
@@ -268,6 +295,88 @@ impl CompileBudget {
             )));
         }
         Ok(())
+    }
+
+    /// Charges text character bytes inside an embedded `data:image/svg+xml` sub-SVG against
+    /// `MAX_SUB_SVG_BYTES` as well as the root `max_text_bytes` budget.
+    #[inline]
+    pub fn charge_text_bytes_at_depth(&mut self, bytes: usize, sub_depth: usize) -> Result<(), SvgError> {
+        if sub_depth > 0 {
+            self.sub_text_bytes_used = self.sub_text_bytes_used.saturating_add(bytes);
+            if self.sub_text_bytes_used > MAX_SUB_SVG_BYTES {
+                return Err(SvgError::new(format!(
+                    "SVG sub-document text content exceeds maximum budget of {MAX_SUB_SVG_BYTES} bytes"
+                )));
+            }
+        }
+        self.charge_text_bytes(bytes)
+    }
+
+    /// Combines compile-time charges recorded in `self` with `caller`'s ceilings (taking the
+    /// tighter bound on every limit) and rejects immediately if compile-time work or allocations
+    /// already exceed `caller`'s stricter budget.
+    pub fn tighten_for_render(&self, caller: &Self) -> Result<Self, SvgError> {
+        let out = Self {
+            max_bytes: self.max_bytes.min(caller.max_bytes),
+            max_xml_depth: self.max_xml_depth.min(caller.max_xml_depth),
+            max_nodes: self.max_nodes.min(caller.max_nodes),
+            max_resource_refs: self.max_resource_refs.min(caller.max_resource_refs),
+            max_resource_depth: self.max_resource_depth.min(caller.max_resource_depth),
+            max_href_chain: self.max_href_chain.min(caller.max_href_chain),
+            max_tref_count: self.max_tref_count.min(caller.max_tref_count),
+            max_tref_bytes: self.max_tref_bytes.min(caller.max_tref_bytes),
+            max_text_bytes: self.max_text_bytes.min(caller.max_text_bytes),
+            max_css_match_work: self.max_css_match_work.min(caller.max_css_match_work),
+            max_sub_svg_depth: self.max_sub_svg_depth.min(caller.max_sub_svg_depth),
+            max_sub_svg_count: self.max_sub_svg_count.min(caller.max_sub_svg_count),
+            max_side: self.max_side.min(caller.max_side),
+            max_pixels: self.max_pixels.min(caller.max_pixels),
+            max_alloc_bytes: self.max_alloc_bytes.min(caller.max_alloc_bytes),
+            ..self.clone()
+        };
+        if out.nodes_used > out.max_nodes {
+            return Err(SvgError::new(format!("SVG exceeds maximum node count of {}", out.max_nodes)));
+        }
+        if out.resource_refs_used > out.max_resource_refs {
+            return Err(SvgError::new(format!(
+                "SVG exceeds maximum resource reference count of {}",
+                out.max_resource_refs
+            )));
+        }
+        if out.tref_count_used > out.max_tref_count {
+            return Err(SvgError::new(format!("SVG exceeds maximum <tref> count of {}", out.max_tref_count)));
+        }
+        if out.tref_bytes_used > out.max_tref_bytes {
+            return Err(SvgError::new(format!(
+                "SVG <tref> text exceeds maximum budget of {} bytes",
+                out.max_tref_bytes
+            )));
+        }
+        if out.text_bytes_used > out.max_text_bytes {
+            return Err(SvgError::new(format!(
+                "SVG text content exceeds maximum budget of {} bytes",
+                out.max_text_bytes
+            )));
+        }
+        if out.css_match_work_used > out.max_css_match_work {
+            return Err(SvgError::new(format!(
+                "SVG CSS selector matching exceeds maximum work budget of {}",
+                out.max_css_match_work
+            )));
+        }
+        if out.sub_svg_count_used > out.max_sub_svg_count {
+            return Err(SvgError::new(format!(
+                "SVG exceeds maximum embedded sub-SVG count of {}",
+                out.max_sub_svg_count
+            )));
+        }
+        if out.live_alloc_bytes > out.max_alloc_bytes
+            || out.peak_alloc_bytes > out.max_alloc_bytes
+            || out.alloc_bytes_used > out.max_alloc_bytes.saturating_mul(4)
+        {
+            return Err(SvgError::new("SVG exceeds decoded pixel budget"));
+        }
+        Ok(out)
     }
 
     /// Validates that a single output raster `w x h` fits `max_side`, `max_pixels`, and `max_alloc_bytes`.

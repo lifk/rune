@@ -140,6 +140,13 @@ pub(crate) struct SubresourceTransition {
 
 /// Resources touched by a recorded command buffer; kept alive until `submit()` finishes stamping
 /// `last_used_serial` (and then dropped outside `submit_lock`, zero `Arc` cycle!).
+pub(crate) type DeferredMapEntry = (
+    VulkanBuffer,
+    crate::types::MapMode,
+    core::ops::Range<u64>,
+    Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>,
+);
+
 #[derive(Default)]
 pub(crate) struct EncoderUses {
     pub(crate) buffers: Vec<VulkanBuffer>,
@@ -148,8 +155,13 @@ pub(crate) struct EncoderUses {
     pub(crate) bind_groups: Vec<VulkanBindGroup>,
     pub(crate) render_pipelines: Vec<VulkanRenderPipeline>,
     pub(crate) compute_pipelines: Vec<VulkanComputePipeline>,
+    pub(crate) query_sets: Vec<super::query::VulkanQuerySet>,
+    pub(crate) query_ops: Vec<super::query::QueryStateOp>,
     pub(crate) upload_slabs: Vec<Arc<UploadSlab>>,
     pub(crate) image_transitions: Vec<SubresourceTransition>,
+    pub(crate) touched_images: Vec<vk::Image>,
+    pub(crate) deferred_maps: Vec<DeferredMapEntry>,
+    pub(crate) work_done: Vec<Box<dyn FnOnce() + Send + Sync + 'static>>,
 }
 
 impl EncoderUses {
@@ -160,6 +172,7 @@ impl EncoderUses {
         for g in &self.bind_groups { g.inner.mark_used(serial); }
         for p in &self.render_pipelines { p.inner.mark_used(serial); }
         for p in &self.compute_pipelines { p.inner.mark_used(serial); }
+        for q in &self.query_sets { q.inner.mark_used(serial); }
     }
 }
 
@@ -201,12 +214,18 @@ impl Drop for VulkanCommandBuffer {
 }
 
 pub struct VulkanCommandEncoder {
-    shared: Arc<VulkanDeviceShared>,
+    pub(crate) shared: Arc<VulkanDeviceShared>,
     pool: Option<VulkanCommandPool>,
-    active: vk::CommandBuffer,
-    uses: EncoderUses,
+    pub(crate) active: vk::CommandBuffer,
+    pub(crate) uses: EncoderUses,
     /// Local per-`(tex_ptr, mip, layer)` tracker so abandoned encoders never touch global state (P1-1).
-    local_images: HashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState)>,
+    pub(crate) local_images: HashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState)>,
+    /// Local per-`query_set` written tracker committed ONLY on successful `Queue::submit` (P1-2).
+    local_queries: HashMap<usize, Vec<bool>>,
+    /// Subresources written by the active pass that must transition to shader-read layout on pass end.
+    pub(crate) pending_post_pass_transitions: Vec<(VulkanTexture, u32, u32, u32, u32)>,
+    /// Per-pass staged and hardware-bound descriptor set state (reset on pass begin & end).
+    pub(crate) pass_binds: super::pass_state::VkPassBindState,
 }
 
 impl VulkanCommandEncoder {
@@ -234,16 +253,53 @@ impl VulkanCommandEncoder {
             active,
             uses: EncoderUses::default(),
             local_images: HashMap::new(),
+            local_queries: HashMap::new(),
+            pending_post_pass_transitions: Vec::new(),
+            pass_binds: super::pass_state::PassBindState::new(),
         })
+    }
+
+    pub(crate) fn flush_post_pass_transitions(&mut self) {
+        let pending = core::mem::take(&mut self.pending_post_pass_transitions);
+        for (tex, bm, mc, bl, lc) in pending {
+            if let Some(layout) = tex.post_write_shader_layout() {
+                self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(layout));
+            }
+        }
     }
 
     #[must_use] pub const fn raw_handle(&self) -> vk::CommandBuffer { self.active }
 
-    #[inline]
-    fn record_cmd(&mut self, count: u32) {
-        if let Some(pool) = self.pool.as_mut() {
-            pool.current_submission_commands = pool.current_submission_commands.saturating_add(count);
+    pub(crate) fn record_query_reset(
+        &mut self,
+        qs: &super::query::VulkanQuerySet,
+        range: core::ops::Range<u32>,
+    ) {
+        let slots = self.local_queries.entry(Arc::as_ptr(&qs.inner).addr()).or_insert_with(|| qs.snapshot_written());
+        for i in range.start..range.end {
+            if let Some(s) = slots.get_mut(i as usize) { *s = false; }
         }
+        self.uses.query_ops.push(super::query::QueryStateOp::Reset { query_set: qs.clone(), range });
+    }
+
+    pub(crate) fn record_query_write(&mut self, qs: &super::query::VulkanQuerySet, index: u32) {
+        let slots = self.local_queries.entry(Arc::as_ptr(&qs.inner).addr()).or_insert_with(|| qs.snapshot_written());
+        if let Some(s) = slots.get_mut(index as usize) { *s = true; }
+        self.uses.query_ops.push(super::query::QueryStateOp::Write { query_set: qs.clone(), index });
+    }
+
+    pub(crate) fn is_query_range_written(
+        &mut self,
+        qs: &super::query::VulkanQuerySet,
+        range: &core::ops::Range<u32>,
+    ) -> bool {
+        let slots = self.local_queries.entry(Arc::as_ptr(&qs.inner).addr()).or_insert_with(|| qs.snapshot_written());
+        (range.start..range.end).all(|i| slots.get(i as usize).copied().unwrap_or(false))
+    }
+
+    #[inline]
+    pub(crate) fn record_cmd(&mut self, count: u32) {
+        if let Some(pool) = self.pool.as_mut() { pool.current_submission_commands = pool.current_submission_commands.saturating_add(count); }
     }
 
     pub fn copy_buffer_to_buffer(
@@ -293,6 +349,7 @@ impl VulkanCommandEncoder {
         self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
         // SAFETY: `dst` subresources transitioned to `TRANSFER_DST_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_buffer_to_image(self.active, src.raw(), dst.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        if let Some(layout) = dst.post_write_shader_layout() { self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
         self.uses.buffers.push(src.clone());
         self.uses.textures.push(dst.clone());
         self.record_cmd(1);
@@ -309,6 +366,7 @@ impl VulkanCommandEncoder {
         self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
         // SAFETY: `src.slab` is retained and pinned until submit completion; `dst` transitioned.
         unsafe { self.shared.raw.cmd_copy_buffer_to_image(self.active, src.buffer, dst.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+        if let Some(layout) = dst.post_write_shader_layout() { self.transition_subresources(dst, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         self.uses.textures.push(dst.clone());
         self.record_cmd(1);
@@ -326,6 +384,7 @@ impl VulkanCommandEncoder {
         self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
         // SAFETY: `src` transitioned to `TRANSFER_SRC_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_image_to_buffer(self.active, src.raw(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw(), &[region]) };
+        if let Some(layout) = src.post_write_shader_layout() { self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
         self.emit_transfer_write_barrier();
         self.uses.textures.push(src.clone());
         self.uses.buffers.push(dst.clone());
@@ -345,9 +404,8 @@ impl VulkanCommandEncoder {
     /// Transitions an acquired swapchain image to `COLOR_ATTACHMENT_OPTIMAL` for rendering (P1-3).
     pub fn transition_surface_for_render(&mut self, target: &VulkanSurfaceTexture) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &target.generation.device)?;
-        if target.record_layout_barrier(&self.shared.raw, self.active, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL) {
-            self.record_cmd(1);
-        }
+        self.uses.touched_images.push(target.raw_image());
+        if target.record_layout_barrier(&self.shared.raw, self.active, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL) { self.record_cmd(1); }
         Ok(())
     }
 
@@ -359,7 +417,7 @@ impl VulkanCommandEncoder {
         Ok(())
     }
 
-    fn transition_subresources(
+    pub(crate) fn transition_subresources(
         &mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState,
     ) {
         let tex_key = Arc::as_ptr(&tex.inner).addr();
@@ -383,19 +441,20 @@ impl VulkanCommandEncoder {
                 self.record_cmd(1);
             }
         }
+        self.uses.touched_images.push(tex.raw());
         self.uses.textures.push(tex.clone());
     }
 
-    fn emit_transfer_write_barrier(&mut self) {
+    pub(crate) fn emit_transfer_write_barrier(&mut self) {
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ);
         // SAFETY: global execution + memory barrier on recording `self.active`.
         unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
     }
 
-    fn emit_compute_write_barrier(&mut self) {
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ);
-        let dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST;
-        // SAFETY: global compute write->read/write barrier on recording `self.active`.
+    pub(crate) fn emit_compute_write_barrier(&mut self) {
+        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ);
+        let dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST;
+        // SAFETY: global compute write->read/write/indirect barrier on recording `self.active`.
         unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, vk::PipelineStageFlags::COMPUTE_SHADER, dst_stages, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
     }
 
@@ -430,14 +489,10 @@ impl VulkanCommandEncoder {
         let mut expected_extent: Option<(u32, u32)> = None;
         let mut check_extent = |ext: Extent3d| -> Result<(), VulkanError> {
             let pair = (ext.width, ext.height);
-            if pair.0 == 0 || pair.1 == 0 {
-                return Err(VulkanError::InvalidArgument("render pass attachment has zero extent"));
-            }
+            if pair.0 == 0 || pair.1 == 0 { return Err(VulkanError::InvalidArgument("render pass attachment has zero extent")); }
             if let Some(prev) = expected_extent {
                 // P2-2: require all render-pass attachments to have matching extents.
-                if prev != pair {
-                    return Err(VulkanError::InvalidArgument("mismatched render pass attachment extents"));
-                }
+                if prev != pair { return Err(VulkanError::InvalidArgument("mismatched render pass attachment extents")); }
             } else {
                 expected_extent = Some(pair);
             }
@@ -448,11 +503,9 @@ impl VulkanCommandEncoder {
             check_same_device(&self.shared, &att.view.inner.shared)?;
             check_extent(att.view.extent())?;
             if let Some(tex) = att.view.texture() {
-                self.transition_subresources(
-                    &tex, att.view.inner.base_mip_level, att.view.inner.mip_level_count,
-                    att.view.inner.base_array_layer, att.view.inner.array_layer_count,
-                    state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-                );
+                let (bm, mc, bl, lc) = (att.view.inner.base_mip_level, att.view.inner.mip_level_count, att.view.inner.base_array_layer, att.view.inner.array_layer_count);
+                self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
+                if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
             }
             color_keys.push(ColorAttachmentKey {
                 format: att.view.format(), samples: att.view.sample_count(),
@@ -469,11 +522,9 @@ impl VulkanCommandEncoder {
                 check_same_device(&self.shared, &res.inner.shared)?;
                 check_extent(res.extent())?;
                 if let Some(tex) = res.texture() {
-                    self.transition_subresources(
-                        &tex, res.inner.base_mip_level, res.inner.mip_level_count,
-                        res.inner.base_array_layer, res.inner.array_layer_count,
-                        state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-                    );
+                    let (bm, mc, bl, lc) = (res.inner.base_mip_level, res.inner.mip_level_count, res.inner.base_array_layer, res.inner.array_layer_count);
+                    self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
+                    if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
                 }
                 fb_views.push(res.raw());
                 self.uses.views.push(res.clone());
@@ -485,11 +536,9 @@ impl VulkanCommandEncoder {
             check_same_device(&self.shared, &ds.view.inner.shared)?;
             check_extent(ds.view.extent())?;
             if let Some(tex) = ds.view.texture() {
-                self.transition_subresources(
-                    &tex, ds.view.inner.base_mip_level, ds.view.inner.mip_level_count,
-                    ds.view.inner.base_array_layer, ds.view.inner.array_layer_count,
-                    state_for_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
-                );
+                let (bm, mc, bl, lc) = (ds.view.inner.base_mip_level, ds.view.inner.mip_level_count, ds.view.inner.base_array_layer, ds.view.inner.array_layer_count);
+                self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+                if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
             }
             fb_views.push(ds.view.raw());
             self.uses.views.push(ds.view.clone());
@@ -516,28 +565,32 @@ impl VulkanCommandEncoder {
             .map_err(|e| VulkanError::from_vk("vkCreateFramebuffer", e))?;
         if let Some(pool) = self.pool.as_mut() { pool.framebuffers.push(framebuffer); }
 
+        let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
+        self.pass_binds.reset();
         let begin = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } }).clear_values(&clears);
         // SAFETY: `self.active` is recording outside a render pass; `framebuffer` outlives submit.
         unsafe {
             self.shared.raw.cmd_begin_render_pass(self.active, &begin, vk::SubpassContents::INLINE);
-            let vp = vk::Viewport { x: 0.0, y: 0.0, width: width as f32, height: height as f32, min_depth: 0.0, max_depth: 1.0 };
             let sc = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } };
             self.shared.raw.cmd_set_viewport(self.active, 0, &[vp]);
             self.shared.raw.cmd_set_scissor(self.active, 0, &[sc]);
         }
         self.record_cmd(3);
-        Ok(VulkanRenderPass { encoder: self, current_layout: vk::PipelineLayout::null() })
+        Ok(VulkanRenderPass {
+            encoder: self, occlusion_query_set: None, active_occlusion_query: None, end_timestamp: None,
+        })
     }
 
     #[must_use]
     pub fn begin_compute_pass(&mut self) -> VulkanComputePass<'_> {
-        VulkanComputePass { encoder: self, current_layout: vk::PipelineLayout::null() }
+        self.pass_binds.reset();
+        VulkanComputePass { encoder: self, end_timestamp: None }
     }
 
     pub fn finish(mut self) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.pass_binds.reset();
         // SAFETY: `self.active` is in recording state.
-        unsafe { self.shared.raw.end_command_buffer(self.active) }
-            .map_err(|e| VulkanError::from_vk("vkEndCommandBuffer", e))?;
+        unsafe { self.shared.raw.end_command_buffer(self.active) }.map_err(|e| VulkanError::from_vk("vkEndCommandBuffer", e))?;
         let mut pool = self.pool.take();
         if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
@@ -550,6 +603,7 @@ impl VulkanCommandEncoder {
 
 impl Drop for VulkanCommandEncoder {
     fn drop(&mut self) {
+        self.pass_binds.reset();
         if let Some(mut pool) = self.pool.take() {
             // SAFETY: close abandoned buffer cleanly before discarding; global layouts stay untouched (P1-1).
             unsafe { self.shared.raw.end_command_buffer(self.active) }.ok();
@@ -560,14 +614,16 @@ impl Drop for VulkanCommandEncoder {
 }
 
 pub struct VulkanRenderPass<'a> {
-    encoder: &'a mut VulkanCommandEncoder,
-    current_layout: vk::PipelineLayout,
+    pub(crate) encoder: &'a mut VulkanCommandEncoder,
+    pub(crate) occlusion_query_set: Option<super::query::VulkanQuerySet>,
+    pub(crate) active_occlusion_query: Option<u32>,
+    pub(crate) end_timestamp: Option<(super::query::VulkanQuerySet, u32)>,
 }
 
 impl VulkanRenderPass<'_> {
     pub fn set_pipeline(&mut self, pipeline: &VulkanRenderPipeline) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &pipeline.inner.shared)?;
-        self.current_layout = pipeline.layout().raw();
+        self.encoder.pass_binds.set_pipeline_layout(Arc::clone(pipeline.layout()));
         // SAFETY: `self.encoder.active` is inside an active render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::GRAPHICS, pipeline.raw()) };
         self.encoder.uses.render_pipelines.push(pipeline.clone());
@@ -575,21 +631,13 @@ impl VulkanRenderPass<'_> {
         Ok(())
     }
 
-    pub fn set_bind_group(&mut self, index: u32, group: &VulkanBindGroup, dynamic_offsets: &[u32]) -> Result<(), VulkanError> {
-        check_same_device(&self.encoder.shared, &group.inner.shared)?;
-        if self.current_layout == vk::PipelineLayout::null() {
-            return Err(VulkanError::InvalidArgument("pipeline must be bound before set_bind_group"));
-        }
-        // SAFETY: `self.current_layout` and `group.raw()` belong to the same device.
-        unsafe {
-            self.encoder.shared.raw.cmd_bind_descriptor_sets(
-                self.encoder.active, vk::PipelineBindPoint::GRAPHICS, self.current_layout,
-                index, &[group.raw()], dynamic_offsets,
-            );
-        }
-        self.encoder.uses.bind_groups.push(group.clone());
-        self.encoder.record_cmd(1);
-        Ok(())
+    pub fn set_bind_group<'g>(
+        &mut self,
+        index: u32,
+        group: impl Into<Option<&'g VulkanBindGroup>>,
+        dynamic_offsets: &[u32],
+    ) -> Result<(), VulkanError> {
+        self.encoder.pass_binds.set_vk_bind_group(&self.encoder.shared, index, group.into(), dynamic_offsets)
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &VulkanBuffer, offset: u64) -> Result<(), VulkanError> {
@@ -617,10 +665,14 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
-        let vp = vk::Viewport { x, y, width, height, min_depth, max_depth };
-        // SAFETY: `VIEWPORT` is enabled in dynamic states.
-        unsafe { self.encoder.shared.raw.cmd_set_viewport(self.encoder.active, 0, &[vp]) };
-        self.encoder.record_cmd(1);
+        match super::pass_state::flipped_viewport(x, y, width, height, min_depth, max_depth) {
+            Ok(vp) => {
+                // SAFETY: `VIEWPORT` is enabled in dynamic states and `vp` was validated.
+                unsafe { self.encoder.shared.raw.cmd_set_viewport(self.encoder.active, 0, &[vp]) };
+                self.encoder.record_cmd(1);
+            }
+            Err(err) => self.encoder.shared.error_hub.report_validation(err.to_string()),
+        }
     }
 
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
@@ -644,13 +696,21 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
-        // SAFETY: caller bound a compatible graphics pipeline inside this render pass.
+        if let Err(err) = super::pass_state::flush_graphics(self.encoder) {
+            self.encoder.shared.error_hub.report_validation(err.to_string());
+            return;
+        }
+        // SAFETY: `flush_graphics` verified an active pipeline and compatible descriptor sets.
         unsafe { self.encoder.shared.raw.cmd_draw(self.encoder.active, vertices, instances, first_vertex, first_instance) };
         self.encoder.record_cmd(1);
     }
 
     pub fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
-        // SAFETY: caller bound a compatible graphics pipeline and index buffer.
+        if let Err(err) = super::pass_state::flush_graphics(self.encoder) {
+            self.encoder.shared.error_hub.report_validation(err.to_string());
+            return;
+        }
+        // SAFETY: `flush_graphics` verified an active pipeline and compatible descriptor sets.
         unsafe { self.encoder.shared.raw.cmd_draw_indexed(self.encoder.active, indices, instances, first_index, vertex_offset, first_instance) };
         self.encoder.record_cmd(1);
     }
@@ -661,18 +721,29 @@ impl Drop for VulkanRenderPass<'_> {
         // SAFETY: closes the render pass begun by `begin_render_pass`.
         unsafe { self.encoder.shared.raw.cmd_end_render_pass(self.encoder.active) };
         self.encoder.record_cmd(1);
+        self.encoder.pass_binds.reset();
+        self.encoder.flush_post_pass_transitions();
+        if let Some((qs, idx)) = self.end_timestamp.take() { self.encoder.write_timestamp(&qs, idx).ok(); }
     }
 }
 
 pub struct VulkanComputePass<'a> {
-    encoder: &'a mut VulkanCommandEncoder,
-    current_layout: vk::PipelineLayout,
+    pub(crate) encoder: &'a mut VulkanCommandEncoder,
+    pub(crate) end_timestamp: Option<(super::query::VulkanQuerySet, u32)>,
+}
+
+impl Drop for VulkanComputePass<'_> {
+    fn drop(&mut self) {
+        self.encoder.pass_binds.reset();
+        self.encoder.flush_post_pass_transitions();
+        if let Some((qs, idx)) = self.end_timestamp.take() { self.encoder.write_timestamp(&qs, idx).ok(); }
+    }
 }
 
 impl VulkanComputePass<'_> {
     pub fn set_pipeline(&mut self, pipeline: &VulkanComputePipeline) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &pipeline.inner.shared)?;
-        self.current_layout = pipeline.layout().raw();
+        self.encoder.pass_binds.set_pipeline_layout(Arc::clone(pipeline.layout()));
         // SAFETY: `self.encoder.active` is recording outside any render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::COMPUTE, pipeline.raw()) };
         self.encoder.uses.compute_pipelines.push(pipeline.clone());
@@ -680,29 +751,24 @@ impl VulkanComputePass<'_> {
         Ok(())
     }
 
-    pub fn set_bind_group(&mut self, index: u32, group: &VulkanBindGroup, dynamic_offsets: &[u32]) -> Result<(), VulkanError> {
-        check_same_device(&self.encoder.shared, &group.inner.shared)?;
-        if self.current_layout == vk::PipelineLayout::null() {
-            return Err(VulkanError::InvalidArgument("compute pipeline must be bound before set_bind_group"));
-        }
-        // SAFETY: `self.current_layout` and `group.raw()` belong to the same device.
-        unsafe {
-            self.encoder.shared.raw.cmd_bind_descriptor_sets(
-                self.encoder.active, vk::PipelineBindPoint::COMPUTE, self.current_layout,
-                index, &[group.raw()], dynamic_offsets,
-            );
-        }
-        self.encoder.uses.bind_groups.push(group.clone());
-        self.encoder.record_cmd(1);
-        Ok(())
+    pub fn set_bind_group<'g>(
+        &mut self,
+        index: u32,
+        group: impl Into<Option<&'g VulkanBindGroup>>,
+        dynamic_offsets: &[u32],
+    ) -> Result<(), VulkanError> {
+        self.encoder.pass_binds.set_vk_bind_group(&self.encoder.shared, index, group.into(), dynamic_offsets)
     }
 
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
-        // SAFETY: caller bound a compute pipeline on `self.encoder.active`.
+        if let Err(err) = super::pass_state::flush_compute(self.encoder) {
+            self.encoder.shared.error_hub.report_validation(err.to_string());
+            return;
+        }
+        // SAFETY: `flush_compute` verified an active pipeline and compatible descriptor sets.
         unsafe { self.encoder.shared.raw.cmd_dispatch(self.encoder.active, x, y, z) };
         // P1-2: automatic compute write -> compute/graphics/transfer/host barrier.
         self.encoder.emit_compute_write_barrier();
         self.encoder.record_cmd(2);
     }
 }
-

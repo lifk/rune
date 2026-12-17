@@ -352,7 +352,7 @@ impl RuntimeCore {
 
     fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
-        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.clock_generation_read);
+        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, shortcuts_inhibit_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.shortcuts_inhibit_status_read, self.host.clock_generation_read);
         let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
         let view_wall_wake = self.host.base_view_wall_wake;
         let (mut m, text) = self.measurement(app, true);
@@ -362,7 +362,7 @@ impl RuntimeCore {
             m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
             m.edr_headroom_read = edr_headroom_read;
             m.shader_status_reads = shader_status_reads;
-            m.network_status_read = network_status_read;
+            m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read;
             m.clock_generation_read = clock_generation_read;
             m.view_wall_wake = view_wall_wake;
         }
@@ -430,48 +430,45 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
-                let boundary_env = commit::remount::RemountBoundaryEnv {
-                    selection_paths: this.remount_selection_paths(&selection),
-                    has_focus_or_ime_pending: this.kbd.focus_request.is_some()
-                        || this.kbd.pending_virtual_focus.is_some()
-                        || this.edit.caret_follow
-                        || this.edit.caret_follow_check.is_some()
-                        || this.edit.app_ime_owner.is_some(),
-                    has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                    above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
-                    has_active_live_sizes: this.frame.live_size_springs
-                        || !this.frame.live_size_patches.is_empty(),
-                    spine_motion_scrolls: this.remount_spine_motion_scrolls(),
-                    #[cfg(test)]
-                    force_full_solve: this.commit.reuse.force_full_remount_solve,
-                    #[cfg(test)]
-                    inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
+                let build_boundary_env = |this: &mut RuntimeCore, inject_bump: bool| {
+                    let _ = inject_bump;
+                    commit::remount::RemountBoundaryEnv {
+                        selection_paths: this.remount_selection_paths(&selection),
+                        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+                            || this.kbd.pending_virtual_focus.is_some()
+                            || this.edit.caret_follow
+                            || this.edit.caret_follow_check.is_some()
+                            || this.edit.app_ime_owner.is_some(),
+                        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+                        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+                        has_active_live_sizes: this.frame.live_size_springs
+                            || !this.frame.live_size_patches.is_empty(),
+                        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
+                        #[cfg(test)]
+                        force_full_solve: this.commit.reuse.force_full_remount_solve,
+                        #[cfg(test)]
+                        inject_mid_pass_epoch_bump: if inject_bump {
+                            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
+                        } else {
+                            false
+                        },
+                    }
                 };
                 let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
-                let retry_env = (!full_virtual_window).then(|| {
-                    #[cfg(test)]
-                    let mut env = boundary_env.clone();
-                    #[cfg(not(test))]
-                    let env = boundary_env.clone();
-                    #[cfg(test)]
-                    { env.inject_mid_pass_epoch_bump = false; }
-                    env
-                });
+                let can_retry = !full_virtual_window;
+                let boundary_env = build_boundary_env(this, true);
                 let (m, text) = this.reused_measurement(app, true);
                 let outcome = match m.remount_virtuals_pass(
                     text,
                     boundary_env,
                     full_virtual_window,
-                    retry_env.is_some(),
+                    can_retry,
                     false,
                 ) {
-                    commit::remount::RemountOutcome::Retry => {
-                        if let Some(env) = retry_env {
-                            let (m, text) = this.reused_measurement(app, true);
-                            m.remount_virtuals_pass(text, env, true, false, true)
-                        } else {
-                            commit::remount::RemountOutcome::Retry
-                        }
+                    commit::remount::RemountOutcome::Retry if can_retry => {
+                        let retry_env = build_boundary_env(this, false);
+                        let (m, text) = this.reused_measurement(app, true);
+                        m.remount_virtuals_pass(text, retry_env, true, false, true)
                     }
                     other => other,
                 };
@@ -557,10 +554,14 @@ impl RuntimeCore {
     /// Re-break only moving labels, without displacing siblings or filling the
     /// shared layout cache with intermediate widths. Restore the canonical break
     /// on the final sample, including when width converged a tick before `prop::FRAME`.
+    #[inline]
     pub(in crate::runtime) fn wrap_presented_text(&mut self) -> bool {
-        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() {
-            return false;
-        }
+        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() { return false; }
+        self.wrap_presented_text_cold()
+    }
+    #[cold]
+    #[inline(never)]
+    fn wrap_presented_text_cold(&mut self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let scale = self.env.scale;
         let mut wrapped = false;
@@ -712,7 +713,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             &spec.as_text_input(scale, false),
             scale,
             None,
-            parley::Alignment::Start,
+            crate::text::Alignment::Start,
         );
         return finish_text_layout(n, Some(TextLayout::Single(layout)), None, text.text_epoch());
     }

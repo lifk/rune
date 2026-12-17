@@ -2,11 +2,13 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod a11y;
 pub(crate) mod app;
 pub(crate) mod cursor;
 pub(crate) mod event_loop;
 pub(crate) mod fullscreen;
 pub(crate) mod gestures;
+pub(crate) mod hooks;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
 pub(crate) mod view;
@@ -37,7 +39,7 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
     config: &MacOSEventLoopConfig,
 ) -> Result<EventLoop<T>, EventLoopError> {
     let inner = event_loop::MacOsEventLoop::new(config)?;
-    Ok(EventLoop::from_platform(Box::new(inner)))
+    Ok(EventLoop::from_inner(inner))
 }
 
 /// Executes `f` synchronously on the AppKit main thread.

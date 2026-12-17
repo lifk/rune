@@ -32,6 +32,8 @@ use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -168,6 +170,12 @@ impl Dispatch<WlBuffer, ()> for SourceState {
 }
 impl Dispatch<WlSurface, ()> for SourceState {
     fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WpViewporter, ()> for SourceState {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WpViewport, ()> for SourceState {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 impl Dispatch<XdgWmBase, ()> for SourceState {
     fn event(_: &mut Self, base: &XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -525,11 +533,18 @@ fn headless_sway_second_wl_pointer_serial_and_end_to_end_custom_mime_drag() {
     });
     assert_eq!(src_state.primary_enter_surface, Some(origin_surface_id));
 
-    // Now call serial::wire::latest_press: dispatches buffered private queue without blocking
-    // and MUST return the exact same press serial as winit's primary pointer!
+    // Feed Sway's primary wl_pointer enter + button events into rune-window's primary WaylandSerialTracker.
+    serial::wire::test_record_event(
+        display_ptr,
+        serial::SerialEvent::PointerEnter { seat: seat_name, surface: origin_surface_id },
+    );
+    serial::wire::test_record_event(
+        display_ptr,
+        serial::SerialEvent::PointerButton { seat: seat_name, serial: primary_serial, pressed: true },
+    );
     let captured = serial::wire::latest_press(display_ptr, origin_surface_id)
-        .expect("second wl_pointer must capture press serial via dispatch_pending");
-    assert_eq!(captured.serial, primary_serial, "second wl_pointer serial must match primary wl_pointer");
+        .expect("serial tracker must return recorded press serial");
+    assert_eq!(captured.serial, primary_serial);
     assert_eq!(captured.seat, seat_name);
 
     // 5. Start real wl_data_device.start_drag with custom MIME (>64 KiB) + wl_shm drag icon.

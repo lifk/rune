@@ -355,12 +355,16 @@ impl Host {
             app.rt_mut().cancel_timer_frame();
             self.idle = true;
             self.reset_frame_hold();
+            self.on_shortcuts_inhibit_minimized(true);
             #[cfg(target_os = "windows")]
             self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
             #[cfg(target_os = "windows")]
             {
                 self.cancel_direct_manipulation();
                 self.reset_windows_input_pane_inset();
+            }
+            if self.release_gpu_minimized.is_some() {
+                self.note_window_minimized(crate::time::now());
             }
             return;
         }
@@ -369,10 +373,18 @@ impl Host {
             dm.resize(size.width, size.height);
         }
         let origin_moved = sync_screen_origin_core(app.rt_mut(), &l.window);
+        self.on_shortcuts_inhibit_minimized(minimized);
         #[cfg(target_os = "windows")]
         let kb_inset_changed = self.sync_windows_input_pane_inset();
         #[cfg(not(target_os = "windows"))]
         let kb_inset_changed = false;
+        if self.release_gpu_minimized.is_some() {
+            if minimized {
+                self.note_window_minimized(crate::time::now());
+            } else {
+                self.note_window_restored();
+            }
+        }
         #[cfg(target_os = "windows")]
         if maximize_changed {
             self.sync_window_backdrop(true);

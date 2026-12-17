@@ -214,7 +214,12 @@ pub(crate) struct SharedCore {
     pub(crate) quitting: AtomicBool,
     /// The owning host permanently finished or was rejected before starting; further work drops.
     closed: AtomicBool,
+    /// `AppHandle::release_surface_buffers` asked the web host to reclaim idle WebGPU swap buffers
+    /// without setting `WindowRequests::woken` (so `AppSpec::poll` is never falsely woken).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    release_surface_buffers: AtomicBool,
     pub(crate) window_error: Mutex<Option<String>>,
+    gpu_adapter_info: Mutex<Option<Arc<rune_gpu::AdapterInfo>>>,
     /// Shared terminal GPU-loss latch synced from `App::gpu_loss_policy` so any `AppHandle`
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
@@ -281,7 +286,9 @@ impl SharedCore {
     pub(crate) fn close_host(&self) {
         self.closed.store(true, Ordering::Release);
         self.visible.store(false, Ordering::Release);
+        self.release_surface_buffers.store(false, Ordering::Release);
         let dropped_native = crate::sync::lock_unpoisoned(&self.native_window).take();
+        let dropped_adapter = crate::sync::lock_unpoisoned(&self.gpu_adapter_info).take();
         let dropped_wake = crate::sync::lock_unpoisoned(&self.wake).take();
         let dropped_requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.requests));
         let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
@@ -295,7 +302,7 @@ impl SharedCore {
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
-        drop((dropped_native, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
+        drop((dropped_native, dropped_adapter, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
         #[cfg(any(target_arch = "wasm32", test))]
         if let Some(purge) = purge_island_updates {
             purge();
@@ -351,6 +358,22 @@ impl SharedCore {
 
     pub(crate) fn key(&self, key: crate::KeyEvent) {
         self.request(|q| q.keys.push(key));
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn request_release_surface_buffers(&self) {
+        if self.is_closed() { return; }
+        self.release_surface_buffers.store(true, Ordering::Release);
+        if self.is_closed() {
+            self.release_surface_buffers.store(false, Ordering::Release);
+            return;
+        }
+        self.wake();
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_release_surface_buffers(&self) -> bool {
+        self.release_surface_buffers.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn open(&self) {

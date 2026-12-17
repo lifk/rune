@@ -265,15 +265,13 @@ impl Measurement<'_> {
         self.memo.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
             }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
+            nodes.clear(); *self.spare_nodes = nodes;
+            pending.clear(); reused.clear();
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
@@ -306,7 +304,7 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
@@ -415,7 +413,7 @@ impl Measurement<'_> {
                                     i,
                                     plan.list_group.as_deref(),
                                     plan.inert,
-                                    plan.selection_off,
+                                    plan.selection_off, plan.in_secure,
                                     state,
                                 );
                                 if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
@@ -437,7 +435,7 @@ impl Measurement<'_> {
                                 i,
                                 plan.list_group.as_deref(),
                                 plan.inert,
-                                plan.selection_off,
+                                plan.selection_off, plan.in_secure,
                                 state,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
@@ -549,6 +547,7 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
+        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status;
         self.clock_generation_read |= replayed.clock_generation;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
@@ -560,13 +559,26 @@ impl Measurement<'_> {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
+        let mut remount_uniform_grid: Option<(NodeId, u64, u32)> = None;
+        let single_plan = plans.len() == 1;
         for plan in &mut plans {
             if let Plan::List(plan) = plan {
                 let v = self.virtuals.get_mut(&plan.path).unwrap();
                 plan.quiet = plan.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
+                let mut u_ok = single_plan && v.is_grid() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !self.nodes[plan.old_list_idx].in_whole_rows();
+                let mut u_hb: Option<u32> = None;
                 for (pos, row_i, row) in &mut plan.built_rows {
                     v.set_row_no_anchor(*row_i, row.cold.scroll_edges.no_anchor);
                     row.flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, plan.quiet[*pos]);
+                    if u_ok {
+                        match measure::virtuals::fixed_uniform_cell_height(row) {
+                            Some(h) if u_hb.is_none() || u_hb == Some(h.to_bits()) => u_hb = Some(h.to_bits()),
+                            _ => u_ok = false,
+                        }
+                    }
+                }
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, v, plan, hb) {
+                    remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();
             }
@@ -712,21 +724,20 @@ impl Measurement<'_> {
         old_to_new.clear();
         types::reserve_quarter_octave(&mut old_to_new, nodes.len());
         self.memo.remount_old_to_new = old_to_new;
+        measure::virtuals::set_uniform_grid_cell_h(remount_uniform_grid);
         if self.measure_virtuals(&nodes, false, None) {
             if !allow_retry_preserve
                 && let Some((b_idx, _)) = solved_boundary
             {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
             }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
+            nodes.clear(); *self.spare_nodes = nodes;
+            pending.clear(); reused.clear();
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             self.virtual_items.clear_staged();
@@ -765,7 +776,7 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,

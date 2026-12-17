@@ -461,6 +461,10 @@ impl SurfaceRenderer {
             self.draws.retain(|p| p.surface.key() != key);
             tracked.retain(|t| t.key != key);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.draws.is_empty() && !self.importer.has_pending_submit() {
+            self.completion.retire_when_idle();
+        }
         let should_trim = {
             let ex = self.staging.get_or_insert_with(Default::default);
             let quiet = ex
@@ -708,41 +712,16 @@ fn bind_group(
 }
 
 #[cfg(test)]
-#[cfg(all(not(target_arch = "wasm32"), any(not(target_vendor = "apple"), feature = "wgpu-metal-fallback")))]
 mod abi_tests {
     use super::Uniforms;
 
     #[test]
     fn wgsl_video_uniforms_layout_matches_rust() {
-        use rune_gpu::naga::{
-            TypeInner,
-            front::wgsl,
-            proc::Layouter,
-            valid::{Capabilities, ValidationFlags, Validator},
-        };
-
         let source = include_str!("../video.wgsl");
-        let module =
-            wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::default())
-            .validate(&module)
-            .expect("validate video.wgsl");
-        let mut layouter = Layouter::default();
-        layouter.update(module.to_ctx()).expect("layout video.wgsl");
-
-        let (handle, ty) = module
-            .types
-            .iter()
-            .find(|(_, t)| t.name.as_deref() == Some("Uniforms"))
+        let module = rune_gpu::wgsl::parse_and_validate(source).expect("validate video.wgsl");
+        let layout = rune_gpu::wgsl::struct_layout(&module, "Uniforms")
             .expect("WGSL struct Uniforms not found");
-        assert_eq!(
-            layouter[handle].size as usize,
-            std::mem::size_of::<Uniforms>()
-        );
-        let TypeInner::Struct { members, span } = &ty.inner else {
-            panic!("Uniforms is not a struct")
-        };
-        assert_eq!(*span as usize, std::mem::size_of::<Uniforms>());
+        assert_eq!(layout.size as usize, std::mem::size_of::<Uniforms>());
         let expected: &[(&str, usize)] = &[
             ("viewport", std::mem::offset_of!(Uniforms, viewport)),
             ("node", std::mem::offset_of!(Uniforms, node)),
@@ -757,9 +736,9 @@ mod abi_tests {
             ("crop", std::mem::offset_of!(Uniforms, crop)),
             ("output", std::mem::offset_of!(Uniforms, output)),
         ];
-        assert_eq!(members.len(), expected.len());
-        for (member, &(field, offset)) in members.iter().zip(expected) {
-            assert_eq!(member.name.as_deref(), Some(field), "Uniforms.{field} name");
+        assert_eq!(layout.fields.len(), expected.len());
+        for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
+            assert_eq!(member.name.as_str(), field, "Uniforms.{field} name");
             assert_eq!(member.offset as usize, offset, "Uniforms.{field} offset");
         }
     }

@@ -218,6 +218,7 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
+            .chain(self.minimized_gpu.deadline())
             .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
@@ -241,7 +242,7 @@ impl AnyHost for Host {
     fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }
     fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         if let Some(w) = self.shown_win() { w.hide(); }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
@@ -251,7 +252,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.flush_wayland_external_links(None);
             self.frame_reports.clear_input();
             self.notify_window_released();
@@ -338,11 +339,18 @@ impl AnyHost for Host {
         self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
             gpu_id: std::sync::Arc::as_ptr(gpu) as usize,
             strong_count: std::sync::Arc::strong_count(gpu),
-            invalid: gpu.is_lost() || self.gpu_loss_failed(),
+            invalid: gpu.is_lost()
+                || self.gpu_loss_failed()
+                || crate::gpu::selector::is_policy_epoch_stale(
+                    self.parked_gpu_policy_epoch,
+                    gpu.policy_epoch(),
+                    crate::gpu::selector::policy_epoch(),
+                ),
         })
     }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn drop_parked_gpu(&mut self) {
+        self.parked_gpu_policy_epoch = 0;
         if let Some((gpu, renderer)) = self.parked_gpu.take() {
             drop(renderer);
             if !gpu.is_lost() && std::sync::Arc::strong_count(&gpu) > 1 {

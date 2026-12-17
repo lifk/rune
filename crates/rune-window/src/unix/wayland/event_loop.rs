@@ -2,6 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +15,9 @@ use wayland_client::{Connection, EventQueue, QueueHandle};
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
 
 use crate::backend::{
-    PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
-    PlatformWindow,
+    ActiveLoopBackend, DisplayBackend, EventLoopBackend, ProxyBackend,
 };
-use crate::cursor::{CustomCursor, CustomCursorSource};
+use crate::unix::{UnixActiveLoop, UnixDisplayHandle, UnixProxy, UnixWindow};
 use crate::dpi::LogicalSize;
 use crate::event::{DeviceEvents, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{
@@ -32,6 +33,7 @@ use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes, Window
 use super::WaylandOwnedDisplay;
 use super::output::OutputInfo;
 use super::seat::keyboard::fire_repeat_timer;
+use super::seat::serial::{register_live_display, unregister_live_display};
 use super::state::{WaylandState, WindowObjectData, should_mark_dispatched};
 use super::window::configure::PendingConfigure;
 use super::window::{WaylandWindow, WaylandWindowState};
@@ -43,11 +45,17 @@ struct ProxyShared<T> {
     wake_pipe: Arc<WakePipe>,
 }
 
-struct WaylandProxy<T> {
+pub(crate) struct WaylandProxy<T> {
     shared: Arc<ProxyShared<T>>,
 }
 
-impl<T: Send + 'static> PlatformEventLoopProxy<T> for WaylandProxy<T> {
+impl<T: Send + 'static> Clone for WaylandProxy<T> {
+    fn clone(&self) -> Self {
+        Self { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl<T: Send + 'static> ProxyBackend<T> for WaylandProxy<T> {
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(EventLoopClosed(event));
@@ -69,10 +77,36 @@ pub(crate) struct WaylandActiveLoop {
     exiting: Rc<Cell<bool>>,
 }
 
+impl WaylandActiveLoop {
+    pub(crate) fn wayland_display_ptr(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.conn.backend().display_ptr().cast())
+    }
 
+    pub(crate) fn has_server_decorations(&self) -> bool {
+        self.state.borrow().decoration_manager.is_some()
+    }
 
-impl PlatformActiveLoop for WaylandActiveLoop {
-    fn create_window(&self, attrs: WindowAttributes) -> Result<Box<dyn PlatformWindow>, OsError> {
+    pub(crate) fn wayland_connection(&self) -> Connection {
+        self.conn.clone()
+    }
+
+    pub(crate) fn set_wake_on_wayland_read(&self, wake: bool) {
+        self.state.borrow_mut().wake_on_wayland_read = wake;
+    }
+
+    pub(crate) fn reap_closed_wayland_windows(&self) {
+        // Drop removed `WaylandWindowState`s strictly outside any `RefCell` borrow.
+        let removed = self.state.borrow_mut().take_closed_windows();
+        drop(removed);
+    }
+
+    pub(crate) fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
+        startup_notify::read_activation_token_env(true)
+    }
+}
+
+impl ActiveLoopBackend for WaylandActiveLoop {
+    fn create_window(&self, attrs: WindowAttributes) -> Result<UnixWindow, OsError> {
         let mut state = self.state.borrow_mut();
         let compositor = state
             .compositor
@@ -166,6 +200,7 @@ impl PlatformActiveLoop for WaylandActiveLoop {
             ime_purpose: Default::default(),
             ime_cursor_area: None,
             ime_config_dirty: false,
+            ime_reset_pending: false,
             ime_cursor_dirty: false,
         };
 
@@ -189,7 +224,7 @@ impl PlatformActiveLoop for WaylandActiveLoop {
         let monitors = Arc::clone(&state.monitors);
         drop(state);
 
-        Ok(Box::new(WaylandWindow::new(
+        Ok(UnixWindow::Wayland(WaylandWindow::new(
             shared,
             self.conn.clone(),
             monitors,
@@ -197,10 +232,6 @@ impl PlatformActiveLoop for WaylandActiveLoop {
             redraw_requested,
             Arc::clone(&self.wake_pipe),
         )))
-    }
-
-    fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor {
-        CustomCursor::from_source(source)
     }
 
     fn available_monitors(&self) -> Vec<MonitorHandle> {
@@ -243,29 +274,13 @@ impl PlatformActiveLoop for WaylandActiveLoop {
     }
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::new(Arc::new(WaylandOwnedDisplay::new(self.conn.clone())))
+        OwnedDisplayHandle::from_inner(UnixDisplayHandle::Wayland(WaylandOwnedDisplay::new(
+            self.conn.clone(),
+        )))
     }
 
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         self.owned_display.display_handle()
-    }
-
-    fn is_wayland(&self) -> bool {
-        true
-    }
-
-    fn set_wake_on_wayland_read(&self, wake: bool) {
-        self.state.borrow_mut().wake_on_wayland_read = wake;
-    }
-
-    fn reap_closed_wayland_windows(&self) {
-        // Drop removed `WaylandWindowState`s strictly outside any `RefCell` borrow.
-        let removed = self.state.borrow_mut().take_closed_windows();
-        drop(removed);
-    }
-
-    fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
-        startup_notify::read_activation_token_env(true)
     }
 }
 
@@ -315,6 +330,13 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
             wake_pipe: Arc::clone(&wake_pipe),
         });
         let owned_display = WaylandOwnedDisplay::new(conn.clone());
+        let display_ptr = conn.backend().display_ptr() as usize;
+        register_live_display(
+            display_ptr,
+            Arc::downgrade(&state.serial_tracker),
+            Arc::downgrade(&state.monitors),
+            Arc::downgrade(&state.outputs_generation),
+        );
 
         Ok(Self {
             conn,
@@ -329,7 +351,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
     }
 
     fn make_active_loop(&self) -> ActiveEventLoop {
-        ActiveEventLoop::new(Box::new(WaylandActiveLoop {
+        ActiveEventLoop::from_inner(UnixActiveLoop::Wayland(WaylandActiveLoop {
             conn: self.conn.clone(),
             owned_display: WaylandOwnedDisplay::new(self.conn.clone()),
             qh: self.event_queue.handle(),
@@ -406,16 +428,21 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
 impl<T: Send + 'static> Drop for WaylandEventLoop<T> {
     fn drop(&mut self) {
         self.proxy_shared.closed.store(true, Ordering::Release);
+        unregister_live_display(self.conn.backend().display_ptr() as usize);
     }
 }
 
-impl<T: Send + 'static> PlatformEventLoop<T> for WaylandEventLoop<T> {
+impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
     fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(Arc::new(WaylandProxy { shared: Arc::clone(&self.proxy_shared) }))
+        EventLoopProxy::from_inner(UnixProxy::Wayland(WaylandProxy {
+            shared: Arc::clone(&self.proxy_shared),
+        }))
     }
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
-        OwnedDisplayHandle::new(Arc::new(WaylandOwnedDisplay::new(self.conn.clone())))
+        OwnedDisplayHandle::from_inner(UnixDisplayHandle::Wayland(WaylandOwnedDisplay::new(
+            self.conn.clone(),
+        )))
     }
 
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
@@ -430,12 +457,8 @@ impl<T: Send + 'static> PlatformEventLoop<T> for WaylandEventLoop<T> {
         self.control_flow.set(control_flow);
     }
 
-    fn is_wayland(&self) -> bool {
-        true
-    }
-
-    fn run_app_dyn(
-        mut self: Box<Self>,
+    fn run_app(
+        mut self,
         app: &mut dyn ApplicationHandler<T>,
     ) -> Result<(), EventLoopError> {
         let active = self.make_active_loop();

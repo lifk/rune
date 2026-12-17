@@ -159,11 +159,14 @@ impl Host {
                     #[cfg(target_os = "windows")]
                     self.sync_window_backdrop(true);
                 }
-                RevealEffect::Unminimize => if let Some(w) = &self.win {
-                    unminimize_window(w, true, restore_maximized);
-                    #[cfg(target_os = "macos")]
-                    self.native_handle.refresh_macos_minimized(&w.window);
-                },
+                RevealEffect::Unminimize => {
+                    if let Some(w) = &self.win {
+                        unminimize_window(w, true, restore_maximized);
+                        #[cfg(target_os = "macos")]
+                        self.native_handle.refresh_macos_minimized(&w.window);
+                    }
+                    self.note_window_restored();
+                }
                 RevealEffect::Settle => {
                     if !built { self.app.rt_mut().settle_reveal(); }
                     self.idle = true;
@@ -186,8 +189,11 @@ impl Host {
                     self.sync_recover_wake();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
-                    self.sync_keep_awake();
+                    self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
                     self.sync_window_opacity_on_show();
+                    if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
+                        self.note_window_restored();
+                    }
                 }
                 RevealEffect::KeepSystemCover => {
                     self.life.show_preserving_system_cover();
@@ -199,7 +205,7 @@ impl Host {
                     self.sync_recover_wake();
                     self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();
-                    self.sync_keep_awake();
+                    self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
                     self.sync_window_opacity_on_show();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
@@ -282,6 +288,7 @@ impl Host {
         }
         let Some(w) = self.shown_win() else { return };
         unminimize_window(w, w.is_minimized_native(), false);
+        self.note_window_restored();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if is_wayland(event_loop) {
             self.wayland_activate(None);

@@ -14,10 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
-use parley::{BreakReason, Layout, Line, PositionedLayoutItem};
 use rune_core::fx::FxHashMap;
 
-use crate::Ink;
+use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
 
 static PRETTY: AtomicBool = AtomicBool::new(false);
 static LINE_SEGMENTER: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
@@ -26,8 +25,8 @@ static SEGMENTER_INITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns the process-wide cached `LineSegmenterBorrowed<'static>` used by pretty wrapping.
 ///
-/// Mirrors `parley_engine`'s `line_segmenter_impl`: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
-/// line dictionaries on every target where `rune-text` enables `parley/complex-scripts` (Android,
+/// Mirrors `engine::analyze`'s line segmenter: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
+/// line dictionaries on every target where `rune-text` enables `segmenter-dictionaries` (Android,
 /// non-browser wasm32, other non-delegated targets, or `feature = "segmenter-dictionaries"`), and
 /// the rule-based non-complex segmenter on Windows, Apple (macOS/iOS), Linux, and browser wasm32
 /// without `segmenter-dictionaries`.
@@ -93,16 +92,21 @@ fn merge_os_sea_line_breaks(
     if sea_runs.is_empty() {
         return;
     }
-    crate::segmenter::install();
     let before = breaks.len();
-    let mut analyzer = parley_engine::Analyzer::new();
-    let mut analysis = parley_engine::Analysis::new();
-    let options = parley_engine::AnalysisOptions::default();
+    let mut analyzer = crate::engine::Analyzer::new();
+    let mut analysis = crate::engine::Analysis::default();
     for (rs, re) in sea_runs {
         let run = &slice[rs..re];
-        analyzer.analyze(run, &options, &mut analysis);
+        analyzer.analyze(
+            run,
+            crate::engine::BaseDirection::Auto,
+            crate::engine::AnalysisMode::default(),
+            crate::engine::LineBreakConfig::default(),
+            &[],
+            &mut analysis,
+        );
         for ((rel, _), info) in run.char_indices().zip(analysis.char_info()) {
-            if rel > 0 && info.is_soft_wrap_opportunity() {
+            if rel > 0 && info.is_soft_wrap_before() {
                 let b = span_start + rs + rel;
                 if b > span_start
                     && b < span_end
@@ -185,19 +189,35 @@ struct Candidate {
     penalty: f32,
 }
 
+#[derive(Clone, Copy)]
+struct BoxInfo {
+    index: usize,
+    keep_with_prev: bool,
+    keep_with_next: bool,
+    transparent_zero: bool,
+}
+
 /// The room each line of a paragraph's last stretch gets to break as Chromium's pretty wrapping
 /// does, for [`super::line_break::break_lines_capped`]: `((paragraph, line in it), room)` in
 /// device px. Empty when every greedy line stands. `layout` is broken greedily at `max_width`
 /// (device px) and unindented; `font_size` is its style's, in points.
-pub(super) fn caps(layout: &Layout<Ink>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
-    let lines: Vec<Line<'_, Ink>> = layout.lines().collect();
-    // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's byte, by id.
-    let boxes: FxHashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
+pub(super) fn caps(layout: &BrokenParagraph, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
+    let lines: Vec<LineView<'_>> = layout.lines().collect();
+    // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's metadata, by id.
+    let boxes: FxHashMap<u64, BoxInfo> = if layout.inline_boxes().next().is_none() {
         FxHashMap::default()
     } else {
         let mut map = FxHashMap::default();
         for b in layout.inline_boxes() {
-            map.entry(b.id).or_insert(b.index);
+            if b.kind != InlineBoxKind::InFlow {
+                continue;
+            }
+            map.entry(b.id).or_insert(BoxInfo {
+                index: b.index,
+                keep_with_prev: b.keep_with_prev,
+                keep_with_next: b.keep_with_next,
+                transparent_zero: b.transparent_break && b.width == 0.0,
+            });
         }
         map
     };
@@ -224,11 +244,11 @@ fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The line breaks one paragraph's lines take instead, as (line in the paragraph, room).
-fn paragraph(lines: &[Line<'_, Ink>], boxes: &FxHashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
+fn paragraph(lines: &[LineView<'_>], boxes: &FxHashMap<u64, BoxInfo>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
     let n = lines.len();
     // A line that holds no text (only an inline box) reports an empty range at `usize::MAX`:
     // nothing here can slice such a line, so keep the greedy breaks.
-    let sliceable = |l: &Line<'_, Ink>| {
+    let sliceable = |l: &LineView<'_>| {
         let r = l.text_range();
         r.start <= r.end && r.end <= text.len()
     };
@@ -260,7 +280,48 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &FxHashMap<u64, usize>, text: &str,
     let window = &lines[first..];
     let span = window[0].text_range().start..trimmed(text, last.text_range()).end;
     let last_words = trimmed(text, last.text_range());
-    let breaks = line_breaks(text, span.clone(), no_wrap_ranges);
+    let mut breaks = line_breaks(text, span.clone(), no_wrap_ranges);
+    if !boxes.is_empty() && !breaks.is_empty() {
+        let is_hws = |ch: char| {
+            matches!(
+                ch,
+                ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+                    | '\u{202F}' | '\u{205F}' | '\u{3000}'
+            )
+        };
+        breaks.retain(|&b| {
+            !boxes.values().any(|info| {
+                let idx = info.index;
+                let forbid_prev = info.keep_with_prev && b <= idx && {
+                    let mut prev_ws = idx;
+                    if prev_ws <= text.len() && text.is_char_boundary(prev_ws) {
+                        for ch in text[..prev_ws].chars().rev() {
+                            if is_hws(ch) {
+                                prev_ws -= ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    b >= prev_ws
+                };
+                let forbid_next = info.keep_with_next && b > idx && {
+                    let mut after_ws = idx;
+                    if after_ws <= text.len() && text.is_char_boundary(after_ws) {
+                        for ch in text[after_ws..].chars() {
+                            if is_hws(ch) {
+                                after_ws += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    b <= after_ws
+                };
+                forbid_prev || forbid_next
+            })
+        });
+    }
     if breaks.iter().any(|&b| b > last_words.start && b < last_words.end) {
         return None;
     }
@@ -271,15 +332,19 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &FxHashMap<u64, usize>, text: &str,
     for line in window {
         for item in line.items() {
             match item {
-                PositionedLayoutItem::GlyphRun(g) => {
-                    for c in g.run().clusters() {
+                PositionedItem::GlyphRun(g) => {
+                    for c in g.clusters() {
                         let advance = c.advance();
                         clusters.push((c.text_range().start, x, advance, c.is_space_or_nbsp() || c.is_hard_line_break()));
                         x += advance;
                     }
                 }
-                PositionedLayoutItem::InlineBox(b) => {
-                    let at = boxes.get(&b.id).copied().unwrap_or(0);
+                PositionedItem::InlineBox(b) => {
+                    let info = boxes.get(&b.id).copied();
+                    if info.is_some_and(|i| i.transparent_zero && !i.keep_with_prev && !i.keep_with_next) {
+                        continue;
+                    }
+                    let at = info.map_or(0, |i| i.index);
                     clusters.push((at, x, b.width, false));
                     x += b.width;
                 }

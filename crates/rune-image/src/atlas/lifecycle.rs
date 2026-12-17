@@ -177,10 +177,19 @@ impl ImageAtlas {
         self.rest_with_moves_pinned(|_, _| false)
     }
 
+    /// Like [`Self::rest_with_moves_pinned`], suppressing synchronous `gpu_only` reload wake
+    /// notifications on the current thread so idle-rest shelf compaction prepares pixel bytes for
+    /// the next real frame without waking the resting window (or disturbing concurrent live wakes).
+    #[doc(hidden)]
+    pub fn rest_with_moves_pinned_quiet(&mut self, pinned: impl Fn(usize, [u32; 4]) -> bool) -> Vec<RelocatedSlot> {
+        crate::pixels::with_suppressed_gpu_only_notify(|| self.rest_with_moves_pinned(pinned))
+    }
+
     /// Like [`Self::rest_with_moves`], keeping any slot where `pinned(page, rect)` returns `true`
     /// (such as slots bound to active element shaders) untouched in place.
     #[doc(hidden)]
     pub fn rest_with_moves_pinned(&mut self, pinned: impl Fn(usize, [u32; 4]) -> bool) -> Vec<RelocatedSlot> {
+        crate::svg::clear_compiled_svg_cache();
         if self.gpu_budget_active() {
             return self.rest_budgeted_pinned(&pinned);
         }
@@ -559,6 +568,7 @@ impl ImageAtlas {
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
+        crate::svg::clear_compiled_svg_cache();
         if self.gpu_budget_active() {
             self.trim_unused_budgeted();
             return;

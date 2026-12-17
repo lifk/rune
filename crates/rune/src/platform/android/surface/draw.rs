@@ -481,17 +481,13 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
         let rt = self.rt.core();
         let keep_ticking = info.animating
             || comp_animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
-        self.summary = FrameSummary {
-            drew: false,
-            animating: keep_ticking,
-            wake_after_secs: embed_frame::wake_after_secs(rt),
-            cpu_us: t0.elapsed().as_micros() as u64,
-        };
+        self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
         self.frame_reports.unchanged(self.target);
     }
@@ -790,16 +786,12 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             .as_micros()
             .saturating_sub(self.acquire_dur.as_micros()) as u64;
         let keep_ticking = info.animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
-        self.summary = FrameSummary {
-            drew: true,
-            animating: keep_ticking,
-            wake_after_secs: embed_frame::wake_after_secs(rt),
-            cpu_us,
-        };
+        self.summary = FrameSummary { drew: true, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us };
     }
 }

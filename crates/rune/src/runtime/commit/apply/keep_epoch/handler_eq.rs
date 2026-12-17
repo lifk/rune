@@ -21,6 +21,9 @@ pub(super) fn same_focus(
         tab_always,
         order,
         group,
+        group_axis,
+        group_wrap,
+        on_group_move,
         directional,
         selected,
         reveal_selected,
@@ -66,6 +69,9 @@ pub(super) fn same_focus(
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_axis == *group_axis
+        && a.group_wrap == *group_wrap
+        && a.on_group_move.is_some() == on_group_move.is_some()
         && a.directional == *directional
         && a.selected == *selected
         && a.reveal_selected == *reveal_selected
@@ -258,7 +264,8 @@ pub(super) fn same_handlers(
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()
         && a.on_hover.is_some() == on_hover.is_some()
         && a.on_hover_change.is_some() == on_hover_change.is_some()
-        && opt_f32_bits(a.press_scale, *press_scale)
+        && [a.press_scale[0].to_bits(), a.press_scale[1].to_bits()]
+            == [press_scale[0].to_bits(), press_scale[1].to_bits()]
         && a.press_offset == *press_offset
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor

@@ -34,6 +34,7 @@ pub enum ShaderError {
     InvalidHeader,
     UnalignedByteLength(usize),
     InvalidEntryPoint,
+    WgslCompile(String),
     Vulkan(vk::Result),
 }
 
@@ -46,6 +47,7 @@ impl fmt::Display for ShaderError {
             Self::InvalidHeader => f.write_str("invalid SPIR-V header version, bound, or schema"),
             Self::UnalignedByteLength(n) => write!(f, "SPIR-V byte length {n} is not a multiple of 4"),
             Self::InvalidEntryPoint => f.write_str("shader entry point contains interior NUL byte"),
+            Self::WgslCompile(msg) => write!(f, "WGSL compilation failed: {msg}"),
             Self::Vulkan(res) => write!(f, "vkCreateShaderModule failed: {res:?}"),
         }
     }
@@ -364,6 +366,7 @@ pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) raw: vk::Pipeline,
     pub(crate) layout: Arc<VulkanPipelineLayout>,
     pub(crate) last_used_serial: AtomicU64,
+    _live: super::query::VkLive,
 }
 
 impl VulkanRenderPipelineInner {
@@ -511,6 +514,7 @@ impl VulkanRenderPipeline {
                 raw,
                 layout: Arc::clone(desc.layout),
                 last_used_serial: AtomicU64::new(0),
+                _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
         })
     }

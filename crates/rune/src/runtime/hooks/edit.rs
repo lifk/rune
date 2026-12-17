@@ -32,7 +32,7 @@ use crate::edit::EditOutcome;
 use crate::el::{EditFn, InputSpec, Tx};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 use crate::runtime::app_ime::{KeyboardEdit, KeyboardTarget};
-use crate::runtime::{AppDriver, HashMap, RuntimeCore, field_menu, frame, paint, selection};
+use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection};
 
 /// Dispatch table for text-field editing, spellcheck, IME, field context menus, and field paint.
 #[allow(clippy::type_complexity)]
@@ -40,7 +40,7 @@ pub(crate) struct EditHooks {
     pub(in crate::runtime) with_focused_state_dyn: fn(
         &mut RuntimeCore,
         &mut dyn AppDriver,
-        &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> EditOutcome,
+        &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> (EditOutcome, crate::InputCause),
         bool,
         &mut Tx,
     ) -> bool,
@@ -148,11 +148,14 @@ pub(crate) struct EditHooks {
         fn(&mut RuntimeCore, &mut dyn AppDriver, &str, crate::DragOutcome, &mut Tx) -> bool,
     pub(in crate::runtime) paint_text_field: fn(&mut RuntimeCore, &mut paint::content::TextLeaf),
     pub(in crate::runtime) single_line_scroll: fn(
-        &mut HashMap<String, f32>,
+        &mut selection::caret::TextInputState,
+        &crate::text::TextSystem,
         &str,
         &InputSpec,
         &str,
-        crate::text::TextFlow<'_>,
+        &crate::text::TextLayout,
+        bool,
+        bool,
         f32,
         f32,
     ) -> f32,
@@ -299,6 +302,7 @@ fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> 
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
+    rune_render::layers::register_layer_effects();
     register_selection();
     crate::clipboard::register_clipboard();
     crate::popup_menu::register_popup_menu();
@@ -396,13 +400,17 @@ pub(crate) fn edit() -> Option<&'static EditHooks> {
     EDIT_HOOK.get()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn single_line_scroll(
-    scrolls: &mut HashMap<String, f32>,
+    edit_state: &mut selection::caret::TextInputState,
+    text: &crate::text::TextSystem,
     path: &str,
     inp: &InputSpec,
     content: &str,
-    layout: crate::text::TextFlow<'_>,
+    laid: &crate::text::TextLayout,
+    redacted: bool,
+    keep_unfocused: bool,
     s: f32,
     visible: f32,
 ) -> f32 {
@@ -413,7 +421,7 @@ pub(in crate::runtime) fn single_line_scroll(
         );
         return 0.0;
     };
-    (h.single_line_scroll)(scrolls, path, inp, content, layout, s, visible)
+    (h.single_line_scroll)(edit_state, text, path, inp, content, laid, redacted, keep_unfocused, s, visible)
 }
 
 #[inline]

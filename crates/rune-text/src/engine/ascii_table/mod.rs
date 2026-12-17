@@ -70,6 +70,7 @@ pub struct AsciiShapeTable {
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
     normalized_coords: Box<[harfrust::NormalizedCoord]>,
+    pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
 }
 
@@ -136,6 +137,11 @@ impl AsciiShapeTable {
             Ok(idx) => self.kern_delta[lo + idx],
             Err(_) => 0,
         }
+    }
+
+    #[inline]
+    pub const fn segment_guard(&self) -> u8 {
+        self.segment_guard
     }
 
     #[inline]
@@ -337,17 +343,20 @@ fn build_inner(
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
     }
 
-    let raw_pad = st.max_back.max(st.max_look).max(st.max_input_tail).max(1);
-    let segment_pad = if st.any_skip_non_marks || st.nested_unsafe || raw_pad > MAX_SEGMENT_PAD {
-        0
+    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
+        (0_u8, 0_u8)
     } else {
-        raw_pad
+        let guard = st.max_back.saturating_add(st.max_look).max(1);
+        let pad = guard
+            .saturating_add(st.max_input_tail.saturating_sub(1))
+            .saturating_add(1);
+        if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
     Some(Box::new(AsciiShapeTable {
         eligible_mask: st.eligible,
-        non_ascii_context_unsafe_mask: st.ctx_unsafe,
-        edge_context_unsafe_mask: st.edge_unsafe,
+        non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
+        edge_context_unsafe_mask: st.edge_unsafe & st.eligible,
         fallback_first_mask,
         fallback_second_mask,
         fallback_next_mask: st.fallback_next_mask,
@@ -359,8 +368,52 @@ fn build_inner(
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),
         normalized_coords: coords.to_vec().into_boxed_slice(),
+        segment_guard,
         segment_pad,
     }))
+}
+
+/// Minimum element count before reusable ASCII text buffers reserve extra edit headroom.
+pub(in crate::engine) const ASCII_EDIT_HEADROOM_MIN_LEN: usize = 4_096;
+
+/// Exact initial edit headroom reserved on cold large ASCII buffers (`> 4,096` elements).
+pub(in crate::engine) const ASCII_INITIAL_EDIT_HEADROOM: usize = 256;
+
+/// Upper bound on proportional (`12.5%`) burst-growth headroom for sustained large-buffer edits.
+const ASCII_MAX_BURST_HEADROOM: usize = 16_384;
+
+/// Computes bounded optional edit headroom for `needed > ASCII_EDIT_HEADROOM_MIN_LEN`, clamped so
+/// `needed + extra` never exceeds Rust's `isize::MAX`-byte allocation cap when `needed` itself fits.
+#[inline]
+pub(in crate::engine) fn ascii_edit_headroom_extra(cap: usize, needed: usize, elem_size: usize) -> usize {
+    let extra = if cap <= ASCII_EDIT_HEADROOM_MIN_LEN
+        || needed > cap.saturating_add(cap / 8).saturating_add(ASCII_INITIAL_EDIT_HEADROOM)
+    {
+        ASCII_INITIAL_EDIT_HEADROOM
+    } else {
+        (needed / 8).clamp(ASCII_INITIAL_EDIT_HEADROOM, ASCII_MAX_BURST_HEADROOM)
+    };
+    let max_elems = (isize::MAX as usize) / elem_size.max(1);
+    extra.min(max_elems.saturating_sub(needed))
+}
+
+/// Reserves capacity in reusable large-ASCII buffers with bounded edit headroom so interactive
+/// single-byte edits avoid `Vec::reserve`'s `2x` doubling cliff while short text pays `0 B` extra.
+#[inline]
+pub(in crate::engine) fn reserve_ascii_edit_headroom<T>(vec: &mut Vec<T>, additional: usize) {
+    let Some(needed) = vec.len().checked_add(additional) else {
+        vec.reserve(additional);
+        return;
+    };
+    if needed <= vec.capacity() {
+        return;
+    }
+    if needed <= ASCII_EDIT_HEADROOM_MIN_LEN {
+        vec.reserve(additional);
+        return;
+    }
+    let extra = ascii_edit_headroom_extra(vec.capacity(), needed, core::mem::size_of::<T>());
+    vec.reserve_exact(needed.saturating_add(extra).saturating_sub(vec.len()));
 }
 
 #[allow(dead_code)]

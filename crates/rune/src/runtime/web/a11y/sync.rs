@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{A11yItem, A11yMirror, FrameStamp, RuntimeCore, schedule};
 use crate::runtime::{
     AnimSource, P_GROUP_SCALE, P_H_FRAC, P_HOVER_SCALE, P_LIVE_H, P_LIVE_W, P_PRESS_OX, P_PRESS_OY,
-    P_PRESS_SCALE, P_SCALE, P_W_FRAC,
+    P_PRESS_SCALE, P_PRESS_SCALE_Y, P_SCALE, P_W_FRAC,
 };
 
 /// While spatial motion runs (a sheet sliding in, a panel opening, a growth stack expanding, a
@@ -35,6 +35,7 @@ fn is_spatial_prop(prop_id: rune_motion::PropId) -> bool {
         || prop_id == prop::PRESENCE.id
         || prop_id == prop::TRAVEL.id
         || prop_id == P_PRESS_SCALE.id
+        || prop_id == P_PRESS_SCALE_Y.id
         || prop_id == P_HOVER_SCALE.id
         || prop_id == P_GROUP_SCALE.id
         || prop_id == P_PRESS_OX.id
@@ -221,7 +222,7 @@ impl RuntimeCore {
     /// spatial loops (`Slide`, `Scale`, translating `Sequence`), spatial live bindings
     /// (`live_size_springs`, `drawn_rect_wrote`, direct spatial scene mutations), and all spatial
     /// built-in + custom motion tracks (`FRAME`, `OFFSET`, `SCALE`, `SCROLL`, `PRESENCE`, `TRAVEL`,
-    /// `P_PRESS_SCALE`, `P_HOVER_SCALE`, `P_GROUP_SCALE`, `P_PRESS_OX`, `P_PRESS_OY`, `P_SCALE`,
+    /// `P_PRESS_SCALE`, `P_PRESS_SCALE_Y`, `P_HOVER_SCALE`, `P_GROUP_SCALE`, `P_PRESS_OX`, `P_PRESS_OY`, `P_SCALE`,
     /// `P_W_FRAC`, `P_H_FRAC`, `P_LIVE_W`, `P_LIVE_H`).
     ///
     /// Purely visual motion (opacity shimmers, rotation spinners, opacity fades, word reveals,
@@ -301,6 +302,7 @@ impl RuntimeCore {
             || mirror.positioned_digest != pd
             || mirror.root_dir != Some(root_dir)
             || mirror.root_lang != root_lang
+            || mirror.labels_epoch != crate::labels::epoch()
             || mirror.focused_path != focused
             || follow
     }
@@ -393,15 +395,23 @@ impl RuntimeCore {
             non_virtual_commits: self.commit.non_virtual_commits,
             scroll_digest: sd,
         });
+        let labels_epoch = crate::labels::epoch();
         let root_dir = self.web_a11y_root_dir();
         let root_lang = self.web_a11y_root_lang();
         mirror.root_dir = Some(root_dir);
         mirror.root_lang = root_lang;
+        mirror.labels_epoch = labels_epoch;
         self.kbd.focus.path().unwrap_or_default().clone_into(&mut mirror.focused_path);
         mirror.built = true;
         let items = self.web_a11y_items();
         let lang_str = root_lang.map(|l| l.to_string());
-        let patch = mirror.patch.diff_owned_with_root(items, root_dir, lang_str.as_deref())?;
+        let (text_label, password_label) = super::patch::resolved_field_labels();
+        let patch = mirror.patch.diff_owned_with_root(
+            items,
+            root_dir,
+            lang_str.as_deref(),
+            (&text_label, &password_label),
+        )?;
         mirror.patch_json = serde_json::to_string(&patch).unwrap_or_else(|_| r#"{"p":1}"#.into());
         Some(&mirror.patch_json)
     }

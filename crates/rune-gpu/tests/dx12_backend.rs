@@ -3,7 +3,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --features direct-dx12 --test dx12_backend`
 
-#![cfg(all(target_os = "windows", feature = "direct-dx12"))]
+#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -412,6 +412,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                     module: &uber_vs,
                     entry_point: "vs",
                     buffers: &[Some(vertex_layout.clone())],
+                    constants: &[],
                 },
                 primitive: PrimitiveState {
                     topology: PrimitiveTopology::TriangleStrip,
@@ -432,6 +433,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                         blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: ColorWrites::ALL,
                     })],
+                    constants: &[],
                 }),
             })
             .unwrap_or_else(|e| panic!("CreateGraphicsPipelineState failed for {fs_name}: {e}"));
@@ -473,6 +475,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                         step_mode: VertexStepMode::Instance,
                         attributes: &UBER_VERTEX_ATTRS,
                     })],
+                    constants: &[],
                 },
                 primitive: PrimitiveState {
                     topology: PrimitiveTopology::TriangleStrip,
@@ -488,6 +491,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                         blend: Some(dual_blend),
                         write_mask: ColorWrites::ALL,
                     })],
+                    constants: &[],
                 }),
             })
             .expect("concurrent dual-source PSO creation must succeed")
@@ -539,6 +543,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                 module: &alpha_vs,
                 entry_point: "vs",
                 buffers: &[],
+                constants: &[],
             },
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleList,
@@ -554,6 +559,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
+                constants: &[],
             }),
         })
         .expect("create alpha PSO");

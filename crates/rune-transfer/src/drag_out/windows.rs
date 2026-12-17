@@ -20,7 +20,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU8, AtomicUsize, Ordering}};
 
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, S_OK};
 #[cfg(feature = "png")]
@@ -64,12 +64,6 @@ impl Drop for DragGuard {
     }
 }
 
-fn message() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(wide("Rune::DragOut").as_ptr()) })
-}
-
 #[doc(hidden)]
 pub fn begin(
     hwnd: usize,
@@ -77,30 +71,33 @@ pub fn begin(
     start: DragOutStart,
     picture: Option<DragImage>,
     set_drop_target_muted: fn(bool),
+    post_deferred: impl FnOnce(Box<dyn FnOnce(bool)>) -> bool,
     done: Done,
 ) {
     // Refuse re-entrant drag loops while `DoDragDrop` is already on the stack.
     if DRAGGING.with(Cell::get) { return done(DragOutcome::Cancelled); }
     let id = NEXT_DRAG.fetch_add(1, Ordering::Relaxed);
     let pending = Pending { hwnd, id, start, picture, done, scale, set_drop_target_muted };
-    use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
-    // One drag at a time: remove any earlier window's pending subclass and cancel it.
+    // One drag at a time: replace and cancel any earlier pending session.
     if let Some(old) = PENDING.with(|p| p.borrow_mut().replace(pending)) {
-        // SAFETY: removes the old drag's subclass if its window is still live.
-        unsafe {
-            if IsWindow(old.hwnd as _) != 0 {
-                RemoveWindowSubclass(old.hwnd as _, Some(procedure), old.id);
-            }
-        }
         (old.done)(DragOutcome::Cancelled);
     }
-    // SAFETY: Win32 calls on a live window this thread owns; the subclass keeps no pointer.
-    let posted = unsafe {
-        SetWindowSubclass(hwnd as _, Some(procedure), id, 0) != 0
-            && (PostMessageW(hwnd as _, message(), id, 0) != 0
-                || { RemoveWindowSubclass(hwnd as _, Some(procedure), id); false })
-    };
+    let posted = post_deferred(Box::new(move |live| {
+        if live {
+            run(hwnd, id);
+        } else if let Some(p) = PENDING.with(|p| {
+            let mut slot = p.borrow_mut();
+            slot.as_ref()
+                .is_some_and(|cur| cur.hwnd == hwnd && cur.id == id)
+                .then(|| slot.take())
+                .flatten()
+        }) {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (p.done)(DragOutcome::Cancelled)
+            }))
+            .ok();
+        }
+    }));
     if !posted
         && let Some(p) = PENDING.with(|p| {
             let mut slot = p.borrow_mut();
@@ -109,27 +106,6 @@ pub fn begin(
     {
         (p.done)(DragOutcome::Cancelled);
     }
-}
-
-unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
-    if (msg == message() && w == id) || msg == WM_NCDESTROY {
-        // SAFETY: removes this subclass from the window it was set on.
-        unsafe { RemoveWindowSubclass(hwnd, Some(procedure), id) };
-        if msg == message() {
-            run(hwnd as usize, id);
-            return 0;
-        }
-        if let Some(p) = PENDING.with(|p| {
-            let mut slot = p.borrow_mut();
-            slot.as_ref().is_some_and(|cur| cur.hwnd == hwnd as usize && cur.id == id).then(|| slot.take()).flatten()
-        }) {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (p.done)(DragOutcome::Cancelled))).ok();
-        }
-    }
-    // SAFETY: passes every other message on.
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
 /// Runs the pending session to its end and reports how it ended.
@@ -185,49 +161,11 @@ fn session(p: &Pending) -> Option<DragOutcome> {
     }
 }
 
-/// Maximum distinct custom MIME clipboard formats registered per process via
-/// `RegisterClipboardFormatW`. Windows' session USER atom table holds 16,384 entries and
-/// registered clipboard formats cannot be freed until session end, so this cap prevents a
-/// caller from exhausting the table (matching Chromium's bounded registration guard).
-const MAX_CUSTOM_FORMATS: usize = 256;
-
-struct FormatCache {
-    by_name: rune_core::fx::FxHashMap<String, u16>,
-}
-
-impl FormatCache {
-    fn new() -> Self { Self { by_name: rune_core::fx::FxHashMap::default() } }
-
-    fn get_or_register(&mut self, mime: &str, register: impl FnOnce(&str) -> u16) -> Option<u16> {
-        let key: std::borrow::Cow<'_, str> = if mime.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(mime.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(mime)
-        };
-        if let Some(&id) = self.by_name.get(key.as_ref()) {
-            return Some(id);
-        }
-        if self.by_name.len() >= MAX_CUSTOM_FORMATS {
-            return None;
-        }
-        let id = register(mime);
-        if id == 0 {
-            return None;
-        }
-        self.by_name.insert(key.into_owned(), id);
-        Some(id)
-    }
-}
-
-fn custom_format(mime: &str) -> Option<u16> {
-    static CACHE: OnceLock<Mutex<FormatCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(FormatCache::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_register(mime, |name| {
-        // SAFETY: `wide(name)` is a NUL-terminated UTF-16 string.
-        unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide(name).as_ptr()) as u16 }
-    })
-}
+#[cfg(test)]
+use crate::clipboard::windows::formats::{FormatCache, MAX_CUSTOM_FORMATS};
+use crate::clipboard::windows::formats::{
+    custom_format, html_format, png_format, rtf_format, url_a_format, url_w_format,
+};
 
 /// Writes Windows `UniformResourceLocatorW` (UTF-16LE) and, when ASCII, `UniformResourceLocator`
 /// onto `data`, returning `true` if at least one URL format was attached.
@@ -440,55 +378,6 @@ unsafe fn set(data: &IDataObject, format: u16, medium: HGLOBAL) {
     }
 }
 
-fn html_format() -> u16 {
-    static HTML: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *HTML.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_HTML).as_ptr(),
-        ) as u16
-    })
-}
-
-fn rtf_format() -> u16 {
-    static RTF: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *RTF.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_RTF).as_ptr(),
-        ) as u16
-    })
-}
-
-fn png_format() -> u16 {
-    static PNG: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *PNG.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_PNG).as_ptr(),
-        ) as u16
-    })
-}
-
-fn url_w_format() -> u16 {
-    static URL_W: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *URL_W.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_URL_W).as_ptr(),
-        ) as u16
-    })
-}
-
-fn url_a_format() -> u16 {
-    static URL_A: OnceLock<u16> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *URL_A.get_or_init(|| unsafe {
-        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
-            wide(crate::clipboard::windows::WIN_FORMAT_URL_A).as_ptr(),
-        ) as u16
-    })
-}
 
 /// The picture as the drag image manager takes it: a top-down 32-bit DIB of premultiplied BGRA,
 /// with where the pointer sits in it.
@@ -571,7 +460,7 @@ fn outcome(result: HRESULT, effect: DROPEFFECT, end: SourceEnd) -> DragOutcome {
     }
 }
 
-pub(super) fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub(super) fn wide(s: &str) -> Vec<u16> { rune_core::text::encode_wide_nul(s) }
 
 /// A path as the shell parses it: backslashes.
 fn native(path: &std::path::Path) -> String { path_text(path).replace('/', "\\") }

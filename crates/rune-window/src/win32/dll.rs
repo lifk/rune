@@ -51,6 +51,7 @@ pub(crate) type AdjustWindowRectExForDpiFn =
     unsafe extern "system" fn(*mut RECT, WINDOW_STYLE, BOOL, WINDOW_EX_STYLE, u32) -> BOOL;
 pub(crate) type GetSystemMetricsForDpiFn =
     unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
+pub(crate) type GetPointerInfoFn = unsafe extern "system" fn(u32, *mut POINTER_INFO) -> BOOL;
 pub(crate) type GetPointerFrameInfoHistoryFn =
     unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut POINTER_INFO) -> BOOL;
 pub(crate) type SkipPointerFrameMessagesFn = unsafe extern "system" fn(u32) -> BOOL;
@@ -71,25 +72,25 @@ pub(crate) fn load_system32_dll(dll_name: &str) -> Option<HMODULE> {
 fn user32() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
     (*MOD.get_or_init(|| load_system32_dll("user32.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(raw as *mut c_void))
+        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
 }
 
 fn shcore() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
     (*MOD.get_or_init(|| load_system32_dll("shcore.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(raw as *mut c_void))
+        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
 }
 
 fn uxtheme() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
     (*MOD.get_or_init(|| load_system32_dll("uxtheme.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(raw as *mut c_void))
+        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
 }
 
 fn ntdll() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
     (*MOD.get_or_init(|| load_system32_dll("ntdll.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(raw as *mut c_void))
+        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
 }
 
 fn proc_by_name(module: Option<HMODULE>, name: &'static [u8]) -> Option<*const c_void> {
@@ -104,7 +105,7 @@ fn proc_by_name(module: Option<HMODULE>, name: &'static [u8]) -> Option<*const c
 fn proc_by_ordinal(module: Option<HMODULE>, ordinal: u16) -> Option<*const c_void> {
     let module = module?;
     // SAFETY: `MAKEINTRESOURCEA(ordinal)` passes an integer ordinal in the low 16 bits of PCSTR.
-    let f = unsafe { GetProcAddress(module, PCSTR::from_raw(ordinal as usize as *const u8)) }?;
+    let f = unsafe { GetProcAddress(module, PCSTR::from_raw(std::ptr::without_provenance::<u8>(ordinal as usize))) }?;
     Some(f as *const c_void)
 }
 
@@ -161,6 +162,7 @@ cached_proc!(
     b"GetSystemMetricsForDpi\0",
     GetSystemMetricsForDpiFn
 );
+cached_proc!(get_pointer_info, user32, b"GetPointerInfo\0", GetPointerInfoFn);
 cached_proc!(
     get_pointer_frame_info_history,
     user32,

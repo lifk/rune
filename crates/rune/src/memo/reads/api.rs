@@ -69,6 +69,11 @@ pub(crate) fn read_clock_generation(cell: &Rc<Cell<u64>>, generation: u64) {
     record(|| Read::ClockGeneration(Rc::clone(cell), generation));
 }
 
+/// Records an external generation-cell read for the memo building, if any.
+pub(crate) fn read_external_generation(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::ExternalGeneration(Rc::clone(cell), generation));
+}
+
 /// Records a `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request for the memo building, if any.
 pub(crate) fn read_wall_wake(cell: &Rc<Cell<i128>>, deadline_ns: i128) {
     record(|| Read::WallWake(Rc::clone(cell), deadline_ns));
@@ -80,6 +85,14 @@ pub(crate) fn read_system_chrome(
     value: crate::SystemChrome,
 ) {
     record(|| Read::SystemChrome(Rc::clone(cell), value));
+}
+
+/// Records a `Cx::shortcuts_inhibit_status` read for the memo building, if any.
+pub(crate) fn read_shortcuts_inhibit_status(
+    cell: &Rc<Cell<crate::ShortcutsInhibitStatus>>,
+    value: crate::ShortcutsInhibitStatus,
+) {
+    record(|| Read::ShortcutsInhibitStatus(Rc::clone(cell), value));
 }
 
 /// Records a `Cx::caret` read for the memo building, if any.
@@ -100,6 +113,11 @@ pub(crate) fn read_selection(boxes: &Rc<[[f32; 4]]>) {
 /// Records a `Cx::field_selection_rects` read for the memo building, if any.
 pub(crate) fn read_field_selection(key: &str, boxes: &Rc<[[f32; 4]]>) {
     record(|| Read::FieldSelection(key.to_owned(), boxes.clone()));
+}
+
+/// Records a `Cx::touch_selection_snapshot` read for the memo building, if any.
+pub(crate) fn read_touch_selection(snapshot: Option<crate::TouchSelectionSnapshot>) {
+    record(|| Read::TouchSelection(snapshot));
 }
 
 /// Records a `Cx::layout_with` read for the memo building, if any.
@@ -195,6 +213,51 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
             note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
         }
         placement
+    })
+}
+
+/// [`Cx::window_size`](crate::Cx::window_size) for a component that builds inside a view without
+/// taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_size() -> Option<(f32, f32)> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let size = s.seen.window_size;
+        if s.verifying { return Some(size); }
+        s.replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowSize(size)], &[], &[], &[]);
+        }
+        Some(size)
+    })
+}
+
+/// [`Cx::window_width`](crate::Cx::window_width) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_width() -> Option<f32> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let width = s.seen.window_size.0;
+        if s.verifying { return Some(width); }
+        s.replayed.window_size.width = true;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowWidth(width)], &[], &[], &[]);
+        }
+        Some(width)
+    })
+}
+
+/// [`Cx::window_height`](crate::Cx::window_height) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_height() -> Option<f32> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let height = s.seen.window_size.1;
+        if s.verifying { return Some(height); }
+        s.replayed.window_size.height = true;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowHeight(height)], &[], &[], &[]);
+        }
+        Some(height)
     })
 }
 

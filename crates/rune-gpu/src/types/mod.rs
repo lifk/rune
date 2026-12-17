@@ -4,7 +4,7 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(any(all(test, wgpu_backend), direct_dx12), allow(dead_code, unused_imports))]
+#![cfg_attr(any(wgpu_backend, direct_dx12, direct_vulkan), allow(dead_code, unused_imports))]
 
 mod accel;
 mod caps;
@@ -35,6 +35,32 @@ pub use options::*;
 pub use pipeline::*;
 pub use surface::*;
 pub use texture::*;
+
+static NEXT_DEVICE_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Process-unique monotonic non-zero device identity shared across all direct backends.
+///
+/// Replaces `as_hal` pointer-address casts so renderer caches distinguish two logical devices even
+/// when created from separate instances on the same physical GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceKey(pub core::num::NonZeroU64);
+
+impl DeviceKey {
+    /// Allocates the next process-unique non-zero [`DeviceKey`].
+    #[inline]
+    #[must_use]
+    pub fn next() -> Self {
+        let id = NEXT_DEVICE_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Self(core::num::NonZeroU64::new(id.max(1)).expect("non-zero DeviceKey"))
+    }
+
+    /// Returns the raw non-zero numeric identifier.
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0.get()
+    }
+}
 
 /// Byte offset into a GPU buffer.
 pub type BufferAddress = u64;
@@ -646,4 +672,60 @@ pub mod wgt {
         DrawIndexedIndirectArgs, DrawIndirectArgs, INSTANCE_BUFFER_ALIGNMENT, PollType,
         STORAGE_BINDING_SIZE_ALIGNMENT, TRANSFORM_BUFFER_ALIGNMENT, TextureTransition,
     };
+}
+
+/// Write-only slice view matching `wgpu::WriteOnly` for mapped staging writes.
+pub struct WriteOnly<'a, T: ?Sized>(&'a mut T);
+
+impl<'a, T: ?Sized> WriteOnly<'a, T> {
+    #[inline]
+    pub fn new(inner: &'a mut T) -> Self {
+        Self(inner)
+    }
+}
+
+impl<'a, T> WriteOnly<'a, [T]> {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn slice<I: core::slice::SliceIndex<[T], Output = [T]>>(
+        &mut self,
+        bounds: I,
+    ) -> WriteOnly<'_, [T]> {
+        WriteOnly(&mut self.0[bounds])
+    }
+
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[T])
+    where
+        T: Copy,
+    {
+        self.0.copy_from_slice(src);
+    }
+
+    #[inline]
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.0.fill(value);
+    }
+
+    #[inline]
+    pub fn into_chunks<const N: usize>(
+        self,
+    ) -> (WriteOnly<'a, [[T; N]]>, WriteOnly<'a, [T]>) {
+        let (chunks, rem) = self.0.as_chunks_mut::<N>();
+        (WriteOnly(chunks), WriteOnly(rem))
+    }
 }

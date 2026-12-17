@@ -6,7 +6,7 @@
 
 mod edr;
 mod hosting;
-mod raw_layer;
+pub(super) mod raw_layer;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -148,9 +148,18 @@ enum ResolvedColorSpace {
 /// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
 /// handle for the duration of this call; AppKit and UIKit view targets must be created on the
 /// main thread.
-fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
+/// Wraps a non-null `CALayer` / `CAMetalLayer` pointer into a retained `CAMetalLayer`.
+///
+/// # Safety
+/// `ptr` must be a live `CALayer` / `CAMetalLayer` pointer.
+pub(super) unsafe fn from_ca_layer_direct(ptr: std::ptr::NonNull<std::ffi::c_void>) -> Retained<CAMetalLayer> {
+    // SAFETY: caller upholds live `CALayer` / `CAMetalLayer` pointer invariant.
+    unsafe { raw_layer::from_ca_layer(ptr) }
+}
+
+pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
     let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
-    DispatchSurface::custom(MetalSurface {
+    MetalSurface {
         id,
         layer,
         layer_lock: Mutex::new(()),
@@ -163,9 +172,40 @@ fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
         needs_reconfigure: AtomicBool::new(false),
-    })
+    }
 }
 
+pub(super) fn capabilities_direct() -> wgpu::SurfaceCapabilities {
+    let support = edr::color_space_support();
+    let formats = SURFACE_FORMATS.to_vec();
+    wgpu::SurfaceCapabilities {
+        format_capabilities: formats
+            .iter()
+            .map(|&format| wgpu::SurfaceFormatCapabilities {
+                format,
+                color_spaces: format_color_spaces(format, support),
+            })
+            .collect(),
+        formats,
+        present_modes: vec![wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate],
+        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PostMultiplied],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+    }
+}
+
+pub(super) fn display_hdr_info_direct(layer: &CAMetalLayer) -> wgpu::DisplayHdrInfo {
+    hosting::display_hdr_info_for_layer(layer).unwrap_or_default()
+}
+
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
+fn from_metal_layer(layer: Retained<CAMetalLayer>) -> DispatchSurface {
+    DispatchSurface::custom(from_layer_direct(layer))
+}
+
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
     // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
     let layer = unsafe {
@@ -183,6 +223,7 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
 /// One-shot `InstanceInterface` wrapper used by [`create_surface_from_layer`] to construct a
 /// `wgpu::Surface<'static>` directly from a `CALayer` pointer without `wgpu/metal`'s
 /// `SurfaceTargetUnsafe::CoreAnimationLayer` variant.
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 struct CaLayerSurfaceFactory(std::ptr::NonNull<std::ffi::c_void>);
 send_sync!(CaLayerSurfaceFactory);
 super::shader::debug_stub!(CaLayerSurfaceFactory);
@@ -212,6 +253,7 @@ impl InstanceInterface for CaLayerSurfaceFactory {
 ///
 /// `layer` must be a valid, live `CALayer` / `CAMetalLayer` pointer that outlives the returned
 /// surface.
+#[cfg_attr(not(wgpu_backend), allow(dead_code))]
 pub(crate) unsafe fn create_surface_from_layer(layer: *mut std::ffi::c_void) -> Result<wgpu::Surface<'static>, String> {
     let Some(ptr) = std::ptr::NonNull::new(layer) else {
         return Err("null CAMetalLayer pointer".into());
@@ -309,31 +351,8 @@ impl MetalSurface {
     }
 }
 
-impl SurfaceInterface for MetalSurface {
-    fn get_capabilities(&self, _: &DispatchAdapter) -> wgpu::SurfaceCapabilities {
-        let support = edr::color_space_support();
-        let formats = SURFACE_FORMATS.to_vec();
-        wgpu::SurfaceCapabilities {
-            format_capabilities: formats
-                .iter()
-                .map(|&format| wgpu::SurfaceFormatCapabilities {
-                    format,
-                    color_spaces: format_color_spaces(format, support),
-                })
-                .collect(),
-            formats,
-            present_modes: vec![wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate],
-            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PostMultiplied],
-            usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        }
-    }
-
-    fn display_hdr_info(&self, _: &DispatchAdapter) -> wgpu::DisplayHdrInfo {
-        hosting::display_hdr_info_for_layer(&self.layer).unwrap_or_default()
-    }
-
-    fn configure(&self, device: &DispatchDevice, config: &wgpu::SurfaceConfiguration) {
-        let device = device.as_custom::<MetalDevice>().expect("a Metal device");
+impl MetalSurface {
+    pub(super) fn configure_direct(&self, device: &MetalDevice, config: &wgpu::SurfaceConfiguration) {
         if config.format.is_compressed() {
             device.shared.report(
                 wgpu::ErrorFilter::Validation,
@@ -483,20 +502,20 @@ impl SurfaceInterface for MetalSurface {
         drop(prev_shared);
     }
 
-    fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
+    pub(super) fn get_current_texture_direct(&self) -> (Option<MetalTexture>, wgpu::SurfaceStatus, MetalOutput) {
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         let surface_id = self.id;
         let none = |status, shared| {
             (
                 None,
                 status,
-                DispatchSurfaceOutputDetail::custom(MetalOutput {
+                MetalOutput {
                     drawable: None,
                     transaction: false,
                     surface_id,
                     shared,
                     acquired_drawables: None,
-                }),
+                },
             )
         };
         let layer_guard = self.layer_lock.lock();
@@ -571,7 +590,27 @@ impl SurfaceInterface for MetalSurface {
             None => Arc::new(TextureRaw::drawable(raw_texture, format, usage)),
         };
         let texture = MetalTexture { raw, shared };
-        (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
+        (Some(texture), wgpu::SurfaceStatus::Good, output)
+    }
+}
+
+impl SurfaceInterface for MetalSurface {
+    fn get_capabilities(&self, _: &DispatchAdapter) -> wgpu::SurfaceCapabilities {
+        capabilities_direct()
+    }
+
+    fn display_hdr_info(&self, _: &DispatchAdapter) -> wgpu::DisplayHdrInfo {
+        display_hdr_info_direct(&self.layer)
+    }
+
+    fn configure(&self, device: &DispatchDevice, config: &wgpu::SurfaceConfiguration) {
+        let device = device.as_custom::<MetalDevice>().expect("a Metal device");
+        self.configure_direct(device, config);
+    }
+
+    fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
+        let (tex, status, output) = self.get_current_texture_direct();
+        (tex.map(DispatchTexture::custom), status, DispatchSurfaceOutputDetail::custom(output))
     }
 }
 
@@ -584,16 +623,28 @@ impl SurfaceOutputDetailInterface for MetalOutput {
 
 /// Fast-path update of `max_in_flight` and `CAMetalLayer.maximumDrawableCount` for a
 /// configured Rune native Metal surface without running a full `Surface::configure`.
-pub fn set_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
-    surface
-        .as_custom::<MetalSurface>()
-        .is_some_and(|metal| metal.set_frame_latency(max_in_flight))
+pub fn set_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u32) -> bool {
+    #[cfg(direct_metal)]
+    {
+        surface.raw.set_frame_latency(max_in_flight)
+    }
+    #[cfg(wgpu_backend)]
+    {
+        surface
+            .as_custom::<MetalSurface>()
+            .is_some_and(|metal| metal.set_frame_latency(max_in_flight))
+    }
+    #[cfg(not(any(direct_metal, wgpu_backend)))]
+    {
+        let _ = (surface, max_in_flight);
+        false
+    }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, wgpu_backend, target_os = "macos"))]
 #[path = "surface_cache_tests.rs"]
 mod surface_cache_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, wgpu_backend, target_os = "macos"))]
 #[path = "surface_latency_tests.rs"]
 mod surface_latency_tests;

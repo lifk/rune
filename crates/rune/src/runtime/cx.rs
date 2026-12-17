@@ -11,6 +11,7 @@ mod locale;
 pub(super) mod network_status;
 pub(super) mod provided;
 pub(crate) mod shader_status;
+pub(super) mod shortcuts_inhibit;
 pub(crate) mod viewport;
 mod window;
 pub(crate) use window::WindowSizeRead;
@@ -101,12 +102,14 @@ pub(crate) struct CxCore {
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
     pub(super) has_native_menubar: bool,
+    pub(super) app_menu_title: Option<Rc<str>>,
     pub(super) keep_awake: bool,
     pub(super) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     pub(super) render_tier: Option<crate::RenderTier>,
+    pub(super) gpu_adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -157,9 +160,9 @@ pub(crate) struct CxCore {
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) shader_statuses: shader_status::ShaderStatusCell,
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
-    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
-    pub(super) network_status_read: std::cell::Cell<bool>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, pub(super) network_status_read: std::cell::Cell<bool>,
     pub(super) clock_generation: Rc<std::cell::Cell<u64>>, pub(super) clock_generation_read: std::cell::Cell<bool>,
+    pub(super) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, pub(super) shortcuts_inhibit_status_read: std::cell::Cell<bool>,
     pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -240,7 +243,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read),
         ] {
             dst.set(dst.get() || src.get());
         }
@@ -267,11 +270,6 @@ impl CxCore {
         self.window_size = size;
         self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
     }
-    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
-        let value = self.system_chrome.get();
-        crate::memo::read_system_chrome(&self.system_chrome, value);
-        value
-    }
     pub(crate) fn clear_chrome(&mut self) {
         self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
@@ -280,10 +278,12 @@ impl CxCore {
         self.maximized = false;
         self.full_screen = false;
         self.has_native_menubar = false;
+        self.app_menu_title = None;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
         self.render_tier = None;
+        self.gpu_adapter_info = None;
     }
 
     cx_core_methods! { @get
@@ -332,12 +332,9 @@ impl CxCore {
 
     pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
-    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
-        backdrop.is_supported_in(self.window_backdrop_supported)
-    }
-    pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) {
-        self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color });
-    }
+    pub(crate) fn app_menu_title(&self) -> Option<&str> { self.app_menu_title.as_deref() }
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool { backdrop.is_supported_in(self.window_backdrop_supported) }
+    pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) { self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color }); }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
@@ -403,7 +400,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
-    /// Whether the native AccessKit adapter has activated this surface's accessibility tree.
+    /// Whether the native accessibility adapter has activated this surface's accessibility tree.
     /// Check before building accessibility-only proxy elements, and include it in the version
     /// of any memo that depends on it. The view rebuilds when the active state changes.
     #[inline(always)]

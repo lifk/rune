@@ -36,42 +36,10 @@ fn effective_reach(is_input: bool, rows: (f32, f32), reach: Option<f32>) -> f32 
     }
 }
 
-/// Coordinate ceiling (`2^22`) below which `f32` ULP is at most `0.25`, keeping `q.y + q.height`
-/// monotonic across paragraphs with `height >= 1.0` so `partition_point` cannot skip a waiting
-/// record.
-const SAFE_F32_MONO_LIMIT: f32 = 4_194_304.0;
-
 /// Whether `p` has any unshaped paragraph overlapping the inclusive vertical band `[top, bottom]`.
 #[inline]
 fn has_waiting_in_rows(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
-    if !p.waiting() || top.is_nan() || bottom.is_nan() {
-        return false;
-    }
-    let Some(first) = p.paragraphs.first() else {
-        return false;
-    };
-    let from = if first.y + first.height >= top
-        || TextFlow::Paragraphs(p).height() >= SAFE_F32_MONO_LIMIT
-        || top.abs() >= SAFE_F32_MONO_LIMIT
-        || p.paragraphs
-            .last()
-            .is_some_and(|l| l.y.abs() >= SAFE_F32_MONO_LIMIT)
-    {
-        0
-    } else {
-        let mut from = p.paragraphs.partition_point(|q| q.y + q.height < top);
-        while from > 0
-            && (p.paragraphs[from - 1].height < 1.0
-                || p.paragraphs[from - 1].y + p.paragraphs[from - 1].height >= top)
-        {
-            from -= 1;
-        }
-        from
-    };
-    p.paragraphs[from..]
-        .iter()
-        .take_while(|q| q.y <= bottom)
-        .any(|q| !q.is_shaped() && q.y + q.height >= top)
+    p.has_waiting_in_rows(top, bottom)
 }
 
 #[inline]
@@ -210,12 +178,55 @@ impl RuntimeCore {
         self.tree.text_fill_due(&self.paint.text_rows)
     }
 
+    /// Steps incremental retirement of evicted or superseded large paragraph layouts within the
+    /// active (`500 µs`) or quiet-skip (`1,000 µs`) frame budget. Returns `true` while retired
+    /// batches remain queued.
+    #[inline]
+    pub(super) fn step_retired_text(&mut self, quiet_skip: bool) -> bool {
+        if !self.text.has_retired_paragraphs() {
+            return false;
+        }
+        let _text_stage =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
+        let budget = if quiet_skip {
+            std::time::Duration::from_micros(1_000)
+        } else {
+            std::time::Duration::from_micros(500)
+        };
+        self.text.step_retired_paragraphs(budget)
+    }
+
     /// Before painting a `by_line` block or finite-clipped multiline input: shapes any waiting
     /// lines inside its visible clip with no time budget, so a jump, scrollbar drag, `End` or
     /// restored session never paints interior lines blank for a frame; `fill_text` keeps its
     /// budget for the margin and off-screen paragraphs.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fill_visible_by_line(
+        &mut self,
+        i: usize,
+        r: [f32; 4],
+        exact_off: [f32; 2],
+        sc: f32,
+        cover: Option<(f32, [f32; 2])>,
+        scale_motion: ScaleMotion,
+        rest: f32,
+        moving_to_one: bool,
+        gliding: bool,
+        shown: [f32; 2],
+    ) {
+        let n = &self.tree.nodes[i];
+        if n.text().is_none()
+            || !matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
+        {
+            return;
+        }
+        self.fill_visible_by_line_cold(i, r, exact_off, sc, cover, scale_motion, rest, moving_to_one, gliding, shown);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_visible_by_line_cold(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -544,3 +555,6 @@ mod tests;
 #[cfg(test)]
 #[path = "text_fill_editor_jump_tests.rs"]
 mod editor_jump_tests;
+#[cfg(test)]
+#[path = "text_retire_tests.rs"]
+mod retire_tests;

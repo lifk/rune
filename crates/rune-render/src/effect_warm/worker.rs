@@ -290,7 +290,7 @@ pub(crate) fn build_backdrop_blur_impl(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
+pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
     let WarmJob {
         device,
         layout,
@@ -494,7 +494,7 @@ impl Renderer {
 
     /// The effects whose pipelines this renderer has built (or tried to), by any path.
     #[cfg(not(target_arch = "wasm32"))]
-    fn built_effects(&self) -> PrewarmEffects {
+    pub(crate) fn built_effects(&self) -> PrewarmEffects {
         let mut built = PrewarmEffects::NONE;
         for feature in [breaker::Feature::Isolation, breaker::Feature::PlusLighter, breaker::Feature::LayerBlur] {
             if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built = built.with(effect_of(feature)); }
@@ -647,8 +647,8 @@ impl Renderer {
     pub fn harvest_warmed_feature(
         &mut self,
         _device: &rune_gpu::Device,
-        _feature: breaker::Feature,
-    ) -> Option<breaker::Verdict> {
+        _feature: crate::breaker::Feature,
+    ) -> Option<crate::breaker::Verdict> {
         None
     }
 
@@ -740,7 +740,7 @@ impl Renderer {
     /// ```no_run
     /// use rune_render::{OFFSCREEN_FORMAT, PrewarmEffects, Renderer};
     ///
-    /// fn renderer_with_blur(device: &wgpu::Device) -> Renderer {
+    /// fn renderer_with_blur(device: &rune_gpu::Device) -> Renderer {
     ///     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     ///     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
     ///     assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);

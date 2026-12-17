@@ -17,7 +17,7 @@ use self::flags::{
     F_HOVER_OR_PRESS, F_HOVER_SCALE, F_HOVER_SHARE, F_ICON_HELP, F_KEY_UP, F_LINK_HELP,
     F_LINK_HOVER, F_LIVE_PIXELS, F_LOOP, F_MOUNT, F_NON_PREORDER, F_PAINT_ORDER, F_PIXEL_ASPECT,
     F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE, F_RETAINED_LAYER, F_SECURE, F_STICKY, F_TEXT_HELP,
-    F_UNMOUNT, classify_node_flags, propagate_secure_flags,
+    F_TEXT_HOVER_OFFSET, F_UNMOUNT, classify_node_flags, propagate_secure_flags,
 };
 
 impl RuntimeCore {
@@ -384,6 +384,7 @@ impl RuntimeCore {
         self.tree.has_key_up = (bits & F_KEY_UP) != 0;
         self.tree.has_any_press = !self.tree.input_indices.any_press_nodes.is_empty();
         self.tree.has_link_hover = (bits & F_LINK_HOVER) != 0;
+        self.tree.has_text_hover_offset = (bits & F_TEXT_HOVER_OFFSET) != 0;
         self.tree.has_link_help = (bits & F_LINK_HELP) != 0;
         self.tree.has_icon_help = (bits & F_ICON_HELP) != 0;
         self.tree.has_text_help = (bits & F_TEXT_HELP) != 0;
@@ -531,6 +532,8 @@ impl RuntimeCore {
         any_loop
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn prune_exited(&mut self) {
         let _apply_time = (!self.tree.nodes.is_empty())
             .then(|| crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply));
@@ -565,7 +568,10 @@ impl RuntimeCore {
                     if old_idx < old_present_len {
                         present_unchanged = false;
                     }
-                    pruned_text_layout |= n.text_layout().is_some();
+                    if let Some(tl) = n.take_text_layout() {
+                        pruned_text_layout = true;
+                        self.text.retire_text_layout(tl);
+                    }
                     if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
                         self.tree.retired_paths.push(n.path.as_str().to_owned());
                     }

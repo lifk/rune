@@ -11,10 +11,14 @@ pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
 pub mod color;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod com;
 pub mod color_matrix;
 pub mod diagnostic;
 pub mod dirs;
 pub mod env;
+pub mod fs;
 pub mod fx;
 pub mod gradient;
 pub mod growth;
@@ -26,6 +30,7 @@ pub mod languages;
 pub mod latest;
 pub mod lazy;
 pub mod live;
+pub mod locale;
 pub mod machine;
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
@@ -43,6 +48,9 @@ pub mod time;
 pub mod tok;
 pub mod tracked;
 pub mod vector;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod win_reg;
 
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
@@ -68,6 +76,16 @@ pub use hour_cycle::HourCycle;
 pub use latest::Latest;
 pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use locale::DateFieldFormat;
+pub use locale::DateLocaleData;
+pub use locale::DateLocaleSource;
+pub use locale::LocaleDayLabelFn;
+pub use locale::LocaleMonthTitleFn;
+pub use locale::DateOrder;
+pub use locale::DateSep;
+pub use locale::DecimalSymbols;
+pub use locale::NameWidth;
+pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;

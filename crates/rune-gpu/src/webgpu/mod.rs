@@ -5,6 +5,7 @@
 
 #[cfg(direct_webgpu)]
 pub(crate) mod bindings;
+pub(crate) mod cache;
 #[cfg(direct_webgpu)]
 pub mod command;
 #[cfg(direct_webgpu)]
@@ -38,36 +39,15 @@ pub use device::{WebGpuAdapter, WebGpuDevice, WebGpuInstance, raw_js_device};
 #[cfg(direct_webgpu)]
 pub use resources::WebGpuQueue;
 
-/// Write-only slice view matching `wgpu::WriteOnly` for mapped staging writes.
-pub struct WriteOnly<'a, T: ?Sized>(&'a mut T);
+pub use crate::types::WriteOnly;
 
-impl<'a, T: ?Sized> WriteOnly<'a, T> {
-    #[inline] pub fn new(inner: &'a mut T) -> Self { Self(inner) }
-}
-
-impl<'a, T> WriteOnly<'a, [T]> {
-    #[inline] #[must_use] pub fn len(&self) -> usize { self.0.len() }
-    #[inline] #[must_use] pub fn is_empty(&self) -> bool { self.0.is_empty() }
-    #[inline] pub fn slice<I: core::slice::SliceIndex<[T], Output = [T]>>(&mut self, bounds: I) -> WriteOnly<'_, [T]> { WriteOnly(&mut self.0[bounds]) }
-    #[inline] pub fn copy_from_slice(&mut self, src: &[T]) where T: Copy { self.0.copy_from_slice(src); }
-    #[inline] pub fn fill(&mut self, value: T) where T: Clone { self.0.fill(value); }
-    #[inline] pub fn into_chunks<const N: usize>(self) -> (WriteOnly<'a, [[T; N]]>, WriteOnly<'a, [T]>) {
-        let (chunks, rem) = self.0.as_chunks_mut::<N>();
-        (WriteOnly(chunks), WriteOnly(rem))
-    }
-}
-
-static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Allocates a process-unique monotonic non-zero device identity (`Device::identity()` / `key()`).
+/// Allocates a process-unique monotonic non-zero device identity (`Device::identity()` / `key()`),
+/// sharing the global `DeviceKey::next()` counter so WebGPU and Noop devices never collide.
 #[inline]
 pub fn next_device_identity() -> NonZeroU64 {
-    loop {
-        if let Some(nz) = NonZeroU64::new(NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed)) {
-            return nz;
-        }
-    }
+    crate::types::DeviceKey::next().0
 }
 
 /// Allocates a process-unique monotonic non-zero encoder ID for `CommandEncoder: Hash`.
@@ -92,6 +72,48 @@ pub const fn padded_buffer_init_size(unpadded: BufferAddress) -> BufferAddress {
 #[must_use]
 pub const fn classify_adapter_device_type(is_fallback_adapter: bool) -> DeviceType {
     if is_fallback_adapter { DeviceType::Cpu } else { DeviceType::Other }
+}
+
+/// Classification of a synchronous JS exception thrown by `GPUCanvasContext.getCurrentTexture()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireExceptionStatus {
+    /// Context was unconfigured or invalidated; callers should reconfigure and retry.
+    Outdated,
+    /// Swapchain or device acquisition failed for another reason.
+    Lost,
+}
+
+/// Classifies a synchronous JS exception thrown by `GPUCanvasContext.getCurrentTexture()`.
+///
+/// Browser WebGPU throws `DOMException("InvalidStateError")` when the canvas context is not
+/// configured or was invalidated; those map to [`AcquireExceptionStatus::Outdated`] while other
+/// exceptions map to [`AcquireExceptionStatus::Lost`].
+#[must_use]
+pub fn classify_acquire_exception(
+    name: Option<&str>,
+    message: Option<&str>,
+) -> AcquireExceptionStatus {
+    if name.is_some_and(|n| n.eq_ignore_ascii_case("InvalidStateError")) {
+        return AcquireExceptionStatus::Outdated;
+    }
+    if let Some(msg) = message {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("invalidstateerror")
+            || lower.contains("not configured")
+            || lower.contains("unconfigured")
+        {
+            return AcquireExceptionStatus::Outdated;
+        }
+    }
+    AcquireExceptionStatus::Lost
+}
+
+/// Whether a `GPUDevice.popErrorScope()` rejection name signals device loss or teardown
+/// (`OperationError` / `AbortError`) rather than a captured GPU error.
+#[inline]
+#[must_use]
+pub fn is_device_lost_scope_rejection(name: Option<&str>) -> bool {
+    matches!(name, Some("OperationError" | "AbortError"))
 }
 
 /// Validates a mapped subrange `[req_start..req_end]` against an active mapped region
@@ -561,6 +583,14 @@ pub mod exports {
     /// Single-lifetime `TextureDescriptor<'a>` alias matching `wgpu::TextureDescriptor<'a>`.
     pub type TextureDescriptor<'a> =
         crate::types::TextureDescriptor<crate::types::Label<'a>, &'a [crate::types::TextureFormat]>;
+
+    /// Single-lifetime `ExternalTextureDescriptor<'a>` alias matching `wgpu::ExternalTextureDescriptor<'a>`.
+    pub type ExternalTextureDescriptor<'a> =
+        crate::types::ExternalTextureDescriptor<crate::types::Label<'a>>;
+
+    /// Single-lifetime `CommandEncoderDescriptor<'a>` alias matching `wgpu::CommandEncoderDescriptor<'a>`.
+    pub type CommandEncoderDescriptor<'a> =
+        crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
     pub use super::command::{
         ComputePassDescriptor, ComputePassTimestampWrites, RenderBundleEncoderDescriptor,

@@ -115,6 +115,7 @@ impl hit::HitState {
 impl requests::ScrollTables {
     pub(super) fn rest(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.stuck, 32);
+        self.sticky_nodes.shrink_to_fit();
         self.sticky_frame.rest(32, idle_rest);
         shrink_vec(&mut self.sticky_bands, 32);
         shrink_map(&mut self.fold_sections, 16);
@@ -304,23 +305,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Refreshes `GlyphCache` recency for text nodes visible on the latest painted frame so
-    /// `PaintKeep` / `TextQuads`-reused visible layouts are not evicted as cold offscreen entries
-    /// during `trim_unused` or [`Self::rest`].
-    fn touch_visible_glyph_cache(&mut self) {
-        if !self.text.glyph_cache.is_empty() {
-            let seen = self.paint.seen();
-            self.text.touch_glyph_cache_layouts(
-                self.tree
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| seen.get(i).copied().unwrap_or(false))
-                    .filter_map(|(_, n)| n.text_layout()),
-            );
-        }
-    }
-
     /// Skips rebuilding `pinned_unmounted_paths` when `path_ids` is already pruned and every
     /// tracked unmounted pin still holds scroll, growth, or reveal state, keeping repeated
     /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
@@ -374,7 +358,6 @@ impl RuntimeCore {
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
-        self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
@@ -386,6 +369,19 @@ impl RuntimeCore {
         }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
+        self.note_post_trim_retired_paragraphs();
+    }
+
+    /// Arms a quiet follow-up frame when an out-of-frame trim (`trim_unused` or
+    /// `trim_after_view_close`) enqueues retired paragraph layouts, preserving `IdleBuildSkip`
+    /// and `text_fill_only_animating()` without marking the view dirty.
+    fn note_post_trim_retired_paragraphs(&mut self) {
+        if !self.text.has_retired_paragraphs() {
+            return;
+        }
+        self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+        self.animating = true;
+        self.schedule_wakes([std::time::Duration::ZERO]);
     }
 
     /// Post-close cold-cache trim requested via [`Tx::request_cold_trim`]: drops `spare_nodes`
@@ -399,7 +395,6 @@ impl RuntimeCore {
         self.commit.trim_after_view_close();
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
-        self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();
@@ -416,6 +411,7 @@ impl RuntimeCore {
         }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
+        self.note_post_trim_retired_paragraphs();
     }
 
     /// Executes [`Self::trim_after_view_close`] once if a handler requested [`Tx::request_cold_trim`].
@@ -447,6 +443,9 @@ impl RuntimeCore {
     /// Trims budgeted GPU image residency on OS memory pressure and remaps any compacted slots.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
+        if critical || unseen {
+            self.text.flush_retired_paragraphs();
+        }
         if !unseen { self.classify_settled_image_visibility(); }
         let pinned = self.element_shader_pinned_rects();
         let moved = self.images.on_memory_pressure_with_moves(critical, unseen, |p, r| slot_overlaps_pinned(p, r, &pinned));
@@ -477,7 +476,6 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
-        self.touch_visible_glyph_cache();
         if self.text.rest_held_only() {
             self.paint.keep.cycles.bump_paint();
             self.paint.keep.invalidate();
@@ -490,7 +488,7 @@ impl RuntimeCore {
         } else {
             self.classify_settled_image_visibility();
             let pinned = self.element_shader_pinned_rects();
-            let moved = self.images.rest_with_moves_pinned(|page, rect| {
+            let moved = self.images.rest_with_moves_pinned_quiet(|page, rect| {
                 slot_overlaps_pinned(page, rect, &pinned)
             });
             self.finish_compacted_image_moves(&moved);

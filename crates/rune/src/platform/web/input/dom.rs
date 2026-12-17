@@ -378,6 +378,7 @@ impl Running {
                 self.last_presented = None;
             }
         }
+        self.reset_idle_surface();
         self.in_canvas.give_back_cpu();
         self.in_canvas.give_back_gpu();
     }
@@ -562,6 +563,7 @@ impl Running {
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
             Some("fullscreen") => if !pe::apply_fullscreen(self.app.rt_mut(), event) { return false; },
+            Some("shortcuts_inhibit") => if !pe::apply_shortcuts_inhibit(self.app.rt_mut(), event) { return false; },
             Some("languages") => if !pe::apply_languages(self.app.rt_mut(), event) { return false; },
             Some("clock_change") => if !self.app.apply_clock_change(event) { return false; },
             Some("hour_cycle") => if !pe::apply_hour_cycle(self.app.rt_mut(), event) { return false; },
@@ -579,7 +581,24 @@ impl Running {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
-                if !focus.changed { return cap_wake; }
+                let covered = web_math::web_surface_covered(
+                    !self.shared.is_visible(),
+                    self.suspended,
+                    self.raf_wake.is_occluded(),
+                );
+                let blur_reclaim = !focus.focused && self.on_window_blurred();
+                if blur_reclaim {
+                    self.frame_cap.clear_deferred();
+                    self.note_redraw_requested();
+                }
+                if !focus.changed {
+                    return !covered && (blur_reclaim || cap_wake);
+                }
+                if !focus.focused && covered {
+                    self.commit_dom_frame(window, false);
+                    self.note_covered_dirty();
+                    return false;
+                }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,

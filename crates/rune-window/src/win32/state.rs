@@ -2,7 +2,8 @@
 
 use std::io;
 use std::mem;
-use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitflags::bitflags;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -16,7 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
     WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
 };
@@ -83,14 +85,25 @@ impl MouseProperties {
         self.cursor_flags
     }
 
-    pub(crate) fn set_cursor_flags<F>(&mut self, window: HWND, f: F) -> io::Result<()>
+    pub(crate) fn set_cursor_flags_unlocked<F>(
+        state: &Mutex<WindowState>,
+        window: HWND,
+        f: F,
+    ) -> io::Result<()>
     where
         F: FnOnce(&mut CursorFlags),
     {
-        let old = self.cursor_flags;
-        f(&mut self.cursor_flags);
-        if let Err(err) = self.cursor_flags.refresh_os_cursor(window) {
-            self.cursor_flags = old;
+        let (old, new) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = guard.mouse.cursor_flags;
+            f(&mut guard.mouse.cursor_flags);
+            (old, guard.mouse.cursor_flags)
+        };
+        if let Err(err) = new.refresh_os_cursor(window) {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.mouse.cursor_flags == new {
+                guard.mouse.cursor_flags = old;
+            }
             return Err(err);
         }
         Ok(())
@@ -124,17 +137,55 @@ bitflags! {
         const MARKER_UNDECORATED_SHADOW    = 1 << 20;
         const MARKER_ACTIVATE              = 1 << 21;
         const CLIP_CHILDREN                = 1 << 22;
+        const NO_ACTIVATE                  = 1 << 23;
+        const TOOL_WINDOW                  = 1 << 24;
 
         const EXCLUSIVE_FULLSCREEN_OR_MASK = Self::ALWAYS_ON_TOP.bits();
     }
 }
 
+/// Lock-free atomic snapshot of hot-path Win32 window queries (`scale_factor`, `has_focus`,
+/// `is_visible`), updated alongside every `WindowState` write so `WM_MOUSEMOVE` never acquires
+/// `Mutex<WindowState>`.
+pub(crate) struct WindowAtomics {
+    pub(crate) scale_factor_bits: AtomicU64,
+    pub(crate) focused: AtomicBool,
+    pub(crate) visible: AtomicBool,
+}
+
+impl WindowAtomics {
+    pub(crate) fn new(scale_factor: f64, focused: bool, visible: bool) -> Self {
+        Self {
+            scale_factor_bits: AtomicU64::new(scale_factor.to_bits()),
+            focused: AtomicBool::new(focused),
+            visible: AtomicBool::new(visible),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scale_factor(&self) -> f64 {
+        f64::from_bits(self.scale_factor_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn focused(&self) -> bool {
+        self.focused.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+}
+
 /// Shared mutable state for a live Win32 window.
 pub(crate) struct WindowState {
+    pub(crate) atomics: Arc<WindowAtomics>,
     pub(crate) mouse: MouseProperties,
     pub(crate) min_size: Option<Size>,
     pub(crate) max_size: Option<Size>,
     pub(crate) resize_increments: Option<Size>,
+    pub(crate) content_aspect_ratio: Option<(f32, f32)>,
     pub(crate) window_icon: Option<WinIcon>,
     pub(crate) taskbar_icon: Option<WinIcon>,
     pub(crate) saved_window: Option<SavedWindow>,
@@ -161,6 +212,7 @@ impl WindowState {
         preferred_theme: Option<Theme>,
     ) -> Self {
         Self {
+            atomics: Arc::new(WindowAtomics::new(scale_factor, false, false)),
             mouse: MouseProperties {
                 selected_cursor: SelectedCursor::default(),
                 capture_count: 0,
@@ -170,6 +222,7 @@ impl WindowState {
             min_size: attributes.min_inner_size,
             max_size: attributes.max_inner_size,
             resize_increments: attributes.resize_increments,
+            content_aspect_ratio: None,
             window_icon: None,
             taskbar_icon: None,
             saved_window: None,
@@ -194,6 +247,19 @@ impl WindowState {
         self.window_flags
     }
 
+    #[inline]
+    pub(crate) fn set_scale_factor(&mut self, scale_factor: f64) {
+        self.scale_factor = scale_factor;
+        self.atomics.scale_factor_bits.store(scale_factor.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn sync_visible_atomic(&self) {
+        self.atomics
+            .visible
+            .store(self.window_flags.contains(WindowFlags::VISIBLE), Ordering::Relaxed);
+    }
+
     pub(crate) fn set_window_flags<F>(mut this: MutexGuard<'_, Self>, window: HWND, f: F)
     where
         F: FnOnce(&mut WindowFlags),
@@ -201,6 +267,7 @@ impl WindowState {
         let old_flags = this.window_flags;
         f(&mut this.window_flags);
         let new_flags = this.window_flags;
+        this.sync_visible_atomic();
         drop(this);
         old_flags.apply_diff(window, new_flags);
     }
@@ -216,6 +283,7 @@ impl WindowState {
         let old_flags = this.window_flags;
         f(&mut this.window_flags);
         let new_flags = this.window_flags;
+        this.sync_visible_atomic();
         drop(this);
         apply_fullscreen_diff(old_flags, window, new_flags, bounds);
     }
@@ -226,6 +294,7 @@ impl WindowState {
         F: FnOnce(&mut WindowFlags),
     {
         f(&mut self.window_flags);
+        self.sync_visible_atomic();
     }
 
     #[inline]
@@ -236,13 +305,17 @@ impl WindowState {
     pub(crate) fn set_active(&mut self, is_active: bool) -> bool {
         let old = self.has_active_focus();
         self.is_active = is_active;
-        old != self.has_active_focus()
+        let next = self.has_active_focus();
+        self.atomics.focused.store(next, Ordering::Relaxed);
+        old != next
     }
 
     pub(crate) fn set_focused(&mut self, is_focused: bool) -> bool {
         let old = self.has_active_focus();
         self.is_focused = is_focused;
-        old != self.has_active_focus()
+        let next = self.has_active_focus();
+        self.atomics.focused.store(next, Ordering::Relaxed);
+        old != next
     }
 }
 
@@ -272,6 +345,11 @@ impl WindowFlags {
         if self.contains(Self::MINIMIZED) { style |= WS_MINIMIZE; }
         if self.contains(Self::IGNORE_CURSOR_EVENT) { style_ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED; }
         if self.contains(Self::CLIP_CHILDREN) { style |= WS_CLIPCHILDREN; }
+        if self.contains(Self::NO_ACTIVATE) { style_ex |= WS_EX_NOACTIVATE; }
+        if self.contains(Self::TOOL_WINDOW) {
+            style_ex |= WS_EX_TOOLWINDOW;
+            style_ex &= !WS_EX_APPWINDOW;
+        }
         if !self.contains(Self::MARKER_DECORATIONS) {
             style &= !(WS_CAPTION | WS_BORDER);
             style_ex &= !WS_EX_WINDOWEDGE;

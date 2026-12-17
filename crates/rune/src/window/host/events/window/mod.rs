@@ -50,7 +50,16 @@ impl Host {
                 not(target_os = "ios"),
                 not(target_os = "android")
             ))]
-            self.cancel_wayland_flash();
+            {
+                if self.wayland
+                    && let Some(w) = &self.win
+                {
+                    let _ = crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                        &w.window, &event,
+                    );
+                }
+                self.cancel_wayland_flash();
+            }
             self.destroyed(event_loop);
             return;
         }
@@ -58,7 +67,25 @@ impl Host {
         if self.drops_window_script_event(&event) {
             return;
         }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if self.wayland
+            && self.win.as_ref().is_some_and(|w| {
+                crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                    &w.window, &event,
+                )
+            })
+        {
+            return;
+        }
         if self.poll_gpu_loss() {
+            if matches!(event, WindowEvent::Focused(false) | WindowEvent::Occluded(true)) || matches!(event, WindowEvent::Resized(s) if s.width == 0 || s.height == 0) {
+                self.release_shortcuts_inhibit();
+            }
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
                 crate::window::host::gpu_loss::LatchedEvent::Close => {
                     self.close_requested(event_loop)
@@ -98,6 +125,10 @@ impl Host {
             | WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
             _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win {
+            w.native.demote_expose.clear();
         }
         if !matches!(event, WindowEvent::RedrawRequested)
             && !defers_input_wake(&event)
@@ -246,6 +277,15 @@ impl Host {
                 }
                 if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
                     return;
+                }
+                if self.release_gpu_minimized.is_some() {
+                    if occluded {
+                        if self.is_minimized_now() {
+                            self.note_window_minimized(crate::time::now());
+                        }
+                    } else {
+                        self.note_window_restored();
+                    }
                 }
             } else {
                 if !occluded && let Some(w) = self.win.as_mut() {

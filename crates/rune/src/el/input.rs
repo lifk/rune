@@ -100,7 +100,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
         edit.refresh_view_snapshot_into(&mut pooled.edit);
-        pooled.model_flags = model_flags;
+        pooled.model_flags = model_flags; pooled.selectable = false;
         pooled
     } else {
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
@@ -271,7 +271,8 @@ impl El {
         [input(i)] multi_caret_click(mode: impl Into<MultiCaretClick>) => i.multi_caret_click = mode.into();
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
-        /// edited text while keeping the field's undo history, active IME composition, and caret.
+        /// edited text while keeping the field's undo history, active IME composition, and caret,
+        /// and read [`Tx::input_cause`](crate::Tx::input_cause) to inspect what edit triggered it.
         [input_cb0(change)] on_input_change<S>(f: impl Fn(&mut S, &mut Tx) + 'static);
         /// Called after a focused text field's caret or selection (`anchor`, `focus`) changes from
         /// runtime input (arrow keys, `Home`/`End`, `Shift` navigation, `Cmd/Ctrl+A`, clicks,
@@ -449,7 +450,7 @@ impl El {
         on: bool,
         f: impl Fn(&mut S, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.on_spellcheck =
+        rune_render::layers::register_layer_effects(); self.handlers.on_spellcheck =
             Some((on, Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx))));
         self
     }
@@ -543,7 +544,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        if let Some(input) = self
+        rune_render::layers::register_layer_effects(); if let Some(input) = self
             .cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
@@ -564,7 +565,7 @@ impl El {
     /// Runs existing-first, reborrowing state across layers and meeting [`Tx::live_only`] /
     /// [`Tx::local_only`] flags. Zero extra `Rc` indirection when empty.
     pub fn chain_on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        if let Some(input) = self
+        rune_render::layers::register_layer_effects(); if let Some(input) = self
             .cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
@@ -611,7 +612,7 @@ impl El {
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
             pooled.edit = edit;
-            pooled.model_flags = model_flags;
+            pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
             Box::new(InputSpec::new(edit, model_flags))
@@ -638,7 +639,7 @@ impl InputSpec {
             Box::new(Self::new(edit.view_snapshot(), model_flags))
         } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
             edit.refresh_view_snapshot_into(&mut pooled.edit);
-            pooled.model_flags = model_flags;
+            pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
             Box::new(Self::new(edit.view_snapshot(), model_flags))

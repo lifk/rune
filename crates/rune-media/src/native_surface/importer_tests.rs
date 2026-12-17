@@ -38,9 +38,35 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
+    let bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("sample-bgra-test"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("sample-bgra-test"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
     let pipeline = gpu.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("sample-bgra-test"),
-        layout: None,
+        layout: Some(&layout),
         vertex: rune_gpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
@@ -264,8 +290,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
     #[allow(unsafe_code)]
     // SAFETY: borrows the live DX12 device to create a shared texture and shared fence for this test.
     let (tex_name, _tex_res, tex_handle, fence_name, fence, fence_handle) = unsafe {
-        let hal = gpu.device.as_hal::<rune_gpu::hal::api::Dx12>().expect("DX12 backend");
-        let raw = hal.raw_device();
+        let raw = gpu.device.try_raw_d3d12_device().expect("DX12 backend");
         let pid = std::process::id();
         let tex_name = format!("Local\\rune-importer-test-tex-{pid}");
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -373,9 +398,35 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
+    let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("sample-rgba16f-test"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("sample-rgba16f-test"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
     let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("sample-rgba16f-test"),
-        layout: None,
+        layout: Some(&layout),
         vertex: rune_gpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),

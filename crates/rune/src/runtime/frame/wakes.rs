@@ -7,7 +7,7 @@ impl RuntimeCore {
     pub(crate) fn now_clock(&self) -> f64 {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return now; }
-        self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
+        self.wall_start.map_or(self.clock, |t| crate::time::turn_now().saturating_duration_since(t).as_secs_f64())
     }
 
     /// Clock seconds stamped on memo entries as they go cold for age expiry on
@@ -335,7 +335,7 @@ impl RuntimeCore {
     }
 
     /// Host time on the logical clock.
-    pub(in crate::runtime) fn wall_clock(&self) -> Option<f64> {
+    pub(crate) fn wall_clock(&self) -> Option<f64> {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return Some(now); }
         self.wall_start.map(|t0| t0.elapsed().as_secs_f64())

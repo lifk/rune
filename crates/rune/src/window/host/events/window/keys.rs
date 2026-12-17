@@ -89,7 +89,7 @@ impl Host {
         let stale = false;
         // Before any return below: a window that goes to the background (deactivated,
         // hidden or another window made key) must not keep blocking other apps' keys.
-        if !stale { self.secure_input.window_focus(focused); }
+        if !stale { self.secure_input.window_focus(focused); self.on_shortcuts_inhibit_focus(focused); }
         if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return false; }
         if stale { return false; }
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
@@ -127,6 +127,13 @@ impl Host {
             // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
             // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
             self.app.keys_lost();
+        }
+        if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
+            if focused && !self.is_minimized_now() {
+                self.note_window_restored();
+            } else if !focused && self.is_minimized_now() {
+                self.note_window_minimized(crate::time::now());
+            }
         }
         true
     }
@@ -266,14 +273,17 @@ impl Host {
         } else {
             crate::edit::KeyCommands::default()
         };
-        let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
+        let mapped_mods = map_mods(self.mods);
+        let logical = (pressed && !suppress)
+            .then(|| crate::window::map_key_event_with_mods(&event, self.mods, mapped_mods))
+            .flatten();
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
             let physical = match event.physical_key {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
                 _ => None,
             };
-            match self.menus.match_accelerator(physical, logical.as_ref(), map_mods(self.mods)) {
+            match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods) {
                 Some((run, false)) => {
                     run();
                     return;
@@ -303,7 +313,8 @@ impl Host {
             .or_else(|| crate::native_menu::hooks::take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .or(macos_lookup);
-        if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
+        let pre_mapped_logical = (pressed && !suppress).then_some(logical);
+        if app.keyboard_with_pre_mapped(&event, self.mods, mapped_mods, pre_mapped_logical, unhandled, suppress, commands)
             && !self.dispatch_immediate_keyboard(event_loop)
         {
             self.reset_frame_hold();

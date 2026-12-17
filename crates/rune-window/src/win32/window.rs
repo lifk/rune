@@ -5,6 +5,8 @@ use std::ffi::c_void;
 use std::io;
 use std::mem;
 use std::num::NonZeroIsize;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
 use raw_window_handle::{
@@ -42,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
@@ -57,12 +59,15 @@ use crate::window::{
 use super::dark_mode::try_theme;
 use super::dpi::{dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi};
 use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop};
-use super::fullscreen::{apply_fullscreen_transition, set_skip_taskbar};
+use super::fullscreen::{
+    apply_fullscreen_transition, restore_exclusive_display_mode, set_skip_taskbar,
+};
+use super::hooks::{WindowHooks, register_live_window};
 use super::icon::{IconType, SelectedCursor, WinIcon, create_custom_cursor, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
 use super::monitor::{available_monitors, current_monitor, primary_monitor};
-use super::state::{CursorFlags, WindowFlags, WindowState};
+use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, WindowState};
 use super::wndproc::{WindowData, public_window_callback};
 use super::{
     SendHwnd, WindowArea, decode_wide, encode_wide, get_instance_handle, get_window_long,
@@ -73,6 +78,8 @@ use super::{
 pub(crate) struct Win32Window {
     window: SendHwnd,
     window_state: Arc<Mutex<WindowState>>,
+    atomics: Arc<WindowAtomics>,
+    destroyed: Arc<AtomicBool>,
     thread_executor: EventLoopThreadExecutor,
 }
 
@@ -105,10 +112,16 @@ impl Win32Window {
         flags.set(WindowFlags::CLIP_CHILDREN, attributes.windows.clip_children);
 
         let parent = match attributes.windows.owner {
-            Some(owner) => { flags.set(WindowFlags::POPUP, true); Some(HWND(owner as *mut c_void)) }
+            Some(owner) => {
+                flags.set(WindowFlags::POPUP, true);
+                Some(HWND(std::ptr::with_exposed_provenance_mut::<c_void>(owner as usize)))
+            }
             None => { flags.set(WindowFlags::ON_TASKBAR, true); None }
         };
-        let menu = attributes.windows.menu.map(|m| HMENU(m as *mut c_void));
+        let menu = attributes
+            .windows
+            .menu
+            .map(|m| HMENU(std::ptr::with_exposed_provenance_mut::<c_void>(m as usize)));
         let fullscreen = attributes.fullscreen.clone();
         let maximized = attributes.maximized;
         // Fast launch & multi-DPI accuracy: spawn directly at physical `(x, y, w, h)` when provided.
@@ -146,14 +159,15 @@ impl Win32Window {
     }
 
     #[inline]
-    pub(crate) fn hwnd(&self) -> HWND {
-        self.window.raw()
-    }
+    pub(crate) fn hwnd(&self) -> HWND { self.window.raw() }
 
     #[inline]
-    fn window_state_lock(&self) -> MutexGuard<'_, WindowState> { self.window_state.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub(crate) fn is_destroyed(&self) -> bool { self.destroyed.load(Ordering::Acquire) }
+    #[inline] pub(crate) fn in_event_loop_thread(&self) -> bool { self.thread_executor.in_event_loop_thread() }
+    #[inline] pub(crate) fn set_aspect_ratio_state(&self, ratio: Option<(f32, f32)>) { self.window_state_lock().content_aspect_ratio = ratio; }
+    #[inline] pub(crate) fn window_state_lock(&self) -> MutexGuard<'_, WindowState> { self.window_state.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    fn update_flags(&self, mut f: impl FnMut(&mut WindowFlags) + Send + 'static) {
+    pub(crate) fn update_flags(&self, mut f: impl FnMut(&mut WindowFlags) + Send + 'static) {
         let window = self.window;
         let state = Arc::clone(&self.window_state);
         self.thread_executor.execute_in_thread(move || {
@@ -174,11 +188,14 @@ impl Win32Window {
             Some(ic) => ic.set_for_window(self.hwnd(), icon_type),
             None => unset_for_window(self.hwnd(), icon_type),
         }
-        let mut state = self.window_state_lock();
-        match icon_type {
-            IconType::Small => state.window_icon = win_icon,
-            IconType::Big => state.taskbar_icon = win_icon,
-        }
+        let retired = {
+            let mut state = self.window_state_lock();
+            match icon_type {
+                IconType::Small => mem::replace(&mut state.window_icon, win_icon),
+                IconType::Big => mem::replace(&mut state.taskbar_icon, win_icon),
+            }
+        };
+        drop(retired);
     }
 
     fn start_os_drag(&self, wparam: usize) {
@@ -205,16 +222,55 @@ impl Win32Window {
     }
 }
 
-impl Drop for Win32Window {
-    fn drop(&mut self) {
-        // SAFETY: destroys the HWND on the UI thread that owns it.
-        crate::win32::ignore(unsafe { PostMessageW(Some(self.hwnd()), DESTROY_MSG_ID.get(), WPARAM(0), LPARAM(0)) });
+#[cfg(test)]
+impl Win32Window {
+    pub(crate) fn dummy_for_destroyed_test(hwnd: HWND, destroyed: Arc<AtomicBool>, thread_id: u32) -> Self {
+        let ws = WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None);
+        let atomics = Arc::clone(&ws.atomics);
+        Self {
+            window: SendHwnd(hwnd),
+            window_state: Arc::new(Mutex::new(ws)),
+            atomics,
+            destroyed,
+            thread_executor: EventLoopThreadExecutor::new(
+                thread_id,
+                HWND::default(),
+                super::event_loop::closed_exec_queue(),
+            ),
+        }
     }
 }
 
-impl PlatformWindowHandle for Win32Window {
+struct ExclusiveRestoreGuard(Option<Arc<Mutex<WindowState>>>);
+impl ExclusiveRestoreGuard {
+    fn restore_now(&mut self) {
+        if let Some(s) = self.0.take() {
+            let is_excl = matches!(s.lock().unwrap_or_else(|e| e.into_inner()).fullscreen, Some(Fullscreen::Exclusive(_)));
+            if is_excl { restore_exclusive_display_mode(); }
+        }
+    }
+}
+impl Drop for ExclusiveRestoreGuard {
+    fn drop(&mut self) { self.restore_now(); }
+}
+
+impl Drop for Win32Window {
+    fn drop(&mut self) {
+        let window = self.window;
+        let mut guard = ExclusiveRestoreGuard(Some(Arc::clone(&self.window_state)));
+        // Serialize exclusive display-mode restore on UI thread AFTER queued `set_fullscreen`
+        // transitions and before `DESTROY_MSG_ID`; guard restores on drop if loop exited.
+        self.thread_executor.execute_in_thread(move || {
+            guard.restore_now();
+            // SAFETY: destroys the HWND on the UI thread that owns it.
+            crate::win32::ignore(unsafe { PostMessageW(Some(window.raw()), DESTROY_MSG_ID.get(), WPARAM(0), LPARAM(0)) });
+        });
+    }
+}
+
+impl WindowBackend for Win32Window {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        if !self.thread_executor.in_event_loop_thread() {
+        if self.destroyed.load(Ordering::Acquire) || !self.thread_executor.in_event_loop_thread() {
             return Err(HandleError::Unavailable);
         }
         let nz_hwnd = NonZeroIsize::new(self.hwnd().0 as isize).ok_or(HandleError::Unavailable)?;
@@ -231,11 +287,9 @@ impl PlatformWindowHandle for Win32Window {
             DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
         })
     }
-}
 
-impl PlatformWindow for Win32Window {
     fn id(&self) -> WindowId { hwnd_to_window_id(self.hwnd()) }
-    fn scale_factor(&self) -> f64 { self.window_state_lock().scale_factor }
+    fn scale_factor(&self) -> f64 { self.atomics.scale_factor() }
     fn request_redraw(&self) {
         self.window_state_lock().redraw_requested = true;
         // SAFETY: marks `hwnd` for an internal `WM_PAINT`.
@@ -252,49 +306,50 @@ impl PlatformWindow for Win32Window {
         }
     }
     fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        WindowArea::Inner
-            .get_rect(self.hwnd())
-            .map(|r| PhysicalPosition::new(r.left, r.top))
+        WindowArea::Inner.get_rect(self.hwnd()).map(|r| PhysicalPosition::new(r.left, r.top))
             .map_err(|_| NotSupportedError::with_reason("GetClientRect/ClientToScreen failed"))
     }
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        WindowArea::Outer
-            .get_rect(self.hwnd())
-            .map(|r| PhysicalPosition::new(r.left, r.top))
+        WindowArea::Outer.get_rect(self.hwnd()).map(|r| PhysicalPosition::new(r.left, r.top))
             .map_err(|_| NotSupportedError::with_reason("GetWindowRect failed"))
     }
     fn set_outer_position(&self, position: Position) {
-        let pos = position.to_physical::<i32>(self.scale_factor());
-        self.update_flags(|f| f.set(WindowFlags::MAXIMIZED, false));
-        // SAFETY: moves `hwnd` without resizing or activating.
-        unsafe {
-            crate::win32::ignore(SetWindowPos(
-                self.hwnd(), None, pos.x, pos.y, 0, 0,
-                SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
-            ));
-            crate::win32::ignore(InvalidateRgn(self.hwnd(), None, false));
-        }
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            let hwnd = window.raw();
+            let pos = position.to_physical::<i32>(state.lock().unwrap_or_else(|e| e.into_inner()).scale_factor);
+            WindowState::set_window_flags(state.lock().unwrap_or_else(|e| e.into_inner()), hwnd, |f| {
+                f.set(WindowFlags::MAXIMIZED, false);
+            });
+            // SAFETY: moves `hwnd` on the UI thread outside any lock without resizing or activating.
+            unsafe {
+                crate::win32::ignore(SetWindowPos(
+                    hwnd, None, pos.x, pos.y, 0, 0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                ));
+                crate::win32::ignore(InvalidateRgn(hwnd, None, false));
+            }
+        });
     }
-    fn inner_size(&self) -> PhysicalSize<u32> {
-        let mut rect = RECT::default();
-        // SAFETY: queries client dimensions of `hwnd`.
-        if unsafe { GetClientRect(self.hwnd(), &mut rect) }.is_ok() {
-            PhysicalSize::new((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
-        } else {
-            PhysicalSize::new(0, 0)
-        }
-    }
+    fn inner_size(&self) -> PhysicalSize<u32> { client_inner_size(self.hwnd()) }
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
-        let physical = size.to_physical::<u32>(self.scale_factor());
-        if physical != self.inner_size() {
-            self.update_flags(|f| f.set(WindowFlags::MAXIMIZED, false));
-            self.window_state_lock().window_flags.set_size(self.hwnd(), physical);
-        }
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            let hwnd = window.raw();
+            let physical = size.to_physical::<u32>(state.lock().unwrap_or_else(|e| e.into_inner()).scale_factor);
+            if physical != client_inner_size(hwnd) {
+                WindowState::set_window_flags(state.lock().unwrap_or_else(|e| e.into_inner()), hwnd, |f| {
+                    f.set(WindowFlags::MAXIMIZED, false);
+                });
+                // Copy post-update flags and release mutex BEFORE `set_size` (`SetWindowPos`).
+                let flags = state.lock().unwrap_or_else(|e| e.into_inner()).window_flags;
+                flags.set_size(hwnd, physical);
+            }
+        });
         None
     }
     fn outer_size(&self) -> PhysicalSize<u32> {
-        WindowArea::Outer
-            .get_rect(self.hwnd())
+        WindowArea::Outer.get_rect(self.hwnd())
             .map(|r| PhysicalSize::new((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32))
             .unwrap_or_else(|_| PhysicalSize::new(0, 0))
     }
@@ -325,7 +380,7 @@ impl PlatformWindow for Win32Window {
     fn set_transparent(&self, transparent: bool) { self.update_flags(move |f| f.set(WindowFlags::TRANSPARENT, transparent)); }
     fn set_visible(&self, visible: bool) { self.update_flags(move |f| f.set(WindowFlags::VISIBLE, visible)); }
     fn is_visible(&self) -> Option<bool> {
-        // SAFETY: queries window visibility.
+        // SAFETY: lock-free Win32 visibility query; stays accurate even after direct `ShowWindow`.
         Some(unsafe { IsWindowVisible(self.hwnd()) }.as_bool())
     }
     fn set_resizable(&self, resizable: bool) { self.update_flags(move |f| f.set(WindowFlags::RESIZABLE, resizable)); }
@@ -346,19 +401,10 @@ impl PlatformWindow for Win32Window {
         b
     }
     fn set_minimized(&self, minimized: bool) {
-        let cur = is_minimized(self.hwnd());
-        let window = self.window;
-        let state = Arc::clone(&self.window_state);
+        let (cur, window, state) = (is_minimized(self.hwnd()), self.window, Arc::clone(&self.window_state));
         self.thread_executor.execute_in_thread(move || {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_window_flags_in_place(|f| f.set(WindowFlags::MINIMIZED, cur));
-            WindowState::set_window_flags(
-                state.lock().unwrap_or_else(|e| e.into_inner()),
-                window.raw(),
-                |f| f.set(WindowFlags::MINIMIZED, minimized),
-            );
+            state.lock().unwrap_or_else(|e| e.into_inner()).set_window_flags_in_place(|f| f.set(WindowFlags::MINIMIZED, cur));
+            WindowState::set_window_flags(state.lock().unwrap_or_else(|e| e.into_inner()), window.raw(), |f| f.set(WindowFlags::MINIMIZED, minimized));
         });
     }
     fn is_minimized(&self) -> Option<bool> { Some(is_minimized(self.hwnd())) }
@@ -366,17 +412,12 @@ impl PlatformWindow for Win32Window {
     fn is_maximized(&self) -> bool { is_maximized(self.hwnd()) }
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
         let window = self.window;
+        let cur_mon = matches!(fullscreen, Some(Fullscreen::Borderless(None))).then(|| current_monitor(self.hwnd()));
         let state = Arc::clone(&self.window_state);
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.fullscreen == fullscreen {
-            return;
-        }
-        if let (Some(Fullscreen::Borderless(Some(mon))), Some(Fullscreen::Borderless(None))) =
-            (&guard.fullscreen, &fullscreen)
-        {
-            if *mon == current_monitor(self.hwnd()) {
-                return;
-            }
+        if guard.fullscreen == fullscreen { return; }
+        if let (Some(Fullscreen::Borderless(Some(mon))), Some(cur)) = (&guard.fullscreen, cur_mon.as_ref()) {
+            if mon == cur { return; }
         }
         let old = mem::replace(&mut guard.fullscreen, fullscreen.clone());
         drop(guard);
@@ -413,7 +454,7 @@ impl PlatformWindow for Win32Window {
         });
     }
     fn focus_window(&self) {
-        let visible = self.window_state_lock().window_flags.contains(WindowFlags::VISIBLE);
+        let visible = self.atomics.visible();
         // SAFETY: queries current foreground window.
         let fg = self.hwnd() == unsafe { GetForegroundWindow() };
         if visible && !is_minimized(self.hwnd()) && !fg {
@@ -421,7 +462,7 @@ impl PlatformWindow for Win32Window {
             unsafe { force_window_active(self.hwnd()) };
         }
     }
-    fn has_focus(&self) -> bool { self.window_state_lock().has_active_focus() }
+    fn has_focus(&self) -> bool { self.atomics.focused() }
     fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
         let window = self.window;
         // SAFETY: skips flashing when already active.
@@ -435,22 +476,21 @@ impl PlatformWindow for Win32Window {
                 None => (FLASHW_STOP, 0),
             };
             let info = FLASHWINFO {
-                cbSize: mem::size_of::<FLASHWINFO>() as u32,
-                hwnd: window.raw(),
-                dwFlags: flags,
-                uCount: count,
-                dwTimeout: 0,
+                cbSize: mem::size_of::<FLASHWINFO>() as u32, hwnd: window.raw(),
+                dwFlags: flags, uCount: count, dwTimeout: 0,
             };
             // SAFETY: flashes taskbar button for `window`.
             crate::win32::ignore(unsafe { FlashWindowEx(&info) });
         });
     }
     fn set_theme(&self, theme: Option<Theme>) {
-        // Call `try_theme` OUTSIDE `window_state_lock()` to prevent re-entrant mutex deadlocks.
-        let current = try_theme(self.hwnd(), theme);
-        let mut state = self.window_state_lock();
-        state.preferred_theme = theme;
-        state.current_theme = current;
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            // Store `preferred_theme` BEFORE `try_theme`, outside `window_state_lock()`.
+            state.lock().unwrap_or_else(|e| e.into_inner()).preferred_theme = theme;
+            let current = try_theme(window.raw(), theme);
+            state.lock().unwrap_or_else(|e| e.into_inner()).current_theme = current;
+        });
     }
     fn theme(&self) -> Option<Theme> { Some(self.window_state_lock().current_theme) }
     fn set_content_protected(&self, protected: bool) {
@@ -461,7 +501,11 @@ impl PlatformWindow for Win32Window {
     fn set_cursor(&self, cursor: Cursor) {
         match cursor {
             Cursor::Icon(icon) => {
-                self.window_state_lock().mouse.selected_cursor = SelectedCursor::Named(icon);
+                let retired = {
+                    let mut state = self.window_state_lock();
+                    mem::replace(&mut state.mouse.selected_cursor, SelectedCursor::Named(icon))
+                };
+                drop(retired);
                 self.thread_executor.execute_in_thread(move || {
                     // SAFETY: loads and applies stock cursor on the UI thread.
                     unsafe {
@@ -473,8 +517,11 @@ impl PlatformWindow for Win32Window {
             }
             Cursor::Custom(custom) => match create_custom_cursor(custom.source()) {
                 Ok(raii) => {
-                    self.window_state_lock().mouse.selected_cursor =
-                        SelectedCursor::Custom(Arc::clone(&raii));
+                    let retired = {
+                        let mut state = self.window_state_lock();
+                        mem::replace(&mut state.mouse.selected_cursor, SelectedCursor::Custom(Arc::clone(&raii)))
+                    };
+                    drop(retired);
                     self.thread_executor.execute_in_thread(move || {
                         // SAFETY: applies owned custom cursor handle on the UI thread.
                         let _ = unsafe { SetCursor(Some(raii.as_raw_handle())) };
@@ -492,40 +539,37 @@ impl PlatformWindow for Win32Window {
             return Err(ExternalError::Os(OsError::new(io::Error::last_os_error().to_string())));
         }
         // SAFETY: sets cursor position in virtual desktop coordinates.
-        unsafe { SetCursorPos(pt.x, pt.y) }
-            .map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
+        unsafe { SetCursorPos(pt.x, pt.y) }.map_err(|e| ExternalError::Os(OsError::new(e.to_string())))
     }
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        if self.destroyed.load(Ordering::Acquire) { return Err(ExternalError::Ignored); }
+        if self.thread_executor.in_event_loop_thread() {
+            return apply_cursor_grab(&self.window_state, self.hwnd(), mode);
+        }
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         let (tx, rx) = mpsc::channel();
-        self.thread_executor.execute_in_thread(move || {
-            let res = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mouse
-                .set_cursor_flags(window.raw(), |f| {
-                    f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
-                    f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);
-                })
-                .map_err(|err| ExternalError::Os(OsError::new(err.to_string())));
+        let queued = self.thread_executor.execute_in_thread_checked(move || {
+            let res = if destroyed.load(Ordering::Acquire) {
+                Err(ExternalError::Ignored)
+            } else {
+                apply_cursor_grab(&state, window.raw(), mode)
+            };
             crate::win32::ignore(tx.send(res));
         });
+        if !queued { return Err(ExternalError::Ignored); }
         rx.recv().unwrap_or(Err(ExternalError::Ignored))
     }
     fn set_cursor_visible(&self, visible: bool) {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
-        let (tx, rx) = mpsc::channel();
+        if self.destroyed.load(Ordering::Acquire) { return; }
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         self.thread_executor.execute_in_thread(move || {
-            crate::win32::ignore(
-                state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mouse
-                    .set_cursor_flags(window.raw(), |f| f.set(CursorFlags::HIDDEN, !visible)),
-            );
-            crate::win32::ignore(tx.send(()));
+            if destroyed.load(Ordering::Acquire) { return; }
+            crate::win32::ignore(MouseProperties::set_cursor_flags_unlocked(&state, window.raw(), |f| {
+                f.set(CursorFlags::HIDDEN, !visible);
+            }));
         });
-        crate::win32::ignore(rx.recv());
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
         self.start_os_drag(HTCAPTION as usize);
@@ -576,32 +620,28 @@ impl PlatformWindow for Win32Window {
     fn current_monitor(&self) -> Option<MonitorHandle> { Some(current_monitor(self.hwnd())) }
     fn available_monitors(&self) -> Vec<MonitorHandle> { available_monitors() }
     fn primary_monitor(&self) -> Option<MonitorHandle> { Some(primary_monitor()) }
-    fn windows_set_enable(&self, enabled: bool) {
+}
+
+impl Win32Window {
+    pub(crate) fn windows_set_enable(&self, enabled: bool) {
         // SAFETY: enables or disables user input on `self.hwnd()`.
         crate::win32::ignore(unsafe { EnableWindow(self.hwnd(), enabled) });
     }
-    fn windows_set_taskbar_icon(&self, taskbar_icon: Option<Icon>) { self.apply_window_icon(taskbar_icon, IconType::Big); }
-    fn windows_set_skip_taskbar(&self, skip: bool) {
-        self.window_state_lock().skip_taskbar = skip;
-        // SAFETY: updates lazy COM `ITaskbarList` for `self.hwnd()`.
-        unsafe { set_skip_taskbar(self.hwnd(), skip) };
+    pub(crate) fn windows_set_taskbar_icon(&self, taskbar_icon: Option<Icon>) { self.apply_window_icon(taskbar_icon, IconType::Big); }
+    pub(crate) fn windows_set_skip_taskbar(&self, skip: bool) {
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || {
+            state.lock().unwrap_or_else(|e| e.into_inner()).skip_taskbar = skip;
+            // SAFETY: updates lazy STA COM `ITaskbarList` on the UI thread outside any lock.
+            unsafe { set_skip_taskbar(window.raw(), skip) };
+        });
     }
-    fn windows_set_undecorated_shadow(&self, shadow: bool) {
-        self.update_flags(move |f| f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow));
-    }
-    fn windows_set_system_backdrop(&self, backdrop_type: BackdropType) {
-        self.set_dwm_attr(DWMWA_SYSTEMBACKDROP_TYPE, &DWM_SYSTEMBACKDROP_TYPE(backdrop_type as i32));
-    }
-    fn windows_set_border_color(&self, color: Option<WinColor>) {
-        self.set_dwm_attr(DWMWA_BORDER_COLOR, &color.unwrap_or(WinColor::NONE).0);
-    }
-    fn windows_set_title_background_color(&self, color: Option<WinColor>) {
-        self.set_dwm_attr(DWMWA_CAPTION_COLOR, &color.unwrap_or(WinColor::NONE).0);
-    }
-    fn windows_set_title_text_color(&self, color: WinColor) { self.set_dwm_attr(DWMWA_TEXT_COLOR, &color.0); }
-    fn windows_set_corner_preference(&self, preference: CornerPreference) {
-        self.set_dwm_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &DWM_WINDOW_CORNER_PREFERENCE(preference as i32));
-    }
+    pub(crate) fn windows_set_undecorated_shadow(&self, shadow: bool) { self.update_flags(move |f| f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow)); }
+    pub(crate) fn windows_set_system_backdrop(&self, backdrop_type: BackdropType) { self.set_dwm_attr(DWMWA_SYSTEMBACKDROP_TYPE, &DWM_SYSTEMBACKDROP_TYPE(backdrop_type as i32)); }
+    pub(crate) fn windows_set_border_color(&self, color: Option<WinColor>) { self.set_dwm_attr(DWMWA_BORDER_COLOR, &color.unwrap_or(WinColor::NONE).0); }
+    pub(crate) fn windows_set_title_background_color(&self, color: Option<WinColor>) { self.set_dwm_attr(DWMWA_CAPTION_COLOR, &color.unwrap_or(WinColor::NONE).0); }
+    pub(crate) fn windows_set_title_text_color(&self, color: WinColor) { self.set_dwm_attr(DWMWA_TEXT_COLOR, &color.0); }
+    pub(crate) fn windows_set_corner_preference(&self, preference: CornerPreference) { self.set_dwm_attr(DWMWA_WINDOW_CORNER_PREFERENCE, &DWM_WINDOW_CORNER_PREFERENCE(preference as i32)); }
 }
 
 /// Stack-allocated creation context threaded through `CreateWindowExW` into `WM_NCCREATE`/`WM_CREATE`.
@@ -624,12 +664,14 @@ impl InitData<'_> {
             // SAFETY: `window` is a freshly created HWND on this UI thread.
             let scale_factor = dpi_to_scale_factor(unsafe { hwnd_dpi(window) });
             let current_theme = try_theme(window, self.attributes.preferred_theme);
-            let state = Arc::new(Mutex::new(WindowState::new(
+            let ws = WindowState::new(
                 &self.attributes,
                 scale_factor,
                 current_theme,
                 self.attributes.preferred_theme,
-            )));
+            );
+            let atomics = Arc::clone(&ws.atomics);
+            let state = Arc::new(Mutex::new(ws));
             WindowState::set_window_flags(
                 state.lock().unwrap_or_else(|e| e.into_inner()),
                 window,
@@ -639,15 +681,21 @@ impl InitData<'_> {
             // SAFETY: starts new windows with IME disabled until explicitly allowed.
             unsafe { ImeContext::set_ime_allowed(window, false) };
 
+            let destroyed = Arc::new(AtomicBool::new(false));
             let win = Win32Window {
                 window: SendHwnd(window),
                 window_state: Arc::clone(&state),
+                atomics: Arc::clone(&atomics),
+                destroyed: Arc::clone(&destroyed),
                 thread_executor: self.event_loop.create_thread_executor(),
             };
             let userdata = WindowData {
                 window_state: state,
+                atomics,
+                destroyed,
                 event_loop_runner: self.event_loop.runner_shared.clone(),
                 key_event_builder: KeyEventBuilder::default(),
+                hooks: WindowHooks::default(),
                 userdata_removed: Cell::new(false),
                 recurse_depth: Cell::new(0),
             };
@@ -655,7 +703,11 @@ impl InitData<'_> {
         });
         res.map(|(win, userdata)| {
             self.window = Some(win);
-            Box::into_raw(Box::new(userdata)).expose_provenance() as isize
+            let raw = Box::into_raw(Box::new(userdata));
+            if let Some(nn) = NonNull::new(raw) {
+                register_live_window(window, nn);
+            }
+            raw.expose_provenance() as isize
         })
     }
 
@@ -666,10 +718,8 @@ impl InitData<'_> {
             unsafe {
                 let region = CreateRectRgn(0, 0, -1, -1);
                 let bb = DWM_BLURBEHIND {
-                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-                    fEnable: BOOL(1),
-                    hRgnBlur: region,
-                    fTransitionOnMaximized: BOOL(0),
+                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: BOOL(1),
+                    hRgnBlur: region, fTransitionOnMaximized: BOOL(0),
                 };
                 if let Err(err) = DwmEnableBlurBehindWindow(win.hwnd(), &bb) {
                     log::warn!("DwmEnableBlurBehindWindow failed: {err}");
@@ -678,9 +728,7 @@ impl InitData<'_> {
             }
         }
         if self.attributes.windows.skip_taskbar { win.windows_set_skip_taskbar(true); }
-        if self.attributes.window_icon.is_some() {
-            win.set_window_icon(self.attributes.window_icon.clone());
-        }
+        if self.attributes.window_icon.is_some() { win.set_window_icon(self.attributes.window_icon.clone()); }
         if self.attributes.windows.taskbar_icon.is_some() { win.windows_set_taskbar_icon(self.attributes.windows.taskbar_icon.clone()); }
         if self.attributes.content_protected { win.set_content_protected(true); }
         win.set_cursor(self.attributes.cursor.clone());
@@ -691,9 +739,7 @@ impl InitData<'_> {
         let max_s = self.attributes.max_inner_size.unwrap_or_else(|| PhysicalSize::new(f64::MAX, f64::MAX).into());
         let min_s = self.attributes.min_inner_size.unwrap_or_else(|| PhysicalSize::new(0u32, 0).into());
         let _ = win.request_inner_size(Size::clamp(size, min_s, max_s, win.scale_factor()));
-        if let Some(position) = self.attributes.position {
-            win.set_outer_position(position);
-        }
+        if let Some(position) = self.attributes.position { win.set_outer_position(position); }
         if self.attributes.windows.system_backdrop != BackdropType::Auto { win.windows_set_system_backdrop(self.attributes.windows.system_backdrop); }
         if let Some(color) = self.attributes.windows.border_color { win.windows_set_border_color(Some(color)); }
         if let Some(color) = self.attributes.windows.title_background_color { win.windows_set_title_background_color(Some(color)); }
@@ -702,7 +748,7 @@ impl InitData<'_> {
     }
 }
 
-unsafe fn register_window_class(class_name: &[u16]) {
+pub(crate) unsafe fn register_window_class(class_name: &[u16]) {
     let wc = WNDCLASSEXW {
         cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -717,15 +763,24 @@ unsafe fn register_window_class(class_name: &[u16]) {
 
 /// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.
 pub(crate) unsafe fn force_window_active(handle: HWND) {
-    // SAFETY: permits the current process to move foreground focus without synthetic Alt keys.
-    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) }.is_ok() {
-        // SAFETY: brings `handle` to the foreground.
-        crate::win32::ignore(unsafe { SetForegroundWindow(handle) });
-    }
+    // SAFETY: permits current process to move foreground focus without synthetic Alt keys.
+    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) }.is_ok() { crate::win32::ignore(unsafe { SetForegroundWindow(handle) }); }
 }
 
+fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
+    let mut r = RECT::default();
+    // SAFETY: queries client dimensions of `hwnd`.
+    if unsafe { GetClientRect(hwnd, &mut r) }.is_ok() {
+        PhysicalSize::new((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+    } else { PhysicalSize::new(0, 0) }
+}
+fn apply_cursor_grab(state: &Mutex<WindowState>, hwnd: HWND, mode: CursorGrabMode) -> Result<(), ExternalError> {
+    MouseProperties::set_cursor_flags_unlocked(state, hwnd, |f| {
+        f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
+        f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);
+    }).map_err(|err| ExternalError::Os(OsError::new(err.to_string())))
+}
 /// Packs signed 16-bit screen `(x, y)` coordinates by value into a Win32 `LPARAM`.
-#[inline]
-pub(crate) fn pack_points(points: POINTS) -> LPARAM {
+#[inline] pub(crate) fn pack_points(points: POINTS) -> LPARAM {
     LPARAM((u32::from(points.x as u16) | (u32::from(points.y as u16) << 16)) as isize)
 }

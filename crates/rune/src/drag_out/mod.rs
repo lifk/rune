@@ -79,6 +79,7 @@ pub(crate) fn begin(
     }
     #[cfg(target_os = "windows")]
     {
+        use winit::platform::windows::WindowExtWindows;
         let Some(hwnd) = crate::platform::win32::hwnd(window) else {
             return done(DragOutcome::Cancelled);
         };
@@ -89,6 +90,7 @@ pub(crate) fn begin(
             start,
             picture,
             crate::platform::win32::drop_target::mute,
+            |run| window.post_win32_deferred_action(run),
             done,
         );
     }
@@ -109,12 +111,14 @@ pub(crate) fn begin(
         let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
         let actions_mask =
             crate::platform::wayland::drag_source::mime::dnd_action_mask(start.item.operations());
+        let has_viewporter = crate::platform::wayland::drop::has_viewporter(window);
         let icon = picture.as_ref().and_then(|img| {
-            crate::platform::wayland::drag_source::icon::prepare_icon(
+            crate::platform::wayland::drag_source::icon::prepare_icon_with_viewport(
                 img,
                 start.bounds,
                 start.press,
                 scale,
+                has_viewporter,
             )
         });
         crate::platform::wayland::drop::begin_drag(

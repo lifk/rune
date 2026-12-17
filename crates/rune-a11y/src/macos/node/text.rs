@@ -2,14 +2,13 @@
 
 #![allow(unsafe_code)]
 
-use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::msg_send;
+use objc2::DefinedClass;
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSInteger, NSMutableAttributedString,
-    NSMutableDictionary, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString, ns_string,
+    NSMutableDictionary, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use crate::long_text::{
@@ -17,10 +16,7 @@ use crate::long_text::{
     spelling_spans,
 };
 use crate::text::{TextPosition as ResolvedPosition, TextRange};
-use crate::{
-    Action, ActionData, ActionRequest, Color, NodeRef, Point, Rect, TextAlign, TextPosition,
-    TextSelection,
-};
+use crate::{Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection};
 
 use super::PlatformNode;
 
@@ -49,14 +45,18 @@ pub(crate) fn to_ns_range_for_character(pos: &ResolvedPosition<'_>) -> NSRange {
     to_ns_range(&range)
 }
 
-pub(crate) fn from_ns_point(view: &NSView, node: &NodeRef<'_>, point: NSPoint) -> Point {
+/// Converts a screen-space `NSPoint` into `view`'s physical pixel coordinates via AppKit.
+///
+/// Callers must invoke this BEFORE acquiring any `RefCell` borrow or `SharedA11yTree` read lock
+/// so AppKit queries never execute while Rust locks are held.
+pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Point {
     let Some(window) = view.window() else {
         return Point::ZERO;
     };
     let point = window.convertPointFromScreen(point);
     let point = view.convertPoint_fromView(point, None);
     let factor = window.backingScaleFactor();
-    let point = Point::new(
+    Point::new(
         point.x * factor,
         if view.isFlipped() {
             point.y * factor
@@ -64,8 +64,7 @@ pub(crate) fn from_ns_point(view: &NSView, node: &NodeRef<'_>, point: NSPoint) -
             let view_bounds = view.bounds();
             (view_bounds.size.height - point.y) * factor
         },
-    );
-    node.transform().inverse() * point
+    )
 }
 
 pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
@@ -92,88 +91,15 @@ pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
     window.convertRectToScreen(rect)
 }
 
-#[repr(C)]
-struct CGColor {
-    _private: [u8; 0],
-}
-
-// SAFETY: `CGColor` is an opaque CoreGraphics pointer type encoded as `^{CGColor=}`.
-unsafe impl RefEncode for CGColor {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
-}
-
-fn to_color_attribute(color: Color) -> Retained<AnyObject> {
-    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(
-        f64::from(color.red) / 255.0,
-        f64::from(color.green) / 255.0,
-        f64::from(color.blue) / 255.0,
-        f64::from(color.alpha) / 255.0,
-    );
-    // SAFETY: `-[NSColor CGColor]` returns a valid `CGColorRef` (toll-free bridged CFType).
-    let cg_color: *const CGColor = unsafe { msg_send![&ns_color, CGColor] };
-    // SAFETY: `CGColorRef` is a retainable CoreFoundation/Objective-C object.
-    unsafe { Retained::retain(cg_color as *mut AnyObject).unwrap() }
-}
-
 fn attributed_text_part(
-    node: &NodeRef<'_>,
+    _node: &NodeRef<'_>,
     text: &str,
     is_spelling_error: bool,
 ) -> Retained<NSAttributedString> {
     let ns_text = NSString::from_str(text);
     let attrs = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
-    // SAFETY: all `NSAccessibility*Attribute` / `Key` extern statics are immutable AppKit strings.
+    // SAFETY: all `NSAccessibility*Attribute` extern statics are immutable AppKit strings.
     unsafe {
-        if let Some(color) = node.background_color() {
-            attrs.insert(
-                NSAccessibilityBackgroundColorTextAttribute,
-                &*to_color_attribute(color),
-            );
-        }
-        if let Some(color) = node.foreground_color() {
-            attrs.insert(
-                NSAccessibilityForegroundColorTextAttribute,
-                &*to_color_attribute(color),
-            );
-        }
-        let font_attrs = NSMutableDictionary::<NSAccessibilityFontAttributeKey, AnyObject>::new();
-        if let Some(family) = node.font_family() {
-            font_attrs.insert(NSAccessibilityFontFamilyKey, &*NSString::from_str(family));
-        }
-        if let Some(size) = node.font_size() {
-            font_attrs.insert(NSAccessibilityFontSizeKey, &*NSNumber::new_f32(size));
-        }
-        if let Some(weight) = node.font_weight()
-            && weight >= 700.0
-        {
-            font_attrs.insert(ns_string!("AXFontBold"), &*NSNumber::new_bool(true));
-        }
-        if node.is_italic() {
-            font_attrs.insert(ns_string!("AXFontItalic"), &*NSNumber::new_bool(true));
-        }
-        if !font_attrs.is_empty() {
-            attrs.insert(NSAccessibilityFontTextAttribute, &*font_attrs);
-        }
-        if let Some(deco) = node.underline() {
-            attrs.insert(
-                NSAccessibilityUnderlineTextAttribute,
-                &*NSNumber::new_bool(true),
-            );
-            attrs.insert(
-                NSAccessibilityUnderlineColorTextAttribute,
-                &*to_color_attribute(deco.color),
-            );
-        }
-        if let Some(deco) = node.strikethrough() {
-            attrs.insert(
-                NSAccessibilityStrikethroughTextAttribute,
-                &*NSNumber::new_bool(true),
-            );
-            attrs.insert(
-                NSAccessibilityStrikethroughColorTextAttribute,
-                &*to_color_attribute(deco.color),
-            );
-        }
         if is_spelling_error {
             attrs.insert(
                 NSAccessibilityMarkedMisspelledTextAttribute,
@@ -182,24 +108,6 @@ fn attributed_text_part(
             attrs.insert(
                 NSAccessibilityMisspelledTextAttribute,
                 &*NSNumber::new_bool(true),
-            );
-        }
-        if let Some(language) = node.language() {
-            attrs.insert(
-                NSAccessibilityLanguageTextAttribute,
-                &*NSString::from_str(language),
-            );
-        }
-        if let Some(align) = node.text_align() {
-            let ns_align = match align {
-                TextAlign::Left => NSTextAlignment::Left,
-                TextAlign::Center => NSTextAlignment::Center,
-                TextAlign::Right => NSTextAlignment::Right,
-                TextAlign::Justify => NSTextAlignment::Justified,
-            };
-            attrs.insert(
-                NSAccessibilityTextAlignmentAttribute,
-                &*NSNumber::new_isize(ns_align.0),
             );
         }
         NSAttributedString::new_with_attributes(&ns_text, &attrs)
@@ -318,20 +226,27 @@ impl PlatformNode {
     }
 
     pub(super) fn text_range_for_position(&self, point: NSPoint) -> NSRange {
-        self.resolve_with_context(|node, _, context| {
-            let Some(view) = context.view.load() else {
-                return NSRange::new(0, 0);
-            };
+        if !self.on_main_thread() {
+            return NSRange::new(0, 0);
+        }
+        // Convert the screen-space `NSPoint` via AppKit BEFORE acquiring the tree read lock.
+        let Ok(Some(view_point)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let context = self.ivars().context.upgrade()?;
+            let view = context.view.load()?;
+            Some(view_point_from_ns_point(&view, point))
+        })) else {
+            return NSRange::new(0, 0);
+        };
+        self.resolve(|node| {
+            let pt = node.transform().inverse() * view_point;
             if let Some((text, s)) = long_text(node) {
                 let state = drawn_state(node, text);
-                let pt = from_ns_point(&view, node, point);
                 let at = byte_at_point(node, text, pt, true)
                     .unwrap_or_else(|| text.clamp(s.focus.character_index));
                 return long_ns_range(text, at, text.next(at, Unit::Character), state.content_key);
             }
             if node.supports_text_ranges() {
-                let point = from_ns_point(&view, node, point);
-                let pos = node.text_position_at_point(point);
+                let pos = node.text_position_at_point(pt);
                 return to_ns_range_for_character(&pos);
             }
             NSRange::new(0, 0)
@@ -412,30 +327,32 @@ impl PlatformNode {
     }
 
     pub(super) fn text_frame_for_range(&self, range: NSRange) -> NSRect {
-        self.resolve_with_context(|node, _, context| {
-            let Some(view) = context.view.load() else {
-                return NSRect::ZERO;
-            };
-            if let Some((text, _)) = long_text(node) {
-                let state = drawn_state(node, text);
-                let (a, b) = long_bytes(text, range, state.content_key);
-                let rects = bounding_boxes(node, text, a, b);
-                if let Some(rect) = rects.into_iter().reduce(|r1, r2| r1.union(r2)) {
-                    return to_ns_rect(&view, rect);
-                }
-                return NSRect::ZERO;
-            }
-            if node.supports_text_ranges()
-                && let Some(range) = from_ns_range(node, range)
-            {
-                let rects = range.bounding_boxes();
-                if let Some(rect) = rects.into_iter().reduce(|r1, r2| r1.union(r2)) {
-                    return to_ns_rect(&view, rect);
-                }
-            }
-            NSRect::ZERO
-        })
-        .unwrap_or(NSRect::ZERO)
+        let Some((view, rect)) = self
+            .resolve_with_context(|node, _, context| {
+                let view = context.view.load()?;
+                let rect = if let Some((text, _)) = long_text(node) {
+                    let state = drawn_state(node, text);
+                    let (a, b) = long_bytes(text, range, state.content_key);
+                    bounding_boxes(node, text, a, b)
+                        .into_iter()
+                        .reduce(|r1, r2| r1.union(r2))?
+                } else if node.supports_text_ranges()
+                    && let Some(range) = from_ns_range(node, range)
+                {
+                    range
+                        .bounding_boxes()
+                        .into_iter()
+                        .reduce(|r1, r2| r1.union(r2))?
+                } else {
+                    return None;
+                };
+                Some((view, rect))
+            })
+            .flatten()
+        else {
+            return NSRect::ZERO;
+        };
+        to_ns_rect(&view, rect)
     }
 
     pub(super) fn text_line_for_index(&self, index: NSInteger) -> NSInteger {
@@ -536,13 +453,13 @@ impl PlatformNode {
     }
 
     pub(super) fn text_set_selected_text_range(&self, range: NSRange) {
-        self.resolve_with_context(|node, tree, context| {
+        let _ = self.resolve_action(|node, tree| {
             if let Some((text, _)) = long_text(node) {
                 let state = drawn_state(node, text);
                 let (a, b) = long_bytes(text, range, state.content_key);
                 let (target_node, target_tree) = node.locate();
                 let at = |character_index| TextPosition { node: target_node, character_index };
-                context.do_action(ActionRequest {
+                return Some(ActionRequest {
                     action: Action::SetTextSelection,
                     target_tree,
                     target_node,
@@ -551,19 +468,19 @@ impl PlatformNode {
                         focus: at(b),
                     })),
                 });
-                return;
             }
             if node.supports_text_ranges()
                 && let Some(range) = from_ns_range(node, range)
                 && let Some((target_node, target_tree)) = tree.locate_node(node.id())
             {
-                context.do_action(ActionRequest {
+                return Some(ActionRequest {
                     action: Action::SetTextSelection,
                     target_tree,
                     target_node,
                     data: Some(ActionData::SetTextSelection(range.to_text_selection())),
                 });
             }
+            None
         });
     }
 }
