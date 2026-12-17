@@ -1434,13 +1434,28 @@ impl crate::Adapter for super::Adapter {
                 } else {
                     vec![wgt::PresentMode::Fifo] //TODO
                 },
-                composite_alpha_modes: if cfg!(webgl) {
-                    vec![
-                        wgt::CompositeAlphaMode::Opaque,
-                        wgt::CompositeAlphaMode::PreMultiplied,
-                    ]
-                } else {
-                    vec![wgt::CompositeAlphaMode::Opaque] //TODO
+                composite_alpha_modes: {
+                    #[cfg(webgl)]
+                    {
+                        vec![
+                            wgt::CompositeAlphaMode::Opaque,
+                            wgt::CompositeAlphaMode::PreMultiplied,
+                        ]
+                    }
+                    #[cfg(all(not(webgl), not(windows)))]
+                    {
+                        let mut modes = vec![wgt::CompositeAlphaMode::Opaque];
+                        // EGL configs with an alpha channel composite premultiplied buffers on
+                        // Wayland/X11; only advertise transparency when the chosen config has one.
+                        if surface.has_alpha() {
+                            modes.push(wgt::CompositeAlphaMode::PreMultiplied);
+                        }
+                        modes
+                    }
+                    #[cfg(all(not(webgl), windows))]
+                    {
+                        vec![wgt::CompositeAlphaMode::Opaque]
+                    }
                 },
                 maximum_frame_latency: 2..=2, //TODO, unused currently
                 current_extent: None,

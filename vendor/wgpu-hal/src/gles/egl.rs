@@ -1158,6 +1158,15 @@ unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
 impl Surface {
+    /// Whether the EGL config chosen for this surface has an alpha channel, which lets the
+    /// Wayland/X11 compositor composite its buffer when the host treats it as transparent.
+    pub(super) fn has_alpha(&self) -> bool {
+        self.egl
+            .instance
+            .get_config_attrib(self.egl.display, self.config, khronos_egl::ALPHA_SIZE)
+            .is_ok_and(|alpha| alpha > 0)
+    }
+
     pub(super) unsafe fn present(
         &self,
         _suf_texture: super::Texture,
