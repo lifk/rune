@@ -425,7 +425,7 @@ a11y-tree = ["full-runtime", "dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime
 accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android", "rune-el/accessibility", "rune-runtime/accessibility", "rune-runtime-a11y/accessibility", "rune-host/accessibility"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
-test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-support"]
+test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-helpers"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render-core?/test-gpu-counters", "rune-render-fx?/test-gpu-counters"]
 # GPU-free noop backend for Linux surface-failure and device-loss tests.
