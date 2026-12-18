@@ -1286,6 +1286,9 @@ fn get_or_create_alias(
     restore_read_fbo: Option<glow::Framebuffer>,
 ) -> Option<(glow::NativeTexture, bool)> {
     let inner = &view.texture.inner;
+    if load_contents {
+        inner.ensure_levels_initialized(gl, view_level_mask(view));
+    }
     let source_gen = inner.generation();
     let existing = inner
         .aliases
@@ -1479,6 +1482,24 @@ fn texture_format_gl(format: TextureFormat) -> Option<(u32, u32, u32)> {
     super::resources::map_gl_internal_format(format)
 }
 
+fn view_level_mask(view: &TextureView) -> u64 {
+    let base = view.base_mip_level.min(63);
+    let count = view.mip_level_count.max(1).min(64 - base);
+    if count >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << count) - 1) << base
+    }
+}
+
+fn level_bit(level: u32) -> u64 {
+    if level < 64 {
+        1u64 << level
+    } else {
+        0
+    }
+}
+
 fn execute_draw(
     shared: &Arc<GlesDeviceShared>,
     gl: &glow::Context,
@@ -1613,6 +1634,19 @@ fn execute_draw(
                 _ => {}
             }
         }
+    }
+    let mut ensured_gl = false;
+    for view in views.iter().flatten() {
+        if view
+            .texture
+            .inner
+            .ensure_levels_initialized(gl, view_level_mask(view))
+        {
+            ensured_gl = true;
+        }
+    }
+    if ensured_gl {
+        state.invalidate_draw_state();
     }
     // Bind sampler objects to the texture units the program maps to them.
     for (tex_slot, sampler_slot) in program.sampler_map.iter().enumerate() {
@@ -2076,6 +2110,16 @@ fn begin_render_pass_exec(
                     failed = true;
                     break;
                 };
+                if matches!(att.ops.load, LoadOp::Load) {
+                    att.view
+                        .texture
+                        .inner
+                        .ensure_levels_initialized(gl, level_bit(att.view.base_mip_level));
+                }
+                att.view
+                    .texture
+                    .inner
+                    .mark_levels_initialized(level_bit(att.view.base_mip_level));
                 touched.push(att.view.texture.clone());
                 (tex, att.view.base_mip_level)
             };
@@ -2115,6 +2159,18 @@ fn begin_render_pass_exec(
                 glow::DEPTH_ATTACHMENT
             };
             if let Some(tex) = gl_native_texture(&ds.view.texture.inner) {
+                let needs_load = ds
+                    .depth_ops
+                    .is_some_and(|o| matches!(o.load, LoadOp::Load))
+                    || ds
+                        .stencil_ops
+                        .is_some_and(|o| matches!(o.load, LoadOp::Load));
+                if needs_load {
+                    ds.view.texture.inner.ensure_levels_initialized(
+                        gl,
+                        level_bit(ds.view.base_mip_level),
+                    );
+                }
                 let (w, h) = ds.view.target_size();
                 (0x8000u32, tex, ds.view.base_mip_level, ds.view.format, w, h).hash(&mut hasher);
                 if !attach_texture_to_fbo(gl, fbo, attachment, tex, ds.view.base_mip_level) {
@@ -2123,6 +2179,10 @@ fn begin_render_pass_exec(
                         .report_validation("GLES render pass depth attachment has no texture");
                     failed = true;
                 } else {
+                    ds.view
+                        .texture
+                        .inner
+                        .mark_levels_initialized(level_bit(ds.view.base_mip_level));
                     touched.push(ds.view.texture.clone());
                 }
             } else {
@@ -2244,6 +2304,10 @@ fn end_render_pass_exec(
         }
         shared.profile.count(&shared.profile.copies);
         release_framebuffer(shared, gl, resolve_fbo, None);
+        target
+            .texture
+            .inner
+            .mark_levels_initialized(level_bit(target.base_mip_level));
         target.texture.inner.touch();
     }
     if let Some(fbo) = exec.fbo {
@@ -2269,6 +2333,11 @@ fn end_render_pass_exec(
                 );
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
+            alias
+                .target
+                .texture
+                .inner
+                .mark_levels_initialized(level_bit(alias.target.base_mip_level));
             let new_generation = alias.target.texture.inner.touch();
             if let Some(entry) = alias
                 .target
@@ -2424,37 +2493,13 @@ pub(crate) fn execute_commands(
                 buffer.write_bytes_current(gl, offset, &zeros);
                 state.invalidate_draw_state();
             }
-            Command::CopyBufferToTexture {
-                source,
-                layout,
-                destination,
-                destination_mip,
-                destination_origin,
-                copy_size,
-            } => {
-                let row_bytes = layout.bytes_per_row.unwrap_or(
-                    copy_size.width * destination.format.block_copy_size(None).unwrap_or(4),
-                );
-                let height = copy_size.height.max(1) as usize;
-                let total_bytes = row_bytes as usize * height;
-                let bytes = source.read_bytes(layout.offset, total_bytes as u64);
-                upload_texture_rows(
-                    shared,
-                    gl,
-                    &destination,
-                    destination_mip,
-                    destination_origin,
-                    copy_size,
-                    &bytes,
-                    Some(layout.bytes_per_row.unwrap_or(row_bytes)),
-                    layout.rows_per_image,
-                );
-                state.invalidate_draw_state();
-            }
             Command::ClearTexture { texture, range } => {
                 let Some(tex) = texture.inner.gl_texture() else {
                     continue;
                 };
+                texture
+                    .inner
+                    .ensure_levels_initialized(gl, texture.inner.levels_mask());
                 let Some((fbo, _)) = acquire_framebuffer(shared, gl) else {
                     continue;
                 };
@@ -2493,6 +2538,49 @@ pub(crate) fn execute_commands(
                 texture.inner.touch();
                 state.invalidate_draw_state();
             }
+            Command::CopyBufferToTexture {
+                source,
+                layout,
+                destination,
+                destination_mip,
+                destination_origin,
+                copy_size,
+            } => {
+                let row_bytes = layout.bytes_per_row.unwrap_or(
+                    copy_size.width * destination.format.block_copy_size(None).unwrap_or(4),
+                );
+                let height = copy_size.height.max(1) as usize;
+                let total_bytes = row_bytes as usize * height;
+                let bytes = source.read_bytes(layout.offset, total_bytes as u64);
+                let inner = &destination.texture.inner;
+                let bit = level_bit(destination_mip);
+                let level_w = (inner.size.width.max(1) >> destination_mip.min(31)).max(1);
+                let level_h = (inner.size.height.max(1) >> destination_mip.min(31)).max(1);
+                let full = destination_origin.x == 0
+                    && destination_origin.y == 0
+                    && destination_origin.z == 0
+                    && copy_size.width >= level_w
+                    && copy_size.height >= level_h
+                    && copy_size.depth_or_array_layers >= 1;
+                if !full && bit != 0 {
+                    inner.ensure_levels_initialized(gl, bit);
+                }
+                upload_texture_rows(
+                    shared,
+                    gl,
+                    &destination,
+                    destination_mip,
+                    destination_origin,
+                    copy_size,
+                    &bytes,
+                    Some(layout.bytes_per_row.unwrap_or(row_bytes)),
+                    layout.rows_per_image,
+                );
+                if full && bit != 0 {
+                    inner.mark_levels_initialized(bit);
+                }
+                state.invalidate_draw_state();
+            }
             Command::CopyTextureToBuffer {
                 source,
                 source_mip,
@@ -2504,6 +2592,10 @@ pub(crate) fn execute_commands(
                 let Some(tex) = gl_native_texture(&source.texture.inner) else {
                     continue;
                 };
+                source
+                    .texture
+                    .inner
+                    .ensure_levels_initialized(gl, level_bit(source_mip));
                 let Some((_internal, format, ty)) = texture_format_gl(source.format) else {
                     continue;
                 };
@@ -2573,6 +2665,14 @@ pub(crate) fn execute_commands(
                 ) else {
                     continue;
                 };
+                source
+                    .texture
+                    .inner
+                    .ensure_levels_initialized(gl, level_bit(source_mip));
+                destination
+                    .texture
+                    .inner
+                    .ensure_levels_initialized(gl, level_bit(destination_mip));
                 let Some((read_fbo, _)) = acquire_framebuffer(shared, gl) else {
                     continue;
                 };

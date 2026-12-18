@@ -562,3 +562,162 @@ fn fs() -> @location(0) vec4<f32> {
     let second = sample(200);
     assert!((second as i32 - 200).abs() <= 2, "updated mip view sample {second}");
 }
+
+#[test]
+fn lazy_texture_initialization_zeros_unwritten_pixels_and_chunks_large_uploads() {
+    let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("GLES adapter");
+    let mut desc = DeviceDescriptor::default();
+    desc.required_limits = adapter.limits();
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&desc)).expect("GLES device");
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("lazy zero probe"),
+        source: ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    return vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src, vec2<i32>(pos.xy), 0);
+}
+"#.into(),
+        ),
+    });
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("lazy zero pipeline"),
+        layout: Some(&layout),
+        vertex: VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let source = device.create_texture(&TextureDescriptor {
+        label: Some("lazy source"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = source.create_view(&Default::default());
+    let sampler = device.create_sampler(&Default::default());
+    let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[
+            rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
+            rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) },
+        ],
+    });
+    let target = device.create_texture(&TextureDescriptor {
+        label: Some("lazy target"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let draw_and_read = |expect_first: u8| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(rune_gpu::Color::BLACK), store: StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            rune_gpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+            },
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+        let _ = device.poll(rune_gpu::PollType::wait_indefinitely());
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped");
+        assert_eq!(bytes[0], expect_first, "first pixel");
+        bytes
+    };
+    let bytes = draw_and_read(0);
+    assert!(bytes.iter().all(|&b| b == 0), "fresh texture must read zero");
+    // Partial upload: one pixel written, all unwritten texels stay zero.
+    queue.write_texture(
+        rune_gpu::TexelCopyTextureInfo {
+            texture: &source,
+            mip_level: 0,
+            origin: rune_gpu::Origin3d { x: 1, y: 1, z: 0 },
+            aspect: rune_gpu::TextureAspect::All,
+        },
+        &[200, 100, 50, 255],
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+        Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    let bytes = draw_and_read(0);
+    assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&bytes[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[200, 100, 50, 255]);
+    assert_eq!(&bytes[(1 * 4 + 2) * 4..(1 * 4 + 2) * 4 + 4], &[0, 0, 0, 0]);
+}

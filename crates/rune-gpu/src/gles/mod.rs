@@ -1208,6 +1208,25 @@ impl Queue {
         let view = texture
             .texture
             .create_view(&TextureViewDescriptor::default());
+        let inner = &texture.texture.inner;
+        let bit = if texture.mip_level < 64 {
+            1u64 << texture.mip_level
+        } else {
+            0
+        };
+        let level_w = (inner.size.width.max(1) >> texture.mip_level.min(31)).max(1);
+        let level_h = (inner.size.height.max(1) >> texture.mip_level.min(31)).max(1);
+        let full = texture.origin.x == 0
+            && texture.origin.y == 0
+            && texture.origin.z == 0
+            && size.width >= level_w
+            && size.height >= level_h
+            && size.depth_or_array_layers >= 1;
+        if !full && bit != 0 {
+            if let Ok(gl_lock) = self.shared.lock_gl() {
+                inner.ensure_levels_initialized(&gl_lock, bit);
+            }
+        }
         let row_bytes = size
             .width
             .max(1)
@@ -1238,6 +1257,10 @@ impl Queue {
                 layout.bytes_per_row,
                 layout.rows_per_image,
             );
+            drop(gl_lock);
+            if full && bit != 0 {
+                inner.mark_levels_initialized(bit);
+            }
             return;
         }
         let mut y = 0u32;
@@ -1271,6 +1294,9 @@ impl Queue {
                 layout.rows_per_image,
             );
             y += rows;
+        }
+        if full && bit != 0 {
+            inner.mark_levels_initialized(bit);
         }
     }
 

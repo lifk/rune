@@ -595,6 +595,7 @@ pub(crate) struct GlesTextureInner {
     pub(crate) is_srgb: bool,
     pub(crate) aliases: Mutex<HashMap<TextureAliasKey, TextureAlias>>,
     pub(crate) content_generation: AtomicU64,
+    pub(crate) initialized_levels: AtomicU64,
 }
 
 impl GlesTextureInner {
@@ -608,6 +609,55 @@ impl GlesTextureInner {
 
     pub(crate) fn touch(&self) -> u64 {
         self.content_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn levels_mask(&self) -> u64 {
+        let levels = self.mip_level_count.min(64);
+        if levels >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << levels) - 1
+        }
+    }
+
+    pub(crate) fn mark_levels_initialized(&self, mask: u64) {
+        if mask != 0 {
+            self.initialized_levels.fetch_or(mask, Ordering::AcqRel);
+        }
+    }
+
+    /// Ensures the selected mip levels have defined contents (zero initially, or whatever a
+    /// full upload/render wrote). Clears only missing levels, using a pooled FBO and restoring
+    /// the caller framebuffer bindings; returns true when GL state was touched.
+    pub(crate) fn ensure_levels_initialized(
+        &self,
+        gl: &glow::Context,
+        mask: u64,
+    ) -> bool {
+        let need = mask & !self.initialized_levels.load(Ordering::Acquire);
+        if need == 0 {
+            return false;
+        }
+        let Some(tex) = self.gl_texture() else {
+            return false;
+        };
+        let Some((_internal, gl_fmt, gl_ty)) = map_gl_internal_format(self.format) else {
+            return false;
+        };
+        clear_texture_levels(
+            &self.shared,
+            gl,
+            tex,
+            self.size.width.max(1),
+            self.size.height.max(1),
+            self.mip_level_count,
+            self.format,
+            gl_fmt,
+            gl_ty,
+            need,
+        );
+        self.initialized_levels.fetch_or(need, Ordering::AcqRel);
+        true
     }
 
     pub(crate) fn destroy_gl(&self) {
@@ -1325,7 +1375,7 @@ pub(crate) fn map_gl_internal_format(format: TextureFormat) -> Option<(u32, u32,
 
 const ZERO_BLOCK: [u8; 256 * 1024] = [0; 256 * 1024];
 
-fn zero_init_texture(
+fn clear_texture_levels(
     shared: &Arc<super::GlesDeviceShared>,
     gl: &glow::Context,
     tex: glow::NativeTexture,
@@ -1335,8 +1385,14 @@ fn zero_init_texture(
     fmt: TextureFormat,
     gl_fmt: u32,
     gl_ty: u32,
+    mask: u64,
 ) {
     use glow::HasContext as _;
+    let draw_binding = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) };
+    let read_binding = unsafe { gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) };
+    let native_fbo = |id: i32| {
+        std::num::NonZeroU32::new(id as u32).map(glow::NativeFramebuffer)
+    };
     let renderable = fmt
         .guaranteed_format_features(shared.features)
         .allowed_usages
@@ -1360,6 +1416,9 @@ fn zero_init_texture(
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.disable(glow::SCISSOR_TEST);
             for level in 0..levels {
+                if level >= 64 || (mask & (1u64 << level)) == 0 {
+                    continue;
+                }
                 let level = level as i32;
                 if fmt.is_depth_stencil_format() {
                     let attachment = if fmt.has_stencil_aspect() && fmt.has_depth_aspect() {
@@ -1405,6 +1464,10 @@ fn zero_init_texture(
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, native_fbo(draw_binding));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, native_fbo(read_binding));
+        }
         let mut pool = shared.pool.fbos.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < 16 {
             pool.push(PooledFbo {
@@ -1423,6 +1486,9 @@ fn zero_init_texture(
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         for level in 0..levels {
+            if level >= 64 || (mask & (1u64 << level)) == 0 {
+                continue;
+            }
             let w = (width >> level).max(1);
             let h = (height >> level).max(1);
             let row_bytes = w as usize * bpp;
@@ -1449,6 +1515,9 @@ fn zero_init_texture(
             }
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, native_fbo(draw_binding));
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, native_fbo(read_binding));
     }
 }
 
@@ -1529,17 +1598,7 @@ pub(crate) fn create_texture_inner(
                             desc.size.width.max(1) as i32,
                             desc.size.height.max(1) as i32,
                         );
-                        zero_init_texture(
-                            &shared,
-                            &gl,
-                            tex,
-                            desc.size.width.max(1),
-                            desc.size.height.max(1),
-                            levels,
-                            fmt,
-                            gl_fmt,
-                            gl_ty,
-                        );
+                        let _ = (gl_fmt, gl_ty);
                         gl.bind_texture(glow::TEXTURE_2D, None);
                     }
                     raw = Some(tex);
@@ -1567,5 +1626,6 @@ pub(crate) fn create_texture_inner(
         is_srgb: fmt.is_srgb(),
         aliases: Mutex::new(HashMap::new()),
         content_generation: AtomicU64::new(0),
+        initialized_levels: AtomicU64::new(0),
     })
 }
