@@ -1382,17 +1382,17 @@ fn bind_texture_2d(
     gl: &glow::Context,
     unit: u32,
     texture: Option<glow::NativeTexture>,
-) {
+) -> bool {
     let slot = unit as usize;
     if slot >= MAX_TEXTURE_UNITS {
-        return;
+        return false;
     }
     if state
         .bound_textures
         .get(slot)
         .is_some_and(|entry| *entry == Some(texture))
     {
-        return;
+        return false;
     }
     if state.active_texture != Some(unit) {
         unsafe { gl.active_texture(glow::TEXTURE0 + unit) };
@@ -1403,6 +1403,7 @@ fn bind_texture_2d(
         state.bound_textures.resize(slot + 1, None);
     }
     state.bound_textures[slot] = Some(texture);
+    true
 }
 
 fn bind_sampler(
@@ -1410,23 +1411,24 @@ fn bind_sampler(
     gl: &glow::Context,
     unit: u32,
     sampler: Option<glow::NativeSampler>,
-) {
+) -> bool {
     let slot = unit as usize;
     if slot >= MAX_TEXTURE_UNITS {
-        return;
+        return false;
     }
     if state
         .bound_samplers
         .get(slot)
         .is_some_and(|entry| *entry == Some(sampler))
     {
-        return;
+        return false;
     }
     unsafe { gl.bind_sampler(unit, sampler) };
     if state.bound_samplers.len() <= slot {
         state.bound_samplers.resize(slot + 1, None);
     }
     state.bound_samplers[slot] = Some(sampler);
+    true
 }
 
 fn bind_buffer_range_cached(
@@ -1437,10 +1439,10 @@ fn bind_buffer_range_cached(
     buffer: glow::NativeBuffer,
     start: i32,
     len: i32,
-) {
+) -> bool {
     if slot >= 64 {
         unsafe { gl.bind_buffer_range(target, slot, Some(buffer), start, len) };
-        return;
+        return true;
     }
     let index = slot as usize;
     let is_uniform = target == glow::UNIFORM_BUFFER;
@@ -1450,25 +1452,27 @@ fn bind_buffer_range_cached(
         &mut state.storage_binds
     };
     if cache.get(index).copied().flatten() == Some((buffer, start, len)) {
-        return;
+        return false;
     }
     unsafe { gl.bind_buffer_range(target, slot, Some(buffer), start, len) };
     if cache.len() <= index {
         cache.resize(index + 1, None);
     }
     cache[index] = Some((buffer, start, len));
+    true
 }
 
 fn bind_array_buffer(
     state: &mut ExecState,
     gl: &glow::Context,
     buffer: Option<glow::NativeBuffer>,
-) {
+) -> bool {
     if state.array_buffer == Some(buffer) {
-        return;
+        return false;
     }
     unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, buffer) };
     state.array_buffer = Some(buffer);
+    true
 }
 
 fn texture_format_gl(format: TextureFormat) -> Option<(u32, u32, u32)> {
@@ -1544,10 +1548,7 @@ fn execute_draw(
                             len = buffer_size.saturating_sub(start);
                         }
                         let len = len.min(i32::MAX as u64) as i32;
-                        if profile.enabled() {
-                            profile.count(&profile.state_calls);
-                        }
-                        bind_buffer_range_cached(
+                        let changed = bind_buffer_range_cached(
                             state,
                             gl,
                             glow::UNIFORM_BUFFER,
@@ -1556,6 +1557,9 @@ fn execute_draw(
                             start as i32,
                             len,
                         );
+                        if changed && profile.enabled() {
+                            profile.count(&profile.state_calls);
+                        }
                     }
                 }
                 (
@@ -1577,10 +1581,7 @@ fn execute_draw(
                         } else {
                             *size
                         };
-                        if profile.enabled() {
-                            profile.count(&profile.state_calls);
-                        }
-                        bind_buffer_range_cached(
+                        let changed = bind_buffer_range_cached(
                             state,
                             gl,
                             glow::SHADER_STORAGE_BUFFER,
@@ -1589,6 +1590,9 @@ fn execute_draw(
                             start.min(i32::MAX as u64) as i32,
                             len.min(i32::MAX as u64) as i32,
                         );
+                        if changed && profile.enabled() {
+                            profile.count(&profile.state_calls);
+                        }
                     }
                 }
                 (SlotClass::Sampler, GlesBoundResource::Sampler(sampler)) => {
@@ -1613,10 +1617,10 @@ fn execute_draw(
     // Bind sampler objects to the texture units the program maps to them.
     for (tex_slot, sampler_slot) in program.sampler_map.iter().enumerate() {
         let sampler = sampler_slot.and_then(|s| samplers.get(s as usize).copied().flatten());
-        if profile.enabled() {
+        let changed = bind_sampler(state, gl, tex_slot as u32, sampler);
+        if changed && profile.enabled() {
             profile.count(&profile.state_calls);
         }
-        bind_sampler(state, gl, tex_slot as u32, sampler);
     }
     // Resolve every sampled texture. A full-base view binds the texture directly; sRGB/linear
     // or mip/array view aliases are cached on the source texture and copied only when the
@@ -1667,15 +1671,16 @@ fn execute_draw(
     // otherwise clobber a unit already bound in this draw.
     for slot in 0..MAX_TEXTURE_UNITS {
         let Some(tex) = resolved[slot] else { continue };
-        if profile.enabled() {
-            profile.count(&profile.state_calls);
-        }
-        bind_texture_2d(state, gl, slot as u32, Some(tex));
+        let changed = bind_texture_2d(state, gl, slot as u32, Some(tex));
+        let levels_changed = fallback_levels[slot].is_some();
         if let Some((base, max)) = fallback_levels[slot] {
             unsafe {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, base);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max);
             }
+        }
+        if (changed || levels_changed) && profile.enabled() {
+            profile.count(&profile.state_calls);
         }
     }
 
@@ -1834,7 +1839,9 @@ fn execute_draw(
                 ok = false;
                 break;
             };
-            bind_array_buffer(state, gl, Some(buf));
+            if bind_array_buffer(state, gl, Some(buf)) && profile.enabled() {
+                profile.count(&profile.state_calls);
+            }
             let signed_base_offset = vb.offset as i64
                 + if layout.step_mode == VertexStepMode::Instance {
                     first_instance as i64 * layout.array_stride as i64
@@ -2372,12 +2379,23 @@ pub(crate) fn upload_texture_rows(
     let _ = rows_per_image;
 }
 
-pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Vec<Command>) {
+pub(crate) fn execute_commands(
+    shared: &Arc<GlesDeviceShared>,
+    commands: &mut Vec<Command>,
+) {
     let profile = &shared.profile;
-    let exec_start = profile.enabled().then(std::time::Instant::now);
+    let wait_start = profile.enabled().then(std::time::Instant::now);
     let Ok(gl_lock) = shared.lock_gl() else {
         return;
     };
+    let exec_start = wait_start.map(|start| {
+        let now = std::time::Instant::now();
+        profile.add(
+            &profile.lock_wait_ns,
+            now.saturating_duration_since(start).as_nanos() as u64,
+        );
+        now
+    });
     let gl = &shared.context.glow;
     let mut state = ExecState::new(shared);
     let mut deferred_callbacks: Vec<

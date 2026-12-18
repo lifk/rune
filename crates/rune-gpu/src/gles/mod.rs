@@ -1168,8 +1168,21 @@ impl fmt::Debug for Queue {
 
 impl Queue {
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        if buffer.is_valid() {
+        if !buffer.is_valid() {
+            return;
+        }
+        // Large worker writes are split so the UI thread can take the single GL lock between
+        // chunks instead of waiting for a multi-megabyte upload to finish.
+        const CHUNK: usize = 256 * 1024;
+        if data.len() <= CHUNK {
             buffer.inner.write_bytes(offset, data);
+            return;
+        }
+        let mut at = 0usize;
+        while at < data.len() {
+            let end = (at + CHUNK).min(data.len());
+            buffer.inner.write_bytes(offset + at as u64, &data[at..end]);
+            at = end;
         }
     }
 
@@ -1195,20 +1208,70 @@ impl Queue {
         let view = texture
             .texture
             .create_view(&TextureViewDescriptor::default());
-        let Ok(gl_lock) = self.shared.lock_gl() else {
-            return;
+        let row_bytes = size
+            .width
+            .max(1)
+            .saturating_mul(texture.texture.inner.format.block_copy_size(None).unwrap_or(4));
+        let stride = layout.bytes_per_row.map(|b| b as usize).unwrap_or(row_bytes as usize);
+        let height = size.height.max(1);
+        // Image workers upload through the shared context. Bound each GL lock hold so the UI
+        // thread's present/render can interleave between bands instead of stalling for the
+        // whole upload.
+        const BAND_BYTES: usize = 512 * 1024;
+        let band_rows = if stride == 0 {
+            height
+        } else {
+            ((BAND_BYTES / stride).max(1) as u32).min(height)
         };
-        command::upload_texture_rows(
-            &self.shared,
-            &gl_lock,
-            &view,
-            texture.mip_level,
-            texture.origin,
-            size,
-            data,
-            layout.bytes_per_row,
-            layout.rows_per_image,
-        );
+        if band_rows >= height || data.len() <= BAND_BYTES {
+            let Ok(gl_lock) = self.shared.lock_gl() else {
+                return;
+            };
+            command::upload_texture_rows(
+                &self.shared,
+                &gl_lock,
+                &view,
+                texture.mip_level,
+                texture.origin,
+                size,
+                data,
+                layout.bytes_per_row,
+                layout.rows_per_image,
+            );
+            return;
+        }
+        let mut y = 0u32;
+        while y < height {
+            let rows = band_rows.min(height - y);
+            let start = y as usize * stride;
+            let end = ((y + rows) as usize * stride).min(data.len());
+            if start >= end {
+                break;
+            }
+            let Ok(gl_lock) = self.shared.lock_gl() else {
+                return;
+            };
+            command::upload_texture_rows(
+                &self.shared,
+                &gl_lock,
+                &view,
+                texture.mip_level,
+                crate::types::Origin3d {
+                    x: texture.origin.x,
+                    y: texture.origin.y.saturating_add(y),
+                    z: texture.origin.z,
+                },
+                Extent3d {
+                    width: size.width,
+                    height: rows,
+                    depth_or_array_layers: size.depth_or_array_layers,
+                },
+                &data[start..end],
+                layout.bytes_per_row,
+                layout.rows_per_image,
+            );
+            y += rows;
+        }
     }
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(
@@ -1685,9 +1748,17 @@ impl SurfaceTexture {
         let Ok(gl_lock) = self.device.lock_gl() else {
             return;
         };
+        let lock_acquired = profile.enabled().then(std::time::Instant::now);
+        if let (Some(start), Some(lock)) = (present_start, lock_acquired) {
+            profile.add(
+                &profile.lock_wait_ns,
+                lock.saturating_duration_since(start).as_nanos() as u64,
+            );
+        }
         if gl_lock.set_surface(Some(self.frame.egl_surface)).is_err() {
             return;
         }
+        let blit_start = profile.enabled().then(std::time::Instant::now);
         let display = &self.device.context.display;
         let gl: &glow::Context = &gl_lock;
         let (w, h) = (
@@ -1726,6 +1797,12 @@ impl SurfaceTexture {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
         let swap_start = profile.enabled().then(std::time::Instant::now);
+        if let (Some(blit), Some(swap)) = (blit_start, swap_start) {
+            profile.add(
+                &profile.present_blit_ns,
+                swap.saturating_duration_since(blit).as_nanos() as u64,
+            );
+        }
         let _ = display
             .egl
             .swap_buffers(display.display, self.frame.egl_surface);

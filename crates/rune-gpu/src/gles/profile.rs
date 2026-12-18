@@ -35,7 +35,9 @@ pub(crate) struct GlesProfile {
     pub(crate) shader_compiles: AtomicU64,
     pub(crate) shader_compile_ns: AtomicU64,
     pub(crate) exec_ns: AtomicU64,
+    pub(crate) lock_wait_ns: AtomicU64,
     pub(crate) present_cpu_ns: AtomicU64,
+    pub(crate) present_blit_ns: AtomicU64,
     pub(crate) swap_ns: AtomicU64,
 }
 
@@ -56,7 +58,9 @@ impl GlesProfile {
             shader_compiles: AtomicU64::new(0),
             shader_compile_ns: AtomicU64::new(0),
             exec_ns: AtomicU64::new(0),
+            lock_wait_ns: AtomicU64::new(0),
             present_cpu_ns: AtomicU64::new(0),
+            present_blit_ns: AtomicU64::new(0),
             swap_ns: AtomicU64::new(0),
         }
     }
@@ -85,7 +89,8 @@ impl GlesProfile {
             return;
         }
         let draws = self.draws.swap(0, Ordering::Relaxed);
-        if draws == 0 && self.exec_ns.load(Ordering::Relaxed) == 0 {
+        let lock_wait = self.lock_wait_ns.swap(0, Ordering::Relaxed);
+        if draws == 0 && self.exec_ns.load(Ordering::Relaxed) == 0 && lock_wait == 0 {
             return;
         }
         let passes = self.passes.swap(0, Ordering::Relaxed);
@@ -100,9 +105,10 @@ impl GlesProfile {
         let compile_ns = self.shader_compile_ns.swap(0, Ordering::Relaxed);
         let exec_ns = self.exec_ns.swap(0, Ordering::Relaxed);
         let present_ns = self.present_cpu_ns.swap(0, Ordering::Relaxed);
+        let present_blit_ns = self.present_blit_ns.swap(0, Ordering::Relaxed);
         let swap_ns = self.swap_ns.swap(0, Ordering::Relaxed);
         emit(&format!(
-            "rune: gles profile {}x{} draws={} passes={} programs={} groups={} states={} fbos={} textures={} copies={} upload={} exec_ms={:.2} present_ms={:.2} swap_ms={:.2} shader_ms={:.2} compiles={} swap_interval={}",
+            "rune: gles profile {}x{} draws={} passes={} programs={} groups={} states={} fbos={} textures={} copies={} upload={} lock_wait_ms={:.2} exec_ms={:.2} present_ms={:.2} blit_ms={:.2} swap_ms={:.2} shader_ms={:.2} compiles={} swap_interval={}",
             size.0,
             size.1,
             draws,
@@ -114,8 +120,10 @@ impl GlesProfile {
             textures,
             copies,
             uploads,
+            lock_wait as f64 / 1_000_000.0,
             exec_ns as f64 / 1_000_000.0,
             present_ns as f64 / 1_000_000.0,
+            present_blit_ns as f64 / 1_000_000.0,
             swap_ns as f64 / 1_000_000.0,
             compile_ns as f64 / 1_000_000.0,
             compiles,
