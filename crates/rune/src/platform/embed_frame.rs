@@ -79,6 +79,10 @@ pub(crate) struct FrameSummary {
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) ime_option_as_alt: crate::OptionAsAlt,
     pub(crate) cpu_us: u64,
+    pub(crate) runtime_us: u64,
+    pub(crate) prepare_us: u64,
+    pub(crate) render_us: u64,
+    pub(crate) submit_us: u64,
 }
 
 /// Surface and draw callbacks supplied by [`super::embed::LayerHost`] (or a fake surface in
@@ -140,6 +144,10 @@ struct EmbedFrameHost<'a, E: EmbedSurface> {
     target: Option<Instant>,
     t0: Option<Instant>,
     acquire_us: u64,
+    runtime_us: u64,
+    prepare_us: u64,
+    render_us: u64,
+    submit_us: u64,
     summary: FrameSummary,
 }
 
@@ -196,6 +204,10 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
             #[cfg(not(target_os = "android"))]
             ime_option_as_alt: ime_option_as_alt(rt),
             cpu_us: t0.elapsed().as_micros() as u64,
+            runtime_us: 0,
+            prepare_us: 0,
+            render_us: 0,
+            submit_us: 0,
         };
     }
 
@@ -232,7 +244,8 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
-        let started = crate::time::now();
+        let phase = crate::time::now();
+        let started = phase;
         self.t0 = Some(started);
         let frame_time = self.target.unwrap_or(started);
         let compositing = self.surface.compositor_animating();
@@ -240,6 +253,9 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         let (animating, dt, update_ms) = self.surface.with_driver(|clock, rt, app| {
             step_and_flush_at(clock, rt, app, frame_time, started, compositing, preserve_shell)
         });
+        self.runtime_us = self
+            .runtime_us
+            .saturating_add(phase.elapsed().as_micros() as u64);
         StepInfo {
             runtime_animating: animating,
             animating,
@@ -296,17 +312,32 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
 
     #[inline]
     fn prepare_render(&mut self, drawable: Self::Drawable, _info: &mut StepInfo) -> RenderPrep<Self::Prepared> {
-        RenderPrep::Ready(self.surface.prepare(drawable))
+        let start = crate::time::now();
+        let prepared = self.surface.prepare(drawable);
+        self.prepare_us = self
+            .prepare_us
+            .saturating_add(start.elapsed().as_micros() as u64);
+        RenderPrep::Ready(prepared)
     }
 
     #[inline]
     fn render(&mut self, prepared: &mut Self::Prepared, info: &StepInfo) -> bool {
-        self.surface.render(prepared, info.dt, info.update_ms)
+        let start = crate::time::now();
+        let drew = self.surface.render(prepared, info.dt, info.update_ms);
+        self.render_us = self
+            .render_us
+            .saturating_add(start.elapsed().as_micros() as u64);
+        drew
     }
 
     #[inline]
     fn submit_and_present(&mut self, prepared: Self::Prepared, _info: &StepInfo) -> Instant {
-        self.surface.submit_and_present(prepared)
+        let start = crate::time::now();
+        let submitted = self.surface.submit_and_present(prepared);
+        self.submit_us = self
+            .submit_us
+            .saturating_add(start.elapsed().as_micros() as u64);
+        submitted
     }
 
     #[inline]
@@ -348,9 +379,17 @@ pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
         target,
         t0: None,
         acquire_us: 0,
+        runtime_us: 0,
+        prepare_us: 0,
+        render_us: 0,
+        submit_us: 0,
         summary: FrameSummary::default(),
     };
     host_step::run(&mut host);
+    host.summary.runtime_us = host.runtime_us;
+    host.summary.prepare_us = host.prepare_us;
+    host.summary.render_us = host.render_us;
+    host.summary.submit_us = host.submit_us;
     host.summary
 }
 
@@ -465,6 +504,10 @@ pub(crate) fn missed_after_step(
         #[cfg(not(target_os = "android"))]
         ime_option_as_alt: ime_option_as_alt(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
+        runtime_us: 0,
+        prepare_us: 0,
+        render_us: 0,
+        submit_us: 0,
     }
 }
 
@@ -486,6 +529,10 @@ fn frame_summary_presented(
         #[cfg(not(target_os = "android"))]
         ime_option_as_alt: ime_option_as_alt(rt),
         cpu_us,
+        runtime_us: 0,
+        prepare_us: 0,
+        render_us: 0,
+        submit_us: 0,
     }
 }
 

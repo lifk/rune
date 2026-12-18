@@ -57,13 +57,30 @@ pub struct EmbedFrame {
     pub wake_after_secs: Option<f64>,
     /// CPU time spent stepping layout/motion and encoding GPU work, in microseconds.
     pub cpu_us: u64,
+    /// Wall time spent stepping the runtime (poll/layout/paint/motion), in microseconds.
+    pub runtime_us: u64,
+    /// Wall time spent preparing the drawable/damage/uploads, in microseconds.
+    pub prepare_us: u64,
+    /// Wall time spent encoding UI/layer/GPU commands, in microseconds.
+    pub render_us: u64,
+    /// Wall time spent submitting command buffers and presenting, in microseconds.
+    pub submit_us: u64,
 }
 
 const _: fn() = || { fn assert_copy<T: Copy>() {} assert_copy::<EmbedFrame>(); };
 
 impl From<FrameSummary> for EmbedFrame {
     fn from(s: FrameSummary) -> Self {
-        Self { drew: s.drew, animating: s.animating, wake_after_secs: s.wake_after_secs, cpu_us: s.cpu_us }
+        Self {
+            drew: s.drew,
+            animating: s.animating,
+            wake_after_secs: s.wake_after_secs,
+            cpu_us: s.cpu_us,
+            runtime_us: s.runtime_us,
+            prepare_us: s.prepare_us,
+            render_us: s.render_us,
+            submit_us: s.submit_us,
+        }
     }
 }
 
