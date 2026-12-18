@@ -193,6 +193,9 @@ use super::*;
     /// Round-robin cursor rotated across waiting `text_fill` candidates when a budgeted pass
     /// saturates, so an early or continuously-edited field cannot starve later visible fields.
     #[doc(hidden)] pub text_fill_cursor: usize,
+    /// Near-viewport text nodes whose glyph masks the background text pass already warmed,
+    /// keyed to their text/style/origin-phase fingerprint so a rebuild keeps them warm.
+    #[doc(hidden)] pub glyph_warm: HashMap<NodeId, u64>,
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     #[doc(hidden)] pub text_quads: TextQuadsSlot,
@@ -397,6 +400,7 @@ impl PaintState {
             node_caches: NodeCachesSlot::new(),
             text_rows: HashMap::default(),
             text_fill_cursor: 0,
+            glyph_warm: HashMap::default(),
             text_quads: TextQuadsSlot::new(),
             isolated_text_quads: TextQuadsSlot::new(),
             isolated_node_scratch: Vec::new(),

@@ -1323,6 +1323,7 @@ fn get_or_create_alias(
     let (internal, _fmt, _ty) = map_gl_internal_format(key.format)?;
     let levels = key.mip_count.max(1);
     let (w, h) = view.mip_size(0);
+
     let tex = unsafe { gl.create_texture().ok()? };
     shared.profile.count(&shared.profile.temp_textures);
     let filter = if key.format.is_integer_format() {
@@ -1662,16 +1663,22 @@ fn execute_draw(
     let restore_read_fbo = state.active_pass.as_ref().and_then(|p| p.fbo);
     let mut resolved: [Option<glow::NativeTexture>; MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
     let mut fallback_levels: [Option<(i32, i32)>; MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
+    let mut level_windows: [Option<(u32, u32)>; MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
     let mut touched_aliases = false;
     for slot in 0..MAX_TEXTURE_UNITS {
         let Some(view) = views[slot].as_ref() else {
             continue;
         };
-        let full = view.format == view.texture.format()
-            && view.base_mip_level == 0
-            && view.mip_level_count >= view.texture.mip_level_count();
-        if full {
+        // Without texture views GLES can bind a same-format mip subrange directly: point
+        // TEXTURE_BASE_LEVEL at the selected level and let the shader's explicit LOD 0 fetch
+        // it. Only a format reinterpretation needs a copied alias texture.
+        if view.format == view.texture.format() {
+            let last_level = view.texture.mip_level_count().saturating_sub(1);
+            let base = view.base_mip_level.min(last_level);
+            let count = view.mip_level_count.max(1);
+            let max = base.saturating_add(count.saturating_sub(1)).min(last_level);
             resolved[slot] = gl_native_texture(&view.texture.inner);
+            level_windows[slot] = Some((base, max));
         } else {
             let key = TextureAliasKey {
                 format: view.format,
@@ -1713,7 +1720,32 @@ fn execute_draw(
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max);
             }
         }
-        if (changed || levels_changed) && profile.enabled() {
+        let mut window_changed = false;
+        if let (Some((base, max)), Some(view)) = (level_windows[slot], views[slot].as_ref()) {
+            let inner = &view.texture.inner;
+            let packed = ((base as u64) << 32) | u64::from(max);
+            if inner.sampled_levels.load(Ordering::Acquire) != packed {
+                if state.active_texture != Some(slot as u32) {
+                    unsafe { gl.active_texture(glow::TEXTURE0 + slot as u32) };
+                    state.active_texture = Some(slot as u32);
+                }
+                unsafe {
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_BASE_LEVEL,
+                        base as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAX_LEVEL,
+                        max as i32,
+                    );
+                }
+                inner.sampled_levels.store(packed, Ordering::Release);
+                window_changed = true;
+            }
+        }
+        if (changed || levels_changed || window_changed) && profile.enabled() {
             profile.count(&profile.state_calls);
         }
     }
@@ -2384,6 +2416,7 @@ pub(crate) fn upload_texture_rows(
     let Some((_internal, format, ty)) = texture_format_gl(texture.format) else {
         return;
     };
+
     let bx = texture.format.block_copy_size(None).unwrap_or(4);
     let width = size.width.max(1);
     let height = size.height.max(1);
@@ -2448,10 +2481,124 @@ pub(crate) fn upload_texture_rows(
     let _ = rows_per_image;
 }
 
+fn execute_upload_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Vec<Command>) {
+    let profile = &shared.profile;
+    let started = profile.enabled().then(std::time::Instant::now);
+    for command in commands.drain(..) {
+        let Command::CopyBufferToTexture {
+            source,
+            layout,
+            destination,
+            destination_mip,
+            destination_origin,
+            copy_size,
+        } = command
+        else {
+            continue;
+        };
+        let row_bytes = layout.bytes_per_row.unwrap_or(
+            copy_size.width * destination.format.block_copy_size(None).unwrap_or(4),
+        );
+        let height = copy_size.height.max(1);
+        let total_bytes = row_bytes as usize * height as usize;
+        let bytes = source.read_bytes(layout.offset, total_bytes as u64);
+        let inner = &destination.texture.inner;
+        let bit = level_bit(destination_mip);
+        let level_w = (inner.size.width.max(1) >> destination_mip.min(31)).max(1);
+        let level_h = (inner.size.height.max(1) >> destination_mip.min(31)).max(1);
+        let full = destination_origin.x == 0
+            && destination_origin.y == 0
+            && destination_origin.z == 0
+            && copy_size.width >= level_w
+            && copy_size.height >= level_h
+            && copy_size.depth_or_array_layers >= 1;
+        if !full && bit != 0 {
+            if let Ok(gl_lock) = shared.lock_gl() {
+                inner.ensure_levels_initialized(&gl_lock, bit);
+            }
+        }
+        let stride = layout.bytes_per_row.map(|b| b as usize).unwrap_or(row_bytes as usize);
+        const BAND_BYTES: usize = 256 * 1024;
+        let band_rows = if stride == 0 {
+            height
+        } else {
+            ((BAND_BYTES / stride).max(1) as u32).min(height)
+        };
+        if copy_size.depth_or_array_layers > 1 || band_rows >= height {
+            let Ok(gl_lock) = shared.lock_gl() else {
+                continue;
+            };
+            upload_texture_rows(
+                shared,
+                &gl_lock,
+                &destination,
+                destination_mip,
+                destination_origin,
+                copy_size,
+                &bytes,
+                layout.bytes_per_row,
+                layout.rows_per_image,
+            );
+            drop(gl_lock);
+        } else {
+            let mut y = 0u32;
+            while y < height {
+                let rows = band_rows.min(height - y);
+                let start = y as usize * stride;
+                let end = ((y + rows) as usize * stride).min(bytes.len());
+                if start >= end {
+                    break;
+                }
+                let Ok(gl_lock) = shared.lock_gl() else {
+                    break;
+                };
+                upload_texture_rows(
+                    shared,
+                    &gl_lock,
+                    &destination,
+                    destination_mip,
+                    Origin3d {
+                        x: destination_origin.x,
+                        y: destination_origin.y.saturating_add(y),
+                        z: destination_origin.z,
+                    },
+                    Extent3d {
+                        width: copy_size.width,
+                        height: rows,
+                        depth_or_array_layers: 1,
+                    },
+                    &bytes[start..end],
+                    layout.bytes_per_row,
+                    layout.rows_per_image,
+                );
+                drop(gl_lock);
+                y += rows;
+                if y < height {
+                    shared.throttle_background_upload();
+                }
+            }
+        }
+        if full && bit != 0 {
+            inner.mark_levels_initialized(bit);
+        }
+    }
+    if let Some(start) = started {
+        profile.add(&profile.exec_ns, start.elapsed().as_nanos() as u64);
+    }
+}
+
 pub(crate) fn execute_commands(
     shared: &Arc<GlesDeviceShared>,
     commands: &mut Vec<Command>,
 ) {
+    if !commands.is_empty()
+        && commands
+            .iter()
+            .all(|c| matches!(c, Command::CopyBufferToTexture { .. }))
+    {
+        execute_upload_commands(shared, commands);
+        return;
+    }
     let profile = &shared.profile;
     let wait_start = profile.enabled().then(std::time::Instant::now);
     let Ok(gl_lock) = shared.lock_gl() else {

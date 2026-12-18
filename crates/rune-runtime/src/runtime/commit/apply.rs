@@ -456,7 +456,7 @@ impl RuntimeCore {
                 let snap_frame = out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false)
                     || unkeyed_snap.get(i).copied().unwrap_or(false) || (!unfroze_ids.is_empty() && unfroze_ids.contains(&id));
                 land_reflow |= snap_frame;
-                let layout_anim = if snap_frame {
+                let layout_anim = if snap_frame || self.reduced_motion {
                     LayoutAnim::INSTANT
                 } else if reflow && !tx.relayout && !follows_window {
                     let anim = frame_motion.unwrap_or(anim_l);
@@ -632,7 +632,13 @@ impl RuntimeCore {
                     // and would run on an element that mounted where it rests.
                     let rest = self.scene.store().target(id, prop::OPACITY).or_else(|| self.scene.get(id, prop::OPACITY));
                     if rest != Some(nodes[i].vis.opacity) {
-                        self.scene.animate(id, prop::OPACITY, nodes[i].vis.opacity, anim);
+                        if self.reduced_motion {
+                            // Explicit opacity curves land at once under Reduce Motion too;
+                            // otherwise an image reveal keeps a whole fade running on the TV.
+                            self.scene.set(id, prop::OPACITY, nodes[i].vis.opacity);
+                        } else {
+                            self.scene.animate(id, prop::OPACITY, nodes[i].vis.opacity, anim);
+                        }
                     }
                 } else {
                     self.set_or_anim(id, prop::OPACITY, nodes[i].vis.opacity, spring_l, quiet);

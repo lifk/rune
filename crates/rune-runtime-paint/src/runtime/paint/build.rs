@@ -34,6 +34,7 @@ use super::*;
 
 impl PaintBuildCoreExt for RuntimeCore {
     fn build(&mut self) -> bool {
+        crate::runtime::text_fill::reset_paint_text_fill_budget();
         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
         self.motion.landed.flush_pending();
         let s = self.env.scale;

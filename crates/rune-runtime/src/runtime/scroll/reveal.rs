@@ -425,6 +425,7 @@ impl RuntimeCore {
                 let vis_hi = g.top - eff_margin;
                 self.snap_reveal_target(g.s_idx, false, raw_offset, (vis_lo, vis_hi), g.max)
             };
+            let target_offset = super::snap_scroll_pixel_offset(target_offset, g.max, self.env.scale, self.reduced_motion);
             let effects = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Refined {
                 mounted: !g.estimated,
                 target_offset,
@@ -623,12 +624,13 @@ impl RuntimeCore {
             if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
                 scroll.snap.clear_axis(false);
             }
-            raw_offset
+            super::snap_scroll_pixel_offset(raw_offset, g.max, self.env.scale, self.reduced_motion)
         } else if !first || (raw_offset - cur).abs() > 1e-6 {
             let eff_margin = g.margin.min(((g.vis_viewport - g.height) / 2.0).max(0.0));
             let vis_lo = g.top + g.height + eff_margin - g.vis_viewport;
             let vis_hi = g.top - eff_margin;
-            self.snap_reveal_target(g.s_idx, false, raw_offset, (vis_lo, vis_hi), g.max)
+            let target = self.snap_reveal_target(g.s_idx, false, raw_offset, (vis_lo, vis_hi), g.max);
+            super::snap_scroll_pixel_offset(target, g.max, self.env.scale, self.reduced_motion)
         } else {
             cur
         };

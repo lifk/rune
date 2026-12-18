@@ -6,6 +6,20 @@ use super::*;
 
 /// How long a frame shapes waiting paragraphs.
 const BUDGET: std::time::Duration = std::time::Duration::from_micros(1_500);
+
+/// Extra viewport reach for background glyph-mask prefetch (`RUNE_TEXT_PREFETCH_VIEWPORTS`, 0
+/// disables). Near-viewport warming keeps a scrolled-in rail or grid from rasterizing a screenful
+/// of new glyph masks on the frame that reveals it; only background text frames do this work.
+fn text_prefetch_viewports() -> f32 {
+    static REACH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        std::env::var("RUNE_TEXT_PREFETCH_VIEWPORTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
 #[doc(hidden)] pub use types::tree_state::{
     AUTO_VIEWPORT_FILL_MIN_BYTES, effective_reach, has_waiting_in_reach, has_waiting_in_rows,
 };
@@ -17,7 +31,41 @@ use types::tree_state::{
 #[doc(hidden)] pub use crate::runtime::paint::state::{REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope};
 
 
-/// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
+thread_local! {
+    static PAINT_FILL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn paint_fill_budget() -> Option<std::time::Duration> {
+    static BUDGET: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("RUNE_PAINT_TEXT_FILL_BUDGET_US")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&us| us > 0)
+            .map(std::time::Duration::from_micros)
+    })
+}
+
+pub(crate) fn reset_paint_text_fill_budget() {
+    let budget = paint_fill_budget();
+    PAINT_FILL_DEADLINE.with(|slot| {
+        slot.set(budget.map(|budget| std::time::Instant::now() + budget));
+    });
+}
+
+fn next_paint_text_fill_budget() -> std::time::Duration {
+    if paint_fill_budget().is_none() {
+        return std::time::Duration::MAX;
+    }
+    PAINT_FILL_DEADLINE.with(|slot| {
+        slot.get().map_or(std::time::Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(std::time::Instant::now())
+        })
+    })
+}
+
+/// Visible vertical row range (in unscaled layout device pixels) drawn by paint_content and fill_visible_by_line.
 #[doc(hidden)] pub fn visible_text_rows(
     spec: &crate::el::TextSpec,
     rest_y: f32,
@@ -45,7 +93,9 @@ impl PaintTextFillCoreExt for RuntimeCore {
     /// focused fields and rotating across waiting candidates so no field starves. True while some
     /// still wait, so another frame comes.
     fn fill_text(&mut self) -> bool {
-        self.fill_text_within(BUDGET, None, TextFillScope::All)
+        let shaped = self.fill_text_within(BUDGET, None, TextFillScope::All);
+        let warmed = self.prefetch_glyph_masks(BUDGET);
+        shaped || warmed
     }
 
     /// Before an untargeted text-offset query: shapes every waiting paragraph within a window's
@@ -270,6 +320,10 @@ impl PaintTextFillCoreExt for RuntimeCore {
         {
             return;
         }
+        let fill_budget = next_paint_text_fill_budget();
+        if fill_budget.is_zero() {
+            return;
+        }
         let unwrapped = !spec.wrap;
         let old_full_width = TextFlow::Paragraphs(p).full_width();
         let Some(crate::text::TextLayout::Paragraphs(mut p)) =
@@ -282,9 +336,9 @@ impl PaintTextFillCoreExt for RuntimeCore {
         // double-accumulating `Phase::Text` wall time in `frame/profile.rs`.
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
-        let filled =
-            self.text
-                .fill_paragraphs_in_place(&mut p, std::time::Duration::MAX, rows, 0.0);
+        let filled = self
+            .text
+            .fill_paragraphs_in_place(&mut p, fill_budget, rows, 0.0);
         let still_waiting = p.waiting();
         let width_moved = unwrapped
             && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
@@ -596,6 +650,98 @@ impl PaintTextFillCoreExt for RuntimeCore {
         evicted
     }
 
+    /// Warms glyph atlas masks for near-viewport single-layout text that is offscreen (and has
+    /// not been painted and cached yet), one budgeted batch per background text frame. Runs only
+    /// when `RUNE_TEXT_PREFETCH_VIEWPORTS` is set; returns true while more nodes wait.
+    fn prefetch_glyph_masks(&mut self, budget: std::time::Duration) -> bool {
+        let reach = text_prefetch_viewports();
+        if reach <= 0.0 {
+            return false;
+        }
+        let (vw, vh) = self.viewport;
+        let (mx, my) = (vw * reach, vh * reach);
+        let scale = self.env.scale;
+        let mut pending: Vec<(usize, u64)> = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.input.is_some() || n.text().is_none() {
+                continue;
+            }
+            let Some(crate::text::TextLayout::Single(_)) = n.text_layout() else {
+                continue;
+            };
+            let t = n.target;
+            if t[2] < -mx || t[0] > vw + mx || t[3] < -my || t[1] > vh + my {
+                continue;
+            }
+            let Some(spec) = n.text() else { continue };
+            let ins = self.tree.tables.node_inset(n).map(|v| v * scale);
+            let y0 = t[1] * scale + ins[1];
+            let y1 = t[3] * scale - ins[3];
+            let x0 = t[0] * scale + ins[0];
+            let x1 = t[2] * scale - ins[2];
+            let Some(crate::text::TextLayout::Single(layout)) = n.text_layout() else { continue };
+            let flow = TextFlow::Single(layout);
+            let th = text_height(spec, flow, scale);
+            let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()), flow, scale);
+            let oy = text_y(spec, y0, y1, th);
+            let _ = (ox, oy);
+            // Pixel-snapped TV layouts keep the same subpixel phase across scrolls, so the text,
+            // style and scale alone identify the mask set a node needs; re-keying on the float
+            // phase would re-warm on every scroll frame.
+            let key = spec.fresh_shape_key_for(spec.content_str(), scale);
+            if self.paint.glyph_warm.get(&n.id) == Some(&key) {
+                continue;
+            }
+            pending.push((i, key));
+            if pending.len() >= 32 {
+                break;
+            }
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        let _ = (vw, vh);
+        let started = crate::time::now();
+        let overflow = pending.len() >= 32;
+        let mut warmed_any = false;
+        for (i, key) in pending {
+            if warmed_any && started.elapsed() >= budget {
+                return true;
+            }
+            let (layout, origin) = {
+                let n = &self.tree.nodes[i];
+                let Some(spec) = n.text() else { continue };
+                let Some(crate::text::TextLayout::Single(layout)) = n.text_layout() else { continue };
+                let flow = TextFlow::Single(layout);
+                let t = n.target;
+                let ins = self.tree.tables.node_inset(n).map(|v| v * scale);
+                let x0 = t[0] * scale + ins[0];
+                let x1 = t[2] * scale - ins[2];
+                let y0 = t[1] * scale + ins[1];
+                let y1 = t[3] * scale - ins[3];
+                let h = text_height(spec, flow, scale);
+                let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()), flow, scale);
+                let oy = text_y(spec, y0, y1, h);
+                (layout.clone(), [ox, oy])
+            };
+            let mut scratch = std::mem::take(&mut self.paint.glyph_scratch);
+            scratch.clear();
+            self.text.set_emit(crate::text::outline::Emit::Atlas);
+            self.text.set_glide([0.0; 2]);
+            self.text.glyphs_in_lines_cached(&layout, 0..layout.len(), origin, 1.0, false, &mut scratch);
+            scratch.clear();
+            self.paint.glyph_scratch = scratch;
+            self.text.set_emit(crate::text::outline::Emit::Atlas);
+            self.text.set_glide([0.0; 2]);
+            if self.paint.glyph_warm.len() > 512 {
+                self.paint.glyph_warm.clear();
+            }
+            self.paint.glyph_warm.insert(self.tree.nodes[i].id, key);
+            warmed_any = true;
+        }
+        overflow
+    }
+
     fn prune_text_rows(&mut self) {
         let tree = &self.tree;
         self.paint.text_rows.retain(|&id, &mut rows| {
@@ -618,6 +764,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
     fn fill_visible_by_line(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
     fn fill_visible_by_line_cold(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
     fn fill_text_within(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope) -> bool;
+    fn prefetch_glyph_masks(&mut self, budget: std::time::Duration) -> bool;
     fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool;
     fn evict_node_offscreen(&mut self, i: usize, rows: (f32, f32), viewports: f32, budget: std::time::Duration) -> bool;
     fn prune_text_rows(&mut self);

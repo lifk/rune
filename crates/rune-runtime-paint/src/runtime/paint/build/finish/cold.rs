@@ -451,17 +451,21 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             // A fractional scroll settles on the combined offset, even after
             // an instant jump. Only pixel-locked scrolls round per viewport.
             if pc_orig.in_scroll && snap_grid && !pc_orig.rigid_gliding[1]
+                && self.tree.nodes[i].scroll_axes.y()
                 && (self.reduced_motion || self.snaps_scroll_y(s))
             {
                 // Start the child on the pixel its parent painted. Keep the
                 // child's own phase fractional: a pinned fold can cancel
                 // that part of the scroll further down the tree.
-                let parent = (f64::from(pinh.rigid[1]) + pc_orig.scroll_rigid_err) * f64::from(s)
-                    + f64::from(pc_orig.snap_phase) + pc_orig.snap_phase_err;
+                // Quantize the parent phase to the same 1/64 px grid that
+                // `quantize_rigid_y` uses before cancelling: f32 scroll
+                // offsets at fractional scales (e.g. 1.5x) carry sub-1/64
+                // residuals that would otherwise leak into `snap_phase_err`
+                // and defeat PaintKeep's inherited-state match.
                 let grid = scroll_pose::quantize_rigid_y(
                     pinh.rigid[1], pc_orig.scroll_rigid_err, pc_orig.snap_phase, pc_orig.snap_phase_err, s,
                 );
-                phase_quad.1 += f64::from((grid + 0.5).floor()) - parent;
+                phase_quad.1 += f64::from((grid + 0.5).floor()) - f64::from(grid);
             }
             scroll_pose::combine_phase_quad(&mut next_cold, phase_quad);
         }

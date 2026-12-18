@@ -254,6 +254,21 @@ pub fn register_wgsl_compiler() {
 /// in `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+/// Whether this backend writes textures directly from CPU memory in place (GLES
+/// glTexSubImage2D) instead of staging them into command-buffer copies.
+#[inline]
+pub fn uses_direct_texture_writes(device: &crate::Device) -> bool {
+    let _ = device;
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gles-tizen", not(feature = "test-gpu-noop")))]
+    {
+        true
+    }
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), feature = "gles-tizen", not(feature = "test-gpu-noop"))))]
+    {
+        false
+    }
+}
+
 pub fn uses_shared_textures(device: &crate::Device) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {

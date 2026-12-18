@@ -184,18 +184,32 @@ impl GlesBufferInner {
     }
 
     pub(crate) fn upload_all(&self) {
+        const CHUNK: usize = 256 * 1024;
         let Some(buf) = self.gl_buffer() else { return };
-        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(gl) = self.shared.lock_gl() else {
-            return;
-        };
-        if data.is_empty() {
+        let total = self.data.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if total == 0 {
             return;
         }
-        unsafe {
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, &data);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        let mut chunk = vec![0u8; total.min(CHUNK)];
+        let mut at = 0usize;
+        while at < total {
+            let n = (total - at).min(CHUNK);
+            {
+                let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+                chunk[..n].copy_from_slice(&data[at..at + n]);
+            }
+            let Ok(gl) = self.shared.lock_gl() else {
+                return;
+            };
+            unsafe {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, at as i32, &chunk[..n]);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
+            at += n;
+            if at < total {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -223,9 +237,19 @@ impl GlesBufferInner {
     }
 
     pub(crate) fn write_bytes(&self, offset: u64, bytes: &[u8]) {
+        const CHUNK: usize = 256 * 1024;
         let n = self.update_shadow(offset, bytes);
-        if n > 0 {
-            self.upload_range(offset, &bytes[..n]);
+        if n == 0 {
+            return;
+        }
+        let mut at = 0usize;
+        while at < n {
+            let end = (at + CHUNK).min(n);
+            self.upload_range(offset + at as u64, &bytes[at..end]);
+            at = end;
+            if at < n {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -596,6 +620,9 @@ pub(crate) struct GlesTextureInner {
     pub(crate) aliases: Mutex<HashMap<TextureAliasKey, TextureAlias>>,
     pub(crate) content_generation: AtomicU64,
     pub(crate) initialized_levels: AtomicU64,
+    /// Packed `(TEXTURE_BASE_LEVEL, TEXTURE_MAX_LEVEL)` last written for sampled binds, or
+    /// `u64::MAX` when the GL texture still has its creation defaults.
+    pub(crate) sampled_levels: AtomicU64,
 }
 
 impl GlesTextureInner {
@@ -1627,5 +1654,6 @@ pub(crate) fn create_texture_inner(
         aliases: Mutex::new(HashMap::new()),
         content_generation: AtomicU64::new(0),
         initialized_levels: AtomicU64::new(0),
+        sampled_levels: AtomicU64::new(u64::MAX),
     })
 }

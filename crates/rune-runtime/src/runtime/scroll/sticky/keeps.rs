@@ -270,6 +270,7 @@ impl RuntimeCore {
                 let want = laid - f64::from(k.was);
                 let end_clamped = stick && want > max + 0.5;
                 let to = scroll_offset::clamp_axis_offset(want, max);
+                let to = super::super::snap_scroll_pixel_offset(to, max, self.env.scale, self.reduced_motion);
                 if pass > 0 && (to - st.offset).abs() < 0.5 {
                     if end_clamped { st.keep_land(true); }
                     continue;
@@ -353,6 +354,7 @@ impl RuntimeCore {
             let before = st.offset;
             let want = before + f64::from(delta);
             let to = scroll_offset::clamp_axis_offset(want, max);
+            let to = super::super::snap_scroll_pixel_offset(to, max, self.env.scale, self.reduced_motion);
             let end_clamped = stick && want > max + 0.5;
             // When `give_way` lowers `k.was` on a fold that exhausts all space below its kept
             // header (including `st.max == 0.0` when the closed document fits the viewport),
@@ -440,6 +442,7 @@ impl RuntimeCore {
                 }
                 continue;
             }
+            let to = super::super::snap_scroll_pixel_offset(to, max, self.env.scale, self.reduced_motion);
             if (to - st.offset).abs() < 1.0 / 64.0 {
                 if growing || r.detach {
                     st.unpin();

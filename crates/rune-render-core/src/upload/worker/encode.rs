@@ -196,7 +196,10 @@ pub(super) fn upload_batch(
     if batch.is_empty() {
         return;
     }
-    if rune_gpu::uses_shared_textures(device) || any_half_write_hook(worker.device_key(), batch) {
+    if rune_gpu::uses_shared_textures(device)
+        || rune_gpu::uses_direct_texture_writes(device)
+        || any_half_write_hook(worker.device_key(), batch)
+    {
         for payload in batch {
             if !worker.is_live() || !payload.is_alive() {
                 payload.cancel(worker.device_key());

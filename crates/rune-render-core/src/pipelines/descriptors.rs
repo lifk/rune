@@ -388,7 +388,10 @@ pub(crate) fn plain_view_formats(
 /// `images` carries multiple mips or `mip > 0`.
 #[inline]
 pub(crate) fn sampled_image_view_mip(images: &rune_gpu::Texture, mip: u32) -> rune_gpu::TextureView {
-    if images.mip_level_count() > 1 || mip > 0 {
+    // Level 0 of a multi-mip image can bind the texture's default view directly: every image
+    // shader samples an explicit level 0, and a single-mip sub-view makes GLES copy the whole
+    // texture into an alias before the first draw (`textures=`/`copies=` in the GLES profile).
+    if mip > 0 {
         let base = mip.min(images.mip_level_count().saturating_sub(1));
         images.create_view(&rune_gpu::TextureViewDescriptor {
             base_mip_level: base,
@@ -415,7 +418,7 @@ pub(crate) fn plain_image_view_mip(
     } else {
         None
     };
-    let (base_mip_level, mip_level_count) = if images.mip_level_count() > 1 || mip > 0 {
+    let (base_mip_level, mip_level_count) = if mip > 0 {
         (mip.min(images.mip_level_count().saturating_sub(1)), Some(1))
     } else {
         (0, None)

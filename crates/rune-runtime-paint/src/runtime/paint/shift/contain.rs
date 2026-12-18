@@ -433,16 +433,26 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     ] {
         let lo_moved = axis_moved || (check_edges & (1 << axis)) != 0;
         let hi_moved = axis_moved || (check_edges & (1 << (axis + 2))) != 0;
-        if lo_moved
-            && (sr.bounds[axis] < old_safe[axis] + pad
-                || sr.bounds[axis] + dpx.min(sh) < new_safe[axis] + pad)
-        {
+        // A moved subtree may reuse its shifted paint when the clip edge moves at least as far
+        // as the geometry (so no previously clipped pixels enter view; relative clipping only
+        // tightens or stays identical), or when both the old and new bounds sit strictly inside
+        // their clip by `pad` (the clipped edge is nowhere near the subtree).
+        // An edge that translates rigidly with the subtree (same shift, same fade insets) keeps
+        // identical relative clipping regardless of the subtree's clearance, so reuse is safe.
+        // Otherwise a tightening edge still needs both old and new bounds strictly inside by
+        // `pad`; fresh paints cull glyphs/hits against the new edge and would not match copies.
+        let lo_inside = sr.bounds[axis] >= old_safe[axis] + pad
+            && sr.bounds[axis] + dpx.min(sh) >= new_safe[axis] + pad;
+        let lo_rigid = (new_safe[axis] - dpx - old_safe[axis]).abs() <= 1e-2
+            && (new_safe[axis] - sh - old_safe[axis]).abs() <= 1e-2;
+        if lo_moved && !(lo_inside || lo_rigid) {
             return false;
         }
-        if hi_moved
-            && (sr.bounds[axis + 2] > old_safe[axis + 2] - pad
-                || sr.bounds[axis + 2] + dpx.max(sh) > new_safe[axis + 2] - pad)
-        {
+        let hi_inside = sr.bounds[axis + 2] <= old_safe[axis + 2] - pad
+            && sr.bounds[axis + 2] + dpx.max(sh) <= new_safe[axis + 2] - pad;
+        let hi_rigid = (new_safe[axis + 2] - dpx - old_safe[axis + 2]).abs() <= 1e-2
+            && (new_safe[axis + 2] - sh - old_safe[axis + 2]).abs() <= 1e-2;
+        if hi_moved && !(hi_inside || hi_rigid) {
             return false;
         }
     }

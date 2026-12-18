@@ -561,6 +561,70 @@ fn fs() -> @location(0) vec4<f32> {
     assert!((first as i32 - 40).abs() <= 2, "first mip view sample {first}");
     let second = sample(200);
     assert!((second as i32 - 200).abs() <= 2, "updated mip view sample {second}");
+
+    // Binding the full view after a mip sub-view resets the sampled level window instead of
+    // leaving TEXTURE_BASE_LEVEL on the previous sub-view's level.
+    let full_view = source.create_view(&Default::default());
+    let full_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[
+            rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&full_view) },
+            rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) },
+        ],
+    });
+    let mut mip0 = vec![0u8; 4 * 4 * 4];
+    for px in mip0.chunks_exact_mut(4) {
+        px.copy_from_slice(&[180, 10, 20, 255]);
+    }
+    queue.write_texture(
+        rune_gpu::TexelCopyTextureInfo {
+            texture: &source,
+            mip_level: 0,
+            origin: rune_gpu::Origin3d::ZERO,
+            aspect: rune_gpu::TextureAspect::All,
+        },
+        &mip0,
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(rune_gpu::Color::BLACK), store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &full_bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        rune_gpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: rune_gpu::Origin3d::ZERO,
+            aspect: rune_gpu::TextureAspect::All,
+        },
+        rune_gpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(2) },
+        },
+        Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+    );
+    queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    let _ = device.poll(rune_gpu::PollType::wait_indefinitely());
+    let bytes = readback.slice(..).get_mapped_range().expect("mapped");
+    assert!((i32::from(bytes[0]) - 180).abs() <= 2, "full view reset sample {}", bytes[0]);
 }
 
 #[test]

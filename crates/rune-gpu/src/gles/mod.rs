@@ -103,6 +103,7 @@ pub(crate) struct GlesDeviceShared {
     pub(crate) enabled_attribs: AtomicU32,
     pub(crate) profile: profile::GlesProfile,
     pub(crate) pool: resources::GlesPool,
+    pub(crate) ui_thread: std::thread::ThreadId,
     pub(crate) program_cache: Mutex<HashMap<u64, Weak<shader::GlesProgramInner>>>,
 }
 
@@ -143,6 +144,14 @@ impl GlesDeviceShared {
         }
         let gl = self.lock_gl().ok()?;
         Some(f(&gl))
+    }
+
+    /// Worker image uploads release the GL lock between small bands and sleep briefly so their
+    /// GPU command stream cannot outrun the UI frame and block present's final blit.
+    pub(crate) fn throttle_background_upload(&self) {
+        if std::thread::current().id() != self.ui_thread {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -516,6 +525,7 @@ impl Adapter {
             enabled_attribs: AtomicU32::new(0),
             profile: profile::GlesProfile::new(),
             pool: resources::GlesPool::new(),
+            ui_thread: std::thread::current().id(),
             program_cache: Mutex::new(HashMap::new()),
         });
         if shared.profile.enabled() {
@@ -1184,7 +1194,7 @@ impl Queue {
             buffer.inner.write_bytes(offset + at as u64, &data[at..end]);
             at = end;
             if at < data.len() {
-                std::thread::yield_now();
+                self.shared.throttle_background_upload();
             }
         }
     }
@@ -1239,7 +1249,7 @@ impl Queue {
         // Image workers upload through the shared context. Bound each GL lock hold so the UI
         // thread's present/render can interleave between bands instead of stalling for the
         // whole upload.
-        const BAND_BYTES: usize = 512 * 1024;
+        const BAND_BYTES: usize = 128 * 1024;
         let band_rows = if stride == 0 {
             height
         } else {
@@ -1296,9 +1306,10 @@ impl Queue {
                 layout.bytes_per_row,
                 layout.rows_per_image,
             );
+            drop(gl_lock);
             y += rows;
             if y < height {
-                std::thread::yield_now();
+                self.shared.throttle_background_upload();
             }
         }
         if full && bit != 0 {

@@ -326,13 +326,22 @@ impl RuntimeCore {
             if !f.changed {
                 if f.on { track_active_id(&mut active_tracks, f.id); }
                 if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
-                self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+                if self.reduced_motion {
+                    self.scene.set(f.id, P_HOVER, f.on as u8 as f32);
+                } else {
+                    self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+                }
                 continue;
             }
             if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
             if f.on { track_active_id(&mut active_tracks, f.id); }
             let (prop, rest) = (f.kind.prop(), f.kind.rest());
-            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
+            if self.reduced_motion {
+                // Reduce Motion lands hover, focus and group-light changes at once instead of
+                // keeping a spring running on every focus move.
+                if !self.scene.store().has(f.id, prop) { self.scene.set(f.id, prop, rest); }
+                self.scene.set(f.id, prop, f.target);
+            } else if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
                 if f.kind == FlipKind::Hover && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
                     self.scene.set(f.id, prop, f.target);
                 } else {

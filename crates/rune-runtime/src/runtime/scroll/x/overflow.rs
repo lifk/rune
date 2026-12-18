@@ -296,12 +296,13 @@ impl RuntimeCore {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.snap.clear_axis(true);
                 }
-                raw_offset
+                super::super::scroll::snap_scroll_pixel_offset(raw_offset, max, self.env.scale, self.reduced_motion)
             } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
                 let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
                 let vis_lo = left + width + eff_margin - viewport;
                 let vis_hi = left - eff_margin;
-                self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
+                let target = self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max);
+                super::super::scroll::snap_scroll_pixel_offset(target, max, self.env.scale, self.reduced_motion)
             } else {
                 cur
             };
