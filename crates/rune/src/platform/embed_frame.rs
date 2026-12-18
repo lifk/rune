@@ -743,6 +743,11 @@ impl EmbedDamage {
             renderer.supports_first_instance(),
             renderer.format(),
         ) && crate::render::scroll_blit_fits(target.size, target.format);
+        // On GLES, damage planning costs more than the partial GPU fill it saves while a
+        // focus/route animation is redrawing most of the surface; draw whole animated frames
+        // and keep partial damage for settled UI updates.
+        let skip_animation_planning =
+            rt.animating && gpu.backend() == rune_gpu::Backend::Gl;
         let planned = self.damage.plan_with_images_inline(
             renderer.last_instances(),
             &rt.instances,
@@ -751,7 +756,7 @@ impl EmbedDamage {
             target.swap,
             atlas,
             rt.fade_stops(),
-            in_place,
+            in_place && !skip_animation_planning,
             dirty_images.as_rects(),
             skip_prefix,
             allow_scroll,
