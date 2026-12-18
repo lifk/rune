@@ -2,21 +2,22 @@
 
 use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext as _;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, BufferAsyncError, BufferUsages, BufferDescriptor, BufferSize,
-    TextureDescriptor, Extent3d, Label, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor, TextureViewDimension, SamplerDescriptor, AddressMode, FilterMode,
-    MipmapFilterMode, SamplerBorderColor, CompareFunction, MapMode, MapRangeError, QueryType,
-    ExternalTextureDescriptor, ExternalTextureParams, CompilationInfo, VertexBufferLayout,
-    VertexStepMode, VertexAttribute, ColorTargetState, DepthStencilState,
-    FrontFace, Face, PolygonMode, PrimitiveTopology,
-    IndexFormat, BindGroupLayoutEntry, BindingType, BufferBindingType,
+    AddressMode, BindGroupLayoutEntry, BindingType, BufferAddress, BufferAsyncError,
+    BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, ColorTargetState,
+    CompareFunction, CompilationInfo, DepthStencilState, Extent3d, ExternalTextureDescriptor,
+    ExternalTextureParams, Face, FilterMode, FrontFace, IndexFormat, Label, MapMode, MapRangeError,
+    MipmapFilterMode, PolygonMode, PrimitiveTopology, QueryType, SamplerBorderColor,
+    SamplerDescriptor, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout,
+    VertexStepMode,
 };
 
 use super::command::{BindingResource, BufferBinding};
@@ -39,13 +40,12 @@ pub(crate) struct LayoutSlotInfo {
 pub(crate) struct GlesShaderStage<'a> {
     pub(crate) stage: naga::ShaderStage,
     pub(crate) source: &'a str,
+    pub(crate) module: &'a naga::Module,
+    pub(crate) module_info: &'a naga::valid::ModuleInfo,
     pub(crate) entry_point: Option<&'a str>,
     pub(crate) source_label: &'a str,
     pub(crate) constants: &'a [(&'a str, f64)],
 }
-
-
-
 
 pub(crate) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u64) -> Range<u64> {
     let start = match bounds.start_bound() {
@@ -59,6 +59,48 @@ pub(crate) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u6
         Bound::Unbounded => total,
     };
     start..end.max(start)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device caches
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) struct PooledFbo {
+    pub(crate) fbo: glow::Framebuffer,
+    pub(crate) signature: Option<u64>,
+}
+
+/// Reusable GL framebuffer names. All GL access is serialized by the device lock.
+pub(crate) struct GlesPool {
+    pub(crate) fbos: Mutex<Vec<PooledFbo>>,
+}
+
+impl GlesPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            fbos: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn clear_gl(&self, gl: &glow::Context) {
+        let entries = std::mem::take(&mut *self.fbos.lock().unwrap_or_else(|e| e.into_inner()));
+        for entry in entries {
+            unsafe { gl.delete_framebuffer(entry.fbo) };
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TextureAliasKey {
+    pub(crate) format: TextureFormat,
+    pub(crate) base_mip: u32,
+    pub(crate) mip_count: u32,
+}
+
+pub(crate) struct TextureAlias {
+    pub(crate) texture: glow::NativeTexture,
+    pub(crate) generation: u64,
+    pub(crate) level_count: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -96,15 +138,14 @@ impl GlesBufferInner {
                                 );
                                 // WebGPU buffers are zero-initialized; glBufferData with only a
                                 // size leaves the GLES contents undefined.
-                                let zeros = [0u8; 4096];
                                 let mut offset = 0usize;
                                 let size = desc.size as usize;
                                 while offset < size {
-                                    let n = (size - offset).min(zeros.len());
+                                    let n = (size - offset).min(ZERO_BLOCK.len());
                                     gl.buffer_sub_data_u8_slice(
                                         glow::ARRAY_BUFFER,
                                         offset as i32,
-                                        &zeros[..n],
+                                        &ZERO_BLOCK[..n],
                                     );
                                     offset += n;
                                 }
@@ -113,7 +154,9 @@ impl GlesBufferInner {
                             Some(buf)
                         }
                         Err(err) => {
-                            shared.hub.report_oom(format!("GLES create_buffer failed: {err}"));
+                            shared
+                                .hub
+                                .report_oom(format!("GLES create_buffer failed: {err}"));
                             None
                         }
                     }
@@ -143,7 +186,9 @@ impl GlesBufferInner {
     pub(crate) fn upload_all(&self) {
         let Some(buf) = self.gl_buffer() else { return };
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(gl) = self.shared.lock_gl() else { return };
+        let Ok(gl) = self.shared.lock_gl() else {
+            return;
+        };
         if data.is_empty() {
             return;
         }
@@ -156,7 +201,9 @@ impl GlesBufferInner {
 
     pub(crate) fn upload_range(&self, offset: u64, bytes: &[u8]) {
         let Some(buf) = self.gl_buffer() else { return };
-        let Ok(gl) = self.shared.lock_gl() else { return };
+        let Ok(gl) = self.shared.lock_gl() else {
+            return;
+        };
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset as i32, bytes);
@@ -243,13 +290,19 @@ impl PartialEq for Buffer {
 impl Eq for Buffer {}
 
 impl Buffer {
-    pub(crate) fn new(shared: Arc<super::GlesDeviceShared>, desc: &BufferDescriptor<Label<'_>>) -> Self {
+    pub(crate) fn new(
+        shared: Arc<super::GlesDeviceShared>,
+        desc: &BufferDescriptor<Label<'_>>,
+    ) -> Self {
         let hub = Arc::clone(&shared.hub);
         if desc.usage.is_empty() {
             hub.report_validation("buffer usage must not be empty");
             return Self::invalid(Arc::clone(&shared), desc.size, desc.usage, &hub);
         }
-        if desc.usage.contains(BufferUsages::MAP_READ | BufferUsages::MAP_WRITE) {
+        if desc
+            .usage
+            .contains(BufferUsages::MAP_READ | BufferUsages::MAP_WRITE)
+        {
             hub.report_validation("buffer usage must not combine MAP_READ and MAP_WRITE");
             return Self::invalid(Arc::clone(&shared), desc.size, desc.usage, &hub);
         }
@@ -285,9 +338,13 @@ impl Buffer {
     }
 
     #[must_use]
-    pub fn size(&self) -> BufferAddress { self.inner.size }
+    pub fn size(&self) -> BufferAddress {
+        self.inner.size
+    }
     #[must_use]
-    pub fn usage(&self) -> BufferUsages { self.inner.usage }
+    pub fn usage(&self) -> BufferUsages {
+        self.inner.usage
+    }
 
     pub(crate) fn is_valid(&self) -> bool {
         self.inner.gl_buffer().is_some() && !self.inner.destroyed.load(Ordering::Acquire)
@@ -370,9 +427,21 @@ pub struct BufferSlice<'a> {
 }
 
 impl<'a> BufferSlice<'a> {
-    #[inline] #[must_use] pub fn buffer(&self) -> &'a Buffer { self.buffer }
-    #[inline] #[must_use] pub fn offset(&self) -> BufferAddress { self.offset }
-    #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.size }
+    #[inline]
+    #[must_use]
+    pub fn buffer(&self) -> &'a Buffer {
+        self.buffer
+    }
+    #[inline]
+    #[must_use]
+    pub fn offset(&self) -> BufferAddress {
+        self.offset
+    }
+    #[inline]
+    #[must_use]
+    pub fn size(&self) -> BufferAddress {
+        self.size
+    }
 
     pub fn map_async(
         &self,
@@ -410,7 +479,9 @@ pub struct BufferView {
 impl Deref for BufferView {
     type Target = [u8];
     #[inline]
-    fn deref(&self) -> &[u8] { &self.bytes }
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 pub struct BufferViewMut {
@@ -421,7 +492,10 @@ pub struct BufferViewMut {
 
 impl fmt::Debug for BufferViewMut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesBufferViewMut").field("offset", &self.offset).field("len", &self.bytes.len()).finish()
+        f.debug_struct("GlesBufferViewMut")
+            .field("offset", &self.offset)
+            .field("len", &self.bytes.len())
+            .finish()
     }
 }
 
@@ -438,12 +512,16 @@ impl BufferViewMut {
 impl Deref for BufferViewMut {
     type Target = [u8];
     #[inline]
-    fn deref(&self) -> &[u8] { &self.bytes }
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl DerefMut for BufferViewMut {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
 }
 
 impl Drop for BufferViewMut {
@@ -469,24 +547,34 @@ impl<'a> QueueWriteBufferView<'a> {
         offset: BufferAddress,
         len: usize,
     ) -> Self {
-        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+        Self {
+            queue,
+            buffer,
+            offset,
+            bytes: vec![0u8; len],
+        }
     }
 }
 
 impl Deref for QueueWriteBufferView<'_> {
     type Target = [u8];
     #[inline]
-    fn deref(&self) -> &[u8] { &self.bytes }
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl DerefMut for QueueWriteBufferView<'_> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
 }
 
 impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
-        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+        self.queue
+            .write_buffer(self.buffer, self.offset, &self.bytes);
     }
 }
 
@@ -505,6 +593,8 @@ pub(crate) struct GlesTextureInner {
     pub(crate) usage: TextureUsages,
     pub(crate) view_formats: Vec<TextureFormat>,
     pub(crate) is_srgb: bool,
+    pub(crate) aliases: Mutex<HashMap<TextureAliasKey, TextureAlias>>,
+    pub(crate) content_generation: AtomicU64,
 }
 
 impl GlesTextureInner {
@@ -512,10 +602,28 @@ impl GlesTextureInner {
         *self.kind.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.content_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn touch(&self) -> u64 {
+        self.content_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub(crate) fn destroy_gl(&self) {
+        let aliases: Vec<glow::NativeTexture> =
+            std::mem::take(&mut *self.aliases.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_values()
+                .map(|alias| alias.texture)
+                .collect();
         let kind = self.kind.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tex) = kind {
-            self.shared.with_gl(|gl| unsafe { gl.delete_texture(tex) });
+            self.shared.with_gl(|gl| unsafe {
+                for alias in aliases {
+                    gl.delete_texture(alias);
+                }
+                gl.delete_texture(tex);
+            });
         }
     }
 }
@@ -542,20 +650,49 @@ impl fmt::Debug for Texture {
 }
 
 impl PartialEq for Texture {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 impl Eq for Texture {}
 
 impl Texture {
-    #[must_use] pub fn size(&self) -> Extent3d { self.inner.size }
-    #[must_use] pub fn width(&self) -> u32 { self.inner.size.width }
-    #[must_use] pub fn height(&self) -> u32 { self.inner.size.height }
-    #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.inner.size.depth_or_array_layers }
-    #[must_use] pub fn mip_level_count(&self) -> u32 { self.inner.mip_level_count }
-    #[must_use] pub fn sample_count(&self) -> u32 { self.inner.sample_count }
-    #[must_use] pub fn dimension(&self) -> TextureDimension { self.inner.dimension }
-    #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
-    #[must_use] pub fn usage(&self) -> TextureUsages { self.inner.usage }
+    #[must_use]
+    pub fn size(&self) -> Extent3d {
+        self.inner.size
+    }
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.inner.size.width
+    }
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.inner.size.height
+    }
+    #[must_use]
+    pub fn depth_or_array_layers(&self) -> u32 {
+        self.inner.size.depth_or_array_layers
+    }
+    #[must_use]
+    pub fn mip_level_count(&self) -> u32 {
+        self.inner.mip_level_count
+    }
+    #[must_use]
+    pub fn sample_count(&self) -> u32 {
+        self.inner.sample_count
+    }
+    #[must_use]
+    pub fn dimension(&self) -> TextureDimension {
+        self.inner.dimension
+    }
+    #[must_use]
+    pub fn format(&self) -> TextureFormat {
+        self.inner.format
+    }
+    #[must_use]
+    pub fn usage(&self) -> TextureUsages {
+        self.inner.usage
+    }
 
     #[must_use]
     pub fn as_image_copy(&self) -> crate::types::TexelCopyTextureInfo<&Self> {
@@ -570,7 +707,9 @@ impl Texture {
     #[must_use]
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
         let format = desc.format.unwrap_or(self.inner.format);
-        let base = desc.base_mip_level.min(self.inner.mip_level_count.saturating_sub(1));
+        let base = desc
+            .base_mip_level
+            .min(self.inner.mip_level_count.saturating_sub(1));
         let count = desc
             .mip_level_count
             .unwrap_or(self.inner.mip_level_count.saturating_sub(base))
@@ -640,7 +779,9 @@ impl Eq for TextureView {}
 impl TextureView {
     #[inline]
     #[must_use]
-    pub fn texture(&self) -> &Texture { &self.texture }
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
 }
 
 pub(crate) struct GlesSamplerInner {
@@ -667,7 +808,10 @@ impl PartialEq for Sampler {
 impl Eq for Sampler {}
 
 impl Sampler {
-    pub(crate) fn new(shared: Arc<super::GlesDeviceShared>, desc: &SamplerDescriptor<Label<'_>>) -> Self {
+    pub(crate) fn new(
+        shared: Arc<super::GlesDeviceShared>,
+        desc: &SamplerDescriptor<Label<'_>>,
+    ) -> Self {
         let raw = match shared.lock_gl() {
             Ok(gl) => unsafe {
                 let s = gl.create_sampler();
@@ -675,9 +819,15 @@ impl Sampler {
                     Ok(s) => {
                         let min = match (desc.min_filter, desc.mipmap_filter) {
                             (FilterMode::Nearest, MipmapFilterMode::Nearest) => glow::NEAREST,
-                            (FilterMode::Nearest, MipmapFilterMode::Linear) => glow::NEAREST_MIPMAP_LINEAR,
-                            (FilterMode::Linear, MipmapFilterMode::Nearest) => glow::LINEAR_MIPMAP_NEAREST,
-                            (FilterMode::Linear, MipmapFilterMode::Linear) => glow::LINEAR_MIPMAP_LINEAR,
+                            (FilterMode::Nearest, MipmapFilterMode::Linear) => {
+                                glow::NEAREST_MIPMAP_LINEAR
+                            }
+                            (FilterMode::Linear, MipmapFilterMode::Nearest) => {
+                                glow::LINEAR_MIPMAP_NEAREST
+                            }
+                            (FilterMode::Linear, MipmapFilterMode::Linear) => {
+                                glow::LINEAR_MIPMAP_LINEAR
+                            }
                         };
                         let mag = match desc.mag_filter {
                             FilterMode::Nearest => glow::NEAREST,
@@ -691,12 +841,26 @@ impl Sampler {
                             AddressMode::MirrorRepeat => glow::MIRRORED_REPEAT,
                             AddressMode::ClampToBorder => glow::CLAMP_TO_BORDER,
                         };
-                        gl.sampler_parameter_i32(s, glow::TEXTURE_WRAP_S, map_addr(desc.address_mode_u) as i32);
-                        gl.sampler_parameter_i32(s, glow::TEXTURE_WRAP_T, map_addr(desc.address_mode_v) as i32);
-                        gl.sampler_parameter_i32(s, glow::TEXTURE_WRAP_R, map_addr(desc.address_mode_w) as i32);
+                        gl.sampler_parameter_i32(
+                            s,
+                            glow::TEXTURE_WRAP_S,
+                            map_addr(desc.address_mode_u) as i32,
+                        );
+                        gl.sampler_parameter_i32(
+                            s,
+                            glow::TEXTURE_WRAP_T,
+                            map_addr(desc.address_mode_v) as i32,
+                        );
+                        gl.sampler_parameter_i32(
+                            s,
+                            glow::TEXTURE_WRAP_R,
+                            map_addr(desc.address_mode_w) as i32,
+                        );
                         if let Some(border) = desc.border_color {
                             let c = match border {
-                                SamplerBorderColor::TransparentBlack | SamplerBorderColor::Zero => [0.0, 0.0, 0.0, 0.0],
+                                SamplerBorderColor::TransparentBlack | SamplerBorderColor::Zero => {
+                                    [0.0, 0.0, 0.0, 0.0]
+                                }
                                 SamplerBorderColor::OpaqueBlack => [0.0, 0.0, 0.0, 1.0],
                                 SamplerBorderColor::OpaqueWhite => [1.0, 1.0, 1.0, 1.0],
                             };
@@ -705,10 +869,18 @@ impl Sampler {
                         gl.sampler_parameter_f32(s, glow::TEXTURE_MIN_LOD, desc.lod_min_clamp);
                         gl.sampler_parameter_f32(s, glow::TEXTURE_MAX_LOD, desc.lod_max_clamp);
                         if desc.anisotropy_clamp > 1 {
-                            gl.sampler_parameter_i32(s, glow::TEXTURE_MAX_ANISOTROPY, desc.anisotropy_clamp as i32);
+                            gl.sampler_parameter_i32(
+                                s,
+                                glow::TEXTURE_MAX_ANISOTROPY,
+                                desc.anisotropy_clamp as i32,
+                            );
                         }
                         if let Some(compare) = desc.compare {
-                            gl.sampler_parameter_i32(s, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
+                            gl.sampler_parameter_i32(
+                                s,
+                                glow::TEXTURE_COMPARE_MODE,
+                                glow::COMPARE_REF_TO_TEXTURE as i32,
+                            );
                             let func = match compare {
                                 CompareFunction::Never => glow::NEVER,
                                 CompareFunction::Less => glow::LESS,
@@ -724,7 +896,9 @@ impl Sampler {
                         Some(s)
                     }
                     Err(e) => {
-                        shared.hub.report_internal(format!("GLES create_sampler failed: {e}"));
+                        shared
+                            .hub
+                            .report_internal(format!("GLES create_sampler failed: {e}"));
                         None
                     }
                 }
@@ -734,7 +908,12 @@ impl Sampler {
                 None
             }
         };
-        Self { inner: Arc::new(GlesSamplerInner { shared, gl: Mutex::new(raw) }) }
+        Self {
+            inner: Arc::new(GlesSamplerInner {
+                shared,
+                gl: Mutex::new(raw),
+            }),
+        }
     }
 }
 
@@ -754,6 +933,8 @@ impl Drop for GlesSamplerInner {
 pub struct ShaderModule {
     pub(crate) shared: Arc<super::GlesDeviceShared>,
     pub(crate) source: Option<Arc<str>>,
+    pub(crate) module: Option<Arc<naga::Module>>,
+    pub(crate) module_info: Option<Arc<naga::valid::ModuleInfo>>,
     pub(crate) label: Option<String>,
 }
 
@@ -776,7 +957,9 @@ impl Eq for ShaderModule {}
 
 impl ShaderModule {
     pub fn get_compilation_info(&self) -> core::future::Ready<CompilationInfo> {
-        core::future::ready(CompilationInfo { messages: Vec::new() })
+        core::future::ready(CompilationInfo {
+            messages: Vec::new(),
+        })
     }
 }
 
@@ -797,14 +980,19 @@ impl fmt::Debug for BindGroupLayout {
     }
 }
 impl PartialEq for BindGroupLayout {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 impl Eq for BindGroupLayout {}
 
 impl BindGroupLayout {
     pub(crate) fn new(entries: &[BindGroupLayoutEntry], slots: Vec<(u8, Option<u32>)>) -> Self {
         Self {
-            inner: Arc::new(GlesBindGroupLayoutInner { entries: entries.to_vec(), slots }),
+            inner: Arc::new(GlesBindGroupLayoutInner {
+                entries: entries.to_vec(),
+                slots,
+            }),
         }
     }
 }
@@ -827,7 +1015,9 @@ impl fmt::Debug for PipelineLayout {
     }
 }
 impl PartialEq for PipelineLayout {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 impl Eq for PipelineLayout {}
 
@@ -842,7 +1032,11 @@ pub(crate) struct GlesBindGroupInner {
 
 #[derive(Clone)]
 pub(crate) enum GlesBoundResource {
-    Buffer { buffer: Arc<GlesBufferInner>, offset: u64, size: u64 },
+    Buffer {
+        buffer: Arc<GlesBufferInner>,
+        offset: u64,
+        size: u64,
+    },
     Sampler(glow::NativeSampler),
     TextureView(TextureView),
     External(crate::types::ExternalTextureParams),
@@ -864,7 +1058,9 @@ impl fmt::Debug for BindGroup {
     }
 }
 impl PartialEq for BindGroup {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 impl Eq for BindGroup {}
 
@@ -874,11 +1070,15 @@ pub struct QueueWriteBufferViewMarker;
 pub struct PipelineCache;
 
 impl fmt::Debug for PipelineCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("GlesPipelineCache") }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GlesPipelineCache")
+    }
 }
 impl PipelineCache {
     #[must_use]
-    pub fn get_data(&self) -> Option<Vec<u8>> { None }
+    pub fn get_data(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -894,7 +1094,9 @@ impl fmt::Debug for ExternalTexture {
 impl ExternalTexture {
     pub fn destroy(&self) {}
     pub(crate) fn new(desc: &ExternalTextureDescriptor<Label<'_>>) -> Self {
-        Self { params: ExternalTextureParams::from_desc(desc) }
+        Self {
+            params: ExternalTextureParams::from_desc(desc),
+        }
     }
 }
 
@@ -906,7 +1108,10 @@ pub struct QuerySet {
 
 impl fmt::Debug for QuerySet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesQuerySet").field("ty", &self.ty).field("count", &self.count).finish()
+        f.debug_struct("GlesQuerySet")
+            .field("ty", &self.ty)
+            .field("count", &self.count)
+            .finish()
     }
 }
 
@@ -997,7 +1202,9 @@ impl fmt::Debug for ComputePipeline {
     }
 }
 impl PartialEq for ComputePipeline {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 impl Eq for ComputePipeline {}
 
@@ -1015,16 +1222,22 @@ impl ComputePipeline {
 impl Drop for GlesComputePipelineInner {
     fn drop(&mut self) {
         if let Some(program) = self.program.take() {
-            self.shared.with_gl(|gl| unsafe { gl.delete_program(program) });
+            self.shared
+                .with_gl(|gl| unsafe { gl.delete_program(program) });
         }
     }
 }
 
-
 pub(crate) fn binding_class(ty: BindingType) -> SlotClass {
     match ty {
-        BindingType::Buffer { ty: BufferBindingType::Uniform, .. } => SlotClass::UniformBuffer,
-        BindingType::Buffer { ty: BufferBindingType::Storage { .. }, .. } => SlotClass::StorageBuffer,
+        BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            ..
+        } => SlotClass::UniformBuffer,
+        BindingType::Buffer {
+            ty: BufferBindingType::Storage { .. },
+            ..
+        } => SlotClass::StorageBuffer,
         BindingType::Texture { .. } => SlotClass::Texture,
         BindingType::Sampler(_) => SlotClass::Sampler,
         BindingType::StorageTexture { .. } => SlotClass::StorageImage,
@@ -1058,8 +1271,16 @@ pub(crate) fn map_gl_internal_format(format: TextureFormat) -> Option<(u32, u32,
         F::Rgba8Sint => (glow::RGBA8I, glow::RGBA_INTEGER, glow::BYTE),
         F::Bgra8Unorm => (glow::RGBA8, glow::BGRA, glow::UNSIGNED_BYTE),
         F::Bgra8UnormSrgb => (glow::SRGB8_ALPHA8, glow::BGRA, glow::UNSIGNED_BYTE),
-        F::Rgb10a2Unorm => (glow::RGB10_A2, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV),
-        F::Rgb10a2Uint => (glow::RGB10_A2UI, glow::RGBA_INTEGER, glow::UNSIGNED_INT_2_10_10_10_REV),
+        F::Rgb10a2Unorm => (
+            glow::RGB10_A2,
+            glow::RGBA,
+            glow::UNSIGNED_INT_2_10_10_10_REV,
+        ),
+        F::Rgb10a2Uint => (
+            glow::RGB10_A2UI,
+            glow::RGBA_INTEGER,
+            glow::UNSIGNED_INT_2_10_10_10_REV,
+        ),
         F::Rgba16Float => (glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
         F::Rgba16Unorm => (glow::RGBA16, glow::RGBA, glow::UNSIGNED_SHORT),
         F::Rgba16Snorm => (glow::RGBA16_SNORM, glow::RGBA, glow::SHORT),
@@ -1072,11 +1293,27 @@ pub(crate) fn map_gl_internal_format(format: TextureFormat) -> Option<(u32, u32,
         F::Rg32Uint => (glow::RG32UI, glow::RG_INTEGER, glow::UNSIGNED_INT),
         F::Rg32Sint => (glow::RG32I, glow::RG_INTEGER, glow::INT),
         F::Rg32Float => (glow::RG32F, glow::RG, glow::FLOAT),
-        F::Depth16Unorm => (glow::DEPTH_COMPONENT16, glow::DEPTH_COMPONENT, glow::UNSIGNED_SHORT),
+        F::Depth16Unorm => (
+            glow::DEPTH_COMPONENT16,
+            glow::DEPTH_COMPONENT,
+            glow::UNSIGNED_SHORT,
+        ),
         F::Depth32Float => (glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
-        F::Depth24Plus => (glow::DEPTH_COMPONENT24, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT),
-        F::Depth24PlusStencil8 => (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
-        F::Stencil8 => (glow::STENCIL_INDEX8, glow::STENCIL_INDEX, glow::UNSIGNED_BYTE),
+        F::Depth24Plus => (
+            glow::DEPTH_COMPONENT24,
+            glow::DEPTH_COMPONENT,
+            glow::UNSIGNED_INT,
+        ),
+        F::Depth24PlusStencil8 => (
+            glow::DEPTH24_STENCIL8,
+            glow::DEPTH_STENCIL,
+            glow::UNSIGNED_INT_24_8,
+        ),
+        F::Stencil8 => (
+            glow::STENCIL_INDEX8,
+            glow::STENCIL_INDEX,
+            glow::UNSIGNED_BYTE,
+        ),
         F::Rgba16Uint => (glow::RGBA16UI, glow::RGBA_INTEGER, glow::UNSIGNED_SHORT),
         F::Rgba16Sint => (glow::RGBA16I, glow::RGBA_INTEGER, glow::SHORT),
         F::Rg16Uint => (glow::RG16UI, glow::RG_INTEGER, glow::UNSIGNED_SHORT),
@@ -1086,6 +1323,7 @@ pub(crate) fn map_gl_internal_format(format: TextureFormat) -> Option<(u32, u32,
     Some(v)
 }
 
+const ZERO_BLOCK: [u8; 256 * 1024] = [0; 256 * 1024];
 
 fn zero_init_texture(
     shared: &Arc<super::GlesDeviceShared>,
@@ -1104,7 +1342,20 @@ fn zero_init_texture(
         .allowed_usages
         .contains(TextureUsages::RENDER_ATTACHMENT);
     if renderable {
-        let Ok(fbo) = (unsafe { gl.create_framebuffer() }) else { return };
+        let pooled = shared
+            .pool
+            .fbos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map(|entry| entry.fbo);
+        let fbo = match pooled {
+            Some(fbo) => fbo,
+            None => match unsafe { gl.create_framebuffer() } {
+                Ok(fbo) => fbo,
+                Err(_) => return,
+            },
+        };
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.disable(glow::SCISSOR_TEST);
@@ -1153,7 +1404,16 @@ fn zero_init_texture(
                 }
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
+        }
+        let mut pool = shared.pool.fbos.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 16 {
+            pool.push(PooledFbo {
+                fbo,
+                signature: None,
+            });
+        } else {
+            drop(pool);
+            unsafe { gl.delete_framebuffer(fbo) };
         }
         return;
     }
@@ -1165,18 +1425,28 @@ fn zero_init_texture(
         for level in 0..levels {
             let w = (width >> level).max(1);
             let h = (height >> level).max(1);
-            let zeros = vec![0u8; w as usize * h as usize * bpp];
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                level as i32,
-                0,
-                0,
-                w as i32,
-                h as i32,
-                gl_fmt,
-                gl_ty,
-                glow::PixelUnpackData::Slice(Some(&zeros)),
-            );
+            let row_bytes = w as usize * bpp;
+            let mut y = 0u32;
+            while y < h {
+                let rows = if row_bytes == 0 {
+                    h - y
+                } else {
+                    (ZERO_BLOCK.len() / row_bytes).clamp(1, (h - y) as usize) as u32
+                };
+                let bytes = (row_bytes * rows as usize).min(ZERO_BLOCK.len());
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    level as i32,
+                    0,
+                    y as i32,
+                    w as i32,
+                    rows.min(h - y) as i32,
+                    gl_fmt,
+                    gl_ty,
+                    glow::PixelUnpackData::Slice(Some(&ZERO_BLOCK[..bytes])),
+                );
+                y += rows;
+            }
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
     }
@@ -1198,25 +1468,60 @@ pub(crate) fn create_texture_inner(
                     // to linear filtering as WebGPU's default sampler does.
                     let is_integer = matches!(
                         fmt,
-                        TextureFormat::R8Uint | TextureFormat::R8Sint
-                            | TextureFormat::Rg8Uint | TextureFormat::Rg8Sint
-                            | TextureFormat::R16Uint | TextureFormat::R16Sint
-                            | TextureFormat::Rg16Uint | TextureFormat::Rg16Sint
-                            | TextureFormat::Rgba8Uint | TextureFormat::Rgba8Sint
-                            | TextureFormat::R32Uint | TextureFormat::R32Sint
-                            | TextureFormat::Rg32Uint | TextureFormat::Rg32Sint
-                            | TextureFormat::Rgba16Uint | TextureFormat::Rgba16Sint
-                            | TextureFormat::Rgba32Uint | TextureFormat::Rgba32Sint
+                        TextureFormat::R8Uint
+                            | TextureFormat::R8Sint
+                            | TextureFormat::Rg8Uint
+                            | TextureFormat::Rg8Sint
+                            | TextureFormat::R16Uint
+                            | TextureFormat::R16Sint
+                            | TextureFormat::Rg16Uint
+                            | TextureFormat::Rg16Sint
+                            | TextureFormat::Rgba8Uint
+                            | TextureFormat::Rgba8Sint
+                            | TextureFormat::R32Uint
+                            | TextureFormat::R32Sint
+                            | TextureFormat::Rg32Uint
+                            | TextureFormat::Rg32Sint
+                            | TextureFormat::Rgba16Uint
+                            | TextureFormat::Rgba16Sint
+                            | TextureFormat::Rgba32Uint
+                            | TextureFormat::Rgba32Sint
                             | TextureFormat::Rgb10a2Uint
                     );
-                    let base_filter = if is_integer { glow::NEAREST } else { glow::LINEAR };
+                    let base_filter = if is_integer {
+                        glow::NEAREST
+                    } else {
+                        glow::LINEAR
+                    };
                     unsafe {
                         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, base_filter as i32);
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, base_filter as i32);
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_S,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_T,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MIN_FILTER,
+                            base_filter as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MAG_FILTER,
+                            base_filter as i32,
+                        );
                         let levels = desc.mip_level_count.max(1);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MAX_LEVEL,
+                            levels.saturating_sub(1) as i32,
+                        );
                         gl.tex_storage_2d(
                             glow::TEXTURE_2D,
                             levels as i32,
@@ -1239,13 +1544,15 @@ pub(crate) fn create_texture_inner(
                     }
                     raw = Some(tex);
                 }
-                Err(err) => shared.hub.report_oom(format!("GLES create_texture failed: {err}")),
+                Err(err) => shared
+                    .hub
+                    .report_oom(format!("GLES create_texture failed: {err}")),
             }
         }
     } else {
-        shared
-            .hub
-            .report_validation(format!("GLES backend does not support texture format {fmt:?}"));
+        shared.hub.report_validation(format!(
+            "GLES backend does not support texture format {fmt:?}"
+        ));
     }
     Arc::new(GlesTextureInner {
         shared,
@@ -1258,7 +1565,7 @@ pub(crate) fn create_texture_inner(
         usage: desc.usage,
         view_formats: desc.view_formats.to_vec(),
         is_srgb: fmt.is_srgb(),
+        aliases: Mutex::new(HashMap::new()),
+        content_generation: AtomicU64::new(0),
     })
 }
-
-

@@ -718,7 +718,10 @@ fn make_pinned_vulkan(
             PINNED_SLOT_SHADOW => pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
             PINNED_SLOT_GLYPH => pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
             PINNED_SLOT_IMAGE => pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
-            PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
+            PINNED_SLOT_IMAGE_FAST => {
+                let wgsl = crate::dxbc::gl_image_fast_wgsl(device, image_fast_wgsl());
+                slot(wgsl.as_ref(), "uber pinned image fast")
+            }
             PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
             PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
             PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {

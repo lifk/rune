@@ -11,45 +11,46 @@
 
 pub mod command;
 pub mod egl;
+pub mod profile;
 pub mod resources;
 pub mod shader;
 
-use core::fmt;
 use core::cell::Cell;
+use core::fmt;
 use core::future::{Ready, ready};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use glow::HasContext as _;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 use crate::error_hub::ErrorHub;
+use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, BufferAddress, BufferDescriptor, BufferSize,
-    DeviceDescriptor, DeviceKey, DeviceLostReason, DeviceType, DisplayHdrInfo, ErrorFilter,
-    Extent3d, Features, InternalCounters, Limits, InstanceDescriptor,
-    PollError, PollStatus, PollType, PresentationTimestamp, QuerySetDescriptor,
+    CompositeAlphaMode, DeviceDescriptor, DeviceKey, DeviceLostReason, DeviceType, DisplayHdrInfo,
+    ErrorFilter, Extent3d, Features, InstanceDescriptor, InternalCounters, Limits, PollError,
+    PollStatus, PollType, PresentMode, PresentationTimestamp, QuerySetDescriptor,
     RequestAdapterError, RequestAdapterOptions, RequestDeviceError, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, SubmissionIndex, SurfaceCapabilities,
-    SurfaceColorSpace, SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities,
-    SurfaceTarget, SurfaceTargetUnsafe, TextureDimension, TextureFormat,
-    TextureFormatFeatures, TextureUsages, TextureViewDescriptor, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, WgslLanguageFeatures,
-    CompositeAlphaMode, PresentMode,
+    ShaderModuleDescriptor, ShaderSource, SubmissionIndex, SurfaceCapabilities, SurfaceColorSpace,
+    SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities, SurfaceTarget,
+    SurfaceTargetUnsafe, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDimension,
+    TextureFormat, TextureFormatFeatures, TextureUsages, TextureViewDescriptor,
+    WgslLanguageFeatures,
 };
-use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 
-use self::egl::{GlesContext, GlesDisplay, WaylandEglWindow};
-use self::resources::{
-    BindGroup, BindGroupLayout, Buffer, ComputePipeline, ExternalTexture,
-    GlesBindGroupInner, GlesBoundResource, GlesPipelineLayoutInner,
-    GlesRenderPipelineInner, GlesShaderStage, GlesTextureInner, LayoutInfo, LayoutSlotInfo,
-    PipelineCache, PipelineLayout, QueueWriteBufferView, QuerySet, RenderPipeline, Sampler,
-    ShaderModule, SlotClass, Texture, TextureView, binding_class, create_texture_inner,
-};
 use self::command::{
     BindGroupDescriptor, BindGroupLayoutDescriptor, CommandBuffer, CommandEncoder,
     ComputePipelineDescriptor, PipelineLayoutDescriptor, RenderPipelineDescriptor,
+};
+use self::egl::{GlesContext, GlesDisplay, WaylandEglWindow};
+use self::resources::{
+    BindGroup, BindGroupLayout, Buffer, ComputePipeline, ExternalTexture, GlesBindGroupInner,
+    GlesBoundResource, GlesPipelineLayoutInner, GlesRenderPipelineInner, GlesShaderStage,
+    GlesTextureInner, LayoutInfo, LayoutSlotInfo, PipelineCache, PipelineLayout, QuerySet,
+    QueueWriteBufferView, RenderPipeline, Sampler, ShaderModule, SlotClass, Texture, TextureView,
+    binding_class, create_texture_inner,
 };
 
 pub(crate) struct GlLock<'a> {
@@ -100,6 +101,9 @@ pub(crate) struct GlesDeviceShared {
     pub(crate) max_color_attachments: u32,
     next_submission: AtomicU64,
     pub(crate) enabled_attribs: AtomicU32,
+    pub(crate) profile: profile::GlesProfile,
+    pub(crate) pool: resources::GlesPool,
+    pub(crate) program_cache: Mutex<HashMap<u64, Weak<shader::GlesProgramInner>>>,
 }
 
 impl fmt::Debug for GlesDeviceShared {
@@ -111,12 +115,21 @@ impl fmt::Debug for GlesDeviceShared {
     }
 }
 
+impl Drop for GlesDeviceShared {
+    fn drop(&mut self) {
+        let _ = self.with_gl(|gl| self.pool.clear_gl(gl));
+    }
+}
+
 impl GlesDeviceShared {
     pub(crate) fn lock_gl(&self) -> Result<GlLock<'_>, String> {
         let guard = self.gl_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.context.make_current(None)?;
         CURRENT_GL_OWNER.with(|owner| owner.set(self as *const Self as usize));
-        Ok(GlLock { shared: self, _guard: guard })
+        Ok(GlLock {
+            shared: self,
+            _guard: guard,
+        })
     }
 
     /// Runs a GL deletion or query callback with the context locked and current. When the
@@ -162,7 +175,9 @@ impl fmt::Debug for Instance {
 }
 
 impl PartialEq for Instance {
-    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 impl Eq for Instance {}
 
@@ -192,7 +207,9 @@ impl Instance {
                 features: Features::empty(),
                 limits: Limits::downlevel_defaults(),
                 max_texture_size: 0,
-                error: Some(Arc::from("GLES backend not selected by instance descriptor")),
+                error: Some(Arc::from(
+                    "GLES backend not selected by instance descriptor",
+                )),
             };
         }
         let display_ptr = raw_wl_display(&desc);
@@ -221,8 +238,12 @@ impl Instance {
                         let soft = renderer.to_ascii_lowercase().contains("llvmpipe")
                             || renderer.to_ascii_lowercase().contains("softpipe")
                             || renderer.to_ascii_lowercase().contains("swiftshader");
-                        let max_tex = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.max(2048) as u32;
-                        let max_attachments = unsafe { gl.get_parameter_i32(glow::MAX_COLOR_ATTACHMENTS) }.clamp(1, 8) as u32;
+                        let max_tex = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }
+                            .max(2048) as u32;
+                        let max_attachments = unsafe {
+                            gl.get_parameter_i32(glow::MAX_COLOR_ATTACHMENTS)
+                        }
+                        .clamp(1, 8) as u32;
                         let mut limits = Limits::downlevel_defaults();
                         limits.max_texture_dimension_1d = max_tex;
                         limits.max_texture_dimension_2d = max_tex;
@@ -230,12 +251,17 @@ impl Instance {
                         limits.max_color_attachment_bytes_per_sample = 16;
                         let features = Features::empty();
                         let mut info = AdapterInfo::new(
-                            if soft { DeviceType::Cpu } else { DeviceType::IntegratedGpu },
+                            if soft {
+                                DeviceType::Cpu
+                            } else {
+                                DeviceType::IntegratedGpu
+                            },
                             Backend::Gl,
                         );
                         info.name = renderer;
                         info.driver = vendor;
-                        info.driver_info = format!("{gl_version}; GLES {}.{}", version.major, version.minor);
+                        info.driver_info =
+                            format!("{gl_version}; GLES {}.{}", version.major, version.minor);
                         info.subgroup_min_size = 0;
                         info.subgroup_max_size = 0;
                         drop(context);
@@ -349,7 +375,6 @@ impl Instance {
                 .window_handle()
                 .map_err(|e| crate::types::CreateSurfaceError::from_message(e.to_string()))?
                 .as_raw(),
-
         };
         let display = self.display.clone().ok_or_else(|| {
             crate::types::CreateSurfaceError::from_message("GLES display unavailable for surface")
@@ -371,7 +396,9 @@ impl Instance {
         &self,
         target: SurfaceTargetUnsafe,
     ) -> Result<Surface<'static>, crate::types::CreateSurfaceError> {
-        let SurfaceTargetUnsafe::RawHandle { raw_window_handle, .. } = target;
+        let SurfaceTargetUnsafe::RawHandle {
+            raw_window_handle, ..
+        } = target;
         let display = self.display.clone().ok_or_else(|| {
             crate::types::CreateSurfaceError::from_message("GLES display unavailable for surface")
         })?;
@@ -408,17 +435,25 @@ pub struct Adapter {
 
 impl fmt::Debug for Adapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesAdapter").field("info", &self.info).finish()
+        f.debug_struct("GlesAdapter")
+            .field("info", &self.info)
+            .finish()
     }
 }
 
 impl Adapter {
     #[must_use]
-    pub fn get_info(&self) -> AdapterInfo { self.info.clone() }
+    pub fn get_info(&self) -> AdapterInfo {
+        self.info.clone()
+    }
     #[must_use]
-    pub fn features(&self) -> Features { self.features }
+    pub fn features(&self) -> Features {
+        self.features
+    }
     #[must_use]
-    pub fn limits(&self) -> Limits { self.limits.clone() }
+    pub fn limits(&self) -> Limits {
+        self.limits.clone()
+    }
     #[must_use]
     pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         Arc::ptr_eq(&self.display, &surface.inner.display)
@@ -479,10 +514,20 @@ impl Adapter {
             max_color_attachments,
             next_submission: AtomicU64::new(0),
             enabled_attribs: AtomicU32::new(0),
+            profile: profile::GlesProfile::new(),
+            pool: resources::GlesPool::new(),
+            program_cache: Mutex::new(HashMap::new()),
         });
+        if shared.profile.enabled() {
+            if let Ok(gl) = shared.lock_gl() {
+                profile::log_context(&gl, shared.context.display.has_srgb);
+            }
+        }
         let _ = &self.max_texture_size;
         ready(Ok((
-            Device { shared: Arc::clone(&shared) },
+            Device {
+                shared: Arc::clone(&shared),
+            },
             Queue { shared },
         )))
     }
@@ -499,53 +544,93 @@ pub struct Device {
 
 impl fmt::Debug for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesDevice").field("key", &self.key()).finish()
+        f.debug_struct("GlesDevice")
+            .field("key", &self.key())
+            .finish()
     }
 }
 
 impl PartialEq for Device {
-    fn eq(&self, other: &Self) -> bool { self.key() == other.key() }
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
 }
 impl Eq for Device {}
 impl core::hash::Hash for Device {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) { self.key().hash(state); }
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 impl Device {
     #[must_use]
-    pub fn key(&self) -> DeviceKey { self.shared.key }
+    pub fn key(&self) -> DeviceKey {
+        self.shared.key
+    }
     #[must_use]
-    pub fn is_lost(&self) -> bool { self.shared.is_lost() }
+    pub fn is_lost(&self) -> bool {
+        self.shared.is_lost()
+    }
     #[must_use]
-    pub fn error_gen(&self) -> u64 { self.shared.hub.error_gen() }
+    pub fn error_gen(&self) -> u64 {
+        self.shared.hub.error_gen()
+    }
     #[must_use]
-    pub fn features(&self) -> Features { self.shared.features }
+    pub fn features(&self) -> Features {
+        self.shared.features
+    }
     #[must_use]
-    pub fn limits(&self) -> Limits { self.shared.limits.clone() }
+    pub fn limits(&self) -> Limits {
+        self.shared.limits.clone()
+    }
     #[must_use]
-    pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
+    pub fn adapter_info(&self) -> AdapterInfo {
+        self.shared.adapter_info.clone()
+    }
     #[must_use]
-    pub fn has_external_semaphore_fd(&self) -> bool { false }
+    pub fn has_external_semaphore_fd(&self) -> bool {
+        false
+    }
     #[must_use]
-    pub fn has_external_memory_dma_buf(&self) -> bool { false }
+    pub fn has_external_memory_dma_buf(&self) -> bool {
+        false
+    }
     #[must_use]
-    pub fn has_image_drm_format_modifier(&self) -> bool { false }
+    pub fn has_image_drm_format_modifier(&self) -> bool {
+        false
+    }
     #[must_use]
-    pub fn has_android_hardware_buffer(&self) -> bool { false }
+    pub fn has_android_hardware_buffer(&self) -> bool {
+        false
+    }
     #[must_use]
-    pub fn has_sampler_ycbcr_conversion(&self) -> bool { false }
+    pub fn has_sampler_ycbcr_conversion(&self) -> bool {
+        false
+    }
     #[must_use]
-    pub fn has_queue_family_foreign(&self) -> bool { false }
+    pub fn has_queue_family_foreign(&self) -> bool {
+        false
+    }
     #[must_use]
-    pub fn instance_api_version(&self) -> u32 { 0 }
+    pub fn instance_api_version(&self) -> u32 {
+        0
+    }
     #[must_use]
-    pub fn try_raw_vk_instance(&self) -> Option<&rune_vk_ffi::Instance> { None }
+    pub fn try_raw_vk_instance(&self) -> Option<&rune_vk_ffi::Instance> {
+        None
+    }
     #[must_use]
-    pub fn try_raw_physical_device(&self) -> Option<rune_vk_ffi::PhysicalDevice> { None }
+    pub fn try_raw_physical_device(&self) -> Option<rune_vk_ffi::PhysicalDevice> {
+        None
+    }
     #[must_use]
-    pub fn try_raw_vk_device(&self) -> Option<&rune_vk_ffi::Device> { None }
+    pub fn try_raw_vk_device(&self) -> Option<&rune_vk_ffi::Device> {
+        None
+    }
     #[must_use]
-    pub fn try_graphics_queue_family(&self) -> Option<u32> { None }
+    pub fn try_graphics_queue_family(&self) -> Option<u32> {
+        None
+    }
     #[must_use]
     pub fn raw_vk_instance(&self) -> &rune_vk_ffi::Instance {
         panic!("GLES device has no Vulkan instance")
@@ -587,7 +672,9 @@ impl Device {
         }
     }
     #[must_use]
-    pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
+    pub fn generate_allocator_report(&self) -> Option<AllocatorReport> {
+        None
+    }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         let _ = poll_type;
@@ -601,7 +688,10 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_texture(&self, desc: &crate::types::TextureDescriptor<crate::types::Label<'_>, &[TextureFormat]>) -> Texture {
+    pub fn create_texture(
+        &self,
+        desc: &crate::types::TextureDescriptor<crate::types::Label<'_>, &[TextureFormat]>,
+    ) -> Texture {
         let hub = Arc::clone(&self.shared.hub);
         if desc.size.width > self.shared.max_texture_size
             || desc.size.height > self.shared.max_texture_size
@@ -645,7 +735,10 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_bind_group_layout(&self, desc: &BindGroupLayoutDescriptor<'_>) -> BindGroupLayout {
+    pub fn create_bind_group_layout(
+        &self,
+        desc: &BindGroupLayoutDescriptor<'_>,
+    ) -> BindGroupLayout {
         BindGroupLayout::new(desc.entries, Vec::new())
     }
 
@@ -653,7 +746,10 @@ impl Device {
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> BindGroup {
         let mut entries = Vec::with_capacity(desc.layout.inner.entries.len());
         for layout_entry in &desc.layout.inner.entries {
-            let res = desc.entries.iter().find(|e| e.binding == layout_entry.binding);
+            let res = desc
+                .entries
+                .iter()
+                .find(|e| e.binding == layout_entry.binding);
             let bound = match res {
                 None => None,
                 Some(entry) => match &entry.resource {
@@ -706,8 +802,13 @@ impl Device {
         let mut binding_map: naga::back::glsl::BindingMap = Default::default();
         let mut groups = Vec::with_capacity(desc.bind_group_layouts.len());
         let mut group_infos = Vec::with_capacity(desc.bind_group_layouts.len());
-        let (mut uniform_slot, mut storage_slot, mut texture_slot, mut sampler_slot, mut image_slot) =
-            (0u8, 0u8, 0u8, 0u8, 0u8);
+        let (
+            mut uniform_slot,
+            mut storage_slot,
+            mut texture_slot,
+            mut sampler_slot,
+            mut image_slot,
+        ) = (0u8, 0u8, 0u8, 0u8, 0u8);
         for (group_index, group_opt) in desc.bind_group_layouts.iter().enumerate() {
             let Some(group_layout) = group_opt else {
                 groups.push(None);
@@ -729,12 +830,17 @@ impl Device {
                 let _ = counter;
                 let assigned = *slot;
                 if assigned == u8::MAX {
-                    self.shared.hub.report_validation("GLES pipeline layout exceeded binding slot limit");
+                    self.shared
+                        .hub
+                        .report_validation("GLES pipeline layout exceeded binding slot limit");
                 } else {
                     *slot = slot.saturating_add(1);
                 }
                 let dynamic_index = match entry.ty {
-                    crate::types::BindingType::Buffer { has_dynamic_offset: true, .. } => {
+                    crate::types::BindingType::Buffer {
+                        has_dynamic_offset: true,
+                        ..
+                    } => {
                         let idx = dynamic_index_in_group;
                         dynamic_index_in_group += 1;
                         Some(idx)
@@ -748,7 +854,10 @@ impl Device {
                     dynamic_index,
                 });
                 binding_map.insert(
-                    naga::ResourceBinding { group: group_index as u32, binding: entry.binding },
+                    naga::ResourceBinding {
+                        group: group_index as u32,
+                        binding: entry.binding,
+                    },
                     assigned,
                 );
             }
@@ -773,7 +882,13 @@ impl Device {
                     self.shared.hub.report_validation(
                         "GLES backend received a precompiled shader sentinel without WGSL source; enable wgsl-compiler",
                     );
-                    ShaderModule { shared: Arc::clone(&self.shared), source: None, label: desc.label.map(str::to_owned) }
+                    ShaderModule {
+                        shared: Arc::clone(&self.shared),
+                        source: None,
+                        module: None,
+                        module_info: None,
+                        label: desc.label.map(str::to_owned),
+                    }
                 } else {
                     match naga::front::wgsl::parse_str(src.as_ref()) {
                         Ok(module) => {
@@ -782,9 +897,11 @@ impl Device {
                                 naga::valid::Capabilities::all(),
                             );
                             match validator.validate(&module) {
-                                Ok(_) => ShaderModule {
+                                Ok(info) => ShaderModule {
                                     shared: Arc::clone(&self.shared),
                                     source: Some(Arc::from(src.as_ref())),
+                                    module: Some(Arc::new(module)),
+                                    module_info: Some(Arc::new(info)),
                                     label: desc.label.map(str::to_owned),
                                 },
                                 Err(err) => {
@@ -797,6 +914,8 @@ impl Device {
                                     ShaderModule {
                                         shared: Arc::clone(&self.shared),
                                         source: None,
+                                        module: None,
+                                        module_info: None,
                                         label: desc.label.map(str::to_owned),
                                     }
                                 }
@@ -806,12 +925,14 @@ impl Device {
                             if gles_log_enabled() {
                                 eprintln!("rune: gles shader parse failed: {err:?}");
                             }
-                            self.shared.hub.report_validation(format!(
-                                "WGSL parse failed: {err:?}"
-                            ));
+                            self.shared
+                                .hub
+                                .report_validation(format!("WGSL parse failed: {err:?}"));
                             ShaderModule {
                                 shared: Arc::clone(&self.shared),
                                 source: None,
+                                module: None,
+                                module_info: None,
                                 label: desc.label.map(str::to_owned),
                             }
                         }
@@ -821,6 +942,8 @@ impl Device {
             ShaderSource::Dummy(_) => ShaderModule {
                 shared: Arc::clone(&self.shared),
                 source: None,
+                module: None,
+                module_info: None,
                 label: desc.label.map(str::to_owned),
             },
         }
@@ -840,14 +963,29 @@ impl Device {
                 })
             });
         let Some(vertex_source) = desc.vertex.module.source.as_deref() else {
-            self.shared.hub.report_validation("render pipeline requires a valid vertex shader module");
+            self.shared
+                .hub
+                .report_validation("render pipeline requires a valid vertex shader module");
+            return RenderPipeline { inner: None };
+        };
+        let (Some(vertex_module), Some(vertex_info)) = (
+            desc.vertex.module.module.as_deref(),
+            desc.vertex.module.module_info.as_deref(),
+        ) else {
+            self.shared
+                .hub
+                .report_validation("render pipeline requires a valid vertex shader module");
             return RenderPipeline { inner: None };
         };
         if let Some(fragment) = &desc.fragment {
             for (index, target) in fragment.targets.iter().enumerate() {
                 let Some(target) = target else { continue };
-                let features = target.format.guaranteed_format_features(self.shared.features);
-                if !features.allowed_usages.contains(TextureUsages::RENDER_ATTACHMENT)
+                let features = target
+                    .format
+                    .guaranteed_format_features(self.shared.features);
+                if !features
+                    .allowed_usages
+                    .contains(TextureUsages::RENDER_ATTACHMENT)
                     || resources::map_gl_internal_format(target.format).is_none()
                 {
                     self.shared.hub.report_validation(format!(
@@ -860,7 +998,9 @@ impl Device {
         }
         if let Some(ds) = &desc.depth_stencil {
             let features = ds.format.guaranteed_format_features(self.shared.features);
-            if !features.allowed_usages.contains(TextureUsages::RENDER_ATTACHMENT)
+            if !features
+                .allowed_usages
+                .contains(TextureUsages::RENDER_ATTACHMENT)
                 || resources::map_gl_internal_format(ds.format).is_none()
             {
                 self.shared.hub.report_validation(format!(
@@ -873,21 +1013,30 @@ impl Device {
         let mut stages = vec![GlesShaderStage {
             stage: naga::ShaderStage::Vertex,
             source: vertex_source,
+            module: vertex_module,
+            module_info: vertex_info,
             entry_point: desc.vertex.entry_point,
             source_label: desc.vertex.module.label.as_deref().unwrap_or("vertex"),
             constants: desc.vertex.compilation_options.constants,
         }];
         let fragment = desc.fragment.as_ref().and_then(|f| {
-            f.module.source.as_deref().map(|src| GlesShaderStage {
+            let src = f.module.source.as_deref()?;
+            let module = f.module.module.as_deref()?;
+            let info = f.module.module_info.as_deref()?;
+            Some(GlesShaderStage {
                 stage: naga::ShaderStage::Fragment,
                 source: src,
+                module,
+                module_info: info,
                 entry_point: f.entry_point,
                 source_label: f.module.label.as_deref().unwrap_or("fragment"),
                 constants: f.compilation_options.constants,
             })
         });
         if desc.fragment.is_some() && fragment.is_none() {
-            self.shared.hub.report_validation("render pipeline requires a valid fragment shader module");
+            self.shared
+                .hub
+                .report_validation("render pipeline requires a valid fragment shader module");
             return RenderPipeline { inner: None };
         }
         if let Some(f) = fragment {
@@ -908,7 +1057,9 @@ impl Device {
                         desc.label.unwrap_or("")
                     );
                 }
-                self.shared.hub.report_internal(format!("GLES render pipeline: {err}"));
+                self.shared
+                    .hub
+                    .report_internal(format!("GLES render pipeline: {err}"));
                 return RenderPipeline { inner: None };
             }
         };
@@ -968,13 +1119,19 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_pipeline_cache(&self, _desc: &crate::types::PipelineCacheDescriptor<'_>) -> PipelineCache {
+    pub fn create_pipeline_cache(
+        &self,
+        _desc: &crate::types::PipelineCacheDescriptor<'_>,
+    ) -> PipelineCache {
         PipelineCache
     }
 
     #[must_use]
     pub fn create_query_set(&self, desc: &QuerySetDescriptor<crate::types::Label<'_>>) -> QuerySet {
-        QuerySet { ty: desc.ty, count: desc.count }
+        QuerySet {
+            ty: desc.ty,
+            count: desc.count,
+        }
     }
 
     #[must_use]
@@ -987,7 +1144,10 @@ impl Device {
     }
 
     #[must_use]
-    pub fn create_command_encoder(&self, _desc: &crate::types::CommandEncoderDescriptor<crate::types::Label<'_>>) -> CommandEncoder {
+    pub fn create_command_encoder(
+        &self,
+        _desc: &crate::types::CommandEncoderDescriptor<crate::types::Label<'_>>,
+    ) -> CommandEncoder {
         CommandEncoder::new(Arc::clone(&self.shared.hub))
     }
 
@@ -1032,9 +1192,14 @@ impl Queue {
         if texture.texture.inner.gl_texture().is_none() {
             return;
         }
-        let view = texture.texture.create_view(&TextureViewDescriptor::default());
-        let Ok(gl_lock) = self.shared.lock_gl() else { return };
+        let view = texture
+            .texture
+            .create_view(&TextureViewDescriptor::default());
+        let Ok(gl_lock) = self.shared.lock_gl() else {
+            return;
+        };
         command::upload_texture_rows(
+            &self.shared,
             &gl_lock,
             &view,
             texture.mip_level,
@@ -1046,7 +1211,10 @@ impl Queue {
         );
     }
 
-    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
+    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(
+        &self,
+        command_buffers: I,
+    ) -> SubmissionIndex {
         for mut cb in command_buffers {
             command::execute_commands(&self.shared, &mut cb.commands);
             for callback in cb.callbacks.drain(..) {
@@ -1090,6 +1258,7 @@ pub(crate) struct SwapchainTarget {
     pub(crate) fbo: glow::Framebuffer,
     pub(crate) generation: u64,
     pub(crate) size: (u32, u32),
+    pub(crate) swap_interval: i32,
 }
 
 // SAFETY: EGLSurface handles are only used while the owning device context mutex is held.
@@ -1127,7 +1296,9 @@ unsafe impl Sync for GlesSurfaceInner {}
 
 impl fmt::Debug for GlesSurfaceInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesSurfaceInner").field("wl_surface", &self.wl_surface).finish()
+        f.debug_struct("GlesSurfaceInner")
+            .field("wl_surface", &self.wl_surface)
+            .finish()
     }
 }
 
@@ -1183,10 +1354,16 @@ impl<'window> Surface<'window> {
         let color_spaces = SurfaceColorSpaces::SRGB;
         let format_capabilities = formats
             .iter()
-            .map(|&format| SurfaceFormatCapabilities { format, color_spaces })
+            .map(|&format| SurfaceFormatCapabilities {
+                format,
+                color_spaces,
+            })
             .collect();
         let alpha_modes = if display.config_has_alpha {
-            vec![CompositeAlphaMode::PreMultiplied, CompositeAlphaMode::Opaque]
+            vec![
+                CompositeAlphaMode::PreMultiplied,
+                CompositeAlphaMode::Opaque,
+            ]
         } else {
             vec![CompositeAlphaMode::Opaque]
         };
@@ -1253,10 +1430,17 @@ impl<'window> Surface<'window> {
             }
             None => {
                 // SAFETY: wl_surface was supplied by the host and outlives the surface wrapper.
-                match WaylandEglWindow::create(self.inner.wl_surface as *mut std::ffi::c_void, config.width, config.height) {
+                match WaylandEglWindow::create(
+                    self.inner.wl_surface as *mut std::ffi::c_void,
+                    config.width,
+                    config.height,
+                ) {
                     Ok(window) => Some(window),
                     Err(err) => {
-                        device.shared.hub.report_internal(format!("GLES surface window: {err}"));
+                        device
+                            .shared
+                            .hub
+                            .report_internal(format!("GLES surface window: {err}"));
                         return;
                     }
                 }
@@ -1275,7 +1459,10 @@ impl<'window> Surface<'window> {
             }
         } else if state.egl_surface.is_none() {
             let Some(window) = state.wl_window.as_ref() else {
-                device.shared.hub.report_internal("GLES surface has no Wayland window");
+                device
+                    .shared
+                    .hub
+                    .report_internal("GLES surface has no Wayland window");
                 return;
             };
             match display.create_window_surface(window.raw()) {
@@ -1287,13 +1474,20 @@ impl<'window> Surface<'window> {
             }
         }
         let Some(egl_surface) = state.egl_surface else {
-            device.shared.hub.report_internal("GLES surface has no EGL surface");
+            device
+                .shared
+                .hub
+                .report_internal("GLES surface has no EGL surface");
             return;
         };
+        let swap_interval = if config.present_mode == PresentMode::Immediate {
+            0
+        } else {
+            1
+        };
         if let Ok(gl_lock) = device.shared.lock_gl() {
-            let interval = if config.present_mode == PresentMode::Immediate { 0 } else { 1 };
             let _ = gl_lock.set_surface(Some(egl_surface));
-            let _ = display.egl.swap_interval(display.display, interval);
+            let _ = display.egl.swap_interval(display.display, swap_interval);
             let _ = gl_lock.set_surface(None);
         }
         // Rendering targets an internal texture (matching wgpu-hal GLES) so Naga's Y-flipped
@@ -1319,17 +1513,26 @@ impl<'window> Surface<'window> {
             },
         );
         let Some(tex) = texture.gl_texture() else {
-            device.shared.hub.report_internal("GLES swapchain texture creation failed");
+            device
+                .shared
+                .hub
+                .report_internal("GLES swapchain texture creation failed");
             return;
         };
         let fbo = {
             let Ok(gl_lock) = device.shared.lock_gl() else {
-                device.shared.hub.report_internal("GLES swapchain framebuffer lock failed");
+                device
+                    .shared
+                    .hub
+                    .report_internal("GLES swapchain framebuffer lock failed");
                 return;
             };
             let gl = &*gl_lock;
             let Ok(fbo) = (unsafe { gl.create_framebuffer() }) else {
-                device.shared.hub.report_oom("GLES create_framebuffer failed");
+                device
+                    .shared
+                    .hub
+                    .report_oom("GLES create_framebuffer failed");
                 return;
             };
             unsafe {
@@ -1366,6 +1569,7 @@ impl<'window> Surface<'window> {
             fbo,
             generation,
             size: dims,
+            swap_interval,
         }));
         state.config = Some(config.clone());
         state.bound_device = Some(Arc::clone(&device.shared));
@@ -1383,18 +1587,28 @@ impl<'window> Surface<'window> {
             }
         }
         if let Some(egl_surface) = state.egl_surface.take() {
-            let _ = self.inner.display.egl.destroy_surface(self.inner.display.display, egl_surface);
+            let _ = self
+                .inner
+                .display
+                .egl
+                .destroy_surface(self.inner.display.display, egl_surface);
         }
         state.wl_window.take();
         state.generation = state.generation.wrapping_add(1);
     }
 
     #[must_use]
-    pub fn presents_rects(&self) -> bool { false }
+    pub fn presents_rects(&self) -> bool {
+        false
+    }
     pub fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
     #[must_use]
-    pub const fn take_present_uncommitted(&self) -> bool { false }
-    pub fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) -> bool { false }
+    pub const fn take_present_uncommitted(&self) -> bool {
+        false
+    }
+    pub fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) -> bool {
+        false
+    }
 
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
@@ -1411,7 +1625,10 @@ impl<'window> Surface<'window> {
         drop(state);
         let hub = Arc::clone(&device.hub);
         let inner = Arc::clone(&frame.texture);
-        let texture = Texture { inner, hub: Arc::clone(&hub) };
+        let texture = Texture {
+            inner,
+            hub: Arc::clone(&hub),
+        };
         CurrentSurfaceTexture::Success(SurfaceTexture {
             texture,
             suboptimal: false,
@@ -1448,7 +1665,9 @@ pub struct SurfaceTexture {
 
 impl fmt::Debug for SurfaceTexture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesSurfaceTexture").field("suboptimal", &self.suboptimal).finish()
+        f.debug_struct("GlesSurfaceTexture")
+            .field("suboptimal", &self.suboptimal)
+            .finish()
     }
 }
 impl PartialEq for SurfaceTexture {
@@ -1461,7 +1680,11 @@ impl Eq for SurfaceTexture {}
 impl SurfaceTexture {
     pub fn present(self) {
         let _ = &self.hub;
-        let Ok(gl_lock) = self.device.lock_gl() else { return };
+        let profile = &self.device.profile;
+        let present_start = profile.enabled().then(std::time::Instant::now);
+        let Ok(gl_lock) = self.device.lock_gl() else {
+            return;
+        };
         if gl_lock.set_surface(Some(self.frame.egl_surface)).is_err() {
             return;
         }
@@ -1502,8 +1725,21 @@ impl SurfaceTexture {
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
-        let _ = display.egl.swap_buffers(display.display, self.frame.egl_surface);
+        let swap_start = profile.enabled().then(std::time::Instant::now);
+        let _ = display
+            .egl
+            .swap_buffers(display.display, self.frame.egl_surface);
+        if profile.enabled() {
+            let now = std::time::Instant::now();
+            if let (Some(start), Some(swap)) = (present_start, swap_start) {
+                let swap_ns = now.saturating_duration_since(swap).as_nanos() as u64;
+                let total_ns = now.saturating_duration_since(start).as_nanos() as u64;
+                profile.add(&profile.swap_ns, swap_ns);
+                profile.add(&profile.present_cpu_ns, total_ns.saturating_sub(swap_ns));
+            }
+        }
         let _ = gl_lock.set_surface(None);
+        profile.end_frame(self.frame.size, self.frame.swap_interval);
     }
 }
 
@@ -1521,13 +1757,13 @@ pub mod exports {
     pub type CommandEncoderDescriptor<'a> =
         crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
-    pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
     pub use super::command::{
         BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource,
         BufferBinding, CommandBuffer, CommandEncoder, ComputePass, ComputePassDescriptor,
-        ComputePassTimestampWrites, ComputePipelineDescriptor, FragmentState, PipelineLayoutDescriptor,
-        RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
-        RenderPassDescriptor, RenderPassTimestampWrites, RenderPipelineDescriptor, VertexState,
+        ComputePassTimestampWrites, ComputePipelineDescriptor, FragmentState,
+        PipelineLayoutDescriptor, RenderPass, RenderPassColorAttachment,
+        RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassTimestampWrites,
+        RenderPipelineDescriptor, VertexState,
     };
     pub use super::resources::{
         BindGroup, BindGroupLayout, Buffer, BufferSlice, BufferView, BufferViewMut,
@@ -1537,10 +1773,11 @@ pub mod exports {
     pub use super::{
         Adapter, CurrentSurfaceTexture, Device, Instance, Queue, Surface, SurfaceTexture,
     };
+    pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 
     pub mod util {
-        use crate::types::{BufferDescriptor, BufferUsages, Label};
         use super::{Buffer, Device};
+        use crate::types::{BufferDescriptor, BufferUsages, Label};
 
         #[derive(Clone, Debug)]
         pub struct BufferInitDescriptor<'a> {

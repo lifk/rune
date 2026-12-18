@@ -92,9 +92,11 @@ fn gl_srgb_image_fast_wgsl<'a>(
                         c = vec4<f32>(srgb_encode(lin_c.rgb), 1.0);
                         tapped = true;
                     } else if (wrap < 3u && srgb_blend && gamut == 0u && !linear && g.pad.x > 0.5 && (opaque || !premultiplied)) {";
-    const FAST_OLD: &str = "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
+    const FAST_OLD: &str =
+        "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
         } else {";
-    const FAST_NEW: &str = "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
+    const FAST_NEW: &str =
+        "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
         } else if (i.img_meta.z > 0.5 && g.pad.y > 0.5) {
             let tex_dim = vec2<f32>(textureDimensions(images, 0));
             let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
@@ -109,6 +111,62 @@ fn gl_srgb_image_fast_wgsl<'a>(
         text = Cow::Owned(text.replace(FAST_OLD, FAST_NEW));
     }
     text
+}
+
+/// GLES single-tap sRGB image fast path. On the direct GLES backend the image atlas has
+/// hardware sRGB decoding but no plain alias view, so opaque image_fast draws sample once
+/// through images and re-encode in the fragment shader when the host opts in.
+fn apply_gl_image_fast(wgsl: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    const OLD: &str =
+        "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
+        } else {";
+    const NEW: &str =
+        "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
+        } else if (i.img_meta.z > 0.5 && g.pad.y > 0.5) {
+            let tex_dim = vec2<f32>(textureDimensions(images, 0));
+            let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
+            let lin_c = textureSampleLevel(images, image_sampler, sample_uv, 0.0);
+            col = vec4<f32>(srgb_encode(lin_c.rgb), 1.0);
+        } else {";
+    if wgsl.contains(OLD) {
+        Cow::Owned(wgsl.replace(OLD, NEW))
+    } else {
+        Cow::Borrowed(wgsl)
+    }
+}
+
+pub fn gl_image_fast_wgsl<'a>(
+    device: &rune_gpu::Device,
+    wgsl: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if rune_core::env::var_os("RUNE_GL_SRGB_IMAGE_FAST").is_none()
+        || device.adapter_info().backend != rune_gpu::Backend::Gl
+    {
+        return std::borrow::Cow::Borrowed(wgsl);
+    }
+    apply_gl_image_fast(wgsl)
+}
+
+#[cfg(test)]
+mod gl_image_fast_tests {
+    use super::apply_gl_image_fast;
+
+    #[test]
+    fn gl_image_fast_transforms_opaque_branch_without_mutating_source() {
+        let source =
+            "            col = textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0);
+        } else {
+            // four tap fallback";
+        let out = apply_gl_image_fast(source);
+        assert!(out.contains("i.img_meta.z > 0.5 && g.pad.y > 0.5"));
+        assert!(
+            out.contains("let lin_c = textureSampleLevel(images, image_sampler, sample_uv, 0.0);")
+        );
+        assert!(source.contains("} else {"));
+        let missing = apply_gl_image_fast("no pattern");
+        assert!(!missing.contains("g.pad.y"));
+    }
 }
 
 fn shader_from_flat_wgsl(
@@ -142,7 +200,8 @@ pub fn shader_from_wgsl(
 pub struct Shaders {
     pub vertex: rune_gpu::ShaderModule,
     pub fragment: rune_gpu::ShaderModule,
-    #[doc(hidden)] pub precompiled: bool,
+    #[doc(hidden)]
+    pub precompiled: bool,
 }
 
 impl Shaders {
@@ -179,11 +238,7 @@ impl Shaders {
     /// registering the lazy effects archive without pulling `uber_*` archives into callers.
     #[inline]
     #[doc(hidden)]
-    pub fn from_effect_wgsl(
-        device: &rune_gpu::Device,
-        label: Option<&str>,
-        wgsl: &str,
-    ) -> Self {
+    pub fn from_effect_wgsl(device: &rune_gpu::Device, label: Option<&str>, wgsl: &str) -> Self {
         rune_gpu::register_effects_metallib();
         Self::from_flat_wgsl(device, label, wgsl)
     }

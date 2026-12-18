@@ -91,7 +91,7 @@ pub use passes::*;
 #[doc(hidden)]
 pub use stub::{
     RenderPipelineSpec, create_render_pipeline_pair, create_render_pipeline_with_shader,
-    shader_from_wgsl,
+    gl_image_fast_wgsl, shader_from_wgsl,
 };
 pub use stub::{Shaders, pinned_spec_index};
 

@@ -4,7 +4,6 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Range, RangeBounds};
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
@@ -12,24 +11,21 @@ use glow::HasContext as _;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, BufferAsyncError, BufferTransition, Color, ColorTargetState, ColorWrites,
-    DepthStencilState, DynamicOffset, Extent3d, IndexFormat,
-    LoadOp, MapMode, Operations, Origin3d, TexelCopyBufferInfo,
+    BlendFactor, BlendOperation, BlendState, BufferAddress, BufferAsyncError, BufferSize,
+    BufferTransition, Color, ColorTargetState, ColorWrites, CompareFunction, DepthStencilState,
+    DynamicOffset, Extent3d, Face, FrontFace, ImageSubresourceRange, IndexFormat, LoadOp, MapMode,
+    MultisampleState, Operations, Origin3d, PrimitiveTopology, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureFormat, TextureTransition,
-    ImageSubresourceRange, PrimitiveTopology, FrontFace, Face,
-    BlendState, BlendFactor, BlendOperation, CompareFunction,
-    VertexFormat, VertexStepMode, MultisampleState,
-    BufferSize, VertexBufferLayout,
+    VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
-use super::resources::{
-    BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline,
-    GlesBoundResource, GlesBufferInner,
-    GlesTextureInner, PipelineCache, PipelineLayout, QuerySet, RenderPipeline,
-    Sampler, ShaderModule, SlotClass, Texture, TextureView,
-    map_gl_internal_format,
-};
 use super::GlesDeviceShared;
+use super::resources::{
+    BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, GlesBoundResource,
+    GlesBufferInner, GlesTextureInner, PipelineCache, PipelineLayout, PooledFbo, QuerySet,
+    RenderPipeline, Sampler, ShaderModule, SlotClass, Texture, TextureAlias, TextureAliasKey,
+    TextureView, map_gl_internal_format,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Descriptors (matching the wgpu facade)
@@ -220,10 +216,27 @@ pub(crate) struct DrawRecord {
 }
 
 pub(crate) enum DrawKind {
-    Arrays { first_vertex: u32, vertex_count: u32, first_instance: u32, instance_count: u32 },
-    Indexed { first_index: u32, index_count: u32, base_vertex: i32, first_instance: u32, instance_count: u32 },
-    ArraysIndirect { buffer: Arc<GlesBufferInner>, offset: u64 },
-    IndexedIndirect { buffer: Arc<GlesBufferInner>, offset: u64 },
+    Arrays {
+        first_vertex: u32,
+        vertex_count: u32,
+        first_instance: u32,
+        instance_count: u32,
+    },
+    Indexed {
+        first_index: u32,
+        index_count: u32,
+        base_vertex: i32,
+        first_instance: u32,
+        instance_count: u32,
+    },
+    ArraysIndirect {
+        buffer: Arc<GlesBufferInner>,
+        offset: u64,
+    },
+    IndexedIndirect {
+        buffer: Arc<GlesBufferInner>,
+        offset: u64,
+    },
 }
 
 pub(crate) enum Command {
@@ -306,16 +319,22 @@ pub struct CommandEncoder {
 
 impl fmt::Debug for CommandEncoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlesCommandEncoder").field("id", &self.id).finish()
+        f.debug_struct("GlesCommandEncoder")
+            .field("id", &self.id)
+            .finish()
     }
 }
 
 impl PartialEq for CommandEncoder {
-    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 impl Eq for CommandEncoder {}
 impl core::hash::Hash for CommandEncoder {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) { self.id.hash(state); }
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
 }
 
 static NEXT_ENCODER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -324,7 +343,10 @@ impl CommandEncoder {
     pub(crate) fn new(hub: Arc<ErrorHub>) -> Self {
         Self {
             id: NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed),
-            state: Arc::new(Mutex::new(EncoderState { commands: Vec::new(), callbacks: Vec::new() })),
+            state: Arc::new(Mutex::new(EncoderState {
+                commands: Vec::new(),
+                callbacks: Vec::new(),
+            })),
             active_pass: Arc::new(AtomicBool::new(false)),
             hub,
         }
@@ -332,10 +354,15 @@ impl CommandEncoder {
 
     fn push(&self, command: Command) {
         if self.active_pass.load(Ordering::Acquire) {
-            self.hub.report_validation("CommandEncoder: cannot record commands while a pass is active");
+            self.hub
+                .report_validation("CommandEncoder: cannot record commands while a pass is active");
             return;
         }
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).commands.push(command);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commands
+            .push(command);
     }
 
     pub fn copy_buffer_to_buffer(
@@ -416,7 +443,12 @@ impl CommandEncoder {
         });
     }
 
-    pub fn clear_buffer(&mut self, buffer: &Buffer, offset: BufferAddress, size: Option<BufferAddress>) {
+    pub fn clear_buffer(
+        &mut self,
+        buffer: &Buffer,
+        offset: BufferAddress,
+        size: Option<BufferAddress>,
+    ) {
         if !buffer.is_valid() {
             return;
         }
@@ -494,8 +526,13 @@ impl CommandEncoder {
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
-        if self.active_pass.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            self.hub.report_validation("CommandEncoder::begin_render_pass: another pass is active");
+        if self
+            .active_pass
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.hub
+                .report_validation("CommandEncoder::begin_render_pass: another pass is active");
             return RenderPass::invalid(Arc::clone(&self.state), Arc::clone(&self.hub));
         }
         let mut color_attachments = Vec::with_capacity(desc.color_attachments.len());
@@ -554,7 +591,10 @@ impl CommandEncoder {
         }
     }
 
-    pub fn begin_compute_pass<'a>(&'a mut self, _desc: &ComputePassDescriptor<'_>) -> ComputePass<'a> {
+    pub fn begin_compute_pass<'a>(
+        &'a mut self,
+        _desc: &ComputePassDescriptor<'_>,
+    ) -> ComputePass<'a> {
         ComputePass {
             hub: Arc::clone(&self.hub),
             _marker: PhantomData,
@@ -564,8 +604,12 @@ impl CommandEncoder {
     #[must_use]
     pub fn finish(self) -> CommandBuffer {
         if self.active_pass.load(Ordering::Acquire) {
-            self.hub.report_validation("CommandEncoder::finish: a pass is still active");
-            return CommandBuffer { commands: Vec::new(), callbacks: Vec::new() };
+            self.hub
+                .report_validation("CommandEncoder::finish: a pass is still active");
+            return CommandBuffer {
+                commands: Vec::new(),
+                callbacks: Vec::new(),
+            };
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         CommandBuffer {
@@ -615,12 +659,17 @@ impl<'a> RenderPass<'a> {
     fn push(&self, command: Command, active_pass: Option<Arc<AtomicBool>>) {
         if let Some(flag) = active_pass {
             if flag.load(Ordering::Acquire) {
-                self.hub.report_validation("CommandEncoder: a pass is already active");
+                self.hub
+                    .report_validation("CommandEncoder: a pass is already active");
             }
             return;
         }
         if self.active {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).commands.push(command);
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commands
+                .push(command);
         }
     }
 
@@ -631,7 +680,9 @@ impl<'a> RenderPass<'a> {
         let Some(pipeline) = self.pipeline.clone() else {
             return;
         };
-        let Some(pipeline_inner) = pipeline.inner.as_ref() else { return };
+        let Some(pipeline_inner) = pipeline.inner.as_ref() else {
+            return;
+        };
         let vertex_count = pipeline_inner
             .vertex_buffers
             .len()
@@ -654,7 +705,9 @@ impl<'a> RenderPass<'a> {
             0.0,
             1.0,
         ]);
-        let scissor = self.scissor.unwrap_or([0, 0, self.target_size.0, self.target_size.1]);
+        let scissor = self
+            .scissor
+            .unwrap_or([0, 0, self.target_size.0, self.target_size.1]);
         let record = DrawRecord {
             pipeline,
             bind_groups: self.bind_groups.clone(),
@@ -802,7 +855,11 @@ impl<'a> RenderPass<'a> {
         });
     }
 
-    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
+    pub fn draw_indexed_indirect(
+        &mut self,
+        indirect_buffer: &Buffer,
+        indirect_offset: BufferAddress,
+    ) {
         if !indirect_buffer.is_valid() {
             return;
         }
@@ -812,8 +869,20 @@ impl<'a> RenderPass<'a> {
         });
     }
 
-    pub fn multi_draw_indirect(&mut self, _indirect_buffer: &Buffer, _indirect_offset: BufferAddress, _count: u32) {}
-    pub fn multi_draw_indexed_indirect(&mut self, _indirect_buffer: &Buffer, _indirect_offset: BufferAddress, _count: u32) {}
+    pub fn multi_draw_indirect(
+        &mut self,
+        _indirect_buffer: &Buffer,
+        _indirect_offset: BufferAddress,
+        _count: u32,
+    ) {
+    }
+    pub fn multi_draw_indexed_indirect(
+        &mut self,
+        _indirect_buffer: &Buffer,
+        _indirect_offset: BufferAddress,
+        _count: u32,
+    ) {
+    }
     pub fn begin_occlusion_query(&mut self, _query_index: u32) {}
     pub fn end_occlusion_query(&mut self) {}
     pub fn push_debug_group(&mut self, _label: &str) {}
@@ -843,7 +912,10 @@ pub struct ComputePass<'a> {
 
 impl ComputePass<'_> {
     pub fn forget_lifetime(self) -> ComputePass<'static> {
-        ComputePass { hub: Arc::clone(&self.hub), _marker: PhantomData }
+        ComputePass {
+            hub: Arc::clone(&self.hub),
+            _marker: PhantomData,
+        }
     }
     pub fn set_pipeline(&mut self, _pipeline: &ComputePipeline) {}
     pub fn set_bind_group<'b>(
@@ -851,7 +923,8 @@ impl ComputePass<'_> {
         _index: u32,
         _bind_group: impl Into<Option<&'b BindGroup>>,
         _offsets: &[DynamicOffset],
-    ) {}
+    ) {
+    }
     pub fn set_immediates(&mut self, _offset: u32, _data: &[u8]) {}
     pub fn dispatch_workgroups(&mut self, _x: u32, _y: u32, _z: u32) {}
     pub fn dispatch_workgroups_indirect(&mut self, _buffer: &Buffer, _offset: BufferAddress) {}
@@ -919,7 +992,10 @@ fn apply_blend_state(gl: &glow::Context, blend: Option<BlendState>) {
                 gl.blend_equation_separate(map_blend_op(c.operation), map_blend_op(a.operation));
             }
             if c.src_factor == a.src_factor && c.dst_factor == a.dst_factor {
-                gl.blend_func(map_blend_factor(c.src_factor), map_blend_factor(c.dst_factor));
+                gl.blend_func(
+                    map_blend_factor(c.src_factor),
+                    map_blend_factor(c.dst_factor),
+                );
             } else {
                 gl.blend_func_separate(
                     map_blend_factor(c.src_factor),
@@ -1001,81 +1077,187 @@ fn gl_native_texture(inner: &GlesTextureInner) -> Option<glow::NativeTexture> {
 struct AliasAttachment {
     attachment: u32,
     texture: glow::NativeTexture,
+    key: TextureAliasKey,
     target: TextureView,
 }
 
 struct ActivePassExec {
     fbo: Option<glow::Framebuffer>,
+    fbo_signature: Option<u64>,
     resolve: Vec<(u32, TextureView)>,
     aliases: Vec<AliasAttachment>,
+    touched: Vec<Texture>,
     size: (u32, u32),
+}
+
+const MAX_TEXTURE_UNITS: usize = 32;
+const MAX_VERTEX_BUFFERS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AttribKey {
+    pipeline: usize,
+    first_instance: u32,
+    base_vertex: i32,
+    buffer_count: usize,
+    buffers: [Option<(Option<glow::NativeBuffer>, u64)>; MAX_VERTEX_BUFFERS],
 }
 
 struct ExecState {
     enabled_attribs: u32,
-    last_program: Option<glow::Program>,
+    program: Option<glow::NativeProgram>,
+    first_instance: Option<(glow::NativeProgram, u32)>,
+    viewport: Option<[i32; 4]>,
+    depth_range: Option<[f32; 2]>,
+    scissor: Option<[i32; 4]>,
+    scissor_enabled: Option<bool>,
+    front_face: Option<u32>,
+    cull: Option<Option<u32>>,
+    depth_test: Option<bool>,
+    depth_func: Option<u32>,
+    depth_mask: Option<bool>,
+    stencil_test: Option<bool>,
+    color_mask: Option<[bool; 4]>,
+    blend: Option<Option<BlendState>>,
+    blend_color: Option<[f32; 4]>,
+    active_texture: Option<u32>,
+    bound_textures: Vec<Option<Option<glow::NativeTexture>>>,
+    bound_samplers: Vec<Option<Option<glow::NativeSampler>>>,
+    uniform_binds: Vec<Option<(glow::NativeBuffer, i32, i32)>>,
+    storage_binds: Vec<Option<(glow::NativeBuffer, i32, i32)>>,
+    array_buffer: Option<Option<glow::NativeBuffer>>,
+    element_buffer: Option<Option<glow::NativeBuffer>>,
+    attribs: Option<AttribKey>,
     active_pass: Option<ActivePassExec>,
 }
 
-struct TempTextureGuard<'a> {
-    gl: &'a glow::Context,
-    list: Vec<glow::NativeTexture>,
+impl ExecState {
+    fn new(shared: &GlesDeviceShared) -> Self {
+        Self {
+            enabled_attribs: shared.enabled_attribs.load(Ordering::Acquire),
+            program: None,
+            first_instance: None,
+            viewport: None,
+            depth_range: None,
+            scissor: None,
+            scissor_enabled: None,
+            front_face: None,
+            cull: None,
+            depth_test: None,
+            depth_func: None,
+            depth_mask: None,
+            stencil_test: None,
+            color_mask: None,
+            blend: None,
+            blend_color: None,
+            active_texture: None,
+            bound_textures: Vec::new(),
+            bound_samplers: Vec::new(),
+            uniform_binds: Vec::new(),
+            storage_binds: Vec::new(),
+            array_buffer: None,
+            element_buffer: None,
+            attribs: None,
+            active_pass: None,
+        }
+    }
+
+    fn invalidate_draw_state(&mut self) {
+        self.viewport = None;
+        self.depth_range = None;
+        self.scissor = None;
+        self.scissor_enabled = None;
+        self.front_face = None;
+        self.cull = None;
+        self.depth_test = None;
+        self.depth_func = None;
+        self.depth_mask = None;
+        self.stencil_test = None;
+        self.color_mask = None;
+        self.blend = None;
+        self.blend_color = None;
+        self.active_texture = None;
+        self.bound_textures.clear();
+        self.array_buffer = None;
+        self.element_buffer = None;
+    }
+
+    fn invalidate_textures(&mut self) {
+        self.active_texture = None;
+        self.bound_textures.clear();
+    }
 }
 
-impl Drop for TempTextureGuard<'_> {
-    fn drop(&mut self) {
-        for tex in self.list.drain(..) {
-            unsafe { self.gl.delete_texture(tex) };
+fn acquire_framebuffer(
+    shared: &Arc<GlesDeviceShared>,
+    gl: &glow::Context,
+) -> Option<(glow::Framebuffer, Option<u64>)> {
+    if let Some(entry) = shared
+        .pool
+        .fbos
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+    {
+        return Some((entry.fbo, entry.signature));
+    }
+    match unsafe { gl.create_framebuffer() } {
+        Ok(fbo) => {
+            shared.profile.count(&shared.profile.temp_fbos);
+            Some((fbo, None))
+        }
+        Err(err) => {
+            shared
+                .hub
+                .report_oom(format!("GLES create_framebuffer failed: {err}"));
+            None
         }
     }
 }
 
-fn create_view_alias(
+fn release_framebuffer(
+    shared: &Arc<GlesDeviceShared>,
+    gl: &glow::Context,
+    fbo: glow::Framebuffer,
+    signature: Option<u64>,
+) {
+    let mut pool = shared.pool.fbos.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 16 {
+        pool.push(PooledFbo { fbo, signature });
+    } else {
+        drop(pool);
+        unsafe { gl.delete_framebuffer(fbo) };
+    }
+}
+
+fn replace_alias_contents(
+    shared: &Arc<GlesDeviceShared>,
     gl: &glow::Context,
     view: &TextureView,
+    alias_tex: glow::NativeTexture,
+    levels: u32,
     restore_read_fbo: Option<glow::Framebuffer>,
-    out: &mut Vec<glow::NativeTexture>,
-) -> Option<glow::NativeTexture> {
-    if view.texture.format().is_depth_stencil_format() {
-        return None;
-    }
-    let (internal, _fmt, _ty) = map_gl_internal_format(view.format)?;
-    let src_tex = gl_native_texture(&view.texture.inner)?;
-    let levels = view.mip_level_count.max(1);
-    let (w, h) = view.mip_size(0);
-    let tex = unsafe { gl.create_texture().ok()? };
-    let fbo = unsafe { gl.create_framebuffer().ok()? };
-    let filter = if view.format.is_integer_format() { glow::NEAREST } else { glow::LINEAR };
+) -> bool {
+    let Some(src_tex) = gl_native_texture(&view.texture.inner) else {
+        return false;
+    };
+    let Some((read_fbo, _)) = acquire_framebuffer(shared, gl) else {
+        return false;
+    };
     unsafe {
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, levels.saturating_sub(1) as i32);
-        gl.tex_storage_2d(
-            glow::TEXTURE_2D,
-            levels as i32,
-            internal,
-            w as i32,
-            h as i32,
-        );
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(alias_tex));
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read_fbo));
         for level in 0..levels {
             let (lw, lh) = view.mip_size(level);
-            let src_level = view.base_mip_level + level;
             gl.framebuffer_texture_2d(
                 glow::READ_FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
                 glow::TEXTURE_2D,
                 Some(src_tex),
-                src_level as i32,
+                (view.base_mip_level + level) as i32,
             );
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.bind_texture(glow::TEXTURE_2D, Some(alias_tex));
             gl.copy_tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 level as i32,
@@ -1088,22 +1270,240 @@ fn create_view_alias(
             );
         }
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, restore_read_fbo);
-        gl.delete_framebuffer(fbo);
         gl.bind_texture(glow::TEXTURE_2D, None);
     }
-    out.push(tex);
-    Some(tex)
+    release_framebuffer(shared, gl, read_fbo, None);
+    shared.profile.count(&shared.profile.copies);
+    true
 }
 
-fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut ExecState, rec: &DrawRecord) {
-    let Some(pipeline_arc) = &rec.pipeline.inner else { return };
+fn get_or_create_alias(
+    shared: &Arc<GlesDeviceShared>,
+    gl: &glow::Context,
+    view: &TextureView,
+    key: TextureAliasKey,
+    load_contents: bool,
+    restore_read_fbo: Option<glow::Framebuffer>,
+) -> Option<(glow::NativeTexture, bool)> {
+    let inner = &view.texture.inner;
+    let source_gen = inner.generation();
+    let existing = inner
+        .aliases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|alias| (alias.texture, alias.generation));
+    if let Some((tex, generation)) = existing {
+        let touched = if generation == source_gen {
+            false
+        } else if load_contents {
+            let levels = key.mip_count.max(1);
+            if !replace_alias_contents(shared, gl, view, tex, levels, restore_read_fbo) {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+        if touched {
+            if let Some(alias) = inner
+                .aliases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&key)
+            {
+                alias.generation = source_gen;
+            }
+        }
+        return Some((tex, touched));
+    }
+    let (internal, _fmt, _ty) = map_gl_internal_format(key.format)?;
+    let levels = key.mip_count.max(1);
+    let (w, h) = view.mip_size(0);
+    let tex = unsafe { gl.create_texture().ok()? };
+    shared.profile.count(&shared.profile.temp_textures);
+    let filter = if key.format.is_integer_format() {
+        glow::NEAREST
+    } else {
+        glow::LINEAR
+    };
+    unsafe {
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAX_LEVEL,
+            levels.saturating_sub(1) as i32,
+        );
+        gl.tex_storage_2d(
+            glow::TEXTURE_2D,
+            levels as i32,
+            internal,
+            w as i32,
+            h as i32,
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+    }
+    if load_contents && !replace_alias_contents(shared, gl, view, tex, levels, restore_read_fbo) {
+        unsafe { gl.delete_texture(tex) };
+        return None;
+    }
+    let generation = if load_contents { source_gen } else { u64::MAX };
+    inner
+        .aliases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            TextureAlias {
+                texture: tex,
+                generation,
+                level_count: levels,
+            },
+        );
+    Some((tex, true))
+}
+
+fn bind_texture_2d(
+    state: &mut ExecState,
+    gl: &glow::Context,
+    unit: u32,
+    texture: Option<glow::NativeTexture>,
+) {
+    let slot = unit as usize;
+    if slot >= MAX_TEXTURE_UNITS {
+        return;
+    }
+    if state
+        .bound_textures
+        .get(slot)
+        .is_some_and(|entry| *entry == Some(texture))
+    {
+        return;
+    }
+    if state.active_texture != Some(unit) {
+        unsafe { gl.active_texture(glow::TEXTURE0 + unit) };
+        state.active_texture = Some(unit);
+    }
+    unsafe { gl.bind_texture(glow::TEXTURE_2D, texture) };
+    if state.bound_textures.len() <= slot {
+        state.bound_textures.resize(slot + 1, None);
+    }
+    state.bound_textures[slot] = Some(texture);
+}
+
+fn bind_sampler(
+    state: &mut ExecState,
+    gl: &glow::Context,
+    unit: u32,
+    sampler: Option<glow::NativeSampler>,
+) {
+    let slot = unit as usize;
+    if slot >= MAX_TEXTURE_UNITS {
+        return;
+    }
+    if state
+        .bound_samplers
+        .get(slot)
+        .is_some_and(|entry| *entry == Some(sampler))
+    {
+        return;
+    }
+    unsafe { gl.bind_sampler(unit, sampler) };
+    if state.bound_samplers.len() <= slot {
+        state.bound_samplers.resize(slot + 1, None);
+    }
+    state.bound_samplers[slot] = Some(sampler);
+}
+
+fn bind_buffer_range_cached(
+    state: &mut ExecState,
+    gl: &glow::Context,
+    target: u32,
+    slot: u32,
+    buffer: glow::NativeBuffer,
+    start: i32,
+    len: i32,
+) {
+    if slot >= 64 {
+        unsafe { gl.bind_buffer_range(target, slot, Some(buffer), start, len) };
+        return;
+    }
+    let index = slot as usize;
+    let is_uniform = target == glow::UNIFORM_BUFFER;
+    let cache = if is_uniform {
+        &mut state.uniform_binds
+    } else {
+        &mut state.storage_binds
+    };
+    if cache.get(index).copied().flatten() == Some((buffer, start, len)) {
+        return;
+    }
+    unsafe { gl.bind_buffer_range(target, slot, Some(buffer), start, len) };
+    if cache.len() <= index {
+        cache.resize(index + 1, None);
+    }
+    cache[index] = Some((buffer, start, len));
+}
+
+fn bind_array_buffer(
+    state: &mut ExecState,
+    gl: &glow::Context,
+    buffer: Option<glow::NativeBuffer>,
+) {
+    if state.array_buffer == Some(buffer) {
+        return;
+    }
+    unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, buffer) };
+    state.array_buffer = Some(buffer);
+}
+
+fn texture_format_gl(format: TextureFormat) -> Option<(u32, u32, u32)> {
+    super::resources::map_gl_internal_format(format)
+}
+
+fn execute_draw(
+    shared: &Arc<GlesDeviceShared>,
+    gl: &glow::Context,
+    state: &mut ExecState,
+    rec: &DrawRecord,
+) {
+    let Some(pipeline_arc) = &rec.pipeline.inner else {
+        return;
+    };
     let pipeline = &**pipeline_arc;
     let program = &pipeline.program;
-    unsafe { gl.use_program(Some(program.program)) };
+    let profile = &shared.profile;
+    if profile.enabled() {
+        profile.count(&profile.draws);
+    }
+    if state.program != Some(program.program) {
+        if profile.enabled() {
+            profile.count(&profile.program_binds);
+        }
+        unsafe { gl.use_program(Some(program.program)) };
+        state.program = Some(program.program);
+    }
     // Bind groups: uniform buffers, storage buffers, samplers and textures.
-    let mut samplers: Vec<Option<glow::NativeSampler>> = vec![None; 32];
-    let mut bound_textures: HashMap<u8, TextureView> = HashMap::new();
+    let mut samplers: [Option<glow::NativeSampler>; MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
+    let mut views: [Option<TextureView>; MAX_TEXTURE_UNITS] = std::array::from_fn(|_| None);
     for bg in &rec.bind_groups {
+        if profile.enabled() {
+            profile.count(&profile.bind_group_sets);
+        }
         let Some(slots) = pipeline
             .pipeline_layout
             .group_infos
@@ -1113,9 +1513,18 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
             continue;
         };
         for (slot_info, resource_opt) in slots.iter().zip(bg.group.inner.entries.iter()) {
-            let Some(resource) = resource_opt else { continue };
+            let Some(resource) = resource_opt else {
+                continue;
+            };
             match (slot_info.class, resource) {
-                (SlotClass::UniformBuffer, GlesBoundResource::Buffer { buffer, offset, size }) => {
+                (
+                    SlotClass::UniformBuffer,
+                    GlesBoundResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    },
+                ) => {
                     if let Some(buf) = buffer.gl_buffer() {
                         let dyn_off = slot_info
                             .dynamic_index
@@ -1123,7 +1532,11 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
                             .unwrap_or(0) as u64;
                         let mut start = *offset + dyn_off;
                         let buffer_size = buffer.size;
-                        let mut len = if *size == 0 { buffer_size.saturating_sub(start) } else { *size };
+                        let mut len = if *size == 0 {
+                            buffer_size.saturating_sub(start)
+                        } else {
+                            *size
+                        };
                         if start > buffer_size {
                             start = buffer_size;
                         }
@@ -1131,18 +1544,28 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
                             len = buffer_size.saturating_sub(start);
                         }
                         let len = len.min(i32::MAX as u64) as i32;
-                        unsafe {
-                            gl.bind_buffer_range(
-                                glow::UNIFORM_BUFFER,
-                                slot_info.slot as u32,
-                                Some(buf),
-                                start as i32,
-                                len,
-                            );
+                        if profile.enabled() {
+                            profile.count(&profile.state_calls);
                         }
+                        bind_buffer_range_cached(
+                            state,
+                            gl,
+                            glow::UNIFORM_BUFFER,
+                            slot_info.slot as u32,
+                            buf,
+                            start as i32,
+                            len,
+                        );
                     }
                 }
-                (SlotClass::StorageBuffer, GlesBoundResource::Buffer { buffer, offset, size }) => {
+                (
+                    SlotClass::StorageBuffer,
+                    GlesBoundResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    },
+                ) => {
                     if let Some(buf) = buffer.gl_buffer() {
                         let dyn_off = slot_info
                             .dynamic_index
@@ -1154,26 +1577,34 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
                         } else {
                             *size
                         };
-                        unsafe {
-                            gl.bind_buffer_range(
-                                glow::SHADER_STORAGE_BUFFER,
-                                slot_info.slot as u32,
-                                Some(buf),
-                                start.min(i32::MAX as u64) as i32,
-                                len.min(i32::MAX as u64) as i32,
-                            );
+                        if profile.enabled() {
+                            profile.count(&profile.state_calls);
                         }
+                        bind_buffer_range_cached(
+                            state,
+                            gl,
+                            glow::SHADER_STORAGE_BUFFER,
+                            slot_info.slot as u32,
+                            buf,
+                            start.min(i32::MAX as u64) as i32,
+                            len.min(i32::MAX as u64) as i32,
+                        );
                     }
                 }
                 (SlotClass::Sampler, GlesBoundResource::Sampler(sampler)) => {
                     let idx = slot_info.slot as usize;
-                    if samplers.len() <= idx {
-                        samplers.resize(idx + 1, None);
+                    if idx < MAX_TEXTURE_UNITS {
+                        samplers[idx] = Some(*sampler);
                     }
-                    samplers[idx] = Some(*sampler);
                 }
-                (SlotClass::Texture | SlotClass::StorageImage | SlotClass::ExternalTexture, GlesBoundResource::TextureView(view)) => {
-                    bound_textures.insert(slot_info.slot, view.clone());
+                (
+                    SlotClass::Texture | SlotClass::StorageImage | SlotClass::ExternalTexture,
+                    GlesBoundResource::TextureView(view),
+                ) => {
+                    let idx = slot_info.slot as usize;
+                    if idx < MAX_TEXTURE_UNITS {
+                        views[idx] = Some(view.clone());
+                    }
                 }
                 _ => {}
             }
@@ -1181,175 +1612,298 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
     }
     // Bind sampler objects to the texture units the program maps to them.
     for (tex_slot, sampler_slot) in program.sampler_map.iter().enumerate() {
-        let sampler = sampler_slot
-            .and_then(|s| samplers.get(s as usize).copied().flatten());
-        unsafe { gl.bind_sampler(tex_slot as u32, sampler) };
+        let sampler = sampler_slot.and_then(|s| samplers.get(s as usize).copied().flatten());
+        if profile.enabled() {
+            profile.count(&profile.state_calls);
+        }
+        bind_sampler(state, gl, tex_slot as u32, sampler);
     }
-    // Bind every sampled texture unit. A full-base view binds the texture object directly. A
-    // partial mip view is copied into a transient complete texture so GL's texture-object
-    // base/max levels never conflict when two views of one texture are sampled together and
-    // textureSize/textureLod see the view as level 0..N, matching WebGPU texture views.
-    let mut temp_textures = TempTextureGuard { gl, list: Vec::new() };
+    // Resolve every sampled texture. A full-base view binds the texture directly; sRGB/linear
+    // or mip/array view aliases are cached on the source texture and copied only when the
+    // source content generation changed.
     let restore_read_fbo = state.active_pass.as_ref().and_then(|p| p.fbo);
-    let mut resolved: Vec<(u8, Option<glow::NativeTexture>, TextureView, bool)> =
-        Vec::with_capacity(bound_textures.len());
-    for (slot, view) in bound_textures {
+    let mut resolved: [Option<glow::NativeTexture>; MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
+    let mut fallback_levels: [Option<(i32, i32)>; MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
+    let mut touched_aliases = false;
+    for slot in 0..MAX_TEXTURE_UNITS {
+        let Some(view) = views[slot].as_ref() else {
+            continue;
+        };
         let full = view.format == view.texture.format()
             && view.base_mip_level == 0
             && view.mip_level_count >= view.texture.mip_level_count();
-        let (tex, is_alias) = if full {
-            (gl_native_texture(&view.texture.inner), false)
-        } else if let Some(alias) = create_view_alias(
-            gl,
-            &view,
-            restore_read_fbo,
-            &mut temp_textures.list,
-        ) {
-            (Some(alias), true)
+        if full {
+            resolved[slot] = gl_native_texture(&view.texture.inner);
         } else {
-            (gl_native_texture(&view.texture.inner), false)
-        };
-        resolved.push((slot, tex, view, is_alias));
+            let key = TextureAliasKey {
+                format: view.format,
+                base_mip: view.base_mip_level,
+                mip_count: view.mip_level_count.max(1),
+            };
+            if let Some((alias, touched)) =
+                get_or_create_alias(shared, gl, view, key, true, restore_read_fbo)
+            {
+                resolved[slot] = Some(alias);
+                touched_aliases |= touched;
+                if !touched {
+                    // Cached alias creation may have used unit 0 on an earlier draw.
+                    if state.bound_textures.get(slot).is_some() {
+                        // no external texture bind happened when untouched
+                    }
+                }
+            } else {
+                resolved[slot] = gl_native_texture(&view.texture.inner);
+                fallback_levels[slot] = Some((
+                    view.base_mip_level as i32,
+                    (view.base_mip_level + view.mip_level_count.saturating_sub(1)) as i32,
+                ));
+            }
+        }
     }
-    // Bind only after every alias is built: alias creation uses texture unit 0 and would
-    // otherwise clobber a unit already bound in this pass.
-    for (slot, tex, view, is_alias) in resolved {
-        let Some(tex) = tex else { continue };
-        let (base, max) = if is_alias {
-            (0, view.mip_level_count.saturating_sub(1) as i32)
-        } else {
-            (
-                view.base_mip_level as i32,
-                (view.base_mip_level + view.mip_level_count.saturating_sub(1)) as i32,
-            )
-        };
-        unsafe {
-            gl.active_texture(glow::TEXTURE0 + slot as u32);
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, base);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max);
+    if touched_aliases {
+        state.invalidate_textures();
+    }
+    // Bind only after every alias is resolved: alias creation uses texture unit 0 and would
+    // otherwise clobber a unit already bound in this draw.
+    for slot in 0..MAX_TEXTURE_UNITS {
+        let Some(tex) = resolved[slot] else { continue };
+        if profile.enabled() {
+            profile.count(&profile.state_calls);
+        }
+        bind_texture_2d(state, gl, slot as u32, Some(tex));
+        if let Some((base, max)) = fallback_levels[slot] {
+            unsafe {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, base);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max);
+            }
         }
     }
 
     unsafe {
-        gl.viewport(
+        let vp = [
             rec.viewport[0] as i32,
             rec.viewport[1] as i32,
             rec.viewport[2].max(0.0) as i32,
             rec.viewport[3].max(0.0) as i32,
-        );
-        gl.depth_range_f32(rec.viewport[4], rec.viewport[5]);
-        gl.scissor(
+        ];
+        if state.viewport != Some(vp) {
+            gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+            state.viewport = Some(vp);
+        }
+        let dr = [rec.viewport[4], rec.viewport[5]];
+        if state.depth_range != Some(dr) {
+            gl.depth_range_f32(dr[0], dr[1]);
+            state.depth_range = Some(dr);
+        }
+        let sc = [
             rec.scissor[0] as i32,
             rec.scissor[1] as i32,
             rec.scissor[2] as i32,
             rec.scissor[3] as i32,
-        );
-        gl.enable(glow::SCISSOR_TEST);
-        gl.front_face(match pipeline.front_face {
+        ];
+        if state.scissor != Some(sc) {
+            gl.scissor(sc[0], sc[1], sc[2], sc[3]);
+            state.scissor = Some(sc);
+        }
+        if state.scissor_enabled != Some(true) {
+            gl.enable(glow::SCISSOR_TEST);
+            state.scissor_enabled = Some(true);
+        }
+        let front_face = match pipeline.front_face {
             // Mirror old wgpu-hal GLES: ADJUST_COORDINATE_SPACE flips Y in clip space.
             FrontFace::Cw => glow::CCW,
             FrontFace::Ccw => glow::CW,
+        };
+        if state.front_face != Some(front_face) {
+            gl.front_face(front_face);
+            state.front_face = Some(front_face);
+        }
+        let cull = pipeline.cull_mode.map(|cull| match cull {
+            Face::Front => glow::FRONT,
+            Face::Back => glow::BACK,
         });
-        if let Some(cull) = pipeline.cull_mode {
-            gl.enable(glow::CULL_FACE);
-            gl.cull_face(match cull {
-                Face::Front => glow::FRONT,
-                Face::Back => glow::BACK,
-            });
-        } else {
-            gl.disable(glow::CULL_FACE);
-        }
-        if pipeline.depth_stencil.is_some() {
-            gl.enable(glow::DEPTH_TEST);
-            if let Some(ds) = &pipeline.depth_stencil {
-                gl.depth_func(map_compare(ds.depth_compare.unwrap_or_default()));
-                gl.depth_mask(ds.depth_write_enabled.unwrap_or_default());
+        if state.cull != Some(cull) {
+            if let Some(face) = cull {
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(face);
+            } else {
+                gl.disable(glow::CULL_FACE);
             }
-        } else {
-            gl.disable(glow::DEPTH_TEST);
-            gl.depth_mask(true);
+            state.cull = Some(cull);
         }
-        gl.disable(glow::STENCIL_TEST);
-        let (r, g, b, a) = match pipeline.color_targets.first().and_then(|t| t.as_ref()) {
-            Some(t) => (
+        let depth_enabled = pipeline.depth_stencil.is_some();
+        if state.depth_test != Some(depth_enabled) {
+            if depth_enabled {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            state.depth_test = Some(depth_enabled);
+        }
+        if let Some(ds) = &pipeline.depth_stencil {
+            let func = map_compare(ds.depth_compare.unwrap_or_default());
+            if state.depth_func != Some(func) {
+                gl.depth_func(func);
+                state.depth_func = Some(func);
+            }
+            let mask = ds.depth_write_enabled.unwrap_or_default();
+            if state.depth_mask != Some(mask) {
+                gl.depth_mask(mask);
+                state.depth_mask = Some(mask);
+            }
+        } else if state.depth_mask != Some(true) {
+            gl.depth_mask(true);
+            state.depth_mask = Some(true);
+        }
+        if state.stencil_test != Some(false) {
+            gl.disable(glow::STENCIL_TEST);
+            state.stencil_test = Some(false);
+        }
+        let color_mask = match pipeline.color_targets.first().and_then(|t| t.as_ref()) {
+            Some(t) => [
                 t.write_mask.contains(ColorWrites::RED),
                 t.write_mask.contains(ColorWrites::GREEN),
                 t.write_mask.contains(ColorWrites::BLUE),
                 t.write_mask.contains(ColorWrites::ALPHA),
-            ),
-            None => (true, true, true, true),
+            ],
+            None => [true, true, true, true],
         };
-        gl.color_mask(r, g, b, a);
-        apply_blend_state(gl, pipeline.color_targets.first().and_then(|t| t.as_ref()).and_then(|t| t.blend));
-        gl.blend_color(
+        if state.color_mask != Some(color_mask) {
+            gl.color_mask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
+            state.color_mask = Some(color_mask);
+        }
+        let blend = pipeline
+            .color_targets
+            .first()
+            .and_then(|t| t.as_ref())
+            .and_then(|t| t.blend);
+        if state.blend != Some(blend) {
+            apply_blend_state(gl, blend);
+            state.blend = Some(blend);
+        }
+        let blend_color = [
             rec.blend_constant.r as f32,
             rec.blend_constant.g as f32,
             rec.blend_constant.b as f32,
             rec.blend_constant.a as f32,
-        );
+        ];
+        if state.blend_color != Some(blend_color) {
+            gl.blend_color(
+                blend_color[0],
+                blend_color[1],
+                blend_color[2],
+                blend_color[3],
+            );
+            state.blend_color = Some(blend_color);
+        }
     }
 
     // Vertex attributes.
     let (first_instance, base_vertex) = match &rec.draw {
         DrawKind::Arrays { first_instance, .. } => (*first_instance, 0),
-        DrawKind::Indexed { first_instance, base_vertex, .. } => (*first_instance, *base_vertex),
+        DrawKind::Indexed {
+            first_instance,
+            base_vertex,
+            ..
+        } => (*first_instance, *base_vertex),
         _ => (0, 0),
     };
-    let mut used_attribs = 0u32;
-    let mut ok = true;
-    for (slot, layout_opt) in pipeline.vertex_buffers.iter().enumerate() {
-        let Some(layout) = layout_opt else { continue };
-        let Some(vb) = rec.vertex_buffers.get(slot).and_then(|v| v.as_ref()) else { continue };
-        let Some(buf) = vb.buffer.gl_buffer() else { ok = false; break };
-        unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf)) };
-        let signed_base_offset = vb.offset as i64
-            + if layout.step_mode == VertexStepMode::Instance {
-                first_instance as i64 * layout.array_stride as i64
-            } else {
-                base_vertex as i64 * layout.array_stride as i64
+    let cacheable = rec.vertex_buffers.len() <= MAX_VERTEX_BUFFERS;
+    let mut attrib_key = AttribKey {
+        pipeline: Arc::as_ptr(pipeline_arc) as usize,
+        first_instance,
+        base_vertex,
+        buffer_count: rec.vertex_buffers.len(),
+        buffers: [None; MAX_VERTEX_BUFFERS],
+    };
+    if cacheable {
+        for (slot, vb) in rec.vertex_buffers.iter().enumerate() {
+            attrib_key.buffers[slot] = vb.as_ref().map(|vb| (vb.buffer.gl_buffer(), vb.offset));
+        }
+    }
+    let attribs_hit = cacheable && state.attribs == Some(attrib_key);
+    if !attribs_hit {
+        let mut used_attribs = 0u32;
+        let mut ok = true;
+        for (slot, layout_opt) in pipeline.vertex_buffers.iter().enumerate() {
+            let Some(layout) = layout_opt else { continue };
+            let Some(vb) = rec.vertex_buffers.get(slot).and_then(|v| v.as_ref()) else {
+                continue;
             };
-        let base_offset = signed_base_offset.max(0) as u64;
-        for attr in &layout.attributes {
-            let Some((count, ty, normalized, integer)) = vertex_format(attr.format) else {
+            let Some(buf) = vb.buffer.gl_buffer() else {
                 ok = false;
                 break;
             };
-            let location = attr.shader_location;
-            used_attribs |= 1u32.checked_shl(location).unwrap_or(0);
-            let offset = (base_offset + attr.offset).min(i32::MAX as u64) as i32;
-            let stride = layout.array_stride.min(i32::MAX as u64) as i32;
-            unsafe {
-                if integer {
-                    gl.vertex_attrib_pointer_i32(location, count, ty, stride, offset);
+            bind_array_buffer(state, gl, Some(buf));
+            let signed_base_offset = vb.offset as i64
+                + if layout.step_mode == VertexStepMode::Instance {
+                    first_instance as i64 * layout.array_stride as i64
                 } else {
-                    gl.vertex_attrib_pointer_f32(location, count, ty, normalized, stride, offset);
+                    base_vertex as i64 * layout.array_stride as i64
+                };
+            let base_offset = signed_base_offset.max(0) as u64;
+            for attr in &layout.attributes {
+                let Some((count, ty, normalized, integer)) = vertex_format(attr.format) else {
+                    ok = false;
+                    break;
+                };
+                let location = attr.shader_location;
+                used_attribs |= 1u32.checked_shl(location).unwrap_or(0);
+                let offset = (base_offset + attr.offset).min(i32::MAX as u64) as i32;
+                let stride = layout.array_stride.min(i32::MAX as u64) as i32;
+                unsafe {
+                    if integer {
+                        gl.vertex_attrib_pointer_i32(location, count, ty, stride, offset);
+                    } else {
+                        gl.vertex_attrib_pointer_f32(
+                            location, count, ty, normalized, stride, offset,
+                        );
+                    }
+                    gl.vertex_attrib_divisor(
+                        location,
+                        if layout.step_mode == VertexStepMode::Instance {
+                            1
+                        } else {
+                            0
+                        },
+                    );
+                    gl.enable_vertex_attrib_array(location);
                 }
-                gl.vertex_attrib_divisor(
-                    location,
-                    if layout.step_mode == VertexStepMode::Instance { 1 } else { 0 },
-                );
-                gl.enable_vertex_attrib_array(location);
+            }
+            if !ok {
+                break;
             }
         }
-    }
-    // Disable stale attributes from earlier draws.
-    let previous_attribs = shared.enabled_attribs.load(Ordering::Acquire);
-    let mut stale = previous_attribs & !used_attribs;
-    while stale != 0 {
-        let idx = stale.trailing_zeros();
-        unsafe { gl.disable_vertex_attrib_array(idx) };
-        stale &= !(1u32 << idx);
-    }
-    shared.enabled_attribs.store(used_attribs, Ordering::Release);
-    let _ = &mut state.enabled_attribs;
-    if !ok {
-        return;
+        // Disable stale attributes from earlier draws.
+        let previous_attribs = state.enabled_attribs;
+        let mut stale = previous_attribs & !used_attribs;
+        while stale != 0 {
+            let idx = stale.trailing_zeros();
+            unsafe { gl.disable_vertex_attrib_array(idx) };
+            stale &= !(1u32 << idx);
+        }
+        state.enabled_attribs = used_attribs;
+        shared
+            .enabled_attribs
+            .store(used_attribs, Ordering::Release);
+        state.attribs = if ok && cacheable {
+            Some(attrib_key)
+        } else {
+            None
+        };
+        if profile.enabled() {
+            profile.count(&profile.state_calls);
+        }
+        if !ok {
+            return;
+        }
     }
 
-    unsafe {
-        if let Some(loc) = &program.first_instance_location {
-            gl.uniform_1_u32(Some(loc), first_instance);
+    if let Some(loc) = &program.first_instance_location {
+        let key = (program.program, first_instance);
+        if state.first_instance != Some(key) {
+            unsafe { gl.uniform_1_u32(Some(loc), first_instance) };
+            state.first_instance = Some(key);
         }
     }
 
@@ -1357,12 +1911,22 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
     if super::gles_log_enabled() {
         let err = unsafe { gl.get_error() };
         eprintln!(
-            "rune: gles draw {:?} vp={:?} sc={:?} attribs=0x{used_attribs:x} groups={} err_before=0x{err:x}",
-            pipeline.label, rec.viewport, rec.scissor, rec.bind_groups.len()
+            "rune: gles draw {:?} vp={:?} sc={:?} attribs=0x{:x} groups={} err_before=0x{:x}",
+            pipeline.label,
+            rec.viewport,
+            rec.scissor,
+            state.enabled_attribs,
+            rec.bind_groups.len(),
+            err
         );
     }
     match &rec.draw {
-        DrawKind::Arrays { first_vertex, vertex_count, instance_count, .. } => {
+        DrawKind::Arrays {
+            first_vertex,
+            vertex_count,
+            instance_count,
+            ..
+        } => {
             if *instance_count > 0 && *vertex_count > 0 {
                 unsafe {
                     gl.draw_arrays_instanced(
@@ -1380,12 +1944,19 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
                 }
             }
         }
-        DrawKind::Indexed { first_index, index_count, instance_count, .. } => {
+        DrawKind::Indexed {
+            first_index,
+            index_count,
+            instance_count,
+            ..
+        } => {
             if *instance_count == 0 || *index_count == 0 {
                 return;
             }
             let Some(idx) = &rec.index_buffer else { return };
-            let Some(ibuf) = idx.buffer.gl_buffer() else { return };
+            let Some(ibuf) = idx.buffer.gl_buffer() else {
+                return;
+            };
             let index_size = idx.format.byte_size() as u64;
             let offset = idx.offset + *first_index as u64 * index_size;
             let (itype, elem_bytes) = match idx.format {
@@ -1393,8 +1964,11 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
                 IndexFormat::Uint32 => (glow::UNSIGNED_INT, 4u64),
             };
             let _ = elem_bytes;
+            if state.element_buffer != Some(Some(ibuf)) {
+                unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibuf)) };
+                state.element_buffer = Some(Some(ibuf));
+            }
             unsafe {
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibuf));
                 gl.draw_elements_instanced(
                     mode,
                     *index_count as i32,
@@ -1414,12 +1988,6 @@ fn execute_draw(shared: &Arc<GlesDeviceShared>, gl: &glow::Context, state: &mut 
             // Indirect draws are not used by the Rune UI; direct instanced draws are the hot path.
         }
     }
-    let _ = (shared, state.last_program);
-    state.last_program = Some(program.program);
-}
-
-fn texture_format_gl(format: TextureFormat) -> Option<(u32, u32, u32)> {
-    super::resources::map_gl_internal_format(format)
 }
 
 fn attach_texture_to_fbo(
@@ -1442,73 +2010,12 @@ fn attach_texture_to_fbo(
     true
 }
 
-// Creates a one-level GL texture matching view.format (for sRGB/linear view aliases) and
-// copies view's current level into it when the pass loads existing contents.
-fn render_view_alias(
-    gl: &glow::Context,
-    view: &TextureView,
-    load_contents: bool,
-    hub: &crate::error_hub::ErrorHub,
-) -> Option<glow::NativeTexture> {
-    let (internal, _fmt, _ty) = map_gl_internal_format(view.format)?;
-    let source = gl_native_texture(&view.texture.inner)?;
-    let (w, h) = view.target_size();
-    let tex = unsafe { gl.create_texture().ok()? };
-    unsafe {
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
-        gl.tex_storage_2d(glow::TEXTURE_2D, 1, internal, w as i32, h as i32);
-        if load_contents {
-            let Ok(read_fbo) = gl.create_framebuffer() else {
-                gl.delete_texture(tex);
-                return None;
-            };
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read_fbo));
-            gl.framebuffer_texture_2d(
-                glow::READ_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(source),
-                view.base_mip_level as i32,
-            );
-            gl.read_buffer(glow::COLOR_ATTACHMENT0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.copy_tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                0,
-                0,
-                w as i32,
-                h as i32,
-            );
-            let err = gl.get_error();
-            if err != glow::NO_ERROR {
-                hub.report_internal(format!(
-                    "GLES render view alias copy failed: 0x{err:x}"
-                ));
-            }
-            gl.delete_framebuffer(read_fbo);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        }
-        gl.bind_texture(glow::TEXTURE_2D, None);
-    }
-    Some(tex)
-}
-
 fn begin_render_pass_exec(
     shared: &Arc<GlesDeviceShared>,
     gl: &glow::Context,
-    _gl_lock: &super::GlLock<'_>,
     rec: &PassRecord,
 ) -> Option<ActivePassExec> {
+    shared.profile.count(&shared.profile.passes);
     let mut size = (0u32, 0u32);
     for att in rec.color_attachments.iter().flatten() {
         if size.0 == 0 {
@@ -1521,56 +2028,71 @@ fn begin_render_pass_exec(
         }
     }
 
-    // Create a temporary framebuffer and attach each view (including the swapchain texture,
-    // which is rendered offscreen and flipped to the EGL window during present).
-    let fbo = match unsafe { gl.create_framebuffer() } {
-        Ok(f) => f,
-        Err(err) => {
-            shared.hub.report_oom(format!("GLES create_framebuffer failed: {err}"));
-            return None;
-        }
-    };
+    let (fbo, mut fbo_signature) = acquire_framebuffer(shared, gl)?;
     let mut buffers = Vec::new();
     let mut resolve = Vec::new();
     let mut aliases: Vec<AliasAttachment> = Vec::new();
-    let mut alias_textures: Vec<glow::NativeTexture> = Vec::new();
+    let mut touched: Vec<Texture> = Vec::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    let mut failed = false;
     for (i, att) in rec.color_attachments.iter().enumerate() {
         if let Some(att) = att {
             let (tex, level) = if att.view.format != att.view.texture.format() {
                 let load_contents = matches!(att.ops.load, LoadOp::Load);
-                let Some(alias) = render_view_alias(gl, &att.view, load_contents, &shared.hub) else {
-                    shared.hub.report_validation("GLES render pass color alias failed");
-                    for t in alias_textures {
-                        unsafe { gl.delete_texture(t) };
-                    }
-                    unsafe { gl.delete_framebuffer(fbo) };
-                    return None;
+                let key = TextureAliasKey {
+                    format: att.view.format,
+                    base_mip: att.view.base_mip_level,
+                    mip_count: 1,
                 };
-                alias_textures.push(alias);
+                let Some((alias, _)) =
+                    get_or_create_alias(shared, gl, &att.view, key, load_contents, None)
+                else {
+                    shared
+                        .hub
+                        .report_validation("GLES render pass color alias failed");
+                    failed = true;
+                    break;
+                };
                 aliases.push(AliasAttachment {
                     attachment: i as u32,
                     texture: alias,
+                    key,
                     target: att.view.clone(),
                 });
                 (alias, 0)
             } else {
                 let Some(tex) = gl_native_texture(&att.view.texture.inner) else {
-                    shared.hub.report_validation("GLES render pass color attachment has no texture");
-                    for t in alias_textures {
-                        unsafe { gl.delete_texture(t) };
-                    }
-                    unsafe { gl.delete_framebuffer(fbo) };
-                    return None;
+                    shared
+                        .hub
+                        .report_validation("GLES render pass color attachment has no texture");
+                    failed = true;
+                    break;
                 };
+                touched.push(att.view.texture.clone());
                 (tex, att.view.base_mip_level)
             };
+            let (w, h) = att.view.target_size();
+            (
+                i,
+                tex,
+                level,
+                att.view.format,
+                w,
+                h,
+                if let Some(rt) = &att.resolve_target {
+                    Some((rt.texture.width(), rt.texture.height()))
+                } else {
+                    None
+                },
+            )
+                .hash(&mut hasher);
             if !attach_texture_to_fbo(gl, fbo, glow::COLOR_ATTACHMENT0 + i as u32, tex, level) {
-                shared.hub.report_validation("GLES render pass color attachment has no texture");
-                for t in alias_textures {
-                    unsafe { gl.delete_texture(t) };
-                }
-                unsafe { gl.delete_framebuffer(fbo) };
-                return None;
+                shared
+                    .hub
+                    .report_validation("GLES render pass color attachment has no texture");
+                failed = true;
+                break;
             }
             buffers.push(glow::COLOR_ATTACHMENT0 + i as u32);
             if let Some(rt) = &att.resolve_target {
@@ -1578,40 +2100,54 @@ fn begin_render_pass_exec(
             }
         }
     }
-    if let Some(ds) = &rec.depth_stencil_attachment {
-        let attachment = if ds.view.format.has_stencil_aspect() {
-            glow::DEPTH_STENCIL_ATTACHMENT
-        } else {
-            glow::DEPTH_ATTACHMENT
-        };
-        let Some(tex) = gl_native_texture(&ds.view.texture.inner) else {
-            shared.hub.report_validation("GLES render pass depth attachment has no texture");
-            for t in alias_textures {
-                unsafe { gl.delete_texture(t) };
+    if !failed {
+        if let Some(ds) = &rec.depth_stencil_attachment {
+            let attachment = if ds.view.format.has_stencil_aspect() {
+                glow::DEPTH_STENCIL_ATTACHMENT
+            } else {
+                glow::DEPTH_ATTACHMENT
+            };
+            if let Some(tex) = gl_native_texture(&ds.view.texture.inner) {
+                let (w, h) = ds.view.target_size();
+                (0x8000u32, tex, ds.view.base_mip_level, ds.view.format, w, h).hash(&mut hasher);
+                if !attach_texture_to_fbo(gl, fbo, attachment, tex, ds.view.base_mip_level) {
+                    shared
+                        .hub
+                        .report_validation("GLES render pass depth attachment has no texture");
+                    failed = true;
+                } else {
+                    touched.push(ds.view.texture.clone());
+                }
+            } else {
+                shared
+                    .hub
+                    .report_validation("GLES render pass depth attachment has no texture");
+                failed = true;
             }
-            unsafe { gl.delete_framebuffer(fbo) };
-            return None;
-        };
-        if !attach_texture_to_fbo(gl, fbo, attachment, tex, ds.view.base_mip_level) {
-            shared.hub.report_validation("GLES render pass depth attachment has no texture");
-            for t in alias_textures {
-                unsafe { gl.delete_texture(t) };
-            }
-            unsafe { gl.delete_framebuffer(fbo) };
-            return None;
         }
     }
+    if failed {
+        release_framebuffer(shared, gl, fbo, None);
+        return None;
+    }
+    let signature = hasher.finish();
     unsafe {
         if !buffers.is_empty() {
             gl.draw_buffers(&buffers);
         } else {
             gl.draw_buffers(&[glow::NONE]);
         }
-        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-        if status != glow::FRAMEBUFFER_COMPLETE {
-            gl.delete_framebuffer(fbo);
-            shared.hub.report_internal(format!("GLES framebuffer incomplete: 0x{status:x}"));
-            return None;
+        if fbo_signature != Some(signature) {
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_framebuffer(fbo);
+                shared
+                    .hub
+                    .report_internal(format!("GLES framebuffer incomplete: 0x{status:x}"));
+                return None;
+            }
+            fbo_signature = Some(signature);
         }
         gl.viewport(0, 0, size.0 as i32, size.1 as i32);
         gl.disable(glow::SCISSOR_TEST);
@@ -1648,15 +2184,31 @@ fn begin_render_pass_exec(
             }
         }
     }
-    Some(ActivePassExec { fbo: Some(fbo), resolve, aliases, size })
+    Some(ActivePassExec {
+        fbo: Some(fbo),
+        fbo_signature,
+        resolve,
+        aliases,
+        touched,
+        size,
+    })
 }
 
-fn end_render_pass_exec(gl: &glow::Context, exec: &mut ActivePassExec) {
+fn end_render_pass_exec(
+    shared: &Arc<GlesDeviceShared>,
+    gl: &glow::Context,
+    exec: &mut ActivePassExec,
+) {
     // Resolve attachments: blit each drawn target to its resolve target.
     unsafe { gl.disable(glow::SCISSOR_TEST) };
     for (index, target) in exec.resolve.clone() {
-        let Some(resolve_fbo) = unsafe { gl.create_framebuffer() }.ok() else { continue };
-        let Some(target_tex) = gl_native_texture(&target.texture.inner) else { continue };
+        let Some((resolve_fbo, _)) = acquire_framebuffer(shared, gl) else {
+            continue;
+        };
+        let Some(target_tex) = gl_native_texture(&target.texture.inner) else {
+            release_framebuffer(shared, gl, resolve_fbo, None);
+            continue;
+        };
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, exec.fbo);
             gl.read_buffer(glow::COLOR_ATTACHMENT0 + index);
@@ -1682,12 +2234,16 @@ fn end_render_pass_exec(gl: &glow::Context, exec: &mut ActivePassExec) {
                 glow::NEAREST,
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.delete_framebuffer(resolve_fbo);
         }
+        shared.profile.count(&shared.profile.copies);
+        release_framebuffer(shared, gl, resolve_fbo, None);
+        target.texture.inner.touch();
     }
     if let Some(fbo) = exec.fbo {
         for alias in &exec.aliases {
-            let Some(target_tex) = gl_native_texture(&alias.target.texture.inner) else { continue };
+            let Some(target_tex) = gl_native_texture(&alias.target.texture.inner) else {
+                continue;
+            };
             let (w, h) = alias.target.target_size();
             unsafe {
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
@@ -1706,20 +2262,33 @@ fn end_render_pass_exec(gl: &glow::Context, exec: &mut ActivePassExec) {
                 );
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
+            let new_generation = alias.target.texture.inner.touch();
+            if let Some(entry) = alias
+                .target
+                .texture
+                .inner
+                .aliases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&alias.key)
+            {
+                entry.generation = new_generation;
+            }
+            shared.profile.count(&shared.profile.copies);
         }
+        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+        release_framebuffer(shared, gl, fbo, exec.fbo_signature);
     }
-    for alias in exec.aliases.drain(..) {
-        unsafe { gl.delete_texture(alias.texture) };
+    for tex in exec.touched.drain(..) {
+        tex.inner.touch();
     }
-    if let Some(fbo) = exec.fbo.take() {
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
-        }
-    }
+    exec.aliases.clear();
+    exec.resolve.clear();
+    exec.fbo = None;
 }
 
 pub(crate) fn upload_texture_rows(
+    shared: &Arc<GlesDeviceShared>,
     gl: &glow::Context,
     texture: &TextureView,
     mip: u32,
@@ -1729,8 +2298,16 @@ pub(crate) fn upload_texture_rows(
     bytes_per_row: Option<u32>,
     rows_per_image: Option<u32>,
 ) {
-    let Some(tex) = gl_native_texture(&texture.texture.inner) else { return };
-    let Some((_internal, format, ty)) = texture_format_gl(texture.format) else { return };
+    texture.texture.inner.touch();
+    shared
+        .profile
+        .add(&shared.profile.upload_bytes, data.len() as u64);
+    let Some(tex) = gl_native_texture(&texture.texture.inner) else {
+        return;
+    };
+    let Some((_internal, format, ty)) = texture_format_gl(texture.format) else {
+        return;
+    };
     let bx = texture.format.block_copy_size(None).unwrap_or(4);
     let width = size.width.max(1);
     let height = size.height.max(1);
@@ -1796,29 +2373,55 @@ pub(crate) fn upload_texture_rows(
 }
 
 pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Vec<Command>) {
-    let Ok(gl_lock) = shared.lock_gl() else { return };
+    let profile = &shared.profile;
+    let exec_start = profile.enabled().then(std::time::Instant::now);
+    let Ok(gl_lock) = shared.lock_gl() else {
+        return;
+    };
     let gl = &shared.context.glow;
-    let mut state = ExecState { enabled_attribs: shared.enabled_attribs.load(Ordering::Acquire), last_program: None, active_pass: None };
-    let mut deferred_callbacks: Vec<Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + 'static>> = Vec::new();
+    let mut state = ExecState::new(shared);
+    let mut deferred_callbacks: Vec<
+        Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + 'static>,
+    > = Vec::new();
     for command in commands.drain(..) {
         match command {
-            Command::CopyBufferToBuffer { source, source_offset, destination, destination_offset, size } => {
+            Command::CopyBufferToBuffer {
+                source,
+                source_offset,
+                destination,
+                destination_offset,
+                size,
+            } => {
                 let bytes = source.read_bytes(source_offset, size);
                 destination.write_bytes_current(gl, destination_offset, &bytes);
+                state.invalidate_draw_state();
             }
-            Command::ClearBuffer { buffer, offset, size } => {
+            Command::ClearBuffer {
+                buffer,
+                offset,
+                size,
+            } => {
                 let len = size.unwrap_or_else(|| buffer.size.saturating_sub(offset));
                 let zeros = vec![0u8; len as usize];
                 buffer.write_bytes_current(gl, offset, &zeros);
+                state.invalidate_draw_state();
             }
-            Command::CopyBufferToTexture { source, layout, destination, destination_mip, destination_origin, copy_size } => {
-                let row_bytes = layout.bytes_per_row.unwrap_or(copy_size.width * destination.format.block_copy_size(None).unwrap_or(4));
+            Command::CopyBufferToTexture {
+                source,
+                layout,
+                destination,
+                destination_mip,
+                destination_origin,
+                copy_size,
+            } => {
+                let row_bytes = layout.bytes_per_row.unwrap_or(
+                    copy_size.width * destination.format.block_copy_size(None).unwrap_or(4),
+                );
                 let height = copy_size.height.max(1) as usize;
-                let needed = layout.offset as usize + row_bytes as usize * height;
-                let _ = needed;
                 let total_bytes = row_bytes as usize * height;
                 let bytes = source.read_bytes(layout.offset, total_bytes as u64);
                 upload_texture_rows(
+                    shared,
                     gl,
                     &destination,
                     destination_mip,
@@ -1828,11 +2431,17 @@ pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Ve
                     Some(layout.bytes_per_row.unwrap_or(row_bytes)),
                     layout.rows_per_image,
                 );
+                state.invalidate_draw_state();
             }
             Command::ClearTexture { texture, range } => {
-                let Some(tex) = texture.inner.gl_texture() else { continue };
-                let Ok(fbo) = (unsafe { gl.create_framebuffer() }) else { continue };
-                let levels = if range.mip_level_count == Some(1) || range.mip_level_count == Some(0) {
+                let Some(tex) = texture.inner.gl_texture() else {
+                    continue;
+                };
+                let Some((fbo, _)) = acquire_framebuffer(shared, gl) else {
+                    continue;
+                };
+                let levels = if range.mip_level_count == Some(1) || range.mip_level_count == Some(0)
+                {
                     (range.base_mip_level..=range.base_mip_level).collect::<Vec<_>>()
                 } else {
                     (range.base_mip_level..texture.mip_level_count()).collect()
@@ -1843,7 +2452,7 @@ pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Ve
                 };
                 let layers = range.base_array_layer..layer_end;
                 for mip in levels {
-                    for layer in layers.clone() {
+                    for _layer in layers.clone() {
                         unsafe {
                             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                             gl.framebuffer_texture_2d(
@@ -1859,18 +2468,30 @@ pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Ve
                             gl.clear_color(0.0, 0.0, 0.0, 0.0);
                             gl.clear(glow::COLOR_BUFFER_BIT);
                         }
-                        let _ = layer;
                     }
                 }
-                unsafe {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                    gl.delete_framebuffer(fbo);
-                }
+                unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+                release_framebuffer(shared, gl, fbo, None);
+                texture.inner.touch();
+                state.invalidate_draw_state();
             }
-            Command::CopyTextureToBuffer { source, source_mip, source_origin, destination, layout, copy_size } => {
-                let Some(tex) = gl_native_texture(&source.texture.inner) else { continue };
-                let Some((_internal, format, ty)) = texture_format_gl(source.format) else { continue };
-                let Ok(fbo) = (unsafe { gl.create_framebuffer() }) else { continue };
+            Command::CopyTextureToBuffer {
+                source,
+                source_mip,
+                source_origin,
+                destination,
+                layout,
+                copy_size,
+            } => {
+                let Some(tex) = gl_native_texture(&source.texture.inner) else {
+                    continue;
+                };
+                let Some((_internal, format, ty)) = texture_format_gl(source.format) else {
+                    continue;
+                };
+                let Some((fbo, _)) = acquire_framebuffer(shared, gl) else {
+                    continue;
+                };
                 let bx = source.format.block_copy_size(None).unwrap_or(4);
                 let width = copy_size.width.max(1);
                 let height = copy_size.height.max(1);
@@ -1900,9 +2521,12 @@ pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Ve
                     );
                     gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                    gl.delete_framebuffer(fbo);
                 }
-                let dst_stride = layout.bytes_per_row.map(|b| b as usize).unwrap_or(row_bytes);
+                release_framebuffer(shared, gl, fbo, None);
+                let dst_stride = layout
+                    .bytes_per_row
+                    .map(|b| b as usize)
+                    .unwrap_or(row_bytes);
                 if dst_stride == row_bytes {
                     destination.write_bytes_current(gl, layout.offset, &pixels);
                 } else {
@@ -1914,17 +2538,47 @@ pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Ve
                         );
                     }
                 }
+                state.invalidate_draw_state();
             }
-            Command::CopyTextureToTexture { source, source_mip, source_origin, destination, destination_mip, destination_origin, copy_size } => {
-                let (Some(src), Some(dst)) = (gl_native_texture(&source.texture.inner), gl_native_texture(&destination.texture.inner)) else { continue };
-                let Ok(read_fbo) = (unsafe { gl.create_framebuffer() }) else { continue };
-                let (w, h) = (copy_size.width.max(1) as i32, copy_size.height.max(1) as i32);
+            Command::CopyTextureToTexture {
+                source,
+                source_mip,
+                source_origin,
+                destination,
+                destination_mip,
+                destination_origin,
+                copy_size,
+            } => {
+                let (Some(src), Some(dst)) = (
+                    gl_native_texture(&source.texture.inner),
+                    gl_native_texture(&destination.texture.inner),
+                ) else {
+                    continue;
+                };
+                let Some((read_fbo, _)) = acquire_framebuffer(shared, gl) else {
+                    continue;
+                };
+                let (w, h) = (
+                    copy_size.width.max(1) as i32,
+                    copy_size.height.max(1) as i32,
+                );
                 if super::gles_log_enabled() {
                     eprintln!(
                         "rune: gles copy_tex src=({}x{} {:?} m{}) dst=({}x{} {:?} m{}) from=({},{}) to=({},{}) size=({},{})",
-                        source.texture.width(), source.texture.height(), source.format, source.texture.mip_level_count(),
-                        destination.texture.width(), destination.texture.height(), destination.format, destination.texture.mip_level_count(),
-                        source_origin.x, source_origin.y, destination_origin.x, destination_origin.y, copy_size.width, copy_size.height,
+                        source.texture.width(),
+                        source.texture.height(),
+                        source.format,
+                        source.texture.mip_level_count(),
+                        destination.texture.width(),
+                        destination.texture.height(),
+                        destination.format,
+                        destination.texture.mip_level_count(),
+                        source_origin.x,
+                        source_origin.y,
+                        destination_origin.x,
+                        destination_origin.y,
+                        copy_size.width,
+                        copy_size.height,
                     );
                 }
                 unsafe {
@@ -1958,37 +2612,47 @@ pub(crate) fn execute_commands(shared: &Arc<GlesDeviceShared>, commands: &mut Ve
                     }
                     gl.bind_texture(glow::TEXTURE_2D, None);
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                    gl.delete_framebuffer(read_fbo);
                 }
+                release_framebuffer(shared, gl, read_fbo, None);
+                destination.texture.inner.touch();
+                profile.count(&profile.copies);
+                state.invalidate_draw_state();
             }
             Command::BeginRenderPass(rec) => {
                 if let Some(mut old) = state.active_pass.take() {
-                    end_render_pass_exec(gl, &mut old);
+                    end_render_pass_exec(shared, gl, &mut old);
                 }
-                if let Some(exec) = begin_render_pass_exec(shared, gl, &gl_lock, &rec) {
-                    state.active_pass = Some(exec);
-                }
+                state.invalidate_draw_state();
+                state.active_pass = begin_render_pass_exec(shared, gl, &rec);
             }
             Command::Draw(rec) => {
                 execute_draw(shared, gl, &mut state, &rec);
             }
             Command::EndRenderPass => {
                 if let Some(mut exec) = state.active_pass.take() {
-                    end_render_pass_exec(gl, &mut exec);
+                    end_render_pass_exec(shared, gl, &mut exec);
                 }
+                state.invalidate_draw_state();
             }
-            Command::MapBufferOnSubmit { buffer, offset, size, callback } => {
+            Command::MapBufferOnSubmit {
+                buffer,
+                offset,
+                size,
+                callback,
+            } => {
                 let _ = buffer.read_bytes(offset, size);
                 deferred_callbacks.push(callback);
             }
         }
     }
     if let Some(mut exec) = state.active_pass.take() {
-        end_render_pass_exec(gl, &mut exec);
+        end_render_pass_exec(shared, gl, &mut exec);
     }
     drop(gl_lock);
     for callback in deferred_callbacks {
         callback(Ok(()));
     }
+    if let Some(start) = exec_start {
+        profile.add(&profile.exec_ns, start.elapsed().as_nanos() as u64);
+    }
 }
-
