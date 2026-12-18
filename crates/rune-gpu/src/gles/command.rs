@@ -1669,17 +1669,28 @@ fn execute_draw(
         let Some(view) = views[slot].as_ref() else {
             continue;
         };
-        // Without texture views GLES binds a full same-format view directly. Partial mip
-        // views copy a single-level alias: pointing GLES base/max levels at the source mutates
-        // a texture that is also a render attachment for its other mip levels (backdrop blur
-        // ping-pongs mips in one texture), which is undefined feedback on GLES.
-        let full = view.format == view.texture.format()
+        // Without texture views GLES can bind a same-format view directly: a full view uses
+        // the texture's whole range, and a sampled-only texture's mip subrange points
+        // TEXTURE_BASE_LEVEL/MAX_LEVEL at that level (the image mip path on Tizen). Partial
+        // mip views of render-attachment textures keep copied single-level aliases: those
+        // textures are rendered at other mip levels in the same frame (backdrop blur
+        // ping-pongs mips), and mutating their level range is undefined feedback on GLES.
+        let same_format = view.format == view.texture.format();
+        let full = same_format
             && view.base_mip_level == 0
             && view.mip_level_count >= view.texture.mip_level_count();
-        if full {
+        let sampled_only = same_format
+            && !view
+                .texture
+                .usage()
+                .contains(crate::TextureUsages::RENDER_ATTACHMENT);
+        if full || sampled_only {
             let last_level = view.texture.mip_level_count().saturating_sub(1);
+            let base = view.base_mip_level.min(last_level);
+            let count = view.mip_level_count.max(1);
+            let max = base.saturating_add(count.saturating_sub(1)).min(last_level);
             resolved[slot] = gl_native_texture(&view.texture.inner);
-            level_windows[slot] = Some((0, last_level));
+            level_windows[slot] = Some((base, max));
         } else {
             let key = TextureAliasKey {
                 format: view.format,
